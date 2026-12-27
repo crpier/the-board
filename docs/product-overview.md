@@ -67,6 +67,8 @@ The product should let guests browse public content immediately, let authenticat
   reset the scroll position, clear a search in progress or fetch the feed again
   on an uninterrupted visit. A focus or visibility change during startup
   invalidates the opening read so stale account controls cannot activate.
+  Keep a typed query and its selection across that interruption only if the
+  fresh feed belongs to the same viewer.
   Back and Forward wait for restoration before presenting the feed.
 - When the unfiltered public feed has no posts, the homepage explicitly says
   that there is nothing to show yet rather than leaving the content area blank.

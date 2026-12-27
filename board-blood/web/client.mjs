@@ -29,7 +29,7 @@ import {
   restorePosition,
   searchOrigin,
 } from "./navigation.mjs";
-import { loading, takeOpening } from "./opening.mjs";
+import { loading, resumeSearch, takeOpening } from "./opening.mjs";
 import { initializeRuntime } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
@@ -690,6 +690,7 @@ async function mountPage({
       status.innerHTML = mount.report.fallback;
   }
 
+  resumeSearch(viewer);
   closeSuggestions = attachSuggestions(app, board);
 
   const execute = bindCommands({

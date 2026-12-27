@@ -4,6 +4,24 @@ const path = "/api/feed?id=&q=&cursor=";
 const app = document.querySelector("#app");
 const status = document.querySelector("#status");
 let pending;
+let interruptedSearch;
+
+// Keep only the native draft, never the old markup. A fresh authorized mount
+// can adopt it once, and only for the viewer who typed it.
+export function resumeSearch(viewer) {
+  const draft = interruptedSearch;
+  interruptedSearch = undefined;
+
+  if (!draft || viewer !== draft.viewer || location.pathname !== "/" || location.search) return;
+  const input = app.querySelector('nav [data-search="input"]');
+
+  if (!input) return;
+  input.value = draft.value;
+  input.setSelectionRange(draft.start, draft.end, draft.direction);
+
+  if (draft.focused && document.activeElement === document.body)
+    input.focus({ preventScroll: true });
+}
 
 // Native lazy loading may fetch several screenfuls ahead. Keep that traffic
 // out of the way of controls and on-demand islands, even after activation.
@@ -51,7 +69,7 @@ function watchMedia(deferred) {
   return start;
 }
 
-async function open(signal) {
+async function open(signal, visit) {
   // A traversal needs the rows, but only the restoration pass may paint them.
   const returning = performance.getEntriesByType("navigation")[0]?.type === "back_forward";
 
@@ -103,6 +121,7 @@ async function open(signal) {
     app.replaceChildren(fragment);
     status.replaceChildren();
 
+    visit.viewer = body.viewer;
     const start = watchMedia(deferred);
 
     activate = () => {
@@ -137,7 +156,22 @@ if (location.pathname === "/" && !location.search) {
 
   // The account may have changed in another tab before Wasm can bind refresh.
   // Revoke both completed and in-flight reads. Never unlock a discarded view.
-  const invalidate = () => {
+  const visit = {};
+
+  const invalidate = (event) => {
+    const input = app.querySelector('nav [data-search="input"]');
+
+    if (event && input?.value && visit.viewer != null) {
+      interruptedSearch = {
+        viewer: visit.viewer,
+        value: input.value,
+        start: input.selectionStart,
+        end: input.selectionEnd,
+        direction: input.selectionDirection,
+        focused: input === document.activeElement,
+      };
+    }
+
     scope.abort();
     pending = undefined;
     app.removeAttribute("aria-busy");
@@ -148,9 +182,11 @@ if (location.pathname === "/" && !location.search) {
   document.addEventListener("visibilitychange", invalidate, { signal });
 
   // Compilation may finish after a rejected fetch.
-  const result = open(AbortSignal.any([signal, AbortSignal.timeout(15000)])).catch((error) => ({
-    error,
-  }));
+  const result = open(AbortSignal.any([signal, AbortSignal.timeout(15000)]), visit).catch(
+    (error) => ({
+      error,
+    }),
+  );
 
   pending = { scope, result, invalidate };
 }
@@ -161,7 +197,7 @@ export async function takeOpening(request, signal) {
   pending = undefined;
 
   if (request !== path) return invalidate();
-  signal.addEventListener("abort", invalidate, { signal: scope.signal });
+  signal.addEventListener("abort", () => invalidate(), { signal: scope.signal });
 
   const response = await result;
 

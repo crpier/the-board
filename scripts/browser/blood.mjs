@@ -213,6 +213,25 @@ try {
     back.resolve();
     await cold.waitForFunction(() => scrollY > 300);
 
+    // A fresh read may keep the same native search draft, never the old DOM.
+    const switchTabs = await holdActivation();
+    await cold.goto(root, { waitUntil: "commit" });
+    await editor.fill("blue flowers");
+    await editor.evaluate((input) => input.setSelectionRange(2, 7, "backward"));
+    await cold.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    switchTabs.resolve();
+    await cold.locator("#app:not([aria-busy]) article").first().waitFor();
+    assert.deepEqual(
+      await editor.evaluate((input) => [
+        input.value,
+        input.selectionStart,
+        input.selectionEnd,
+        input.selectionDirection,
+        input === document.activeElement,
+      ]),
+      ["blue flowers", 2, 7, "backward", true],
+    );
+
     // A focus or visibility change can hide a sign-out in another tab.
     // Never enable the discarded controls, even briefly during replacement.
     for (const event of ["focus", "visibilitychange"]) {
@@ -220,6 +239,7 @@ try {
       const before = feedReads;
       await cold.goto(`${root}/login?return=/`, { waitUntil: "commit" });
       const old = await cold.locator('#app[aria-busy] [value="share"]').first().elementHandle();
+      await editor.fill("private search");
       assert.equal(await cold.locator('a[href="/settings"]').count(), 1);
       assert.ok(
         (await cold.request.post(`${root}/api/logout`, { headers: { origin: root } })).ok(),
@@ -231,6 +251,7 @@ try {
       gate.resolve();
       await cold.locator("#app:not([aria-busy]) article").first().waitFor();
       assert.equal(feedReads - before, 2);
+      assert.equal(await editor.inputValue(), "");
       assert.equal(await cold.locator('a[href="/settings"]').count(), 0);
       assert.ok(await old.evaluate((button) => !button.isConnected && button.inert));
     }
