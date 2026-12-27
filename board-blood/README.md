@@ -48,7 +48,9 @@ relative timestamps (hover for the local date), a 500px column at 640–767px, 5
 and full-width mobile media below 640px. The browser suite checks the
 signed-in header and media widths across that breakpoint.
 
-The shell preloads browser Wasm and the regular and bold UI fonts. Upload and
+The shell preloads `opening.mjs` and browser Wasm. One variable Inter font
+covers the UI weights. Native modules are minified individually so dynamic
+imports and the installed share receiver keep their URLs. Upload and
 Create start public editor downloads in parallel with the route read. Only a
 current, authorized visit can mount the editor. A saved manual draft reopens
 its disclosure; phone-share receipts stay separate from the manual form.
@@ -123,6 +125,43 @@ Role management pages by name and ID,
 with twenty visible records per page. More rows append in place, and a
 refresh rebuilds the loaded pages from fresh cursors. Admins can remove
 their own role only if the same SQL update finds another administrator.
+
+## Cold homepage
+
+On a direct visit to `/` without query parameters, `web/opening.mjs` requests
+`/api/feed?id=&q=&cursor=` while the application downloads. `X-Board-View:
+feed-v1` asks for the first page as both rows and static Blood markup. This
+uses the same session, audience filter and D1 read as an ordinary feed request.
+The response remains `private, no-store`; never cache it in the shell or
+service worker. Do not mix markup and rows from different reads, including
+in test fixtures. Other routes, refreshes and pagination use rows alone.
+
+The first image gets priority. Scrolling or activating the application
+releases the remaining images to native lazy loading. Search and ordinary
+links work before activation. Unbound actions stay inert. The first client
+read consumes the response once and attaches handlers to the existing nodes,
+retaining the reader’s scroll, typed query and decoded picture. A rows-only
+response uses normal client rendering. Ship the matching Worker and assets.
+
+To compare cold visits, run from the root after `pnpm build`:
+
+```sh
+node scripts/browser/cold.mjs 3
+node scripts/browser/cold.mjs 3 slow
+```
+
+Each sample launches a fresh hardware Chromium profile at 412 × 850 with
+cache and service workers disabled. A loopback proxy gzips text and Wasm.
+The default download is 1 Mbps with 150 ms latency; `slow` is 400 kbps with
+400 ms latency. Compare medians in milliseconds from navigation start:
+`title` approximates the first card heading paint using two animation frames,
+`image` is the first synthetic post image’s Largest Contentful Paint entry,
+`ready` is the mounted feed with the busy state cleared and `wasm` is the end
+of the transfer. `suggestions` includes typing after both paint and activation
+and waiting for a real autocomplete option. The check requires a single feed
+read and a single lead image request. This is a relative lab comparison, not
+a field percentile: the preview uses small synthetic images and local SQLite,
+not the production edge, R2 latency, real phones or device CPU throttling.
 
 ## Measuring the implementation
 
@@ -739,7 +778,8 @@ Legacy `type` and `sort` parameters are removed from the homepage in place.
 The homepage shows an accessible loading status, heading and placeholder
 cards during Wasm compilation and the initial read. Retrying a failed read
 preserves in-memory edits and dropped files. A failed Wasm load offers a reload.
-The scoped stylesheets in `web/index.html` follow `board.css`. `motion.mjs`
+`build.sh` concatenates the scoped stylesheets after `board.css` in cascade
+order, serving a single `styles.css`. `motion.mjs`
 handles browser geometry, `account.mjs` handles account focus and form states,
 and the route adapters own their DOM events. See the [product overview](../docs/product-overview.md)
 for the Blood-specific controls, selection and recovery rules.

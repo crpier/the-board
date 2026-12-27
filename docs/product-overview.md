@@ -61,6 +61,10 @@ The product should let guests browse public content immediately, let authenticat
 
 - Browsing public memes should work without signing in.
 - Public browsing may show a short client-side loading state before feed data appears. On the homepage, both lazy route loading and the initial feed read keep the “Latest memes” heading available to assistive technology (visually shown at all widths), show card skeletons, and announce that the latest feed is loading through an accessible live status; the content area never appears blank.
+  A fresh visit to the unfiltered homepage can show the authorized feed before
+  the full application downloads. Links and native search are usable immediately;
+  unavailable actions are dimmed and inert. Activating those controls must not
+  reset the scroll position, clear a search in progress or fetch the feed again.
 - When the unfiltered public feed has no posts, the homepage explicitly says
   that there is nothing to show yet rather than leaving the content area blank.
   An empty media-filtered feed instead names the unavailable media type, makes
