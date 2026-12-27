@@ -14,7 +14,11 @@ let activeSettings;
 
 export async function prepareSettings(name, signal) {
   const root = document.createElement("div");
-  const island = await mountIsland("settings", root, signal, { name, units: name.length });
+
+  const island = await mountIsland("settings", root, signal, {
+    initial: { name, units: name.length },
+  });
+
   const input = root.querySelector("#display-name");
 
   if (!input) {

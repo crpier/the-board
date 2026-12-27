@@ -155,7 +155,6 @@ pub fn browser(input:[u8]) -> str {
         "shortcuts" => shortcut_dialog(),
         "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
         "suggest" => suggestions(args),
-        "suggestion-effects" => std.json.encode(suggestion_effects(args)),
         "search-submit" => search_submission(args[1]),
         "tag-query" => "tag:${search_literal(args[1])}",
         "caret-action" => std.json.encode(caret_action(args)),

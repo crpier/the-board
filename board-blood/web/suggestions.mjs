@@ -1,4 +1,4 @@
-import { delay, getJson, readScope, runEffects } from "../platform/effects.mjs";
+import { getJson, readScope } from "../platform/effects.mjs";
 import { listboxKeys } from "../platform/keyboard.mjs";
 import { mountIsland } from "./islands.mjs";
 
@@ -37,7 +37,7 @@ export function attachSuggestions(app, board) {
   });
 
   let island;
-  let pending;
+  let parts;
   const request = readScope();
   let cursor;
   let composing = false;
@@ -63,7 +63,6 @@ export function attachSuggestions(app, board) {
   function reset() {
     window.visualViewport?.removeEventListener("resize", fitList);
     request.abort();
-    clearTimeout(pending);
     note.textContent = "";
     delete list.dataset.pointer;
     keys.reset();
@@ -71,17 +70,10 @@ export function attachSuggestions(app, board) {
 
   function close() {
     reset();
-    hide();
+    island?.update([]);
   }
 
-  function hide() {
-    list.hidden = true;
-    input.ariaExpanded = "false";
-
-    if (list.childElementCount) island?.update([]);
-  }
-
-  function accept({ before, after, more }, inset) {
+  function accept({ before, after, more, inset }) {
     close();
     // Programmatic selection alone can leave a newly inserted caret offscreen.
     // Measure the actual prefix in this input, including its native clear affordance.
@@ -94,28 +86,58 @@ export function attachSuggestions(app, board) {
     input.setSelectionRange(cursor, cursor);
     input.scrollLeft = overflow > 0 ? overflow + inset : 0;
 
-    if (more) refresh();
+    if (more) void refresh();
   }
 
-  async function display({ options, inset }, signal, group = "") {
-    if (!options.length) return hide();
+  // The caret can move before selectionchange fires. Check the native snapshot
+  // as well as cancellation before handing a response to the island.
+  function current(signal) {
+    return (
+      !signal.aborted &&
+      input.value === parts.join("") &&
+      input.selectionStart === cursor &&
+      input.selectionEnd === cursor
+    );
+  }
 
-    if (!island) {
-      const mounted = await mountIsland("suggestions", list, signal);
+  async function lookup(plan, id) {
+    const { signal } = request;
+    let rows;
 
-      if (signal.aborted) return mounted.close();
-      island = mounted;
+    try {
+      ({ rows } = await getJson(endpoints, plan, signal));
+    } catch {
+      if (current(signal)) island.update(null, id);
+
+      return;
     }
 
-    list.dataset.group = group;
-    island.update(options);
+    if (current(signal)) island.update(board.plan("suggest", ...parts, JSON.stringify(rows)), id);
+  }
 
-    for (const [index, option] of options.entries()) {
-      const row = list.children[index];
-      row.onmousedown = (event) => event.preventDefault();
-      row.onclick = () => accept(option, inset);
+  list.onmousedown = (event) => {
+    if (event.target.closest('[role="option"]')) event.preventDefault();
+  };
+
+  function command(action, id) {
+    if (action.Get) return void lookup(action.Get.request, id);
+
+    if (action.Accept) return accept(action.Accept);
+
+    if (action === "Failed") {
+      note.textContent = note.dataset.failed;
+
+      return;
     }
 
+    if (action === "Loading") {
+      note.textContent = note.dataset.loading;
+
+      return;
+    }
+
+    note.textContent = "";
+    list.dataset.group = action.Display.group;
     list.scrollTop = 0;
     list.hidden = !list.childElementCount;
     input.ariaExpanded = String(!list.hidden);
@@ -126,7 +148,7 @@ export function attachSuggestions(app, board) {
     }
   }
 
-  function refresh() {
+  async function refresh() {
     reset();
     cursor = input.selectionStart;
     input.setCustomValidity("");
@@ -134,46 +156,26 @@ export function attachSuggestions(app, board) {
 
     if (composing || cursor !== input.selectionEnd) return close();
     const value = input.value;
-    const parts = [value.slice(0, cursor), value.slice(cursor)];
-    const plan = board.plan("suggestion-effects", ...parts);
+    parts = [value.slice(0, cursor), value.slice(cursor)];
+    const plan = board.plan("suggest", ...parts);
+
+    if (!island && plan.length === 0) return;
     const signal = request.start();
 
-    const handlers = {
-      debounce({ lookup }) {
-        hide();
+    if (!island) {
+      try {
+        const mounted = await mountIsland("suggestions", list, signal, { onCommand: command });
 
-        return delay(lookup.delay, signal);
-      },
-      async request() {
-        pending = setTimeout(() => (note.textContent = note.dataset.loading), plan.lookup.pending);
-        const { rows } = await getJson(endpoints, plan.lookup.request, signal);
+        if (!current(signal)) return mounted.close();
+        island = mounted;
+      } catch {
+        if (current(signal)) note.textContent = note.dataset.failed;
 
-        return JSON.stringify(rows);
-      },
-      display: (step) => display(step, signal, plan.lookup?.label),
-      failed() {
-        close();
-        note.textContent = note.dataset.failed;
-      },
-    };
-
-    function advance(step, status, result) {
-      if (status === "ok" && step.next) return step.next;
-      clearTimeout(pending);
-      note.textContent = "";
-
-      return board.plan(
-        "suggestion-effects",
-        ...parts,
-        status,
-        input.value,
-        parts[0].length === input.selectionStart,
-        parts[0].length === input.selectionEnd,
-        status === "ok" ? result : "",
-      );
+        return;
+      }
     }
 
-    void runEffects(plan, handlers, advance, signal);
+    island.update(plan);
   }
 
   input.addEventListener("compositionstart", () => {
@@ -183,7 +185,7 @@ export function attachSuggestions(app, board) {
   input.addEventListener("compositionend", () => {
     composing = false;
 
-    if (document.activeElement === input) refresh();
+    if (document.activeElement === input) void refresh();
   });
   // A parked pointer must not highlight a newly inserted or recycled row.
   list.onpointermove = (event) => {
@@ -199,7 +201,7 @@ export function attachSuggestions(app, board) {
 
     cursor = input.selectionStart;
 
-    if (!input.value) refresh();
+    if (!input.value) void refresh();
     else if (!input.validity.valid) note.textContent = input.validationMessage;
   };
 

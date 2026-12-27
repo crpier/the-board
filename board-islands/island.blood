@@ -1,40 +1,40 @@
 namespace board_islands
 
 // A single module and ABI; every mounted root owns a separate host and tree.
-priv enum State { Form(Settings), Suggestions(Vec<Suggestion>) }
+priv enum State { Form(Settings), Suggestions(Search) }
 
-priv fn draw(state:State,mut v:web.View<u32>) {
+priv fn draw(state:State,mut v:web.View<Msg>) {
     match state {
         .Form(form) => draw_settings(form,mut v),
-        .Suggestions(rows) => draw_suggestions(rows,mut v),
+        .Suggestions(search) => draw_suggestions(search.rows,mut v),
     }
 }
 
 @export("bw_open_entry")
 pub fn open(entry:[u8],input:[u8]) -> u64 {
     let state:State=match std.text.from_utf8_lossy(entry) {
-        "suggestions" => .Suggestions([]),
+        "suggestions" => .Suggestions(Search {}),
         "settings" => {
             let form:Settings=std.json.decode(std.text.from_utf8_lossy(input)) ?? return 0u64
             .Form(move form)
         },
         _ => return 0u64,
     }
-    std.hot.box_new(web.IslandHost.new<State,u32>(state))
+    std.hot.box_new(web.IslandHost.new<State,Msg>(state))
 }
 
 @export("bw_close")
 pub fn close(handle:u64) -> u32 {
-    if std.hot.try_box_drop<web.IslandHost<State,u32>>(handle) {1u32} else {0u32}
+    if std.hot.try_box_drop<web.IslandHost<State,Msg>>(handle) {1u32} else {0u32}
 }
 
 @export("bw_mount")
 pub fn mount(handle:u64,mut out:[u8]) -> u32 {
-    let h=std.hot.try_box_take<web.IslandHost<State,u32>>(handle) ?? return 0u32
-    let v=web.View.new<u32>()
+    let h=std.hot.try_box_take<web.IslandHost<State,Msg>>(handle) ?? return 0u32
+    let v=web.View.new<Msg>()
     draw(h.state,mut v)
     let n=h.mount(move v,mut out)
-    let _=std.hot.try_box_put<web.IslandHost<State,u32>>(handle,move h)
+    let _=std.hot.try_box_put<web.IslandHost<State,Msg>>(handle,move h)
     n
 }
 
@@ -42,32 +42,47 @@ pub fn mount(handle:u64,mut out:[u8]) -> u32 {
 // upstream event format. Both updates arrive as scoped host notifications.
 @export("bw_notify")
 pub fn notify(handle:u64,kind:u32,id:u32,input:[u8],mut out:[u8]) -> u32 {
-    if kind!=web.HOST_CUSTOM.to_u32() || id>1u32 {return 0u32}
-    let h=std.hot.try_box_take<web.IslandHost<State,u32>>(handle) ?? return 0u32
+    let h=std.hot.try_box_take<web.IslandHost<State,Msg>>(handle) ?? return 0u32
     let raw=std.text.from_utf8_lossy(input)
-    let previous=std.mem.replace(mut h.state,State.Suggestions([]))
+    let previous=std.mem.replace(mut h.state,State.Suggestions(Search {}))
     h.state=match previous {
         .Form(form) => {
-            let field:Option<Field> = std.json.decode(raw) ?? .None
-            if field is .Some(snapshot) {update(mut form,snapshot,id==1u32)}
+            if kind==web.HOST_CUSTOM.to_u32() && id<=1u32 {
+                let field:Option<Field> = std.json.decode(raw) ?? .None
+                if field is .Some(snapshot) {update(mut form,snapshot,id==1u32)}
+            }
             State.Form(move form)
         },
-        .Suggestions(_) => State.Suggestions(std.json.decode(raw) ?? []),
+        .Suggestions(search) => {
+            transition(mut search,kind,id,raw,mut h.cmds)
+            State.Suggestions(move search)
+        },
     }
-    let v=web.View.new<u32>()
+    let v=web.View.new<Msg>()
     draw(h.state,mut v)
     let n=h.commit(move v,mut out)
-    let _=std.hot.try_box_put<web.IslandHost<State,u32>>(handle,move h)
+    let _=std.hot.try_box_put<web.IslandHost<State,Msg>>(handle,move h)
     n
 }
 
 @export("bw_flush")
 pub fn flush(handle:u64,mut out:[u8]) -> u32 {
-    let h=std.hot.try_box_take<web.IslandHost<State,u32>>(handle) ?? return 0u32
+    let h=std.hot.try_box_take<web.IslandHost<State,Msg>>(handle) ?? return 0u32
     let n=h.flush(mut out)
-    let _=std.hot.try_box_put<web.IslandHost<State,u32>>(handle,move h)
+    let _=std.hot.try_box_put<web.IslandHost<State,Msg>>(handle,move h)
     n
 }
 
 @export("bw_root")
 pub fn root() -> u32 { 0x4257_4f50u32 }
+
+@export("bw_event")
+pub fn event(handle:u64,slot:u32,_payload:[u8],mut out:[u8]) -> u32 {
+    let h=std.hot.try_box_take<web.IslandHost<State,Msg>>(handle) ?? return 0u32
+    if h.binding_at(slot) is .Some((msg,_kind)) {
+        if h.state is .Suggestions(search) {choose(search,msg,mut h.cmds)}
+    }
+    let n=h.emit_cmds_only(mut out)
+    let _=std.hot.try_box_put<web.IslandHost<State,Msg>>(handle,move h)
+    n
+}

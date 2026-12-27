@@ -26,7 +26,7 @@ priv fn update(mut s:Settings, field:Field, rejected:bool) {
     s.preview=field.changed && field.valid && field.clipped
 }
 
-priv fn draw_settings(s:Settings, mut v:web.View<u32>) {
+priv fn draw_settings(s:Settings, mut v:web.View<Msg>) {
     v.form { v =>
         v.class("account-settings")
         v.attr("data-account-action", "")

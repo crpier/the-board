@@ -211,7 +211,7 @@ Upload and creator transfers bind to the account that started them.
 ### Where browser decisions live
 
 1. `visits.blood` and `combobox.blood` plan loading and recovery screens,
-   focus order, interrupted searches and escaped suggestion rows. `motion.blood`
+   focus order and search keyboard actions. The [suggestions island](../board-islands/README.md#autocomplete) owns debounce, lookup feedback and option clicks. `motion.blood`
    and `navigation.blood` turn layout snapshots into keyframes, reading anchors
    and scroll corrections. The host measures actual DOM elements.
 2. `player_range.blood` distinguishes a provisional touch from a committed
@@ -242,6 +242,7 @@ any changes after an internal await. Cancellation does not undo a server write.
    completion cannot clear a newer visit's refresh lock or announce an error.
 2. Page reads and suggestion lookups each use their own replaceable read
    scope. A changed caret or selection also invalidates a delayed lookup.
+   Suggestions use island commands rather than `runEffects`.
 3. `creator.blood` advances the publication plan one transfer or receipt
    lookup at a time. A confirmed meme survives an independent template
    failure. `inbox.blood` schedules bounded receipt checks; missed reads do

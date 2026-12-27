@@ -11,14 +11,19 @@ async function compile() {
   return { mountWasm, module };
 }
 
-export async function mountIsland(entry, root, signal, initial) {
+export async function mountIsland(entry, root, signal, { initial, onCommand }) {
   loading ??= compile().catch((error) => {
     loading = undefined;
     throw error;
   });
   const { mountWasm, module } = await loading;
   signal.throwIfAborted();
-  const island = await mountWasm(module, root, { entry, state: JSON.stringify(initial) });
+
+  const island = await mountWasm(module, root, {
+    entry,
+    state: JSON.stringify(initial),
+    onCommand,
+  });
 
   if (signal.aborted) {
     island.close();

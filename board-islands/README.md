@@ -9,8 +9,8 @@ Anomaly's `web` is distinct from the local `blood_web` platform.
 
 1. Use [the root toolchain](../README.md#run-with-synthetic-data). The first
    build uses `gh api` to fetch a pinned public source archive, GNU tar to
-   select the kernel, minified host and MIT license, and `sha256sum` to verify
-   those files. Subsequent builds recheck the ignored `.wrangler/web` cache.
+   select the kernel, host source and MIT license, and `sha256sum` to verify
+   those files. Subsequent builds recheck the ignored `.wrangler/upstream` cache.
    When upgrading, review the source, pin and checksum in `build.sh` together
    and move the old cache aside before rebuilding.
 2. From the root run `pnpm build`, or `sh board-islands/build.sh` to rebuild
@@ -28,14 +28,31 @@ Anomaly's `web` is distinct from the local `blood_web` platform.
 `board-blood/web/islands.mjs` shares the download and compiled code, not
 mutable memory. `bw_open_entry` selects `settings` or `suggestions` per
 mount. Each instance has its own `IslandHost` and closes independently.
-Ordinary feed visits defer both framework assets until a nonempty suggestion
-list is needed. A superseded search cannot cancel the shared download.
+Ordinary feed visits defer both framework assets until the first nonempty
+completion plan (local rows or a remote lookup). A superseded search cannot
+cancel the shared download.
 
-`suggestions.blood` renders option labels, titles and hints as text and
-attributes. The Board dispatcher still plans lookups, insertion and keyboard
-actions. `board-blood/web/suggestions.mjs` checks cancellation after mounting,
-resets selection before updating options and leaves DOM reconciliation to
-the island. Dismissing clears rows; leaving the page releases the instance.
+### Autocomplete
+
+`board-blood/navigation.blood` parses the token at the caret and prepares
+local options or a lookup. `suggestions.blood` owns the current rows,
+debounce, pending feedback, failure and selection. `web.Cmds.timeout` carries
+the generation of the edit, so retired timers cannot start another lookup
+or change the status. `HOST_CUSTOM` with ID zero replaces the plan (an empty
+list dismisses it); a matching nonzero ID delivers rows or a failed read.
+Clicks and keyboard acceptance both dispatch `Msg.Choose` through `bw_event`.
+
+The pinned host has no application command callback. After source verification,
+`scripts/build-island-host.mjs` adds **one local extension** before minification:
+command 128 forwards a JSON command and request ID to this mount's `onCommand`
+after the DOM batch. Review this number and the host switch on every upgrade.
+It is not an upstream API. This keeps the Board's fixed endpoints, cancellation,
+redirect rejection and deadline instead of using the host's unrestricted fetch.
+`board-blood/web/suggestions.mjs` performs native reads, verifies the live
+caret, and applies focus, scrolling, status and text insertion. The native
+editor remains usable even if loading the island fails.
+
+### Display name
 
 `settings.blood` draws the form and decides hint, error and preview visibility.
 `island.blood` exposes mount, notify, flush and close through the upstream

@@ -100,6 +100,36 @@ try {
     await editor.fill("type:v");
     await cold.getByRole("option", { name: "type:video" }).click();
     assert.equal(await editor.inputValue(), "type:video");
+    // Exercise the island timer and a real aborted fetch, not just its reducer.
+    const heldAuthor = Promise.withResolvers();
+    const authors = "**/api/authors?*";
+    await cold.route(
+      authors,
+      async (route) => {
+        await heldAuthor.promise;
+        await route.fulfill({ json: { rows: [{ value: "Example" }] } });
+      },
+      { times: 1 },
+    );
+
+    const aborted = cold.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).pathname === "/api/authors",
+      timeout: 5000,
+    });
+
+    await editor.fill("author:ex");
+    await cold.getByText("Looking for suggestions…").waitFor();
+    await editor.fill("type:i");
+    heldAuthor.resolve();
+    await aborted;
+    await cold.getByRole("option", { name: "type:image" }).waitFor();
+    assert.equal(await cold.locator("#search-note").textContent(), "");
+    await cold.route(authors, (route) => route.fulfill({ status: 503 }), { times: 1 });
+    await editor.fill("author:ex");
+    await cold.getByText("Suggestions unavailable. You can still search.").waitFor();
+    await editor.press("Escape");
+    assert.equal(await cold.locator("#search-note").textContent(), "");
+    assert.ok(await editor.evaluate((input) => input === document.activeElement));
     assert.equal(await cold.locator("#display-name").inputValue(), "Independent draft");
     assert.deepEqual(
       assets.sort((a, b) => a.localeCompare(b)),
