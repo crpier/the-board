@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { google, identity, logout } from "./auth.mjs";
 import { handle, statement } from "./http.mjs";
 import { maintain } from "./jobs.mjs";
-import { applyControls } from "./platform/dom.mjs";
+import { applyControls, textField } from "./platform/dom.mjs";
 import { forwardModel } from "./provider-fetch.mjs";
 import { convert, verifyMedia, verifyBytes } from "./rehearse.mjs";
 import { bridge } from "./web/bridge.mjs";
@@ -27,6 +27,41 @@ await test("text and plan calls share scalar conversion, never implicit object s
     browser.plan("control-label", "play", false),
     JSON.parse(browser("control-label", "play", "false")),
   );
+});
+
+await test("a field shares validity and UTF-16 counts, never either name or the native form", () => {
+  const field = textField(
+    {
+      value: "A🚲",
+      defaultValue: "Original",
+      validity: { valid: true },
+      ariaInvalid: "true",
+      scrollWidth: 65,
+      clientWidth: 60,
+      maxLength: 80,
+      get form() {
+        return assert.fail("unexpected form access");
+      },
+    },
+    "edit",
+  );
+
+  assert.deepEqual(field, {
+    event: "edit",
+    changed: true,
+    valid: true,
+    reported: true,
+    clipped: true,
+    units: 3,
+    limit: 80,
+  });
+  const plan = browser.plan("name-hint", JSON.stringify(field));
+  assert.equal(plan.invalid, false);
+  const nodes = Object.fromEntries(plan.controls.map(({ target }) => [target, {}]));
+  applyControls(nodes, plan.controls);
+  assert.equal(nodes.preview.hidden, false);
+  assert.equal(nodes.output.hidden, true);
+  assert.equal(nodes.count.textContent, "3 / 80");
 });
 
 await test("control plans preserve native focusability and unchanged live text", () => {

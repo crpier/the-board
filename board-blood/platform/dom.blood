@@ -23,3 +23,40 @@ pub struct Subscription<Node,Action> {
     pub action:Action,
     pub capture:bool = false,
 }
+
+// Snapshot the native constraints, not the contents of the field. Length and
+// maxLength use the same UTF-16 units as the browser; -1 means no limit.
+@derive(Copy,std.Json)
+pub enum FieldEvent { mount, edit, reject }
+
+@derive(Copy,std.Json)
+pub struct TextField {
+    pub event:FieldEvent,
+    pub changed:bool,
+    pub valid:bool,
+    pub reported:bool,
+    pub clipped:bool,
+    pub units:u64,
+    pub limit:i64,
+}
+
+// Opt-in validation policy: don't complain before submission. After a
+// rejected submit, keep the error visible until the next valid edit.
+pub fn TextField.show_error(field:TextField) -> bool {
+    if field.valid {return false}
+    match field.event { .mount=>false, .edit=>field.reported, .reject=>true }
+}
+
+test "field errors wait for native rejection and retire on correction" {
+    let field=TextField {event:.mount,changed:false,valid:false,reported:false,clipped:false,units:0,limit:-1}
+    assert !field.show_error()
+    field.event=.edit
+    assert !field.show_error()
+    field.event=.reject
+    assert field.show_error()
+    field.event=.edit
+    field.reported=true
+    assert field.show_error()
+    field.valid=true
+    assert !field.show_error()
+}

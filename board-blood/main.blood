@@ -118,7 +118,7 @@ pub fn browser(input:[u8]) -> str {
         "notice" => notice_clock(args),
         "recovery-page" => recovery_page(args),
         "name-events" => name_events(),
-        "name-hint" => name_hint(args),
+        "name-hint" => name_hint(args[1]),
         "review-landing" => review_landing(args),
         "write-error" => write_error(args),
         "login-destination" => login_destination(args[1]),

@@ -33,48 +33,49 @@ test "review focus follows a refreshed report but clamps after removal" {
 }
 
 @derive(Copy,std.Json)
-priv enum HintNode { saved, dirty, alert, count, preview }
+priv enum HintNode { saved, dirty, alert, count, preview, output }
 
-// Native validation decides whether a name is legal. Show the alert only
-// after a rejected submit, and retire it on the first valid edit.
 @derive(std.Json)
-priv struct NameHint { priv invalid:bool, priv controls:Vec<blood_web.Control<HintNode>> }
+priv struct NameHint {
+    priv invalid:bool,
+    priv controls:Vec<blood_web.Control<HintNode>>,
+}
 
-priv fn name_hint(args:Vec<str>) -> str {
-    if args.len()!=7 {return "invalid"}
-    let changed=args[1]=="true"
-    let valid=args[2]=="true"
-    let invalid=!valid && args[3]=="true"
-    let preview=changed && valid && args[4]=="true"
+priv fn name_hint(raw:str) -> str {
+    let field:blood_web.TextField=std.json.decode(raw) ?? return "invalid"
+    let invalid=field.show_error()
+    let preview=field.changed && field.valid && field.clipped
     let controls:Vec<blood_web.Control<HintNode>> = [
-        blood_web.Control {target:.saved,hidden:.Some(invalid || changed)},
-        blood_web.Control {target:.dirty,hidden:.Some(invalid || !changed)},
+        blood_web.Control {target:.saved,hidden:.Some(invalid || field.changed)},
+        blood_web.Control {target:.dirty,hidden:.Some(invalid || !field.changed)},
         blood_web.Control {target:.alert,hidden:.Some(!invalid)},
-        blood_web.Control {target:.count,text:.Some("${args[5]} / ${args[6]}")},
+        blood_web.Control {target:.count,text:.Some("${field.units} / ${field.limit}")},
         blood_web.Control {target:.preview,hidden:.Some(!preview)},
     ]
+    // Keep a server error on remount or rejection, clear it on an edit.
+    if field.event is .edit {controls.push(blood_web.Control {target:.output,hidden:.Some(true)})}
     std.json.encode(NameHint {invalid,controls})
 }
 
 test "a clipped name previews only a valid unsaved edit" {
-    let args:Vec<str> = ["name-hint","true","false","true","true","8","80"]
-    let error:NameHint=std.json.decode(name_hint(args))?
-    assert error.invalid && (error.controls[4].hidden ?? false)
-    args[2]="true"
-    let valid:NameHint=std.json.decode(name_hint(args))?
+    let field=blood_web.TextField {event:.reject,changed:true,valid:false,reported:false,clipped:true,units:8,limit:80}
+    let error:NameHint=std.json.decode(name_hint(std.json.encode(field)))?
+    assert error.invalid && (error.controls[4].hidden ?? false) && error.controls.len()==5
+    field.event=.edit
+    field.valid=true
+    let valid:NameHint=std.json.decode(name_hint(std.json.encode(field)))?
     assert !valid.invalid && !(valid.controls[4].hidden ?? true)
     assert (valid.controls[3].text ?? "")=="8 / 80"
+    assert valid.controls[5].target is .output && (valid.controls[5].hidden ?? false)
 }
 
 @derive(Copy,std.Json)
 priv enum AccountNode { app }
-@derive(Copy,std.Json)
-priv enum NameAction { reject, edit }
 
 priv fn name_events() -> str {
     // Native invalid events do not bubble. Listen on the stable app root
     // in capture so the subscription survives account panel replacements.
-    let events:Vec<blood_web.Subscription<AccountNode,NameAction>> = [
+    let events:Vec<blood_web.Subscription<AccountNode,blood_web.FieldEvent>> = [
         blood_web.Subscription {target:.app,event:.invalid,action:.reject,capture:true},
         blood_web.Subscription {target:.app,event:.input,action:.edit},
     ]

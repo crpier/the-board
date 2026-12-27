@@ -1,4 +1,4 @@
-import { applyControls, subscribe } from "../platform/dom.mjs";
+import { applyControls, subscribe, textField } from "../platform/dom.mjs";
 import { browser } from "./runtime.mjs";
 
 // DOM continuity only. The client owns requests, confirmation and remounts;
@@ -7,21 +7,12 @@ const app = document.querySelector("#app");
 const actions = "form[data-account-action]";
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-function nameHint(input, rejected) {
+function nameHint(input, event) {
   const hint = input.form.querySelector("#name-hint");
   const preview = input.form.querySelector(".name-preview");
-  const changed = input.value !== input.defaultValue;
-  input.form.toggleAttribute("data-edited", changed);
-
-  const plan = browser.plan(
-    "name-hint",
-    changed,
-    input.validity.valid,
-    rejected,
-    input.scrollWidth > input.clientWidth,
-    input.value.length,
-    input.maxLength,
-  );
+  const field = textField(input, event);
+  input.form.toggleAttribute("data-edited", field.changed);
+  const plan = browser.plan("name-hint", JSON.stringify(field));
 
   applyControls(
     {
@@ -30,6 +21,7 @@ function nameHint(input, rejected) {
       alert: hint.querySelector("[role=alert]"),
       count: hint.querySelector("small"),
       preview,
+      output: hint.querySelector("output"),
     },
     plan.controls,
   );
@@ -43,13 +35,12 @@ export function attachNameEvents() {
     reject(event) {
       if (event.target.id !== "display-name") return;
       event.preventDefault();
-      nameHint(event.target, true);
+      nameHint(event.target, "reject");
       event.target.focus();
     },
     edit({ target }) {
       if (target.id !== "display-name") return;
-      nameHint(target, target.ariaInvalid === "true");
-      target.form.querySelector("output").hidden = true;
+      nameHint(target, "edit");
     },
   });
 }
@@ -286,7 +277,7 @@ function mounted() {
   const input = app.querySelector("#display-name");
 
   if (input) {
-    nameHint(input, false);
+    nameHint(input, "mount");
 
     if (!app.hasAttribute("aria-busy") && document.activeElement === document.body && initial) {
       app.querySelector(".account-panel h1").focus({ preventScroll: true });

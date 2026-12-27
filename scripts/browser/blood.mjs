@@ -2794,6 +2794,9 @@ try {
     await page.locator('.account-settings [value="rename"]').click();
     await page.locator('#name-hint [role="alert"]').waitFor();
     assert.equal(await displayName.getAttribute("aria-invalid"), "true");
+    assert.ok(await displayName.evaluate((field) => field === document.activeElement));
+    await displayName.fill(" ");
+    assert.equal(await displayName.getAttribute("aria-invalid"), "true");
     await displayName.fill("Sample");
     assert.equal(await displayName.getAttribute("aria-invalid"), "false");
     assert.equal(await page.locator("#name-hint small").textContent(), "6 / 80");

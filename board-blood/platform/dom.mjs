@@ -33,3 +33,16 @@ export function subscribe(nodes, subscriptions, actions) {
 
   return () => scope.abort();
 }
+
+// No raw input value, default value or form object crosses into Wasm.
+export function textField(input, event) {
+  return {
+    event,
+    changed: input.value !== input.defaultValue,
+    valid: input.validity.valid,
+    reported: input.ariaInvalid === "true",
+    clipped: input.scrollWidth > input.clientWidth,
+    units: input.value.length,
+    limit: input.maxLength,
+  };
+}
