@@ -1,0 +1,218 @@
+namespace board_blood
+
+// One read of layout per batch. Only send animations for cards crossing the
+// viewport; indices refer to the host's snapshot, never to persistent post data.
+@derive(std.Json)
+priv struct CardBounds { priv top:f64, priv bottom:f64, priv place:str="" }
+
+@derive(std.Json)
+priv struct MotionOptions {
+    priv duration:u64,
+    priv easing:str="cubic-bezier(.22,.68,.25,1)",
+    priv id:str="",
+    priv fill:str="auto",
+}
+
+@derive(std.Json)
+priv struct CardMotion {
+    priv index:u64,
+    priv frames:Map<str,Vec<str>>,
+    priv options:MotionOptions,
+}
+
+priv fn pixels(n:f64) -> str {"${std.json.encode(n)}px"}
+
+priv fn slide_home(index:u64,from:str,options:MotionOptions) -> CardMotion {
+    let frames:Map<str,Vec<str>> = Map.new()
+    frames.insert("translate",[from.clone(),"0 0"])
+    CardMotion {index,frames,options:options.clone()}
+}
+
+priv fn arrival(index:u64,x:f64,y:f64,opacity:str) -> CardMotion {
+    let result=slide_home(index,"${pixels(x)} ${pixels(y)}",MotionOptions {
+        id:"arrive",duration:180,easing:"cubic-bezier(.17,.8,.25,1)"})
+    result.frames.insert("opacity",[opacity.clone(),"1"])
+    result
+}
+
+priv fn resize_frame(start:f64,end:f64,options:MotionOptions) -> CardMotion {
+    let frames:Map<str,Vec<str>> = Map.new()
+    frames.insert("height",[pixels(start),pixels(end)])
+    frames.insert("overflow",["clip","clip"])
+    CardMotion {index:0,frames,options:options.clone()}
+}
+
+@derive(std.Json)
+priv struct MotionSnapshot {
+    priv viewport:f64=0.0,
+    priv direction:f64=0.0,
+    priv before:f64=0.0,
+    priv after:f64=0.0,
+    priv translate:str="",
+    priv interrupted:bool=false,
+    priv dragged:i64= -1,
+    priv x:f64=0.0,
+    priv y:f64=0.0,
+    priv prior:Vec<CardBounds> = [],
+    priv cards:Vec<CardBounds> = [],
+}
+
+priv fn step_frames(s:MotionSnapshot) -> Vec<CardMotion> {
+    let delta=s.before-s.after
+    if delta> -2.0 && delta<2.0 {return []}
+    let travel=std.num.clamp(delta,-s.viewport,s.viewport)
+    let options=MotionOptions {duration:195}
+    if s.interrupted {options.easing="cubic-bezier(.25,.3,.28,1)"}
+    let result:Vec<CardMotion> = []
+    for i in 0..s.cards.len() {
+        let card=s.cards[i]
+        if std.num.min(card.top,card.top+travel)>=s.viewport || std.num.max(card.bottom,card.bottom+travel)<=0.0 {continue}
+        let dragged=i.to_i64()==s.dragged
+        let x=if dragged {s.x} else {0.0}
+        let y=if dragged {travel+s.y} else {travel}
+        result.push(slide_home(i,"${pixels(x)} ${pixels(y)}",options))
+    }
+    result
+}
+
+priv fn reflow_frames(s:MotionSnapshot) -> Vec<CardMotion> {
+    let visible:Map<str,f64> = Map.new()
+    for card in s.prior {
+        if card.bottom>0.0 && card.top<s.before {visible.insert(card.place.clone(),card.top)}
+    }
+    let result:Vec<CardMotion> = []
+    for i in 0..s.cards.len() {
+        let card=s.cards[i]
+        if card.top>=s.viewport || card.bottom<=0.0 {continue}
+        if visible.lookup(card.place) is .Some(top) {
+            let delta=std.num.clamp(top-card.top,-48.0,120.0)
+            if delta!=0.0 {result.push(arrival(i,0.0,delta,"0.88"))}
+        } else {
+            // Open a new card in place, never over the heading.
+            let reveal=arrival(i,0.0,0.0,"0.55")
+            reveal.frames.insert("clipPath",["inset(0 0 48px)","inset(0)"])
+            result.push(reveal)
+        }
+    }
+    result
+}
+
+priv fn card_frames(kind:str,s:MotionSnapshot) -> Vec<CardMotion> {
+    if s.viewport<0.0 {return []}
+    match kind {
+        "step"=>step_frames(s),
+        "reflow"=>reflow_frames(s),
+        "departure"=>{
+            let frames:Map<str,Vec<str>> = Map.new()
+            frames.insert("translate",["0 0","${pixels(-s.direction*12.0)} 0"])
+            frames.insert("opacity",["1","0.7"])
+            [CardMotion {index:0,frames,options:MotionOptions {duration:135,fill:"forwards",easing:"ease-out"}}]
+        },
+        "shared"=>[arrival(0,0.0,std.num.clamp(s.before-s.after,-48.0,48.0),"1")],
+        "heading"=>[arrival(0,0.0,4.0,"0.9")],
+        "detail"=>{
+            let result:Vec<CardMotion> = [arrival(0,s.direction*14.0,0.0,"0.8")]
+            // Only interpolate nearby heights. Clip the frame, never scale the image.
+            let limit=s.viewport*0.65
+            let delta=s.before-s.after
+            if s.before!=0.0 && delta> -limit && delta<limit {
+                result.push(resize_frame(s.before,s.after,MotionOptions {duration:185}))
+            }
+            result
+        },
+        "disclosure"=>[resize_frame(s.before,s.after,MotionOptions {id:"expand-report",duration:165,easing:"cubic-bezier(.2,.7,.25,1)"})],
+        "release"=>[slide_home(0,s.translate,MotionOptions {id:"return-drag",duration:145,easing:"ease-out"})],
+        _=>[],
+    }
+}
+
+priv fn motion_plan(args:Vec<str>) -> str {
+    if args.len()!=3 {return "[]"}
+    let snapshot:MotionSnapshot=std.json.decode(args[2]) ?? return "[]"
+    std.json.encode(card_frames(args[1],snapshot))
+}
+
+test "steps skip subpixel drift and offscreen cards, continue from dragged coordinates" {
+    let s:MotionSnapshot=std.json.decode(r#"{"viewport":600,"before":900,"cards":[{"top":-720,"bottom":-610},{"top":-590,"bottom":-400},{"top":20,"bottom":80}],"dragged":1,"x":-24,"y":-12}"#)?
+    let steps=step_frames(s)
+    assert steps.len()==2 && steps[0].index==1
+    let drag=steps[0].frames.get("translate")?
+    assert drag[0]=="-24.0px 588.0px"
+    s.after=899.5
+    assert step_frames(s).is_empty()
+}
+
+test "arrivals distinguish new cards from retained ones and limit frame stretching" {
+    let s:MotionSnapshot=std.json.decode(r#"{"before":800,"viewport":800,"after":280,"prior":[{"top":300,"bottom":400,"place":"a"}],"cards":[{"top":10,"bottom":40,"place":"a"},{"top":60,"bottom":90,"place":"b"}]}"#)?
+    let changes=reflow_frames(s)
+    assert changes.len()==2 && changes[1].frames.contains("clipPath")
+    let positions=changes[0].frames.get("translate")?
+    assert positions[0]=="0.0px 120.0px"
+    assert card_frames("detail",s).len()==1
+    s.after=281.0
+    assert card_frames("detail",s).len()==2
+}
+
+@derive(std.Json)
+priv struct CardDrag {priv translate:str, priv commit:str}
+
+priv fn drag_feedback(args:Vec<str>) -> str {
+    let x=std.num.parse_f64(args[1]) ?? 0.0
+    let commit=args.len()==3 && args[2]=="true" && (x<= -18.0 || x>=18.0)
+    let lift=if !commit {0.0} else if x<0.0 {(x+18.0)*2.0} else {(x-18.0)*2.0}
+    std.json.encode(CardDrag {translate:"${pixels(x)} ${pixels(lift)}",commit:if !commit {""} else if x<0.0 {"next"} else {"previous"}})
+}
+
+// Read the card's top *after* applying the lift.
+priv fn drag_marker(args:Vec<str>) -> str {
+    if args.len()!=5 {return "28px"}
+    let y=std.num.parse_f64(args[1]) ?? 0.0
+    let viewport=std.num.parse_f64(args[2]) ?? 0.0
+    let height=std.num.parse_f64(args[3]) ?? 0.0
+    let top=std.num.parse_f64(args[4]) ?? 0.0
+    let target=std.num.min(viewport-36.0,std.num.max(100.0,y))-top
+    pixels(std.num.max(28.0,std.num.min(height-28.0,target)))
+}
+
+test "drag commitment requires a neighbor and keeps the marker inside the lifted card" {
+    let next:CardDrag=std.json.decode(drag_feedback(["drag-feedback","-28","true"]))?
+    assert next.commit=="next" && next.translate=="-28.0px -20.0px"
+    let blocked:CardDrag=std.json.decode(drag_feedback(["drag-feedback","-28","false"]))?
+    assert blocked.commit=="" && blocked.translate=="-28.0px 0.0px"
+    assert drag_marker(["drag-marker","300","600","200","100"])=="172.0px"
+}
+
+priv fn reading_anchor(args:Vec<str>) -> str {
+    if args.len()!=7 {return "null"}
+    let header=std.num.max(0.0,std.num.parse_f64(args[1]) ?? 0.0)
+    let viewport=std.num.parse_f64(args[2]) ?? 0.0
+    let cards:Vec<CardBounds> = std.json.decode(args[3]) ?? []
+    let place=ReadingPlace {key:args[4].clone(),pages:std.num.parse_u64(args[5]) ?? 0,
+        y:std.num.parse_f64(args[6]) ?? 0.0,anchor:"",top:0.0}
+    for card in cards {
+        if card.bottom>header && card.top<viewport && card.bottom>card.top {
+            place.anchor=card.place.clone()
+            place.top=card.top
+            break
+        }
+    }
+    std.json.encode(place)
+}
+
+priv fn reading_delta(args:Vec<str>) -> str {
+    if args.len()!=5 {return "0"}
+    let height=std.num.parse_f64(args[1]) ?? return "0"
+    let viewport=std.num.parse_f64(args[2]) ?? return "0"
+    let saved=std.num.parse_f64(args[3]) ?? return "0"
+    let top=std.num.parse_f64(args[4]) ?? return "0"
+    let inset=std.num.max(1.0-height,std.num.min(viewport-1.0,saved))
+    let delta=top-inset
+    if delta>0.5 || delta< -0.5 {std.json.encode(delta)} else {"0"}
+}
+
+test "reading anchors exclude occluded and zero-height cards and retain one visible pixel" {
+    let place:ReadingPlace=std.json.decode(reading_anchor(["reading-anchor","50","400",r#"[{"top":10,"bottom":50},{"top":100,"bottom":100},{"top":200,"bottom":250,"place":"post"}]"#,"key","2","130.5"]))?
+    assert place.anchor=="post" && place.top==200.0 && place.pages==2 && place.y==130.5
+    assert reading_delta(["reading-delta","200","400","-500","0"])=="199.0"
+    assert reading_delta(["reading-delta","200","400","800","399.5"])=="0"
+}

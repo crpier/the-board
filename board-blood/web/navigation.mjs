@@ -1,10 +1,11 @@
-import { cardAt, cardPlace, rememberSize } from "./motion.mjs";
+import { cardAt, cardBounds, rememberSize } from "./motion.mjs";
+import { runtime } from "./runtime.mjs";
 
 const nav = globalThis.navigation;
 const path = (url) => url.pathname + url.search;
 
-function parents(url) {
-  return [...url.searchParams.getAll("returnTo"), ...url.searchParams.getAll("from")];
+function navigationPlan(board, operation, ...values) {
+  return JSON.parse(board(operation, ...values));
 }
 
 function context(board, raw, level = "root") {
@@ -25,7 +26,8 @@ function context(board, raw, level = "root") {
 }
 
 function parent(board) {
-  const candidates = parents(new URL(location.href));
+  const params = new URL(location.href).searchParams;
+  const candidates = [...params.getAll("returnTo"), ...params.getAll("from")];
 
   if (candidates.length === 1) return context(board, candidates[0]);
 }
@@ -88,14 +90,13 @@ export function searchOrigin(board) {
 
   const params = new URL(location.href).searchParams;
 
-  return JSON.parse(
-    board(
-      "transcript-origin",
-      origin?.pathname ?? "",
-      origin?.searchParams.get("q") ?? "",
-      String(params.has("from")),
-      ...params.getAll("focus"),
-    ),
+  return navigationPlan(
+    board,
+    "transcript-origin",
+    origin?.pathname ?? "",
+    origin?.searchParams.get("q") ?? "",
+    String(params.has("from")),
+    ...params.getAll("focus"),
   );
 }
 
@@ -141,15 +142,14 @@ export function cancelStep() {
 async function discover(board, id, random, signal) {
   const origin = parent(board)?.url;
 
-  const { endpoint, params, timeout } = JSON.parse(
-    board(
-      "continuation",
-      origin?.pathname || "",
-      String(random),
-      origin?.searchParams.get("q") || "",
-      origin?.searchParams.get("type") || "",
-      id,
-    ),
+  const { endpoint, params, timeout } = navigationPlan(
+    board,
+    "continuation",
+    origin?.pathname || "",
+    String(random),
+    origin?.searchParams.get("q") || "",
+    origin?.searchParams.get("type") || "",
+    id,
   );
 
   const response = await fetch(`/api/${endpoint}?${new URLSearchParams(params)}`, {
@@ -198,8 +198,9 @@ export function warmNext(board, id, random) {
 }
 
 export async function nextPost(board, id, random) {
-  const start = board(
-    "discovery-start",
+  const step = navigationPlan(
+    board,
+    "discovery-step",
     String(discovering()),
     id,
     String(random),
@@ -207,20 +208,16 @@ export async function nextPost(board, id, random) {
     String(upcoming?.random),
   );
 
-  if (start === "ignore") return;
+  const { action, controls: selector, label, delay } = step;
 
-  const controls = [
-    ...document.querySelectorAll(
-      '.arrows button,.post-actions [value="continue"],.post-actions [value="back"]',
-    ),
-  ].filter((button) => !button.disabled);
+  if (action === "ignore") return;
 
+  const controls = [...document.querySelectorAll(selector)].filter((button) => !button.disabled);
   const status = document.querySelector("#status");
-  const label = "Loading next meme…";
 
   const timer = setTimeout(() => {
     if (movement === release) status.textContent = label;
-  }, 160);
+  }, delay);
 
   function release() {
     if (movement !== release) return;
@@ -232,7 +229,7 @@ export async function nextPost(board, id, random) {
     if (status.textContent === label) status.replaceChildren();
   }
 
-  if (start === "read") {
+  if (action === "read") {
     cancelStep();
     pending = new AbortController();
   }
@@ -261,18 +258,17 @@ async function follow(board, id, random, signal) {
     outcome = "failed";
   }
 
-  const plan = JSON.parse(
-    board(
-      "follow",
-      id,
-      row?.id ?? "",
-      String(random),
-      source ? path(source.url) : "",
-      origin ? path(origin) : "",
-      outcome,
-      String(!signal.aborted && location.href === current.href),
-      String(Boolean(document.querySelector("dialog[open]"))),
-    ),
+  const plan = navigationPlan(
+    board,
+    "follow",
+    id,
+    row?.id ?? "",
+    String(random),
+    source ? path(source.url) : "",
+    origin ? path(origin) : "",
+    outcome,
+    String(!signal.aborted && location.href === current.href),
+    String(Boolean(document.querySelector("dialog[open]"))),
   );
 
   if (plan.error) {
@@ -305,28 +301,23 @@ export function savedPosition(board) {
 }
 
 export function rememberPosition(board, app, pages, preferred) {
-  const header = Math.max(0, app.querySelector("nav")?.getBoundingClientRect().bottom ?? 0);
+  const header = app.querySelector("nav")?.getBoundingClientRect().bottom ?? 0;
+  const cards = [...app.querySelectorAll("article[data-post]")];
 
-  const visible = (card) => {
-    const rect = card.getBoundingClientRect();
-
-    return rect.bottom > header && rect.top < innerHeight && rect.height > 0;
-  };
-
-  const anchor =
-    preferred && visible(preferred)
-      ? preferred
-      : [...app.querySelectorAll("article[data-post]")].find(visible);
-
+  if (preferred) cards.unshift(preferred);
   const key = history.state?.place ?? crypto.randomUUID();
+  const positions = JSON.stringify(cards.map(cardBounds));
 
-  const place = {
+  const place = navigationPlan(
+    board,
+    "reading-anchor",
+    String(header),
+    String(innerHeight),
+    positions,
     key,
-    pages,
-    y: scrollY,
-    anchor: cardPlace(anchor) ?? "",
-    top: anchor?.getBoundingClientRect().top ?? 0,
-  };
+    String(pages),
+    String(scrollY),
+  );
 
   try {
     sessionStorage.setItem(
@@ -358,10 +349,14 @@ export function restorePosition(app, position, signal) {
   function align() {
     if (!anchor.isConnected || signal.aborted) return;
     const rect = anchor.getBoundingClientRect();
-    const inset = Math.max(1 - rect.height, Math.min(innerHeight - 1, position.top));
-    const delta = rect.top - inset;
 
-    if (Math.abs(delta) > 0.5) scrollBy({ top: delta, behavior: "instant" });
+    const delta = navigationPlan(
+      runtime(),
+      "reading-delta",
+      ...[rect.height, innerHeight, position.top, rect.top].map(String),
+    );
+
+    if (delta) scrollBy({ top: delta, behavior: "instant" });
   }
 
   align();

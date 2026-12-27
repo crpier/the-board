@@ -1,0 +1,55 @@
+namespace board_blood
+
+// Keep the full completion accessible even when only the active token is
+// shown. Never read a completion back out of HTML: select by option index.
+priv fn suggestion_list(raw:str) -> str {
+    let rows:Vec<CompletionText> = std.json.decode(raw) ?? []
+    let html=""
+    for i in 0..rows.len() {
+        let row=rows[i]
+        let value=escape("${row.before}${row.after}")
+        let label=escape(row.label)
+        let title=if row.hint=="" {" title=\"$label\""} else {""}
+        let hint=if row.hint=="" {""} else {"<small>${escape(row.hint)}</small>"}
+        html.push("<div id=\"suggestion-$i\" role=\"option\" aria-selected=\"false\" aria-label=\"$value\"$title><span>$label</span>$hint</div>")
+    }
+    std.json.encode(html)
+}
+
+test "option titles, hints and complete query labels are escaped independently" {
+    let rows:Vec<CompletionText> = [
+        CompletionText {before:"<tag",after:"&\"",label:"<tag",hint:"",more:false},
+        CompletionText {before:"type:",after:"",label:"type:",hint:"<format>",more:true},
+    ]
+    let html:str=std.json.decode(suggestion_list(std.json.encode(rows)))?
+    assert html.contains("aria-label=\"&lt;tag&amp;&quot;\" title=\"&lt;tag\"")
+    assert html.contains("<span>type:</span><small>&lt;format&gt;</small>")
+    assert suggestion_list("[]")=="\"\""
+}
+
+// A non-collapsed selection invalidates the remembered caret, but selecting
+// an invalid search must leave its correction message visible.
+priv fn caret_action(args:Vec<str>) -> str {
+    if args.len()!=6 || args[1]!="true" {return "ignore"}
+    if args[2]!=args[3] {return if args[5]=="true" {"close"} else {"forget"}}
+    if args[2]!=args[4] {"refresh"} else {"ignore"}
+}
+
+priv fn combobox_key(args:Vec<str>) -> str {
+    if args.len()!=7 || args[4]=="true" || args[5]=="true" {return "ignore"}
+    let action=suggestion_key(args.slice(0,4))
+    if action=="close" && args[6]=="true" {"blur"} else {action}
+}
+
+test "combobox leaves composition and modified keys native, dismisses feedback before blur" {
+    let args:Vec<str> = ["combobox-key","Escape","-1","0","true","false","true"]
+    assert combobox_key(args)=="ignore"
+    args[4]="false"
+    assert combobox_key(args)=="blur"
+    args[6]="false"
+    assert combobox_key(args)=="close"
+    args[5]="true"
+    assert combobox_key(args)=="ignore"
+    assert caret_action(["caret","true","1","2","1","false"])=="forget"
+    assert caret_action(["caret","true","1","1","undefined","true"])=="refresh"
+}

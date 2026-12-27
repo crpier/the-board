@@ -85,26 +85,12 @@ export function attachSuggestions(app, board) {
     list.dataset.group = group;
     clearTimeout(pending);
     note.textContent = "";
-    list.replaceChildren();
+    list.innerHTML = JSON.parse(board("suggestion-list", JSON.stringify(options)));
 
     for (const [index, option] of options.entries()) {
-      const row = document.createElement("div");
-      row.id = `suggestion-${index}`;
-      row.role = "option";
-      row.ariaSelected = "false";
-      row.ariaLabel = option.before + option.after;
-      const label = document.createElement("span");
-      label.textContent = option.label;
-      row.append(label);
-
-      if (option.hint) {
-        const hint = document.createElement("small");
-        hint.textContent = option.hint;
-        row.append(hint);
-      } else row.title = option.label;
+      const row = list.children[index];
       row.onmousedown = (event) => event.preventDefault();
       row.onclick = () => accept(option);
-      list.append(row);
     }
 
     list.scrollTop = 0;
@@ -189,13 +175,21 @@ export function attachSuggestions(app, board) {
 
   input.oninput = refresh;
   input.onselectionchange = () => {
-    if (document.activeElement !== input) return;
+    const action = board(
+      "caret-action",
+      String(document.activeElement === input),
+      String(input.selectionStart),
+      String(input.selectionEnd),
+      String(cursor),
+      String(input.validity.valid),
+    );
 
-    if (input.selectionEnd !== input.selectionStart) {
-      cursor = undefined;
+    if (action === "ignore") return;
 
-      if (input.validity.valid) close();
-    } else if (input.selectionStart !== cursor) refresh();
+    if (action === "refresh") return refresh();
+    cursor = undefined;
+
+    if (action === "close") close();
   };
 
   input.form.onsubmit = (event) => {
@@ -219,27 +213,24 @@ export function attachSuggestions(app, board) {
   };
 
   input.onkeydown = (event) => {
-    if (
-      composing ||
-      event.isComposing ||
-      event.shiftKey ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.altKey
-    )
-      return;
     const rows = list.children;
 
-    const key = board("suggestion-key", event.key, String(selected), String(rows.length));
+    const key = board(
+      "combobox-key",
+      event.key,
+      String(selected),
+      String(rows.length),
+      String(composing || event.isComposing),
+      String(event.shiftKey || event.metaKey || event.ctrlKey || event.altKey),
+      String(list.hidden && !note.textContent),
+    );
 
     if (key === "ignore") return;
     event.preventDefault();
 
-    if (key === "close") {
-      if (list.hidden && !note.textContent) input.blur();
+    if (key === "blur") input.blur();
 
-      return close();
-    }
+    if (key === "blur" || key === "close") return close();
 
     if (key === "accept") return rows[selected].click();
     delete list.dataset.pointer;

@@ -1,3 +1,5 @@
+import { runtime } from "./runtime.mjs";
+
 // Presentation only. Never reuse post data or imagery across reads. Retain
 // bounded geometry hints to reserve space for media already seen in this tab.
 const sizes = new Map();
@@ -35,15 +37,7 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   // fresh authorized read (in particular, not across a viewer change).
   const detail = outgoing.querySelector("article:has(>h1)");
 
-  if (detail && !shared && !reduced.matches) {
-    detail.animate(
-      [
-        { translate: "0 0", opacity: 1 },
-        { translate: `${-direction * 12}px 0`, opacity: 0.7 },
-      ],
-      { duration: 135, fill: "forwards", easing: "ease-out" },
-    );
-  }
+  if (detail && !shared) animate([detail], "departure", { direction });
 
   // Queue links are navigation, not stale actions. Keep the actual anchors
   // mounted so Tab and a second navigation can interrupt even a slow read.
@@ -51,15 +45,14 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
 
   const queue = tabs?.querySelector('[aria-busy="true"]')?.innerText;
   const pendingHeading = tabs?.parentElement.querySelector("[data-loading-queue]");
-  const queueLabel = queue ? `Loading ${queue}…` : "Loading…";
 
-  if (pendingHeading) pendingHeading.textContent = queueLabel;
+  const plan = JSON.parse(
+    runtime()("visit-plan", queue ?? "", String(Boolean(tabs)), String(Boolean(shared))),
+  );
 
-  const blocked = tabs
-    ? outgoing.querySelectorAll(
-        ":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])",
-      )
-    : [outgoing];
+  if (pendingHeading) pendingHeading.textContent = plan.label;
+
+  const blocked = plan.blocked ? outgoing.querySelectorAll(plan.blocked) : [outgoing];
 
   if (!tabs && nav && outgoing.contains(document.activeElement)) {
     nav.tabIndex = -1;
@@ -76,15 +69,13 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
     const template = document.createElement("template");
     template.innerHTML = placeholder || document.querySelector("#pending-page").innerHTML;
     const shell = template.content.querySelector("main");
-    const back = document.createElement("button");
-    back.type = "button";
-    back.className = "cancel-visit";
-    back.textContent = "Back";
-    back.onclick = () => history.back();
 
-    if (globalThis.navigation?.canGoBack) shell.prepend(back);
+    if (globalThis.navigation?.canGoBack) shell.insertAdjacentHTML("afterbegin", plan.back);
+    const back = shell.querySelector(".cancel-visit");
 
-    if (shared) {
+    if (back) back.onclick = () => history.back();
+
+    if (plan.overlay) {
       shell.querySelector(".placeholder")?.remove();
       wait = document.createElement("div");
       wait.className = "opening";
@@ -98,17 +89,12 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
       for (const node of blocked) node.remove();
       outgoing.setAttribute("aria-busy", "true");
 
-      if (!pendingHeading) {
-        const heading = document.createElement("h1");
-        heading.dataset.loadingQueue = "";
-        heading.textContent = queueLabel;
-        tabs.after(heading);
-      }
+      if (!pendingHeading) tabs.insertAdjacentHTML("afterend", plan.heading);
 
-      if (shell.contains(back)) outgoing.append(back);
+      if (back) outgoing.append(back);
     } else outgoing.replaceWith(shell);
     scrollTo(0, 0);
-  }, 160);
+  }, plan.delay);
 
   function release() {
     clearTimeout(timer);
@@ -138,13 +124,16 @@ export function focusDestination(app) {
 
   const origin = source && cardAt(app, source)?.querySelector(":is(h2,h3) a");
 
-  const heading =
-    origin ||
-    (history.state?.returnToLink && app.querySelector("[data-opener]")) ||
-    app.querySelector("[data-visit-focus]") ||
-    app.querySelector("main h1") ||
-    app.querySelector("main h2") ||
-    app.querySelector("main");
+  const selectors = JSON.parse(
+    runtime()("focus-order", String(Boolean(history.state?.returnToLink))),
+  );
+
+  let heading = origin;
+
+  for (const selector of selectors) {
+    if (heading) break;
+    heading = app.querySelector(selector);
+  }
 
   if (!heading || document.activeElement !== document.body) return;
 
@@ -170,22 +159,27 @@ export function sharedMedia(app, page) {
   return { source, top };
 }
 
-function shift(element, x, y, opacity = 0.9, reveal = 0) {
-  if (!element || reduced.matches) return;
+function animate(elements, kind, measurements, active) {
+  if (reduced.matches) return;
 
-  for (const old of element.getAnimations()) if (old.id === "arrive") old.cancel();
+  const plan = JSON.parse(
+    runtime()("motion-plan", kind, JSON.stringify({ viewport: innerHeight, ...measurements })),
+  );
 
-  const frames = [
-    { translate: `${x}px ${y}px`, opacity },
-    { translate: "0 0", opacity: 1 },
-  ];
+  for (const { index, frames, options } of plan) {
+    const element = elements[index];
 
-  if (reveal) {
-    frames[0].clipPath = `inset(0 0 ${reveal}px)`;
-    frames[1].clipPath = "inset(0)";
+    if (options.id === "arrive") {
+      for (const old of element.getAnimations()) if (old.id === options.id) old.cancel();
+    }
+
+    const animation = element.animate(frames, options);
+
+    if (active) {
+      active.add(animation);
+      animation.onfinish = () => active.delete(animation);
+    }
   }
-
-  element.animate(frames, { id: "arrive", duration: 180, easing: "cubic-bezier(.17,.8,.25,1)" });
 }
 
 export function arrive(app, direction, shared, previousHeight) {
@@ -195,31 +189,30 @@ export function arrive(app, direction, shared, previousHeight) {
     const card = app.querySelector(`article[data-post="${CSS.escape(shared.source)}"]`);
     const media = card?.querySelector("img");
 
-    if (media) {
-      const dy = shared.top - media.getBoundingClientRect().top;
-      shift(card, 0, Math.min(48, Math.max(-48, dy)), 1);
-
-      return;
-    }
+    if (media)
+      return animate([card], "shared", {
+        before: shared.top,
+        after: media.getBoundingClientRect().top,
+      });
   }
 
   const card = app.querySelector("article[data-post]:has(>h1)");
 
-  if (card) {
-    shift(card, direction * 14, 0, 0.8);
+  if (card)
+    return animate([card], "detail", {
+      direction,
+      before: previousHeight,
+      after: card.offsetHeight,
+    });
+  const heading = app.querySelector("main > h1");
 
-    // Interpolate the frame only, never stretch a picture or retain the old
-    // media. Limit the effect to neighboring details of comparable height.
-    if (previousHeight && Math.abs(previousHeight - card.offsetHeight) < innerHeight * 0.65) {
-      card.animate(
-        [
-          { height: `${previousHeight}px`, overflow: "clip" },
-          { height: `${card.offsetHeight}px`, overflow: "clip" },
-        ],
-        { duration: 185, easing: "cubic-bezier(.22,.68,.25,1)" },
-      );
-    }
-  } else shift(app.querySelector("main > h1"), 0, 4);
+  if (heading) animate([heading], "heading");
+}
+
+function bounds(card) {
+  const { top, bottom } = card.getBoundingClientRect();
+
+  return { top, bottom };
 }
 
 // Scroll and focus are committed together, so a second key always acts on
@@ -285,76 +278,56 @@ export function stepMotion(cards, signal) {
     window.scrollBy({ top: card.getBoundingClientRect().top - offset, behavior: "instant" });
 
     if (reduced.matches) return;
-    const delta = before - card.getBoundingClientRect().top;
-
-    if (Math.abs(delta) < 2) return;
-    const travel = Math.sign(delta) * Math.min(Math.abs(delta), innerHeight);
-
-    for (const node of cards) {
-      const { top, bottom } = node.getBoundingClientRect();
-
-      if (Math.min(top, top + travel) >= innerHeight || Math.max(bottom, bottom + travel) <= 0)
-        continue;
-      const x = node === dragged ? dragX : 0;
-      const y = node === dragged ? travel + dragY : travel;
-
-      const animation = node.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], {
-        duration: 195,
-        easing: interrupted ? "cubic-bezier(.25,.3,.28,1)" : "cubic-bezier(.22,.68,.25,1)",
-      });
-
-      animations.add(animation);
-      animation.onfinish = () => animations.delete(animation);
-    }
+    animate(
+      cards,
+      "step",
+      {
+        before,
+        after: card.getBoundingClientRect().top,
+        interrupted,
+        dragged: cards.indexOf(dragged),
+        x: dragX,
+        y: dragY,
+        cards: cards.map(bounds),
+      },
+      animations,
+    );
   };
 }
 
+export function cardBounds(card) {
+  return { ...bounds(card), place: cardPlace(card) };
+}
+
 export function reflow(app) {
-  const visible = new Map();
-
-  for (const card of app.querySelectorAll("article[data-post]")) {
-    const { top, bottom } = card.getBoundingClientRect();
-
-    if (bottom > 0 && top < innerHeight) visible.set(cardPlace(card), top);
-  }
+  const articles = () => [...app.querySelectorAll("article[data-post]")];
+  const before = innerHeight;
+  const prior = articles().map(cardBounds);
 
   return () => {
-    for (const card of app.querySelectorAll("article[data-post]")) {
-      const { top, bottom } = card.getBoundingClientRect();
-
-      if (top >= innerHeight || bottom <= 0) continue;
-      const prior = visible.get(cardPlace(card));
-
-      // Reveal a newly inserted card in place, never over the heading. Its
-      // lower edge opens at the same rate as the following card moves down.
-      const travel = 48;
-
-      if (prior == null) {
-        shift(card, 0, 0, 0.55, travel);
-        continue;
-      }
-
-      const delta = Math.max(-travel, Math.min(120, prior - top));
-
-      if (delta) shift(card, 0, delta, 0.88);
-    }
+    const cards = articles();
+    animate(cards, "reflow", { before, prior, cards: cards.map(cardBounds) });
   };
 }
 
 export function dragCard(card, offset, y, canStep) {
   if (reduced.matches || !card) return;
-  const committed = canStep && Math.abs(offset) >= 18;
-  const lift = committed ? Math.sign(offset) * (Math.abs(offset) - 18) * 2 : 0;
-  card.style.translate = `${offset}px ${lift}px`;
+  const board = runtime();
+  const { translate, commit } = JSON.parse(board("drag-feedback", String(offset), String(canStep)));
+  card.style.translate = translate;
 
-  if (!canStep || Math.abs(offset) < 18) card.removeAttribute("data-commit");
-  else {
-    card.dataset.commit = offset < 0 ? "next" : "previous";
-    card.style.setProperty(
-      "--drag-y",
-      `${Math.max(28, Math.min(card.offsetHeight - 28, Math.min(innerHeight - 36, Math.max(100, y)) - card.getBoundingClientRect().top))}px`,
-    );
-  }
+  if (!commit) return card.removeAttribute("data-commit");
+  card.dataset.commit = commit;
+  card.style.setProperty(
+    "--drag-y",
+    board(
+      "drag-marker",
+      String(y),
+      String(innerHeight),
+      String(card.offsetHeight),
+      String(card.getBoundingClientRect().top),
+    ),
+  );
 }
 
 export function releaseCard(card) {
@@ -364,12 +337,7 @@ export function releaseCard(card) {
   card.removeAttribute("data-commit");
   card.style.removeProperty("--drag-y");
 
-  if (!reduced.matches)
-    card.animate([{ translate }, { translate: "0 0" }], {
-      id: "return-drag",
-      duration: 145,
-      easing: "ease-out",
-    });
+  animate([card], "release", { translate });
 }
 
 // <details> changes height synchronously. Keep the viewport-facing edge of
@@ -386,14 +354,7 @@ export function animateDisclosure(menu) {
     for (const animation of menu.getAnimations())
       if (animation.id === "expand-report") animation.cancel();
     report.open = !report.open;
-    const end = menu.offsetHeight;
-    menu.animate(
-      [
-        { height: `${start}px`, overflow: "clip" },
-        { height: `${end}px`, overflow: "clip" },
-      ],
-      { id: "expand-report", duration: 165, easing: "cubic-bezier(.2,.7,.25,1)" },
-    );
+    animate([menu], "disclosure", { before: start, after: menu.offsetHeight });
   };
 }
 

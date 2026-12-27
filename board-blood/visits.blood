@@ -1,0 +1,50 @@
+namespace board_blood
+
+// Keep focused queue links mounted throughout a slow read; a shared-media
+// opening instead overlays the existing screen until the new read completes.
+@derive(std.Json)
+priv struct VisitPlan {
+    priv delay:u64=160,
+    priv label:str,
+    priv blocked:str,
+    priv heading:str,
+    priv back:str,
+    priv overlay:bool,
+}
+
+priv fn visit_plan(args:Vec<str>) -> str {
+    if args.len()!=4 {return "null"}
+    let queue=args[1]
+    let label=if queue!="" {"Loading $queue…"} else {"Loading…"}
+    let tabs=args[2]=="true"
+    let blocked=if tabs {":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])"} else {""}
+    let heading="<h1 data-loading-queue>${escape(label)}</h1>"
+    let back=r#"<button type="button" class="cancel-visit">Back</button>"#
+    std.json.encode(VisitPlan {label,blocked,heading,back,overlay:args[3]=="true"})
+}
+
+priv fn focus_order(return_link:bool) -> str {
+    let selectors:Vec<str> = []
+    if return_link {selectors.push("[data-opener]")}
+    for selector in ["[data-visit-focus]","main h1","main h2","main"] {selectors.push(selector.clone())}
+    std.json.encode(selectors)
+}
+
+@derive(std.Json)
+priv struct DiscoveryStep {
+    priv action:str,
+    priv delay:u64=160,
+    priv label:str="Loading next meme…",
+    priv controls:str=r#".arrows button,.post-actions [value="continue"],.post-actions [value="back"]"#,
+}
+
+priv fn discovery_step(args:Vec<str>) -> str {
+    std.json.encode(DiscoveryStep {action:discovery_start(args)})
+}
+
+test "pending queue headings escape visible text and focus returns only to a declared opener" {
+    let pending:VisitPlan=std.json.decode(visit_plan(["visit-plan","<queue>","true","false"]))?
+    assert pending.heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
+    let order:Vec<str> = std.json.decode(focus_order(true))?
+    assert order[0]=="[data-opener]" && !focus_order(false).contains("opener")
+}
