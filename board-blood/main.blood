@@ -207,7 +207,7 @@ pub fn browser(input: [u8], mut output: [u8]) -> u32 {
         "restore-step" => if args.len()==5 {restore_step(std.num.parse_u64(args[1]) ?? 0,
             std.num.parse_u64(args[2]) ?? 0,args[3],args[4]=="true")} else {"offset"},
         "navigation" => navigation_mode(args[1]),
-        "refresh-cursor" => if args.len()>=3 {refresh_cursor(args)} else {"done"},
+        "page-series" => page_series(args),
         "session" => session_transition(args),
         "drop" => drop_policy(args),
         "selection" => selection_json(args),

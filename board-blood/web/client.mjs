@@ -1,6 +1,7 @@
 import { beginAccountWrite, reviewLanding } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
+import { readScope, runEffects } from "./effects.mjs";
 import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
 import {
   reflow,
@@ -146,7 +147,7 @@ let activeQueue;
 let composition;
 let browsing;
 let closeSuggestions;
-let reading;
+const reading = readScope();
 let clipboard = new AbortController();
 let tails = [];
 
@@ -173,7 +174,7 @@ const routeBusy = () => state.busy;
     cancelStep();
     clipboard.abort();
     closeSuggestions?.();
-    reading?.abort();
+    reading.abort();
 
     if (discovery && state.loaded && !position) rememberPosition(board, app, state.pages);
   });
@@ -207,6 +208,7 @@ async function navigate(initial = [], direction = 0, published) {
   journey.abort();
   journey = new AbortController();
   clipboard.abort();
+  reading.abort();
   dispatch("navigate");
   const { visit } = state;
   let finish;
@@ -396,14 +398,95 @@ function activity() {
 }
 
 async function load(initial = [], background = false, published) {
-  reading?.abort();
-  reading = new AbortController();
-  const { signal } = reading;
-  dispatch("read");
-  const { visit, generation } = state;
+  const signal = reading.start();
+  const effect = dispatch("read");
+  const { visit, generation, pages } = state;
+  const ticket = `${visit}:${generation}:${pages}`;
+  const search = new URLSearchParams({ id, q, cursor });
+
+  const assets =
+    page.adapter && !(page.adapter === "creator" && composition)
+      ? editorAssets(page.adapter, signal)
+      : null;
+
+  // Redirects, cancellation and errors can skip the editor await entirely.
+  assets?.catch(() => {});
+  let response, payload, session;
+  const refreshed = [];
+
+  const handlers = {
+    request: () => fetch(`/api/${route}?${search}`, { signal: readSignal(signal) }),
+    render: () => response.json(),
+    more: (step) => fetchPage(step.cursor, signal),
+    mount: () =>
+      mountPage({
+        initial,
+        background,
+        signal,
+        version: generation,
+        published,
+        payload,
+        refreshed,
+        assets,
+      }),
+    missing: recoveryPage,
+    signin: recoveryPage,
+    "invalid-search": () => response.json(),
+    correction: ({ reason }) => recoveryPage({ effect: "invalid-search", reason }),
+    error() {
+      throw Error("Page unavailable.");
+    },
+  };
+
+  function advance(step, outcome, result) {
+    if (outcome === "error") throw result;
+
+    switch (step.effect) {
+      case "request": {
+        response = result;
+
+        const next = background
+          ? dispatch("background-response", response.status, activity(), visit)
+          : dispatch("response", response.status, route, visit);
+
+        return { effect: next === "ignore" ? "" : next };
+      }
+
+      case "invalid-search":
+        reconcile(result.viewer, result.admin, "mount");
+        dispatch("viewer", result.viewer, result.admin, visit);
+
+        return { effect: "correction", reason: result.error };
+      case "render":
+        payload = result;
+        session = reconcile(payload.viewer, payload.admin, background ? "secondary" : "mount");
+
+        if (session === "reset") initial = [];
+
+        if (!background) return { effect: "mount" };
+        break;
+      case "more":
+        refreshed.push(result);
+        break;
+      default:
+        return { effect: "" };
+    }
+
+    const rows = refreshed.at(-1) ?? payload.rows;
+
+    return board.plan(
+      "page-series",
+      JSON.stringify(state),
+      ticket,
+      session,
+      refreshed.length + 1,
+      activity(),
+      ...rows.map((row) => row.id),
+    );
+  }
 
   try {
-    await renderPage(initial, background, signal, generation, published);
+    await runEffects({ effect }, handlers, advance, signal);
   } catch (error) {
     if (signal.aborted) return;
     const effect = dispatch("read-error", generation, background, visit);
@@ -426,123 +509,61 @@ async function editorAssets(adapter, signal) {
   return { host, module };
 }
 
-async function renderPage(initial, background, signal, version, published) {
-  const search = new URLSearchParams({
-    id,
+function recoveryPage({ effect, reason = "" }) {
+  const recovery = board.plan(
+    "recovery-page",
+    effect,
+    route,
+    location.pathname + location.search,
+    state.account,
+    state.role,
     q,
-    cursor,
-  });
+    reason,
+  );
 
-  const assets =
-    page.adapter && !(page.adapter === "creator" && composition)
-      ? editorAssets(page.adapter, signal)
-      : null;
+  browsing?.release();
+  closeSuggestions?.();
+  clipboard.abort();
+  restore.abort();
+  delete app.dataset.restoring;
+  snapshot = null;
 
-  // An early return (redirect, error or cancellation) may skip the await below.
-  assets?.catch(() => {});
-  const response = await fetch(`/api/${route}?${search}`, { signal: readSignal(signal) });
+  if (recovery.reset) clearEditors();
 
-  if (version !== state.generation || signal.aborted) return;
+  if (!recovery.browse) document.querySelector("#crop")?.close();
+  app.innerHTML = recovery.html;
 
-  const effect = background
-    ? dispatch("background-response", response.status, activity())
-    : dispatch("response", response.status, route);
-
-  if (effect === "ignore") return;
-
-  if (effect === "error") throw Error("Page unavailable.");
-
-  if (effect !== "render") {
-    let reason = "";
-
-    if (effect === "invalid-search") {
-      const { viewer, admin, error } = await response.json();
-
-      if (signal.aborted || version !== state.generation) return;
-      reconcile(viewer, admin, "mount");
-      dispatch("viewer", viewer, admin);
-      reason = error;
-    }
-
-    const recovery = board.plan(
-      "recovery-page",
-      effect,
-      route,
-      location.pathname + location.search,
-      state.account,
-      state.role,
-      q,
-      reason,
-    );
-
-    browsing?.release();
-    closeSuggestions?.();
-    clipboard.abort();
-    restore.abort();
-    delete app.dataset.restoring;
-    snapshot = null;
-
-    if (recovery.reset) clearEditors();
-
-    if (!recovery.browse) document.querySelector("#crop")?.close();
-    app.innerHTML = recovery.html;
-
-    if (recovery.login) {
-      for (const login of app.querySelectorAll('a[href="/login"]'))
-        login.search = new URLSearchParams({ return: recovery.login });
-    }
-
-    if (recovery.browse) {
-      browsing = browse(app, board, route, routeBusy);
-      closeSuggestions = attachSuggestions(app, board);
-    }
-
-    status.replaceChildren();
-
-    if (recovery.focus)
-      app.querySelector(recovery.focus).focus({ preventScroll: !recovery.browse });
-    document.title = recovery.title || app.querySelector("h1").textContent;
-
-    return;
+  if (recovery.login) {
+    for (const login of app.querySelectorAll('a[href="/login"]'))
+      login.search = new URLSearchParams({ return: recovery.login });
   }
 
-  const payload = await response.json();
+  if (recovery.browse) {
+    browsing = browse(app, board, route, routeBusy);
+    closeSuggestions = attachSuggestions(app, board);
+  }
+
+  status.replaceChildren();
+
+  if (recovery.focus) app.querySelector(recovery.focus).focus({ preventScroll: !recovery.browse });
+  document.title = recovery.title || app.querySelector("h1").textContent;
+}
+
+async function mountPage({
+  initial,
+  background,
+  signal,
+  version,
+  published,
+  payload,
+  refreshed,
+  assets,
+}) {
   const { viewer, admin, rows, people = [] } = payload;
   const value = JSON.stringify(payload);
-
-  if (signal.aborted || version !== state.generation) return;
-
-  const session = reconcile(viewer, admin, background ? "secondary" : "mount");
-
-  if (background && session !== "keep") return;
-
-  if (session === "reset") initial = [];
-
-  const refreshed = [];
   let refocus;
 
   if (background) {
-    if (dispatch("activity", activity()) !== "content") return;
-    // Read every currently mounted page before replacing any DOM. A changed
-    // first page can shift all following cursor boundaries.
-    const depth = state.pages;
-    let batch = rows;
-
-    while (depth > 1) {
-      const step = board(
-        "refresh-cursor",
-        depth,
-        refreshed.length + 1,
-        ...batch.map((row) => row.id),
-      );
-
-      if (step === "done") break;
-      batch = await fetchPage(step.slice(6), signal);
-      refreshed.push(batch);
-    }
-
-    if (dispatch("refresh-ready", `${version}:${depth}`, activity()) !== "replace") return;
-
     if (snapshot === value && JSON.stringify(tails) === JSON.stringify(refreshed)) return;
     refocus = browsing?.rememberFocus();
     position = rememberPosition(

@@ -1,4 +1,4 @@
-import { runEffects } from "./effects.mjs";
+import { delay, readScope, runEffects } from "./effects.mjs";
 
 export function attachSuggestions(app, board) {
   const input = app.querySelector('nav [role="combobox"]');
@@ -24,9 +24,8 @@ export function attachSuggestions(app, board) {
   }
 
   let selected = -1;
-  let timer;
   let pending;
-  let request;
+  const request = readScope();
   let cursor;
   let composing = false;
 
@@ -50,8 +49,7 @@ export function attachSuggestions(app, board) {
 
   function reset() {
     window.visualViewport?.removeEventListener("resize", fitList);
-    request?.abort();
-    clearTimeout(timer);
+    request.abort();
     clearTimeout(pending);
     note.textContent = "";
     delete list.dataset.pointer;
@@ -118,17 +116,13 @@ export function attachSuggestions(app, board) {
     const value = input.value;
     const parts = [value.slice(0, cursor), value.slice(cursor)];
     const plan = board.plan("suggestion-effects", ...parts);
-    request = new AbortController();
-    const { signal } = request;
+    const signal = request.start();
 
     const handlers = {
       debounce({ lookup }) {
         hide();
 
-        return new Promise((resolve) => {
-          timer = setTimeout(resolve, lookup.delay);
-          signal.addEventListener("abort", resolve, { once: true });
-        });
+        return delay(lookup.delay, signal);
       },
       async request() {
         const { endpoint, q, timeout, pending: wait } = plan.lookup;

@@ -120,13 +120,51 @@ test "restoration preserves depth and bounds the search for a shifted card" {
     assert restore_step(3,3,"",false)=="offset"
 }
 
-// Each read includes a lookahead row. If records disappeared, recompute
-// the boundary from the new page instead of replaying the old cursor.
-priv fn refresh_cursor(args:Vec<str>) -> str {
-    let depth=std.num.parse_u64(args[1]) ?? 0
-    let loaded=std.num.parse_u64(args[2]) ?? 0
-    if loaded>=depth || args.len()<=23 {return "done"}
-    "after:${args[22]}"
+// A refresh replays the mounted depth from fresh lookahead rows. Never commit
+// a partial snapshot or keep fetching after a concurrent append or new edit.
+@derive(std.Json)
+priv struct PageEffect { priv effect:str, priv cursor:str="" }
+
+priv fn page_series(args:Vec<str>) -> str {
+    if args.len()<6 {return "invalid"}
+    let state:Application=std.json.decode(args[1]) ?? return "invalid"
+    let loaded=std.num.parse_u64(args[4]) ?? return "invalid"
+    let plan=PageEffect {effect:""}
+    if args[2]=="${state.visit}:${state.generation}:${state.pages}" && args[3]=="keep" && refresh_mode(state,args[5])=="content" {
+        if loaded<state.pages && args.len()>26 {
+            plan.effect="more"
+            plan.cursor=args[25].clone()
+        } else {plan.effect="mount"}
+    }
+    std.json.encode(plan)
+}
+
+test "a refresh uses the twentieth row and stops when the mounted page changes" {
+    let state=initial_application()
+    state.loaded=true
+    state.pages=2
+    let activity=Activity {visible:true,refresh:true,retained:false,transferring:false,
+        navigating:false,interacting:false,playing:false,typing:false}
+    let args:Vec<str> = ["page-series",std.json.encode(state),"0:0:2","keep","1",std.json.encode(activity)]
+    for i in 1..=20 {args.push("p$i")}
+    let short:PageEffect=std.json.decode(page_series(args))?
+    assert short.effect=="mount"
+    args.push("lookahead")
+    let more:PageEffect=std.json.decode(page_series(args))?
+    assert more.effect=="more" && more.cursor=="p20"
+    args[4]="2"
+    let done:PageEffect=std.json.decode(page_series(args))?
+    assert done.effect=="mount"
+    for ticket in ["1:0:2","0:1:2","0:0:3"] {
+        args[2]=ticket.clone()
+        let late:PageEffect=std.json.decode(page_series(args))?
+        assert late.effect==""
+    }
+    args[2]="0:0:2"
+    activity.typing=true
+    args[5]=std.json.encode(activity)
+    let interrupted:PageEffect=std.json.decode(page_series(args))?
+    assert interrupted.effect==""
 }
 
 priv fn session_transition(args:Vec<str>) -> str {

@@ -47,18 +47,11 @@ priv fn application(args:Vec<str>) -> str {
                 state.pages=1
             },
             "mounted"=>{state.mounting=false},
-            "read"=>{state.generation+=1;state.paging=false},
+            "read"=>{state.generation+=1;state.paging=false;effect="request"},
             "read-error"=>{
                 effect=if args[4]!="${state.generation}" {"ignore"}
                     else if args[5]!="true" && !state.loaded {"retry"}
                     else {"report"}
-            },
-            "refresh-ready"=>{
-                // Pagination can finish during a refresh, leaving the page
-                // idle again but deeper than the snapshot we just read.
-                effect=if args[4]=="${state.generation}:${state.pages}" && refresh_mode(state,args[5])=="content" {
-                    "replace"
-                } else {"ignore"}
             },
             "response" | "background-response"=>{
                 effect=match args[4] {
@@ -104,12 +97,9 @@ priv fn application(args:Vec<str>) -> str {
                 effect=if !state.loaded || state.account!=args[4] {"ignore"}
                     else {"page"}
             },
-            "refresh" | "activity"=>{
-                effect=refresh_mode(state,args[4])
-                if event=="refresh" {
-                    if state.checking {effect="wait"}
-                    else if effect!="wait" {state.checking=true}
-                }
+            "refresh"=>{
+                effect=if state.checking {"wait"} else {refresh_mode(state,args[4])}
+                if effect!="wait" {state.checking=true}
             },
             "viewer-response"=>{
                 effect=if args[4]!="${state.generation}" || refresh_mode(state,args[5])=="wait" {
@@ -124,7 +114,7 @@ priv fn application(args:Vec<str>) -> str {
     std.json.encode(Transition {state,effect})
 }
 
-test "a late read cannot replace appended posts or offer retry for a newer visit" {
+test "a late read cannot offer retry for a newer visit" {
     let state=initial_application()
     let args:Vec<str> = ["app","read-error",std.json.encode(state),"0","0","false"]
     let retry:Transition=std.json.decode(application(args))?
@@ -133,18 +123,6 @@ test "a late read cannot replace appended posts or offer retry for a newer visit
     args[2]=std.json.encode(state)
     let late:Transition=std.json.decode(application(args))?
     assert late.effect=="ignore"
-    state.loaded=true
-    args[1]="refresh-ready"
-    args[4]="1:1"
-    args[5]=std.json.encode(Activity {visible:true,refresh:true,retained:false,transferring:false,
-        navigating:false,interacting:false,playing:false,typing:false})
-    args[2]=std.json.encode(state)
-    let current:Transition=std.json.decode(application(args))?
-    assert current.effect=="replace"
-    state.pages=2
-    args[2]=std.json.encode(state)
-    let deeper:Transition=std.json.decode(application(args))?
-    assert deeper.effect=="ignore"
 }
 
 test "undo belongs to the deleting account and waits for active transfers" {

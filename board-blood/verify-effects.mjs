@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { runEffects } from "./web/effects.mjs";
+import { readScope, runEffects } from "./web/effects.mjs";
 
 await test("effects start immediately and cancellation drops both late values and failures", async () => {
   for (const settle of ["resolve", "reject"]) {
@@ -58,4 +58,33 @@ await test("only registered capabilities run and transition errors are not retri
     }),
     failure,
   );
+});
+
+await test("a superseded read completing last cannot mount over its replacement", async () => {
+  const scope = readScope();
+  const first = Promise.withResolvers();
+  const mounted = [];
+
+  function read(request) {
+    return runEffects(
+      { effect: "request" },
+      {
+        request: () => request,
+        mount: ({ value }) => mounted.push(value),
+      },
+      ({ effect }, outcome, value) => {
+        assert.equal(outcome, "ok");
+
+        return { effect: effect === "request" ? "mount" : "", value };
+      },
+      scope.start(),
+    );
+  }
+
+  const old = read(first.promise);
+  await read(Promise.resolve("new"));
+  first.resolve("old");
+  assert.equal(await old, undefined);
+  assert.deepEqual(mounted, ["new"]);
+  assert.equal(scope.signal.aborted, false);
 });

@@ -1,5 +1,5 @@
 import { applyControls } from "./controls.mjs";
-import { runEffects } from "./effects.mjs";
+import { delay, runEffects } from "./effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 import {
   pendingShares,
@@ -87,17 +87,7 @@ function receipts(board, viewer, main, signal) {
   }
 
   function wait({ ms }) {
-    return new Promise((resolve) => {
-      const timer = setTimeout(done, ms);
-
-      function done() {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", done);
-        resolve();
-      }
-
-      signal.addEventListener("abort", done, { once: true });
-    });
+    return delay(ms, signal);
   }
 
   async function check(link, timeoutMs) {
