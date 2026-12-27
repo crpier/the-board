@@ -17,3 +17,24 @@ test "GET query values cross the host boundary as strings" {
     let decoded: GetJson = std.json.decode(raw)?
     assert decoded.query.get("term")? == "a&b"
 }
+
+@derive(Copy,std.Json)
+pub enum Decode { json, text }
+
+// The host sets these scalar fields on native FormData, retaining files and
+// repeated entries under other keys. Zero leaves timing to the caller.
+@derive(std.Json)
+pub struct PostForm {
+    pub endpoint: str,
+    pub fields: Map<str, str>,
+    pub decode: Decode,
+    pub timeout: u64 = 0,
+}
+
+test "POST decoding is closed and the default deadline is external" {
+    let plan = PostForm { endpoint: "items", fields: Map.new(), decode: .json }
+    let raw = std.json.encode(plan)
+    assert raw.contains(r#""decode":"json""#)
+    let decoded: PostForm = std.json.decode(raw)?
+    assert decoded.timeout == 0
+}

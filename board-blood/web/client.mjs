@@ -1,4 +1,4 @@
-import { readScope, runEffects } from "../platform/effects.mjs";
+import { postForm, readScope, runEffects } from "../platform/effects.mjs";
 import { attachNameEvents, beginAccountWrite, reviewLanding } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
@@ -815,41 +815,46 @@ async function mountPage({
   }
 }
 
-function transfer(fields, progress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/publish");
-    xhr.timeout = Number(board("editor-deadline", "publish"));
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) progress(Math.round((100 * event.loaded) / event.total));
-    };
+// Only these application operations can receive a multipart body.
+const mutations = Object.fromEntries(
+  [
+    "publish",
+    "template",
+    "resume-meme",
+    "resume-template",
+    "crop-upload",
+    "crop",
+    "edit",
+    "correct",
+    "promote",
+    "demote",
+    "remove",
+    "dismiss",
+    "report-hide",
+    "report-remove",
+    "report-discard",
+    "reindex",
+    "discard",
+    "restore",
+    "flag",
+    "hide",
+    "delete",
+    "undo",
+    "rename",
+    "report",
+    "retry-optimization",
+  ].map((action) => [action, `/api/${action}`]),
+);
 
-    xhr.onerror =
-      xhr.ontimeout =
-      xhr.onabort =
-        () => reject(Error("Transfer interrupted. Retry this file."));
-    xhr.onload = () =>
-      resolve(
-        new Response(xhr.responseText || null, {
-          status: xhr.status,
-          headers: { "Content-Type": xhr.getResponseHeader("Content-Type") || "" },
-        }),
-      );
-    xhr.send(fields);
-  });
-}
+async function write(action, id, fields, { progress, signal, owner = state.account } = {}) {
+  const plan = board.plan("mutation", action, id, owner, Boolean(progress));
 
-async function write(action, id, fields, { progress, signal, owner = state.account, raw } = {}) {
-  fields.set("id", id);
-  fields.set("expectedAccount", owner);
-
-  const response = progress
-    ? await transfer(fields, progress)
-    : await fetch(`/api/${action}`, {
-        method: "POST",
-        body: fields,
-        signal,
-      });
+  const { response, value } = await postForm(mutations, plan, fields, { signal, progress }).catch(
+    (error) => {
+      if (!progress || signal?.aborted) throw error;
+      throw Error(board("transfer-error", ""), { cause: error });
+    },
+  );
 
   if (!response.ok) {
     const error = board(
@@ -865,7 +870,7 @@ async function write(action, id, fields, { progress, signal, owner = state.accou
     });
   }
 
-  return progress || raw ? response.text() : response.json();
+  return value;
 }
 
 // One account-scoped slot survives internal navigation and status updates.
@@ -1209,7 +1214,7 @@ async function submit(event) {
     if (!button.isConnected || document.querySelector("dialog[open]")) return;
 
     return crop(board, button.closest("article"), mutate, journey.signal, (id, fields, signal) =>
-      write("crop-upload", id, fields, { signal, raw: true }),
+      write("crop-upload", id, fields, { signal }),
     );
   }
 

@@ -1,0 +1,35 @@
+namespace board_blood
+
+// A queued file returns a raw receipt; creator publication at the same
+// endpoint expects JSON and owns its deadline through the supplied signal.
+priv fn mutation(args: Vec<str>) -> str {
+    if args.len() != 5 { return "" }
+    let action = args[1]
+    let queued = args[4] == "true"
+    if queued && action != "publish" { return "" }
+    let fields: Map<str, str> = Map.new()
+    fields.insert("id", args[2].clone())
+    fields.insert("expectedAccount", args[3].clone())
+    let plan = blood_web.PostForm {
+        endpoint: action.clone(), fields,
+        decode: if queued || action == "crop-upload" { .text } else { .json },
+        timeout: if queued { std.num.parse_u64(editor_deadline("publish")) ?? return "" } else { 0 },
+    }
+    std.json.encode(plan)
+}
+
+test "writes preserve owner, receipt format and deadline ownership" {
+    let args: Vec<str> = ["mutation", "publish", "", "viewer", "true"]
+    let queued: blood_web.PostForm = std.json.decode(mutation(args))?
+    assert queued.decode is .text && queued.timeout == 300000
+    assert queued.fields.get("expectedAccount")? == "viewer"
+    args[4] = "false"
+    let creator: blood_web.PostForm = std.json.decode(mutation(args))?
+    assert creator.decode is .json && creator.timeout == 0
+    args[1] = "crop-upload"
+    args[2] = "post"
+    let crop: blood_web.PostForm = std.json.decode(mutation(args))?
+    assert crop.decode is .text && crop.fields.get("id")? == "post"
+    args[4] = "true"
+    assert mutation(args) == ""
+}

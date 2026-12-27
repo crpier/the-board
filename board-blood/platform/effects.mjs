@@ -82,3 +82,65 @@ export async function getJson(endpoints, { endpoint, query, timeout }, signal, s
 
   return value;
 }
+
+// XHR alone exposes native upload progress. Bind it only to endpoints that
+// don't redirect: unlike fetch, XHR has no redirect policy switch.
+async function upload(path, body, progress, signal, timeout) {
+  const xhr = new XMLHttpRequest();
+  const abort = () => xhr.abort();
+  xhr.open("POST", path);
+  xhr.timeout = timeout;
+  xhr.upload.onprogress = ({ lengthComputable, loaded, total }) => {
+    if (lengthComputable && total) progress(Math.round((100 * loaded) / total));
+  };
+
+  try {
+    await new Promise((resolve, reject) => {
+      xhr.onerror = () => reject(new DOMException("", "NetworkError"));
+      xhr.ontimeout = () => reject(new DOMException("", "TimeoutError"));
+      xhr.onabort = () => reject(signal?.reason ?? new DOMException("", "AbortError"));
+      xhr.onload = resolve;
+      signal?.addEventListener("abort", abort, { once: true });
+      xhr.send(body);
+    });
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+
+  const headers = new Headers();
+
+  for (const line of xhr.getAllResponseHeaders().split("\r\n")) {
+    const colon = line.indexOf(":");
+
+    if (colon > 0) headers.append(line.slice(0, colon), line.slice(colon + 1));
+  }
+
+  return new Response(xhr.responseText || null, { status: xhr.status, headers });
+}
+
+// Send exactly once. Leave non-success bodies unread for application policy.
+export async function postForm(
+  endpoints,
+  { endpoint, fields, decode, timeout },
+  body,
+  { signal, progress, send = fetch } = {},
+) {
+  if (!Object.hasOwn(endpoints, endpoint)) throw Error(`Unbound endpoint: ${endpoint}`);
+
+  if (decode !== "json" && decode !== "text") throw Error(`Unknown decoder: ${decode}`);
+  signal?.throwIfAborted();
+  const path = endpoints[endpoint];
+
+  for (const [key, value] of Object.entries(fields)) body.set(key, value);
+
+  if (!progress && timeout) {
+    const deadline = AbortSignal.timeout(timeout);
+    signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  }
+
+  const response = progress
+    ? await upload(path, body, progress, signal, timeout)
+    : await send(path, { method: "POST", body, signal, redirect: "error" });
+
+  return { response, value: response.ok ? await response[decode]() : undefined };
+}

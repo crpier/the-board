@@ -120,6 +120,8 @@ pub fn browser(input:[u8]) -> str {
         "name-events" => name_events(),
         "name-hint" => name_hint(args[1]),
         "review-landing" => review_landing(args),
+        "mutation" => mutation(args),
+        "transfer-error" => "Transfer interrupted. Retry this file.",
         "write-error" => write_error(args),
         "login-destination" => login_destination(args[1]),
         "rect" => crop_rect(args),
