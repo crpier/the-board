@@ -9,8 +9,9 @@ test "creator tracks only the captured pointer and restores on lost capture" {
     assert (start.select ?? 9)==0 && start.action is .drag
     point.clientX-=125.0
     point.type=.pointermove
-    let .Some(.Transform {action,dx,dy})=pointer_step(point,.Some(start),"",false,"") else {assert false;return}
-    assert action is .drag && dx== -0.5 && dy==0.0
+    let .Some(.Apply {change})=pointer_step(point,.Some(start),"",false,raw) else {assert false;return}
+    assert change.state.layers[0].x==0 && change.state.layers[0].y==state.layers[0].y
+    assert change.inspector.is_none()
     point.type=.lostpointercapture
     point.pointerId=6
     assert pointer_step(point,.Some(start),"",false,"").is_none()

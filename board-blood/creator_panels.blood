@@ -24,7 +24,7 @@ priv struct LayerInspector {
     priv focus: bool,
 }
 
-priv fn layer_inspector(layer:Layer,index:u64,n:u64,action:str) -> LayerInspector {
+priv fn layer_inspector(layer:Layer,index:u64,n:u64,edit:LayerEdit) -> LayerInspector {
     let controls:Vec<blood_web.Control<InspectorNode>> = [
         blood_web.Control {target:.previous,disabled:.Some(index==0)},
         blood_web.Control {target:.next,disabled:.Some(index+1==n)},
@@ -33,8 +33,8 @@ priv fn layer_inspector(layer:Layer,index:u64,n:u64,action:str) -> LayerInspecto
     let values=Typography {caption:layer.text.clone(),fill:layer.color.clone(),stroke:layer.stroke.clone(),
         align:layer.align.clone(),scale:layer.scale}
     LayerInspector {controls,values,uppercase:layer.uppercase,picker:"Choose layer, ${index+1} of $n",
-        refocus:action=="remove" || action=="duplicate" || action=="previous" || action=="next",
-        focus:action=="caption" || action=="pair"}
+        refocus:edit is .remove || edit is .duplicate || edit is .previous || edit is .next,
+        focus:edit is .caption || edit is .pair}
 }
 
 priv fn canvas_controls(view:CanvasView) -> Vec<blood_web.Control<InspectorNode>> {
@@ -104,7 +104,7 @@ priv struct CreatorBindings {
 priv fn creator_bindings() -> str {
     std.json.encode(CreatorBindings {
         pointer:["type","pointerId","clientX","clientY","isPrimary","button"],
-        keyboard:["key","ctrlKey","altKey","metaKey","isComposing"],
+        keyboard:["key","shiftKey","ctrlKey","altKey","metaKey","isComposing"],
         gestures:[.pointerdown,.pointermove,.pointerup,.pointercancel,.lostpointercapture],
         typography:[.caption,.fill,.stroke,.align,.uppercase,.scale],
         geometry:[.x,.y,.width],review:[.title,.tags,.visibility,.contribute,.templateName],
@@ -118,18 +118,63 @@ priv fn creator_bindings() -> str {
 @derive(std.Json)
 priv struct StudioKey {
     priv key:str,
+    priv shiftKey:bool,
     priv ctrlKey:bool,
     priv altKey:bool,
     priv metaKey:bool,
     priv isComposing:bool,
 }
 
+@derive(std.Json)
+priv enum StudioShortcut { Cancel, Commit, Edit {edit:LayerEdit} }
+
+priv fn studio_shortcut(key:StudioKey,dragging:bool,layers:u64,scope:str) -> Option<StudioShortcut> {
+    if key.isComposing {return .None}
+    match scope {
+        "layers" => return match key.key {
+            "ArrowLeft" => .Some(.Edit {edit:.previous}),
+            "ArrowRight" => .Some(.Edit {edit:.next}),
+            _ => .None,
+        },
+        "number" if key.key=="Enter" => return .Some(.Commit),
+        "canvas" if !key.ctrlKey && !key.altKey && !key.metaKey => (),
+        _ => return .None,
+    }
+    if dragging && key.key=="Escape" {return .Some(.Cancel)}
+    if layers==0 {return .None}
+    let step:i64=if key.shiftKey {10} else {1}
+    let edit:LayerEdit=match key.key {
+        "ArrowLeft" => .Move {dx: -step,dy:0},
+        "ArrowRight" => .Move {dx:step,dy:0},
+        "ArrowUp" => .Move {dx:0,dy: -step},
+        "ArrowDown" => .Move {dx:0,dy:step},
+        "+" | "=" => .Resize {delta:step},
+        "-" => .Resize {delta: -step},
+        _ => return .None,
+    }
+    .Some(.Edit {edit})
+}
+
 priv fn studio_key(args:Vec<str>) -> str {
-    if args.len()!=5 {return "ignore"}
-    let key:StudioKey=std.json.decode(args[1]) ?? return "ignore"
-    if key.isComposing {return "ignore"}
-    let modified=key.ctrlKey || key.altKey || key.metaKey
-    creator_key(key.key,args[2]=="true",std.num.parse_u64(args[3]) ?? 0,args[4],modified)
+    if args.len()!=5 {return "null"}
+    let key:StudioKey=std.json.decode(args[1]) ?? return "null"
+    std.json.encode(studio_shortcut(key,args[2]=="true",std.num.parse_u64(args[3]) ?? 0,args[4]))
+}
+
+test "creator shortcuts respect IME, focus, modifiers and capture" {
+    let key=StudioKey {key:"ArrowRight",ctrlKey:true,altKey:false,metaKey:false,isComposing:false,shiftKey:true}
+    assert studio_shortcut(key,false,2,"canvas").is_none()
+    assert studio_shortcut(key,false,2,"layers") is .Some(.Edit {edit:.next})
+    key.ctrlKey=false
+    let .Some(.Edit {edit:.Move {dx,dy}})=studio_shortcut(key,false,2,"canvas") else {assert false;return}
+    assert dx==10 && dy==0
+    assert studio_shortcut(key,false,0,"canvas").is_none()
+    key.key="Escape"
+    assert studio_shortcut(key,true,1,"canvas") is .Some(.Cancel)
+    key.key="Enter"
+    assert studio_shortcut(key,false,2,"number") is .Some(.Commit)
+    key.isComposing=true
+    assert studio_shortcut(key,false,2,"number").is_none()
 }
 
 @derive(std.Json)
@@ -158,9 +203,9 @@ test "inspector follows layer selection but does not disturb typing or dragging"
     assert pair.options[0].pressed && !pair.options[1].pressed
     assert inspector.picker=="Choose layer, 1 of 2"
     let raw=std.json.encode(pair.state)
-    let drag:CompositionUpdate=std.json.decode(compose(["compose",raw.clone(),"drag","0.1","0.2"]))?
+    let drag:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.1,dy:0.2}))?
     assert drag.inspector.is_none() && drag.strip.is_none()
-    let style:CompositionUpdate=std.json.decode(compose(["compose",raw.clone(),"style","x","white","black","left","true","100","1. Top caption"]))?
+    let style:CompositionUpdate=std.json.decode(apply_edit(raw,.Style {caption:"x",fill:"white",stroke:"black",align:"left",uppercase:true,scale:"100",name:"1. Top caption"}))?
     assert style.inspector.is_none() && style.label.is_some()
     let step:CompositionUpdate=std.json.decode(compose(["compose",raw,"next","",""]))?
     let .Some(next)=step.inspector else {assert false;return}

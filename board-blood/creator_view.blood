@@ -127,31 +127,12 @@ priv fn layer_label(index:u64,selected:u64,layer:Layer,move name:str) -> LayerLa
     LayerLabel {index,pressed:index==selected,name,title,preview,option}
 }
 
-priv fn creator_key(key:str,dragging:bool,layers:u64,scope:str,modified:bool) -> str {
-    match scope {
-        "layers" => return match key {"ArrowLeft"=>"previous","ArrowRight"=>"next",_=>"ignore"},
-        "number" if key=="Enter" => return "commit",
-        "canvas" if !modified => (),
-        _ => return "ignore",
-    }
-    match key {
-        "Escape" if dragging => "cancel",
-        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "+" | "-" | "=" if layers!=0 => "key",
-        _ => "ignore",
-    }
-}
-
 test "layer preview updates without renaming or rebuilding during styling" {
     let state=Composition {width:500,height:500,selected:0,layers:[caption(500,500,"bottom")]}
-    let change:CompositionUpdate=std.json.decode(compose(["compose",std.json.encode(state),"style","  hey ","white","black","left","true","85","1. Center caption"]))?
+    let change:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.Style {caption:"  hey ",fill:"white",stroke:"black",align:"left",uppercase:true,scale:"85",name:"1. Center caption"}))?
     assert change.options.is_empty() && change.scale=="85%"
     let .Some(label)=change.label else {assert false;return}
     assert label.preview=="1. hey" && label.option=="Layer 1. Center caption: hey"
-    assert creator_key("Escape",true,1,"canvas",false)=="cancel"
-    assert creator_key("+",false,0,"canvas",false)=="ignore"
-    assert creator_key("ArrowRight",false,2,"canvas",true)=="ignore"
-    assert creator_key("ArrowRight",false,2,"layers",false)=="next"
-    assert creator_key("Enter",false,2,"number",false)=="commit"
 }
 
 // Rebuild controls only on structural changes. Selection and typing preserve

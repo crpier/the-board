@@ -9,17 +9,6 @@ let loadedFont;
 // original entry should consume the launch, never a new visit to the same URL.
 const acceptedTemplates = new WeakMap();
 
-function clipboardImage(data) {
-  for (const item of data?.items ?? []) {
-    if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
-    const file = item.getAsFile();
-
-    if (file) return file;
-  }
-
-  return Array.from(data?.files ?? []).find((file) => file.type.startsWith("image/"));
-}
-
 // Failed CSS font faces stay failed for the life of the document. Use a
 // fresh face for each retry and retain only a completed load.
 export async function prepareFont(signal) {
@@ -96,6 +85,8 @@ export function setupCanvas(module, browser) {
 
   const value = (name) =>
     field(name).type === "checkbox" ? field(name).checked : field(name).value;
+
+  const values = (names) => Object.fromEntries(names.map((name) => [name, value(name)]));
 
   const outline = form.querySelector(".outline");
   const panel = form.querySelector("#composition");
@@ -316,14 +307,16 @@ export function setupCanvas(module, browser) {
     layerSelect.options[index].text = label.option;
   }
 
-  function update(action, a = "", b = "", ...extra) {
-    if (action !== "drag" && action !== "stretch") stopDrag();
-    const origin = dragging?.origin ?? JSON.stringify(state);
-
-    const result = board("compose", origin, action, a, b, ...extra);
+  function update(edit, index = "") {
+    stopDrag();
+    const action = typeof edit === "string" ? edit : JSON.stringify(edit);
+    const result = board("compose", JSON.stringify(state), action, index);
 
     if (!result.startsWith("{")) throw Error(result);
-    const change = JSON.parse(result);
+    applyChange(JSON.parse(result));
+  }
+
+  function applyChange(change) {
     state = change.state;
 
     if (change.release) {
@@ -522,7 +515,7 @@ export function setupCanvas(module, browser) {
       } else if (next.insert) {
         key = crypto.randomUUID();
         images.set(key, image);
-        update("insert", image.width, image.height, key);
+        update({ Insert: { image: key, ...size() } });
         image = null;
         transition("finish", ticket);
         focus(chooser.children[state.selected]);
@@ -626,7 +619,7 @@ export function setupCanvas(module, browser) {
   form.addEventListener("focusout", ({ target: input }) => {
     if (input.type !== "number" || input.disabled) return;
 
-    update(input.name, ...bindings.geometry.map(value));
+    update({ Geometry: { field: input.name, ...values(bindings.geometry) } });
   });
 
   form.onkeydown = (event) => {
@@ -634,27 +627,24 @@ export function setupCanvas(module, browser) {
 
     if (!scope || studio.locked) return;
     const key = JSON.stringify(event, bindings.keyboard);
-    const action = board("creator-key", key, Boolean(dragging), state.layers.length, scope);
+    const action = board.plan("creator-key", key, Boolean(dragging), state.layers.length, scope);
 
-    if (action === "ignore") return;
+    if (!action) return;
     event.preventDefault();
 
-    if (action === "cancel") stopDrag(true);
-    else if (action === "commit") {
+    if (action === "Cancel") stopDrag(true);
+    else if (action === "Commit") {
       event.target.blur();
       focus(event.target);
-    } else update(action, event.key, event.shiftKey);
+    } else update(action.Edit.edit);
   };
 
   form.oninput = (event) => {
     if (details.contains(event.target) && !pending) hint("clear");
 
     if (!event.target.closest(".typography")) return;
-    update(
-      "style",
-      ...bindings.typography.map(value),
-      chooser.children[state.selected].dataset.name,
-    );
+    const name = chooser.children[state.selected].dataset.name;
+    update({ Style: { ...values(bindings.typography), name } });
   };
 
   const pointer = bindCommands({
@@ -666,8 +656,8 @@ export function setupCanvas(module, browser) {
       workspace.dataset.drag = start.action;
       workspace.setPointerCapture(start.id);
     },
-    Transform({ action, dx, dy }) {
-      update(action, dx, dy);
+    Apply({ change }) {
+      applyChange(change);
     },
     Release({ restore }) {
       stopDrag(restore);
@@ -696,7 +686,7 @@ export function setupCanvas(module, browser) {
       start,
       box,
       event.target.matches("span"),
-      dragging ? "" : JSON.stringify(state),
+      dragging?.origin ?? JSON.stringify(state),
     );
 
     if (step) pointer(step);
@@ -707,15 +697,24 @@ export function setupCanvas(module, browser) {
   window.addEventListener("blur", () => stopDrag(true), { signal });
 
   function paste(event) {
-    if (!form.isConnected || event.defaultPrevented || !studio.pick) return;
+    if (!form.isConnected || event.defaultPrevented || !event.clipboardData) return;
+    const { items, files } = event.clipboardData;
+    const sources = [...(items ?? []), ...(files ?? [])];
+    const modal = Boolean(document.querySelector("dialog:modal"));
+    const excluded = Boolean(event.target.closest?.(bindings.pasteExclusions));
+    const types = sources.map((item) => (item.kind === "string" ? "" : item.type));
+    const candidates = board.plan(
+      "creator-paste",
+      JSON.stringify({ pick: studio.pick, modal, excluded, types }),
+    );
 
-    if (document.querySelector("dialog:modal") || event.target.closest?.(bindings.pasteExclusions))
-      return;
-    const file = clipboardImage(event.clipboardData);
-
-    if (!file) return;
-    event.preventDefault();
-    command("paste", undefined, file).catch(studioError);
+    for (const index of candidates) {
+      const item = sources[index];
+      const file = item.getAsFile ? item.getAsFile() : item;
+      if (!file) continue;
+      event.preventDefault();
+      return command("paste", undefined, file).catch(studioError);
+    }
   }
 
   function warn(event) {
@@ -772,7 +771,7 @@ export function setupCanvas(module, browser) {
     if (effect === "accepted") return publication.state.post;
 
     if (effect === "prepare") {
-      const fields = Object.fromEntries(bindings.review.map((name) => [name, value(name)]));
+      const fields = values(bindings.review);
       const draft = { ...fields, submission, size: snapshot.size, local: Boolean(original) };
       const request = board("creator-request", JSON.stringify(draft));
 

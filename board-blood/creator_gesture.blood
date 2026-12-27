@@ -49,10 +49,10 @@ priv fn capture_layer(point: PointerSample, box: StudioRect, handle: bool, raw: 
     .Some(Capture {id:point.pointerId,x:point.clientX,y:point.clientY,width:box.width,height:box.height,action,select})
 }
 
-@derive(Copy,std.Json)
+@derive(std.Json)
 priv enum PointerStep {
     CaptureLayer { start: Capture },
-    Transform { action: LayerGesture, dx: f64, dy: f64 },
+    Apply { change:CompositionUpdate },
     Release { restore: bool },
 }
 
@@ -64,9 +64,12 @@ priv fn pointer_step(point:PointerSample, active:Option<Capture>, box:str, handl
     }
     if point.pointerId!=start.id {return .None}
     match point.type {
-        .pointermove if start.width>0.0 && start.height>0.0 => .Some(.Transform {
-            action:start.action,dx:(point.clientX-start.x)/start.width,dy:(point.clientY-start.y)/start.height,
-        }),
+        .pointermove if start.width>0.0 && start.height>0.0 => {
+            let edit=LayerEdit.Transform {action:start.action,
+                dx:(point.clientX-start.x)/start.width,dy:(point.clientY-start.y)/start.height}
+            let .Ok(change)=reduce_layer(raw,edit) else {return .None}
+            .Some(.Apply {change})
+        },
         .pointerup => .Some(.Release {restore:false}),
         .pointercancel | .lostpointercapture => .Some(.Release {restore:true}),
         _ => .None,

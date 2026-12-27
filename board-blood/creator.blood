@@ -484,8 +484,7 @@ priv struct Composition {
 
 // Use the original layer for every sample. Reversing a drag after reaching
 // an edge should recover the original position and image aspect ratio.
-priv fn drag_delta(raw:str,extent:u64) -> i64 {
-    let fraction=std.num.parse_f64(raw) ?? 0.0
+priv fn drag_delta(fraction:f64,extent:u64) -> i64 {
     if fraction<= -1.0 {return -extent.to_i64()}
     if fraction>=1.0 {return extent.to_i64()}
     let pixels=fraction*extent.to_f64()
@@ -496,13 +495,10 @@ test "creator drag scales from the initial layer and clamps both edges" {
     let layers: Vec<Layer> = []
     layers.push(caption(500,500,"center"))
     let state=Composition {width:500,height:500,selected:0,layers}
-    let args: Vec<str> = std.json.decode(r#"["compose","","drag","0.8","-1.2"]"#)?
-    args[1]=std.json.encode(state)
-    let moved:CompositionUpdate=std.json.decode(compose(args))?
+    let raw=std.json.encode(state)
+    let moved:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.8,dy: -1.2}))?
     assert moved.state.layers[0].x==50 && moved.state.layers[0].y==0 && moved.options.is_empty()
-    args[2]="stretch"
-    args[3]="-0.25"
-    let sized:CompositionUpdate=std.json.decode(compose(args))?
+    let sized:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.stretch,dx: -0.25,dy:0.0}))?
     assert sized.state.layers[0].width==325
 }
 
@@ -625,17 +621,16 @@ priv struct CompositionUpdate {
 
 // Dragging or typing must leave the active controls intact. Duplicate image
 // layers share a bitmap until the last reference is removed.
-priv fn layer_update(move state:Composition,args:Vec<str>,move removed:str) -> str {
-    let action=args[2]
+priv fn layer_update(move state:Composition,edit:LayerEdit,move removed:str) -> CompositionUpdate {
     let options: Vec<LayerLabel> = []
     let label:Option<LayerLabel> = .None
     let index=state.selected
     let n=state.layers.len()
     let release=move removed
-    match action {
-        "drag" | "stretch"=>(),
-        "style"=>{
-            if index<n && args.len()==10 {label=.Some(layer_label(index,index,state.layers[index],args[9].clone()))}
+    match edit {
+        .Transform {..}=>(),
+        .Style {name,..}=>{
+            if index<n {label=.Some(layer_label(index,index,state.layers[index],name.clone()))}
         },
         _=>{
             let images=Set.new<str>()
@@ -651,25 +646,24 @@ priv fn layer_update(move state:Composition,args:Vec<str>,move removed:str) -> s
         },
     }
     let inspector:Option<LayerInspector> = if index<n && !options.is_empty() {
-        .Some(layer_inspector(state.layers[index],index,n,action))
+        .Some(layer_inspector(state.layers[index],index,n,edit))
     } else {.None}
-    let scale=if index<n && (action=="style" || !options.is_empty()) {"${state.layers[index].scale}%"} else {""}
-    let strip:Option<LayerStrip> = match action {
-        "pair" | "caption" | "insert" | "remove" | "duplicate"=>.Some(layer_strip(state)),
+    let scale=if index<n && (edit is .Style {..} || !options.is_empty()) {"${state.layers[index].scale}%"} else {""}
+    let strip:Option<LayerStrip> = match edit {
+        .pair | .caption | .Insert {..} | .remove | .duplicate=>.Some(layer_strip(state)),
         _=>.None,
     }
-    std.json.encode(CompositionUpdate {state,options,strip,label,scale,inspector,release})
+    CompositionUpdate {state,options,strip,label,scale,inspector,release}
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {
-    let args: Vec<str> = std.json.decode(r#"["compose","","insert","50","50","bitmap"]"#)?
-    args[1]=creator_image(std.json.decode(r#"["creator-image","decoded","500","500"]"#)?)
-    for action in ["insert","duplicate","remove","remove"] {
-        args[2]=action.clone()
-        let change:CompositionUpdate=std.json.decode(compose(args))?
+    let raw=creator_image(["creator-image","decoded","500","500"])
+    let edits:Vec<LayerEdit> = [.Insert {image:"bitmap",width:50,height:50},.duplicate,.remove,.remove]
+    for edit in edits {
+        let change:CompositionUpdate=std.json.decode(apply_edit(raw,edit))?
         if change.state.layers.is_empty() {assert change.release=="bitmap"}
         else {assert change.release=="" && change.options[0].name=="1. Image"}
-        args[1]=std.json.encode(change.state)
+        raw=std.json.encode(change.state)
     }
 }
 
@@ -712,72 +706,6 @@ test "inserted image fits the free space in a landscape caption pair" {
     assert resize_target(copy.state,22,22)=="resize"
 }
 
-priv fn compose(args: Vec<str>) -> str {
-    if args.len() < 5 { return "Invalid composition." }
-    let state: Composition = std.json.decode(args[1]) ?? return "Unrecognized composition."
-    let w = state.width
-    let h = state.height
-    if w == 0 || h == 0 || w > 100000 || h > 100000 || w*h > 16000000 { return "Use an image up to 16 megapixels." }
-    let action = args[2]
-    let x = std.num.parse_u64(args[3]) ?? 0
-    let y = std.num.parse_u64(args[4]) ?? 0
-    let n = state.layers.len()
-    if action == "pair" || action == "caption" || action == "insert" {
-        if n>=64 || (n==63 && action=="pair") { return "Too many layers." }
-        state.selected = n
-        if action == "pair" {
-            state.layers.push(caption(w,h,"top"))
-            state.layers.push(caption(w,h,"bottom"))
-        } else if action == "caption" { state.layers.push(caption(w,h,"center")) }
-        else {
-            if args.len() < 6 || x == 0 || y == 0 || x > 100000 || y > 100000 { return "Invalid image." }
-            let layer = caption(w,h,"center")
-            layer.image = args[5].clone()
-            layer.x = 0
-            layer.y = 0
-            layer.width = x
-            layer.height = y
-            layer.aspect_width=x
-            layer.aspect_height=y
-            insert_image(mut layer,state)
-            state.layers.push(move layer)
-        }
-    } else if action == "select" && x < n { state.selected = x }
-    else if action=="previous" && state.selected>0 {state.selected-=1}
-    else if action=="next" && state.selected+1<n {state.selected+=1}
-    else if state.selected < n {
-        let i = state.selected
-        let layer=state.layers[i]
-        if layer.aspect_width==0 || layer.aspect_height==0 || layer.aspect_width>100000 || layer.aspect_height>100000 {return "Invalid aspect ratio."}
-        if layer.width == 0 || layer.height == 0 || layer.width > w || layer.height > h || layer.x > w-layer.width || layer.y > h-layer.height { return "Layer outside the image." }
-        match action {
-            "duplicate" => {
-                if n >= 64 { return "Too many layers." }
-                let copy=layer.clone()
-                // Keep image copies visually distinct without stepping into
-                // captions immediately below a newly fitted image.
-                let offset=if copy.image!="" && copy.width*5<=w*2 {positive(copy.width/2)} else {positive(w/20)}
-                if copy.x+copy.width+offset<=w {copy.x+=offset}
-                else if copy.x>=offset {copy.x-=offset}
-                let down=if copy.image=="" {h/20} else {h/60}
-                copy.y = bounded(copy.y+down,h-copy.height)
-                state.selected = n
-                state.layers.push(move copy)
-            },
-            "remove" => {
-                let removed=state.layers.remove(i) ?? return "Invalid layer."
-                state.selected = if i > 0 { i-1 } else { 0 }
-                return layer_update(move state,args,removed.image)
-            },
-            _ => {
-                if action=="style" && args.len()!=9 && args.len()!=10 {return "Invalid style."}
-                edit_layer(mut state.layers[i],args,w,h)
-            },
-        }
-    }
-    layer_update(move state,args,"")
-}
-
 priv fn settled_pixel(raw:str,previous:u64,extent:u64) -> u64 {
     let value=std.num.parse_f64(raw) ?? return previous
     if value<=0.0 {return 0}
@@ -788,75 +716,24 @@ priv fn settled_pixel(raw:str,previous:u64,extent:u64) -> u64 {
 test "creator geometry restores incomplete entries and rounds before clamping" {
     let layer=caption(500,500,"center")
     let before=layer.clone()
-    edit_layer(mut layer,["compose","","width","","",""],500,500)
-    edit_layer(mut layer,["compose","","x","","-"],500,500)
+    edit_layer(mut layer,.Geometry {field:.width,x:"",y:"",width:""},500,500)
+    edit_layer(mut layer,.Geometry {field:.x,x:"",y:"-",width:""},500,500)
     assert layer.width==before.width && layer.x==before.x && layer.y==before.y
-    edit_layer(mut layer,["compose","","width","","","32.5"],500,500)
-    edit_layer(mut layer,["compose","","x","12.4","900"],500,500)
+    edit_layer(mut layer,.Geometry {field:.width,x:"",y:"",width:"32.5"},500,500)
+    edit_layer(mut layer,.Geometry {field:.x,x:"12.4",y:"900",width:""},500,500)
     assert layer.width==33 && layer.x==12 && layer.y==500-layer.height
-}
-
-priv fn edit_layer(mut layer:Layer,args:Vec<str>,w:u64,h:u64) {
-    match args[2] {
-        "drag" => {
-            let left=shift_edge(layer.x,drag_delta(args[3],w),0,w-layer.width)
-            let top=shift_edge(layer.y,drag_delta(args[4],h),0,h-layer.height)
-            place(mut layer,w,h,left,top)
-        },
-        "stretch" => {
-            let width=shift_edge(layer.width,drag_delta(args[3],w),1,w-layer.x)
-            resize(mut layer,w,h,width)
-        },
-        "key" => {
-            let step:i64=if args[4]=="true" {10} else {1}
-            match args[3] {
-                "ArrowLeft" => {layer.x=shift_edge(layer.x,-step,0,w-layer.width)},
-                "ArrowRight" => {layer.x=shift_edge(layer.x,step,0,w-layer.width)},
-                "ArrowUp" => {layer.y=shift_edge(layer.y,-step,0,h-layer.height)},
-                "ArrowDown" => {layer.y=shift_edge(layer.y,step,0,h-layer.height)},
-                "+" | "=" | "-" => {
-                    let delta=if args[3]=="-" {-step} else {step}
-                    let width=shift_edge(layer.width,delta,1,w-layer.x)
-                    resize(mut layer,w,h,width)
-                },
-                _ => (),
-            }
-        },
-        "x" | "y" => {
-            let x=settled_pixel(args[3],layer.x,w)
-            let y=settled_pixel(args[4],layer.y,h)
-            place(mut layer,w,h,x,y)
-        },
-        "width" if args.len()==6 => {
-            let width=settled_pixel(args[5],layer.width,w)
-            if width!=layer.width {resize(mut layer,w,h,width)}
-        },
-        "center" => { layer.x = (w-layer.width)/2 },
-        "style" => {
-            layer.text = args[3].clone()
-            layer.color = args[4].clone()
-            layer.stroke = args[5].clone()
-            layer.align = args[6].clone()
-            layer.uppercase = args[7] == "true"
-            layer.scale=std.num.clamp(std.num.parse_u64(args[8]) ?? 100,50,150)
-        },
-        _ => (),
-    }
 }
 
 test "keyboard movement and scaling respect image bounds" {
     let layer=caption(500,500,"center")
-    let args:Vec<str> = ["compose","","key","ArrowDown","true"]
     let before=layer.y
-    edit_layer(mut layer,args,500,500)
+    edit_layer(mut layer,.Move {dx:0,dy:10},500,500)
     assert layer.y==before+10
-    args[3]="-"
     layer.width=3
-    edit_layer(mut layer,args,500,500)
+    edit_layer(mut layer,.Resize {delta: -10},500,500)
     assert layer.width==1
-    args[3]="ArrowLeft"
     layer.x=2
-    edit_layer(mut layer,args,500,500)
+    edit_layer(mut layer,.Move {dx: -10,dy:0},500,500)
     assert layer.x==0
 }
 
