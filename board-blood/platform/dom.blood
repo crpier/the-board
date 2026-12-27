@@ -33,7 +33,7 @@ pub enum EventKind {
     click, input, change, invalid, submit, cancel, close, focus, blur, focusin, focusout,
     keydown, keyup, paste, beforeunload, pointerdown, pointerup, pointermove, pointercancel,
     pointerenter, pointerleave, lostpointercapture, dragover, dragend, dragleave, drop,
-    reset, mousedown, wheel, navigate, navigatesuccess, play, pause, playing, emptied,
+    editing, reset, mousedown, wheel, navigate, navigatesuccess, play, pause, playing, emptied,
     loadeddata, waiting, timeupdate, durationchange, seeked, volumechange,
     scroll, resize, load, error, toggle, beforetoggle, visibilitychange, fullscreenchange,
     compositionstart, compositionend, selectionchange, select, search, pagehide, pageshow,

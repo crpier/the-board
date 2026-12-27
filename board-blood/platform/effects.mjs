@@ -145,10 +145,17 @@ export async function postForm(
   return { response, value: response.ok ? await response[decode]() : undefined };
 }
 
-// Bind Blood payload variants encoded as {Variant: fields}.
+// Unit variants are names; payload variants are {Variant: fields}.
 // Resolve only explicit capabilities on this mount, never prototype methods.
 export function bindCommands(handlers) {
   return (command, id) => {
+    if (Object(command) !== command) {
+      if (command !== String(command) || !Object.hasOwn(handlers, command))
+        throw Error("Unbound unit command");
+
+      return handlers[command](undefined, id);
+    }
+
     const names = Object.keys(command);
     const [name] = names;
 

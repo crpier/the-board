@@ -139,6 +139,7 @@ await test("forecast commands reject unknown handlers and ignore superseded read
   let requests = 0;
 
   const command = bindCommands({
+    Current: (_, id) => id,
     Get: jsonReader({ weather: "/forecast" }, scope, {
       current: () => true,
       select: ({ forecast }) => forecast,
@@ -149,6 +150,9 @@ await test("forecast commands reject unknown handlers and ignore superseded read
   });
 
   const request = call.plan("refresh");
+  assert.equal(command("Current", 2), 2);
+  assert.throws(() => command("constructor"), /Unbound/);
+  assert.throws(() => command(["Current"]), /Unbound/);
   assert.throws(() => command({ toString: {} }, 1), /Unbound/);
   assert.throws(() => command({ Get: { request }, Other: {} }, 1), /Unbound/);
   scope.start();
