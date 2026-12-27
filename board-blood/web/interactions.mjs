@@ -15,9 +15,7 @@ export function labelCard(board, card) {
   const title = card.querySelector("h1,h2,h3").textContent;
   const author = card.querySelector('a[href^="/profile/"]').textContent;
 
-  const labels = JSON.parse(
-    board("card-labels", title, author, time.textContent, card.dataset.kind),
-  );
+  const labels = board.plan("card-labels", title, author, time.textContent, card.dataset.kind);
 
   time.parentElement.ariaLabel = labels.open;
   card.querySelector('[value="share"]').ariaLabel = labels.share;
@@ -124,22 +122,19 @@ export async function copyMedia(board, card, signal) {
   const supported = Boolean(navigator.clipboard?.write && globalThis.ClipboardItem);
 
   const step = (event, ok = true, mime = "") =>
-    JSON.parse(
-      board(
-        "copy-step",
-        event,
-        String(ok),
-        mime,
-        JSON.stringify({
-          kind: card.dataset.kind,
-          current:
-            !signal.aborted && media.isConnected && media.src === url && card.contains(media),
-          supported,
-          dialog: Boolean(document.querySelector("dialog[open]")),
-          touch: matchMedia("(pointer: coarse)").matches,
-          mac: /mac/i.test(navigator.platform),
-        }),
-      ),
+    board.plan(
+      "copy-step",
+      event,
+      ok,
+      mime,
+      JSON.stringify({
+        kind: card.dataset.kind,
+        current: !signal.aborted && media.isConnected && media.src === url && card.contains(media),
+        supported,
+        dialog: Boolean(document.querySelector("dialog[open]")),
+        touch: matchMedia("(pointer: coarse)").matches,
+        mac: /mac/i.test(navigator.platform),
+      }),
     );
 
   const button = card.querySelector('[value="share"]');
@@ -310,16 +305,14 @@ export function browse(app, board, route, routeBusy) {
     const retry = feedback.querySelector("button");
 
     function update(event) {
-      const plan = JSON.parse(
-        board(
-          "media-feedback",
-          event,
-          cards[0].dataset.kind,
-          String(media.complete),
-          String(media.naturalWidth),
-          String(!feedback.hidden && retry.hidden),
-          String(matchMedia("(prefers-reduced-motion: reduce)").matches),
-        ),
+      const plan = board.plan(
+        "media-feedback",
+        event,
+        cards[0].dataset.kind,
+        media.complete,
+        media.naturalWidth,
+        !feedback.hidden && retry.hidden,
+        matchMedia("(prefers-reduced-motion: reduce)").matches,
       );
 
       feedback.hidden = !plan.message;
@@ -428,14 +421,12 @@ export function browse(app, board, route, routeBusy) {
     function positionMenu() {
       const box = trigger.getBoundingClientRect();
 
-      const plan = JSON.parse(
-        board(
-          "action-menu",
-          String(box.top),
-          String(box.bottom),
-          String(innerWidth - box.right),
-          String(innerHeight),
-        ),
+      const plan = board.plan(
+        "action-menu",
+        box.top,
+        box.bottom,
+        innerWidth - box.right,
+        innerHeight,
       );
 
       menu.style.maxHeight = `${plan.height}px`;
@@ -494,18 +485,16 @@ export function browse(app, board, route, routeBusy) {
   function playEvent(event, video, attempt = "", measurements = []) {
     if (signal.aborted || !videos.length) return;
 
-    const plan = JSON.parse(
-      board(
-        "playback",
-        event,
-        JSON.stringify(playback) ?? "",
-        String(videos.indexOf(video)),
-        String(video?.paused),
-        String(video?.muted),
-        preference("audio") ?? "",
-        String(attempt),
-        ...measurements,
-      ),
+    const plan = board.plan(
+      "playback",
+      event,
+      JSON.stringify(playback) ?? "",
+      videos.indexOf(video),
+      video?.paused,
+      video?.muted,
+      preference("audio") ?? "",
+      attempt,
+      ...measurements,
     );
 
     playback = plan.state;
@@ -672,25 +661,23 @@ export function browse(app, board, route, routeBusy) {
           ),
         ) || event.target.isContentEditable;
 
-      const { command, until } = JSON.parse(
-        board(
-          "keys",
-          JSON.stringify({
-            key: editing ? "" : event.key,
-            now: Math.floor(performance.now()),
-            until: prefixUntil,
-            shift: event.shiftKey,
-            modified: event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey,
-            repeat: event.repeat,
-            composing: event.isComposing,
-            editing,
-            control: Boolean(event.target.closest("button,a,input,video,audio")),
-            title: Boolean(event.target.closest("article[data-post] :is(h2,h3) a")),
-            dialog: Boolean(document.querySelector("dialog[open]")),
-            busy: routeBusy(),
-            discovering: discovering(),
-          }),
-        ),
+      const { command, until } = board.plan(
+        "keys",
+        JSON.stringify({
+          key: editing ? "" : event.key,
+          now: Math.floor(performance.now()),
+          until: prefixUntil,
+          shift: event.shiftKey,
+          modified: event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey,
+          repeat: event.repeat,
+          composing: event.isComposing,
+          editing,
+          control: Boolean(event.target.closest("button,a,input,video,audio")),
+          title: Boolean(event.target.closest("article[data-post] :is(h2,h3) a")),
+          dialog: Boolean(document.querySelector("dialog[open]")),
+          busy: routeBusy(),
+          discovering: discovering(),
+        }),
       );
 
       prefixUntil = until;
@@ -713,15 +700,13 @@ export function browse(app, board, route, routeBusy) {
       const active = videos[playback?.owner];
       const playing = active && !active.paused ? active.closest("article[data-post]") : null;
 
-      const plan = JSON.parse(
-        board(
-          "action-target",
-          command,
-          String(detail),
-          String(cards.indexOf(currentCard())),
-          String(cards.indexOf(playing)),
-          String(routeBusy()),
-        ),
+      const plan = board.plan(
+        "action-target",
+        command,
+        detail,
+        cards.indexOf(currentCard()),
+        cards.indexOf(playing),
+        routeBusy(),
       );
 
       const target = cards[plan.index];

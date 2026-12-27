@@ -178,6 +178,12 @@ Upload and creator transfers bind to the account that started them.
 
 ### Host responsibilities
 
+The document initializes one browser dispatcher in `web/runtime.mjs`.
+`board.plan(...)` converts scalar arguments to the Blood string protocol
+and decodes structured replies. Callers explicitly serialize record snapshots.
+Use the raw dispatcher for HTML, text and mixed success/error replies.
+Worker requests and separate canvas instances never share browser state.
+
 Keep decisions that can be tested with plain records in Blood. The host
 executes those decisions and owns the resources for each operation:
 

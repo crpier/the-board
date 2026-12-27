@@ -290,9 +290,7 @@ function draft(board, owner, publish, signal, status, receipt) {
   });
 
   function advance(event) {
-    state = JSON.parse(
-      board("draft-event", event, JSON.stringify(state) ?? "", String(Boolean(file))),
-    );
+    state = board.plan("draft-event", event, JSON.stringify(state) ?? "", Boolean(file));
 
     fieldset.disabled = state.locked;
     reload.hidden = !state.reload;
@@ -542,7 +540,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   const pick = queue.querySelector("#pick");
   const { mode, id: receiptId, handoff } = selection;
   const entries = new Set();
-  const limits = JSON.parse(board("batch-limits", ""));
+  const limits = board.plan("batch-limits", "");
   const jump = queue.querySelector("#jump-file");
   const fileList = jump.querySelector("select");
   fileList.onchange = () => {
@@ -558,15 +556,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   let sending = false;
 
   function status() {
-    return JSON.parse(
-      board(
-        "upload-status",
-        String(sending),
-        String(writing()),
-        String(handoff),
-        String(entries.size),
-      ),
-    );
+    return board.plan("upload-status", sending, writing(), handoff, entries.size);
   }
 
   function plan(rows, retry = "") {
@@ -579,20 +569,18 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     for (let offset = 0; offset < Math.max(1, rows.length); offset += limits.rows) {
       const chunk = rows.slice(offset, offset + limits.rows);
 
-      const part = JSON.parse(
-        board(
-          "batch",
-          retry,
-          JSON.stringify(totals) ?? "",
-          String(handoff),
-          String(items.childElementCount),
-          ...chunk.flatMap((row) => [
-            row.select?.value ?? "",
-            row.title?.value.slice(0, limits.titleUnits).toWellFormed() ?? "",
-            row.submission,
-            JSON.stringify(row.state),
-          ]),
-        ),
+      const part = board.plan(
+        "batch",
+        retry,
+        JSON.stringify(totals) ?? "",
+        handoff,
+        items.childElementCount,
+        ...chunk.flatMap((row) => [
+          row.select?.value ?? "",
+          row.title?.value.slice(0, limits.titleUnits).toWellFormed() ?? "",
+          row.submission,
+          JSON.stringify(row.state),
+        ]),
       );
 
       ({ totals, view } = part);
@@ -639,8 +627,13 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   }
 
   function advance(row, event, value = "", title = "") {
-    row.state = JSON.parse(
-      board("queue-event", event, JSON.stringify(row.state) ?? "", row.id ?? "", value, title),
+    row.state = board.plan(
+      "queue-event",
+      event,
+      JSON.stringify(row.state) ?? "",
+      row.id ?? "",
+      value,
+      title,
     );
 
     return row.state.effect;

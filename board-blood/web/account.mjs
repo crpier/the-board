@@ -1,4 +1,4 @@
-import { runtime } from "./runtime.mjs";
+import { browser } from "./runtime.mjs";
 
 // DOM continuity only. The client owns requests, confirmation and remounts;
 // Blood supplies constraints, available actions and all feedback text.
@@ -57,8 +57,12 @@ function land(target) {
 }
 
 export function reviewLanding(mode, rows, position, match = -1) {
-  const { index, target, result } = JSON.parse(
-    runtime()("review-landing", mode, String(position), String(rows.length), String(match)),
+  const { index, target, result } = browser.plan(
+    "review-landing",
+    mode,
+    position,
+    rows.length,
+    match,
   );
 
   const row = rows[index];

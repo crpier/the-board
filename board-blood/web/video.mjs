@@ -22,9 +22,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
   }
 
   function feedback(event) {
-    return JSON.parse(
-      board("media-feedback", event, "video", String(video.readyState), String(!!video.error)),
-    );
+    return board.plan("media-feedback", event, "video", video.readyState, !!video.error);
   }
 
   function notice(event) {
@@ -83,10 +81,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     video.addEventListener(name, () => notice(), { signal });
 
   function playback() {
-    label(
-      toggle,
-      JSON.parse(board("control-label", video.error ? "retry" : "play", String(!video.paused))),
-    );
+    label(toggle, board.plan("control-label", video.error ? "retry" : "play", !video.paused));
     cancelAnimationFrame(frame);
 
     if (!video.paused && !reduced.matches) frame = requestAnimationFrame(paint);
@@ -108,7 +103,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
   }
 
   function timeline(event, time) {
-    const plan = JSON.parse(board("timeline", event, String(time), String(video.duration)));
+    const plan = board.plan("timeline", event, time, video.duration);
     lastTime = plan.position;
     seek.max = String(plan.duration);
     seek.disabled = !plan.duration;
@@ -130,15 +125,13 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
   }
 
   function audio(action, level = video.volume) {
-    const plan = JSON.parse(
-      board(
-        "sound",
-        action,
-        String(level),
-        String(video.muted),
-        preference("video-volume") ?? "",
-        preference("audio") ?? "",
-      ),
+    const plan = board.plan(
+      "sound",
+      action,
+      level,
+      video.muted,
+      preference("video-volume") ?? "",
+      preference("audio") ?? "",
     );
 
     label(sound, plan);
@@ -166,7 +159,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     if (!full && screen.dataset.icon === "exit" && !signal.aborted)
       screen.closest(".transport").scrollIntoView({ block: "nearest", behavior: "instant" });
 
-    label(screen, JSON.parse(board("control-label", "screen", String(full))));
+    label(screen, board.plan("control-label", "screen", full));
   }
 
   // A tap on the picture is far from the transport on a fullscreen display.
@@ -235,21 +228,19 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     let press = null;
 
     function dispatch(event, pointer) {
-      const plan = JSON.parse(
-        board(
-          "player-range",
-          event,
-          JSON.stringify(press),
-          JSON.stringify({
-            seek: input === seek,
-            paused: video.paused,
-            value: input.value,
-            time: String(video.currentTime),
-            x: pointer?.clientX ?? 0,
-            y: pointer?.clientY ?? 0,
-            touch: pointer?.pointerType === "touch",
-          }),
-        ),
+      const plan = board.plan(
+        "player-range",
+        event,
+        JSON.stringify(press),
+        JSON.stringify({
+          seek: input === seek,
+          paused: video.paused,
+          value: input.value,
+          time: String(video.currentTime),
+          x: pointer?.clientX ?? 0,
+          y: pointer?.clientY ?? 0,
+          touch: pointer?.pointerType === "touch",
+        }),
       );
 
       press = plan.press;

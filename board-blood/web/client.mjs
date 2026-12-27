@@ -79,14 +79,12 @@ const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
 initializeRuntime(board);
 
 function describe(url) {
-  return JSON.parse(
-    board(
-      "page",
-      url.pathname,
-      ...["tab", "q", "type", "exclude"].map((key) => url.searchParams.get(key) || ""),
-      ...["mode", "random"].flatMap((key) =>
-        url.searchParams.getAll(key).flatMap((value) => [key, value]),
-      ),
+  return board.plan(
+    "page",
+    url.pathname,
+    ...["tab", "q", "type", "exclude"].map((key) => url.searchParams.get(key) || ""),
+    ...["mode", "random"].flatMap((key) =>
+      url.searchParams.getAll(key).flatMap((value) => [key, value]),
     ),
   );
 }
@@ -115,9 +113,7 @@ let { id, q, stream: discovery } = page;
 let state;
 
 function dispatch(event, value = "", extra = "", visit = state?.visit ?? 0) {
-  const next = JSON.parse(
-    board("app", event, JSON.stringify(state) ?? "", String(visit), String(value), String(extra)),
-  );
+  const next = board.plan("app", event, JSON.stringify(state) ?? "", visit, value, extra);
 
   state = next.state;
 
@@ -900,14 +896,12 @@ function offerUndo({ notice, duration, undo }, id) {
 
   function updateDeadline(event, value = false) {
     const running = clock?.running;
-    clock = JSON.parse(
-      board(
-        "notice",
-        event,
-        clock ? JSON.stringify(clock) : String(duration),
-        String(Math.floor(performance.now())),
-        String(value),
-      ),
+    clock = board.plan(
+      "notice",
+      event,
+      clock ? JSON.stringify(clock) : String(duration),
+      Math.floor(performance.now()),
+      value,
     );
 
     if (!countdown.isConnected || (running === clock.running && event !== "retry")) return;
@@ -1407,28 +1401,24 @@ cue.hidden = true;
 document.body.append(cue);
 
 function uploadSelection() {
-  return JSON.parse(
-    board(
-      "selection",
-      JSON.stringify(url.searchParams.getAll("share")),
-      JSON.stringify(url.searchParams.getAll("shared")),
-    ),
+  return board.plan(
+    "selection",
+    JSON.stringify(url.searchParams.getAll("share")),
+    JSON.stringify(url.searchParams.getAll("shared")),
   );
 }
 
 function dropAction() {
-  return JSON.parse(
-    board(
-      "drop",
-      String(page.drop),
-      state.account,
-      String(Boolean(state.busy || activeQueue?.busy())),
-      String(activeQueue?.handoff ?? false),
-      String(Boolean(document.querySelector("dialog[open]"))),
-      route,
-      location.pathname + location.search,
-      String(Boolean(activeQueue)),
-    ),
+  return board.plan(
+    "drop",
+    page.drop,
+    state.account,
+    Boolean(state.busy || activeQueue?.busy()),
+    activeQueue?.handoff ?? false,
+    Boolean(document.querySelector("dialog[open]")),
+    route,
+    location.pathname + location.search,
+    Boolean(activeQueue),
   );
 }
 

@@ -1,12 +1,8 @@
 import { cardAt, cardBounds, rememberSize } from "./motion.mjs";
-import { runtime } from "./runtime.mjs";
+import { browser } from "./runtime.mjs";
 
 const nav = globalThis.navigation;
 const path = (url) => url.pathname + url.search;
-
-function navigationPlan(board, operation, ...values) {
-  return JSON.parse(board(operation, ...values));
-}
 
 function context(board, raw, level = "root") {
   if (board("return-path", raw) !== "local") return;
@@ -90,12 +86,11 @@ export function searchOrigin(board) {
 
   const params = new URL(location.href).searchParams;
 
-  return navigationPlan(
-    board,
+  return board.plan(
     "transcript-origin",
     origin?.pathname ?? "",
     origin?.searchParams.get("q") ?? "",
-    String(params.has("from")),
+    params.has("from"),
     ...params.getAll("focus"),
   );
 }
@@ -142,11 +137,10 @@ export function cancelStep() {
 async function discover(board, id, random, signal) {
   const origin = parent(board)?.url;
 
-  const { endpoint, params, timeout } = navigationPlan(
-    board,
+  const { endpoint, params, timeout } = board.plan(
     "continuation",
     origin?.pathname || "",
-    String(random),
+    random,
     origin?.searchParams.get("q") || "",
     origin?.searchParams.get("type") || "",
     id,
@@ -198,14 +192,13 @@ export function warmNext(board, id, random) {
 }
 
 export async function nextPost(board, id, random) {
-  const step = navigationPlan(
-    board,
+  const step = board.plan(
     "discovery-step",
-    String(discovering()),
+    discovering(),
     id,
-    String(random),
+    random,
     upcoming?.id ?? "",
-    String(upcoming?.random),
+    upcoming?.random,
   );
 
   const { action, controls: selector, label, delay } = step;
@@ -258,17 +251,16 @@ async function follow(board, id, random, signal) {
     outcome = "failed";
   }
 
-  const plan = navigationPlan(
-    board,
+  const plan = board.plan(
     "follow",
     id,
     row?.id ?? "",
-    String(random),
+    random,
     source ? path(source.url) : "",
     origin ? path(origin) : "",
     outcome,
-    String(!signal.aborted && location.href === current.href),
-    String(Boolean(document.querySelector("dialog[open]"))),
+    !signal.aborted && location.href === current.href,
+    Boolean(document.querySelector("dialog[open]")),
   );
 
   if (plan.error) {
@@ -294,7 +286,7 @@ export function savedPosition(board) {
   if (!key) return null;
 
   try {
-    return JSON.parse(board("saved-place", sessionStorage.getItem(placesKey) ?? "[]", key));
+    return board.plan("saved-place", sessionStorage.getItem(placesKey) ?? "[]", key);
   } catch {
     return null;
   }
@@ -308,16 +300,7 @@ export function rememberPosition(board, app, pages, preferred) {
   const key = history.state?.place ?? crypto.randomUUID();
   const positions = JSON.stringify(cards.map(cardBounds));
 
-  const place = navigationPlan(
-    board,
-    "reading-anchor",
-    String(header),
-    String(innerHeight),
-    positions,
-    key,
-    String(pages),
-    String(scrollY),
-  );
+  const place = board.plan("reading-anchor", header, innerHeight, positions, key, pages, scrollY);
 
   try {
     sessionStorage.setItem(
@@ -350,11 +333,7 @@ export function restorePosition(app, position, signal) {
     if (!anchor.isConnected || signal.aborted) return;
     const rect = anchor.getBoundingClientRect();
 
-    const delta = navigationPlan(
-      runtime(),
-      "reading-delta",
-      ...[rect.height, innerHeight, position.top, rect.top].map(String),
-    );
+    const delta = browser.plan("reading-delta", rect.height, innerHeight, position.top, rect.top);
 
     if (delta) scrollBy({ top: delta, behavior: "instant" });
   }

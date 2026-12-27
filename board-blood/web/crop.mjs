@@ -46,7 +46,7 @@ export async function crop(board, article, mutate, visit, upload) {
   const sourceBox = { left: 0, top: 0, width, height };
 
   const viewPlan = (kind, ...boxes) =>
-    JSON.parse(board("crop-view", kind, ...boxes.map((box) => JSON.stringify(box))));
+    board.plan("crop-view", kind, ...boxes.map((box) => JSON.stringify(box)));
 
   function clipBox() {
     const { left, top } = viewport.getBoundingClientRect();
@@ -67,7 +67,7 @@ export async function crop(board, article, mutate, visit, upload) {
 
   function phase(state, reason = "") {
     clearTimeout(pendingFocus);
-    const plan = JSON.parse(board("crop-save", state, reason));
+    const plan = board.plan("crop-save", state, reason);
     const saveButton = find('[value="save"]');
     saveButton.disabled = plan.lock;
     saveButton.textContent = plan.save;
@@ -196,15 +196,13 @@ export async function crop(board, article, mutate, visit, upload) {
   }
 
   function controls(action = "sync") {
-    const plan = JSON.parse(
-      board(
-        "crop-controls",
-        JSON.stringify(workspace),
-        action,
-        String(Boolean(pointer)),
-        JSON.stringify(geometry.rect),
-        String(inputs.some((field) => field.ariaInvalid === "true")),
-      ),
+    const plan = board.plan(
+      "crop-controls",
+      JSON.stringify(workspace),
+      action,
+      Boolean(pointer),
+      JSON.stringify(geometry.rect),
+      inputs.some((field) => field.ariaInvalid === "true"),
     );
 
     workspace = plan.state;
@@ -660,8 +658,11 @@ export async function crop(board, article, mutate, visit, upload) {
         if (!dialog.open) return;
       } catch (error) {
         dialog.dataset.state = "source-error";
-        bounds.textContent = message.textContent = JSON.parse(
-          board("editor-read-error", "source", error.name, error.message),
+        bounds.textContent = message.textContent = board.plan(
+          "editor-read-error",
+          "source",
+          error.name,
+          error.message,
         );
         check.textContent = "Retry review";
         check.setAttribute("aria-describedby", message.id);

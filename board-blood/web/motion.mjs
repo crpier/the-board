@@ -1,4 +1,4 @@
-import { runtime } from "./runtime.mjs";
+import { browser } from "./runtime.mjs";
 
 // Presentation only. Never reuse post data or imagery across reads. Retain
 // bounded geometry hints to reserve space for media already seen in this tab.
@@ -46,9 +46,7 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   const queue = tabs?.querySelector('[aria-busy="true"]')?.innerText;
   const pendingHeading = tabs?.parentElement.querySelector("[data-loading-queue]");
 
-  const plan = JSON.parse(
-    runtime()("visit-plan", queue ?? "", String(Boolean(tabs)), String(Boolean(shared))),
-  );
+  const plan = browser.plan("visit-plan", queue ?? "", Boolean(tabs), Boolean(shared));
 
   if (pendingHeading) pendingHeading.textContent = plan.label;
 
@@ -124,9 +122,7 @@ export function focusDestination(app) {
 
   const origin = source && cardAt(app, source)?.querySelector(":is(h2,h3) a");
 
-  const selectors = JSON.parse(
-    runtime()("focus-order", String(Boolean(history.state?.returnToLink))),
-  );
+  const selectors = browser.plan("focus-order", Boolean(history.state?.returnToLink));
 
   let heading = origin;
 
@@ -162,8 +158,10 @@ export function sharedMedia(app, page) {
 function animate(elements, kind, measurements, active) {
   if (reduced.matches) return;
 
-  const plan = JSON.parse(
-    runtime()("motion-plan", kind, JSON.stringify({ viewport: innerHeight, ...measurements })),
+  const plan = browser.plan(
+    "motion-plan",
+    kind,
+    JSON.stringify({ viewport: innerHeight, ...measurements }),
   );
 
   for (const { index, frames, options } of plan) {
@@ -312,15 +310,14 @@ export function reflow(app) {
 
 export function dragCard(card, offset, y, canStep) {
   if (reduced.matches || !card) return;
-  const board = runtime();
-  const { translate, commit } = JSON.parse(board("drag-feedback", String(offset), String(canStep)));
+  const { translate, commit } = browser.plan("drag-feedback", offset, canStep);
   card.style.translate = translate;
 
   if (!commit) return card.removeAttribute("data-commit");
   card.dataset.commit = commit;
   card.style.setProperty(
     "--drag-y",
-    board(
+    browser(
       "drag-marker",
       String(y),
       String(innerHeight),

@@ -85,7 +85,7 @@ export function attachSuggestions(app, board) {
     list.dataset.group = group;
     clearTimeout(pending);
     note.textContent = "";
-    list.innerHTML = JSON.parse(board("suggestion-list", JSON.stringify(options)));
+    list.innerHTML = board.plan("suggestion-list", JSON.stringify(options));
 
     for (const [index, option] of options.entries()) {
       const row = list.children[index];
@@ -112,7 +112,7 @@ export function attachSuggestions(app, board) {
     if (composing || cursor !== input.selectionEnd) return close();
     const value = input.value;
     const parts = [value.slice(0, cursor), value.slice(cursor)];
-    const plan = JSON.parse(board("suggest", ...parts));
+    const plan = board.plan("suggest", ...parts);
 
     if (Array.isArray(plan)) return display(plan);
     close();
@@ -135,7 +135,7 @@ export function attachSuggestions(app, board) {
         read.throwIfAborted();
 
         if (value !== input.value || cursor !== input.selectionStart) return;
-        display(JSON.parse(board("suggest", ...parts, JSON.stringify(rows))), plan.label);
+        display(board.plan("suggest", ...parts, JSON.stringify(rows)), plan.label);
       } catch {
         if (signal.aborted) return;
         close();

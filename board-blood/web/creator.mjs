@@ -40,7 +40,7 @@ function measureCaption(board, ctx, text) {
     return widths.get(text);
   }
 
-  const words = JSON.parse(board("caption-words", text));
+  const words = board.plan("caption-words", text);
 
   for (const word of words) {
     word.width = measure(word.text);
@@ -59,15 +59,13 @@ function drawText(board, ctx, layer, metrics, index) {
   if (metrics[index]?.text !== text) metrics[index] = { text, ...measureCaption(board, ctx, text) };
   const { words, space } = metrics[index];
 
-  const { size, anchor, stroke, baselines, panorama, lines, y, height } = JSON.parse(
-    board(
-      "lettering",
-      JSON.stringify(layer),
-      words,
-      space,
-      String(ctx.canvas.height),
-      String(ctx.canvas.width),
-    ),
+  const { size, anchor, stroke, baselines, panorama, lines, y, height } = board.plan(
+    "lettering",
+    JSON.stringify(layer),
+    words,
+    space,
+    ctx.canvas.height,
+    ctx.canvas.width,
   );
 
   layer.y = y;
@@ -200,14 +198,12 @@ export function setupCanvas(board, browser) {
   }
 
   function transition(action, ticket = "") {
-    studio = JSON.parse(
-      board(
-        "studio",
-        action,
-        JSON.stringify(studio) ?? "",
-        String(ticket),
-        publication?.mode ?? "editable",
-      ),
+    studio = board.plan(
+      "studio",
+      action,
+      JSON.stringify(studio) ?? "",
+      ticket,
+      publication?.mode ?? "editable",
     );
 
     if (studio.locked) stopDrag();
@@ -228,16 +224,14 @@ export function setupCanvas(board, browser) {
     const box = canvas.getBoundingClientRect();
     const measured = metrics[state.selected];
 
-    const view = JSON.parse(
-      board(
-        "canvas-view",
-        JSON.stringify(state),
-        String(measured?.ink ?? 0),
-        String(measured?.stroke ?? 0),
-        String(box.width),
-        String(box.height),
-        String(matchMedia("(pointer: coarse)").matches),
-      ),
+    const view = board.plan(
+      "canvas-view",
+      JSON.stringify(state),
+      measured?.ink ?? 0,
+      measured?.stroke ?? 0,
+      box.width,
+      box.height,
+      matchMedia("(pointer: coarse)").matches,
     );
 
     outline.querySelector("span").hidden = !view.handle;
@@ -910,8 +904,12 @@ export function setupCanvas(board, browser) {
   void loadTemplate();
 
   function advance(event, value = "", detail = "") {
-    publication = JSON.parse(
-      board("publication", event, JSON.stringify(publication.state), value, detail),
+    publication = board.plan(
+      "publication",
+      event,
+      JSON.stringify(publication.state),
+      value,
+      detail,
     );
 
     return publication;

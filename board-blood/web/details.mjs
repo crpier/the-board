@@ -79,7 +79,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
   }
 
   function savePlan(next = phase) {
-    return JSON.parse(board("detail-save", next, String(Boolean(retry)), String(!save.disabled)));
+    return board.plan("detail-save", next, Boolean(retry), !save.disabled);
   }
 
   function departure() {
@@ -89,18 +89,16 @@ export async function details(board, article, mutate, visit, checkViewer) {
   }
 
   function draftView(action = conflict.hidden ? "edit" : "conflict") {
-    return JSON.parse(
-      board(
-        "details-state",
-        action,
-        base.title,
-        base.tags,
-        title.value,
-        tags.value,
-        latest?.title ?? "",
-        latest?.tags ?? "",
-        phase,
-      ),
+    return board.plan(
+      "details-state",
+      action,
+      base.title,
+      base.tags,
+      title.value,
+      tags.value,
+      latest?.title ?? "",
+      latest?.tags ?? "",
+      phase,
     );
   }
 
@@ -319,9 +317,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
       if (document.activeElement !== cancel) title.focus();
     } catch (error) {
       if (!dialog.open) return;
-      message.textContent = JSON.parse(
-        board("editor-read-error", "load", error.name, error.message),
-      );
+      message.textContent = board.plan("editor-read-error", "load", error.name, error.message);
       dialog.dataset.state = "unavailable";
       reload.setAttribute("aria-describedby", message.id);
       reload.hidden = false;

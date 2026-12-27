@@ -42,6 +42,10 @@ export function bridge(module) {
     }
   }
 
+  // Blood dispatch accepts strings. Plans return JSON; keep snapshots explicit
+  // at the call site so native objects never cross the boundary by accident.
+  board.plan = (...args) => JSON.parse(board(...args.map(String)));
+
   let stillLimit;
   board.stillLimit = () => (stillLimit ??= Number(board("still-limit", "")));
   board.still = (bytes) => {
