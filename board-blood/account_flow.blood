@@ -54,11 +54,10 @@ priv fn account_change(move state:AccountFocus,event:AccountEvent) -> AccountCha
 @derive(Copy,std.Json)
 priv enum AccountWrite { skip, more, field, write }
 
-priv fn account_write(args:Vec<str>) -> AccountWrite {
-    if args.len()!=5 {return .skip}
-    if args[1]=="next" && args[2]=="true" {return .more}
-    if args[3]!="true" {return .skip}
-    if args[4]=="true" {.field} else {.write}
+priv fn account_write(action:str, review:bool, account:bool, field:bool) -> AccountWrite {
+    if action=="next" && review {return .more}
+    if !account {return .skip}
+    if field {.field} else {.write}
 }
 
 @derive(Copy,std.Json)
@@ -100,7 +99,9 @@ priv struct AccountBindings {
 priv fn account_flow(args:Vec<str>) -> str {
     match args[1] {
         "bindings" => std.json.encode(AccountBindings {}),
-        "begin" => std.json.encode(account_write(args)),
+        "begin" if args.len()==6 => std.json.encode(account_write(
+            args[2],args[3]=="true",args[4]=="true",args[5]=="true",
+        )),
         "restore" if args.len()==3 => {
             let snapshot:AccountRestore=std.json.decode(args[2]) ?? return "invalid"
             std.json.encode(account_target(snapshot))
@@ -129,7 +130,7 @@ test "queue tabs follow keyboard changes through loading and consume the destina
 
 test "account restoration respects navigation and intentional focus after a write" {
     let s=AccountRestore {same_url:true,same_entry:true,idle:true,inside:false,connected:false,
-        feedback:false,action:account_write(["begin","next","true","false","false"])}
+        feedback:false,action:account_write("next",true,false,false)}
     assert account_target(s) is .appended
     s.connected=true
     s.feedback=true
@@ -149,6 +150,6 @@ test "account host snapshots skip hidden reports and do not steal settings focus
     let mount=AccountEvent.Mount {ready:true,settings:true,busy:false,idle:true}
     let first=account_change(result.state.clone(),mount)
     assert first.heading && !account_change(first.state.clone(),mount).heading
-    assert account_write(["begin","next","false","false","false"]) is .skip
-    assert account_write(["begin","save","false","true","true"]) is .field
+    assert account_flow(["account-flow","begin","next","false","false","false"]) == std.json.encode(AccountWrite.skip)
+    assert account_flow(["account-flow","begin","rename","false","true","true"]) == std.json.encode(AccountWrite.field)
 }

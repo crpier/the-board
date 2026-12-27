@@ -64,7 +64,7 @@ test "undo counts only active time and a failed restore gets a fresh window" {
 
 // A report replaces only the form that submitted it. Keep unrelated
 // moderation actions and don't remount an article that may be playing.
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct ReceiptSite {
     priv post:bool,
     priv focused:bool,
