@@ -1,30 +1,81 @@
 // Plans can update only explicitly bound nodes and properties. Never replace
 // the control or rewrite unchanged live text (both disrupt assistive tech).
+const properties = [
+  "hidden",
+  "disabled",
+  "inert",
+  "readOnly",
+  "checked",
+  "required",
+  "title",
+  "ariaLabel",
+  "tabIndex",
+  "value",
+  "scrollTop",
+];
+
+const flags = ["ariaDisabled", "ariaHidden", "ariaPressed", "ariaBusy"];
+
 export function applyControls(nodes, changes) {
-  for (const { target, hidden, disabled, ariaDisabled, text } of changes) {
+  for (const change of changes) {
+    const { target, text, focus, preventScroll = true } = change;
+
     if (!Object.hasOwn(nodes, target)) throw Error(`Unbound control: ${target}`);
     const node = nodes[target];
 
-    if (hidden != null) node.hidden = hidden;
+    // Avoid reassigning the current value: doing so can reset the caret.
+    for (const name of properties) {
+      if (change[name] != null && node[name] !== change[name]) node[name] = change[name];
+    }
 
-    if (disabled != null) node.disabled = disabled;
+    for (const name of flags) {
+      if (change[name] != null) node[name] = String(change[name]);
+    }
 
-    if (ariaDisabled != null) node.ariaDisabled = String(ariaDisabled);
+    if (change.ariaInvalid != null) node.ariaInvalid = change.ariaInvalid ? "true" : null;
 
     if (text != null && node.textContent !== text) node.textContent = text;
+
+    if (focus) node.focus({ preventScroll });
   }
 }
 
-// Attach only to handles supplied by this mount. Roll back partial attachment
-// on failure, and let the owner tear down all listeners in a single call.
-export function subscribe(nodes, subscriptions, actions) {
+export function subscribe(nodes, subscriptions, actions, parent) {
+  return attach(nodes, subscriptions, parent, (action) => {
+    if (!Object.hasOwn(actions, action)) throw Error(`Unbound subscription: ${action}`);
+
+    return actions[action];
+  });
+}
+
+export function listen(nodes, subscriptions, dispatch, parent) {
+  return attach(nodes, subscriptions, parent, (action) => (native) => dispatch(action, native));
+}
+
+// A child lifetime lets a failed bind roll back without aborting its parent.
+function attach(nodes, subscriptions, parent, resolve) {
   const scope = new AbortController();
+  const signal = parent ? AbortSignal.any([parent, scope.signal]) : scope.signal;
 
   try {
-    for (const { target, event, action, capture } of subscriptions) {
-      if (!Object.hasOwn(nodes, target) || !Object.hasOwn(actions, action))
-        throw Error(`Unbound subscription: ${target}/${action}`);
-      nodes[target].addEventListener(event, actions[action], { capture, signal: scope.signal });
+    for (const { target, event, action, capture, prevent, stop, once, passive } of subscriptions) {
+      if (!Object.hasOwn(nodes, target)) throw Error(`Unbound subscription: ${target}`);
+
+      if (prevent && passive) throw Error(`Passive listener cannot prevent ${event}`);
+      const handle = resolve(action);
+
+      const listener =
+        prevent || stop
+          ? function (native) {
+              if (prevent) native.preventDefault();
+
+              if (stop) native.stopPropagation();
+
+              return handle.call(this, native);
+            }
+          : handle;
+
+      nodes[target].addEventListener(event, listener, { capture, signal, once, passive });
     }
   } catch (error) {
     scope.abort();

@@ -43,7 +43,7 @@ export async function runEffects(plan, handlers, advance, signal) {
   while (!signal?.aborted) {
     const { effect } = plan;
 
-    if (effect === "") return plan;
+    if (effect === "" || effect === null) return plan;
 
     if (!Object.hasOwn(handlers, effect)) throw Error(`Unbound effect: ${effect}`);
     let outcome = "ok";

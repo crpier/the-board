@@ -37,15 +37,21 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
    `blood_web.Control<Node>` and `blood_web.Subscription<Node, Action>`.
    `applyControls(nodes, changes)` sets only requested properties, never HTML.
    `subscribe(nodes, events, actions)` binds native events, including capture,
-   and returns a disposer. Call it when the mount ends. Each registration looks
+   and returns a disposer. Pass a fourth argument to tie it to a parent AbortSignal.
+   `listen` takes a single `(action, event)` callback instead of a handler map.
+   Listeners can stop propagation, prevent defaults, fire once or stay passive;
+   a passive listener cannot prevent defaults. Each registration looks
    up own keys in host-provided maps, never arbitrary selectors or globals.
+   Control patches can update editable values, ARIA state and focus without
+   reassigning an unchanged value. `ariaInvalid: false` clears the attribute;
+   focus runs last on each control and prevents scrolling by default.
 3. `effects.mjs`: `readScope().start()` aborts the previous read and returns
    a signal. Pass it to `getJson(endpoints, plan, signal)` with a
    `blood_web.GetJson` (symbolic endpoint, string query map, timeout in ms).
    Bind only trusted fixed paths without query strings or fragments. Redirects
    are rejected. `runEffects(plan, handlers, advance, signal)` invokes a named
    handler immediately, awaits its result, then asks `advance` for the next
-   plan using `ok` or `error`. An empty effect ends the sequence. Cancellation
+   plan using `ok` or `error`. An empty string or null effect ends the sequence. Cancellation
    drops late results; handlers must still guard their own side effects.
 4. `cloudflare.mjs`: `bindD1(db, template, values)` returns a prepared and
    bound statement. Use `blood_web.d1_template` only with static SQL. It

@@ -6,15 +6,38 @@ namespace blood_web
 @derive(std.Json)
 pub struct Control<T> {
     pub target:T,
-    pub hidden:Option<bool> = .None,
-    pub disabled:Option<bool> = .None,
-    pub ariaDisabled:Option<bool> = .None,
-    pub text:Option<str> = .None,
+    @std.Json(omit_empty) pub hidden:Option<bool> = .None,
+    @std.Json(omit_empty) pub disabled:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaDisabled:Option<bool> = .None,
+    @std.Json(omit_empty) pub text:Option<str> = .None,
+    @std.Json(omit_empty) pub value:Option<str> = .None,
+    @std.Json(omit_empty) pub inert:Option<bool> = .None,
+    @std.Json(omit_empty) pub readOnly:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaInvalid:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaPressed:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaHidden:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaBusy:Option<bool> = .None,
+    @std.Json(omit_empty) pub checked:Option<bool> = .None,
+    @std.Json(omit_empty) pub required:Option<bool> = .None,
+    @std.Json(omit_empty) pub title:Option<str> = .None,
+    @std.Json(omit_empty) pub ariaLabel:Option<str> = .None,
+    @std.Json(omit_empty) pub tabIndex:Option<i64> = .None,
+    @std.Json(omit_empty) pub scrollTop:Option<i64> = .None,
+    @std.Json(omit_empty) pub focus:Option<bool> = .None,
+    @std.Json(omit_empty) pub preventScroll:Option<bool> = .None,
 }
 
 // The application supplies closed sets of mounted handles and available actions.
 @derive(Copy,std.Json)
-pub enum EventKind { click, input, change, invalid, submit, focus, blur, keydown }
+pub enum EventKind {
+    click, input, change, invalid, submit, cancel, close, focus, blur, focusin, focusout,
+    keydown, keyup, paste, beforeunload, pointerdown, pointerup, pointermove, pointercancel,
+    pointerenter, pointerleave, lostpointercapture, dragover, dragend, dragleave, drop,
+    reset, mousedown, wheel, navigate, navigatesuccess, play, pause, playing, emptied,
+    loadeddata, waiting, timeupdate, durationchange, seeked, volumechange,
+    scroll, resize, load, error, toggle, beforetoggle, visibilitychange, fullscreenchange,
+    compositionstart, compositionend, selectionchange, select, search, pagehide, pageshow,
+}
 
 @derive(Copy,std.Json)
 pub struct Subscription<Node,Action> {
@@ -22,6 +45,10 @@ pub struct Subscription<Node,Action> {
     pub event:EventKind,
     pub action:Action,
     pub capture:bool = false,
+    pub prevent:bool = false,
+    pub stop:bool = false,
+    pub passive:bool = false,
+    pub once:bool = false,
 }
 
 // Snapshot the native constraints, not the contents of the field. Length and
@@ -59,4 +86,11 @@ test "field errors wait for native rejection and retire on correction" {
     assert field.show_error()
     field.valid=true
     assert !field.show_error()
+}
+
+test "sparse control patches preserve explicit clears" {
+    let patch:Control<str> = Control {target:"field",value:.Some(""),hidden:.Some(false),scrollTop:.Some(0)}
+    let json=std.json.encode(patch)
+    assert json.contains(r#""hidden":false"#) && json.contains(r#""value":"""#)
+    assert json.contains(r#""scrollTop":0"#) && !json.contains("inert")
 }

@@ -4,7 +4,14 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { bindD1 } from "./platform/cloudflare.mjs";
-import { applyControls, subscribe, textField, bindField, caretSnapshot } from "./platform/dom.mjs";
+import {
+  applyControls,
+  listen,
+  subscribe,
+  textField,
+  bindField,
+  caretSnapshot,
+} from "./platform/dom.mjs";
 import { getJson, postForm, bindCommands, jsonReader, readScope } from "./platform/effects.mjs";
 import { instantiate } from "./platform/runtime.mjs";
 
@@ -152,4 +159,46 @@ await test("forecast commands reject unknown handlers and ignore superseded read
   assert.deepEqual(replies, []);
   await command({ Get: { request } }, 2);
   assert.deepEqual(replies.at(-1), [2, "17°C"]);
+});
+
+await test("typed subscriptions share a parent lifetime and respect native cancellation", () => {
+  const parent = new AbortController();
+  const field = new EventTarget();
+  const seen = [];
+  const binding = { target: "field", event: "input", action: "edit", prevent: true };
+  const send = (action, event) => seen.push([action, event.defaultPrevented]);
+  assert.throws(() => listen({ field }, [binding, { ...binding, passive: true }], send), /Passive/);
+  assert.ok(field.dispatchEvent(new Event("input", { cancelable: true })));
+  listen({ field }, [binding, { ...binding, event: "change", once: true }], send, parent.signal);
+
+  for (const name of ["input", "change", "change"])
+    field.dispatchEvent(new Event(name, { cancelable: true }));
+  parent.abort();
+  field.dispatchEvent(new Event("input"));
+  assert.deepEqual(seen, [
+    ["edit", true],
+    ["edit", true],
+  ]);
+});
+
+await test("a patch clears invalid state and preserves the caret before focusing", () => {
+  const field = {
+    get value() {
+      return "unchanged";
+    },
+    set value(value) {
+      assert.fail(value);
+    },
+    ariaInvalid: "true",
+    focus({ preventScroll }) {
+      assert.equal(preventScroll, false);
+      assert.equal(this.ariaInvalid, null);
+      this.focused = true;
+    },
+  };
+
+  applyControls({ field }, [
+    { target: "field", value: "unchanged", focus: true, preventScroll: false, ariaInvalid: false },
+  ]);
+  assert.equal(field.focused, true);
 });
