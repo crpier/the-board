@@ -1,7 +1,7 @@
 namespace board_blood
 
 test "creator tracks only the captured pointer and restores on lost capture" {
-    let state=Composition {width:500,height:500,selected:0,layers:[caption(500,500,"center")]}
+    let state=Composition {width:500,height:500,selected:0,layers:[caption(500,500,.center)]}
     let box=StudioRect {left:100.0,top:50.0,width:250.0,height:250.0}
     let point=PointerSample {type:.pointerdown,pointerId:5,clientX:225.25,clientY:175.5,isPrimary:true,button:0}
     let raw=std.json.encode(state)
@@ -11,7 +11,7 @@ test "creator tracks only the captured pointer and restores on lost capture" {
     point.type=.pointermove
     let .Some(.Apply {change})=pointer_step(point,.Some(start),"",false,raw) else {assert false;return}
     assert change.state.layers[0].x==0 && change.state.layers[0].y==state.layers[0].y
-    assert change.inspector.is_none()
+    assert change.commands.is_empty()
     point.type=.lostpointercapture
     point.pointerId=6
     assert pointer_step(point,.Some(start),"",false,"").is_none()

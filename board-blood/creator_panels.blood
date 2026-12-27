@@ -1,43 +1,41 @@
 namespace board_blood
 
 @derive(Copy,std.Json)
-priv enum InspectorNode { previous, next, typography, selected, outline, picker, count, dimensions, loupe, chooser, scaleLabel, layerSelect, addCaption, workspace, handle }
-
-// Values are field-specific: editing a caption must not rewrite its own
-// textarea (which would disturb selection and IME composition).
-@derive(std.Json)
-priv struct Typography {
-    priv caption: str,
-    priv fill: str,
-    priv stroke: str,
-    priv align: str,
-    priv scale: u64,
+priv enum InspectorNode {
+    previous, next, typography, selected, outline, picker, count, dimensions,
+    loupe, chooser, scaleLabel, layerSelect, addCaption, workspace, handle,
+    caption, fill, stroke, align, scale, uppercase, x, y, width, geometry, base, insert, detailsButton, copy, download,
 }
 
 @derive(std.Json)
-priv struct LayerInspector {
-    priv controls: Vec<blood_web.Control<InspectorNode>>,
-    priv values: Typography,
-    priv uppercase: bool,
-    priv picker: str,
-    priv refocus: bool,
-    priv focus: bool,
+priv enum InspectorCommand {
+    Release { image:str },
+    Rebuild { strip:LayerStrip },
+    Scale { text:str },
+    Label { label:LayerLabel },
+    Reveal { index:u64, refocus:bool },
+    Inspect { controls:Vec<blood_web.Control<InspectorNode>> },
+    Focus { target:InspectorNode },
 }
 
-priv fn layer_inspector(layer:Layer,index:u64,n:u64,edit:LayerEdit) -> LayerInspector {
-    let controls:Vec<blood_web.Control<InspectorNode>> = [
+// Only selection changes and committed edits populate the typography fields.
+// A live Style edit must never rewrite its own text selection or IME buffer.
+priv fn layer_inspector(layer:Layer,index:u64,n:u64) -> Vec<blood_web.Control<InspectorNode>> {
+    [
         blood_web.Control {target:.previous,disabled:.Some(index==0)},
         blood_web.Control {target:.next,disabled:.Some(index+1==n)},
         blood_web.Control {target:.typography,hidden:.Some(layer.image!="")},
+        blood_web.Control {target:.layerSelect,value:.Some("$index"),ariaLabel:.Some("Choose layer, ${index+1} of $n")},
+        blood_web.Control {target:.caption,value:.Some(layer.text.clone())},
+        blood_web.Control {target:.fill,value:.Some(layer.color.clone())},
+        blood_web.Control {target:.stroke,value:.Some(layer.stroke.clone())},
+        blood_web.Control {target:.align,value:.Some(alignment_label(layer.align))},
+        blood_web.Control {target:.scale,value:.Some("${layer.scale}")},
+        blood_web.Control {target:.uppercase,checked:.Some(layer.uppercase)},
     ]
-    let values=Typography {caption:layer.text.clone(),fill:layer.color.clone(),stroke:layer.stroke.clone(),
-        align:layer.align.clone(),scale:layer.scale}
-    LayerInspector {controls,values,uppercase:layer.uppercase,picker:"Choose layer, ${index+1} of $n",
-        refocus:edit is .remove || edit is .duplicate || edit is .previous || edit is .next,
-        focus:edit is .caption || edit is .pair}
 }
 
-priv fn canvas_controls(view:CanvasView) -> Vec<blood_web.Control<InspectorNode>> {
+priv fn canvas_controls(view:CanvasView,state:Composition) -> Vec<blood_web.Control<InspectorNode>> {
     let hidden=view.outline.is_none()
     let changes:Vec<blood_web.Control<InspectorNode>> = [
         blood_web.Control {target:.outline,hidden:.Some(hidden)},
@@ -47,6 +45,14 @@ priv fn canvas_controls(view:CanvasView) -> Vec<blood_web.Control<InspectorNode>
         blood_web.Control {target:.dimensions,text:.Some(view.dimensions.clone())},
     ]
     if view.picker {changes.push(blood_web.Control {target:.count,text:.Some(view.count.clone())})}
+    changes.push(blood_web.Control {target:.workspace,ariaLabel:.Some("Meme canvas, ${view.dimensions}")})
+    changes.push(blood_web.Control {target:.handle,hidden:.Some(!view.handle)})
+    if state.selected<state.layers.len() {
+        let layer=state.layers[state.selected]
+        changes.push(blood_web.Control {target:.x,value:.Some("${layer.x}")})
+        changes.push(blood_web.Control {target:.y,value:.Some("${layer.y}")})
+        changes.push(blood_web.Control {target:.width,value:.Some("${layer.width}")})
+    }
     changes
 }
 
@@ -97,6 +103,21 @@ priv struct InspectorBinding {
 priv fn inspector_bindings() -> Vec<InspectorBinding> {
     [
         InspectorBinding {target:.selected,selector:"#selected"},
+        InspectorBinding {target:.geometry,selector:"#selected .coordinates"},
+        InspectorBinding {target:.detailsButton,selector:"#composition button[value=details]"},
+        InspectorBinding {target:.copy,selector:"#composition button[value=copy]"},
+        InspectorBinding {target:.download,selector:"#composition button[value=download]"},
+        InspectorBinding {target:.base,selector:"input[name=base]"},
+        InspectorBinding {target:.insert,selector:"input[name=insert]"},
+        InspectorBinding {target:.x,selector:"#selected [name=x]"},
+        InspectorBinding {target:.y,selector:"#selected [name=y]"},
+        InspectorBinding {target:.width,selector:"#selected [name=width]"},
+        InspectorBinding {target:.caption,selector:"#selected [name=caption]"},
+        InspectorBinding {target:.fill,selector:"#selected [name=fill]"},
+        InspectorBinding {target:.stroke,selector:"#selected [name=stroke]"},
+        InspectorBinding {target:.align,selector:"#selected [name=align]"},
+        InspectorBinding {target:.scale,selector:"#selected [name=scale]"},
+        InspectorBinding {target:.uppercase,selector:"#selected [name=uppercase]"},
         InspectorBinding {target:.previous,selector:"#selected [value=previous]"},
         InspectorBinding {target:.next,selector:"#selected [value=next]"},
         InspectorBinding {target:.typography,selector:"#selected .typography"},
@@ -227,20 +248,20 @@ priv fn template_field(args:Vec<str>) -> str {
 
 test "inspector follows layer selection but does not disturb typing or dragging" {
     let state=Composition {width:500,height:500,selected:0,layers:[]}
-    let pair:CompositionUpdate=std.json.decode(compose(["compose",std.json.encode(state),"pair","",""]))?
-    let .Some(inspector)=pair.inspector else {assert false;return}
-    assert inspector.focus && !inspector.refocus
-    assert pair.options[0].pressed && !pair.options[1].pressed
-    assert inspector.picker=="Choose layer, 1 of 2"
+    let pair:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.pair))?
+    assert pair.commands[0] is .Rebuild {..}
+    let .Label {label}=pair.commands[2] else {assert false;return}
+    assert label.pressed
+    assert pair.commands[4] is .Reveal {refocus:false,..}
+    let .Inspect {controls}=pair.commands[5] else {assert false;return}
+    assert (controls[3].ariaLabel ?? "")=="Choose layer, 1 of 2"
+    assert pair.commands[6] is .Focus {target:.caption}
     let raw=std.json.encode(pair.state)
     let drag:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.1,dy:0.2}))?
-    assert drag.inspector.is_none() && drag.strip.is_none()
-    let style:CompositionUpdate=std.json.decode(apply_edit(raw,.Style {caption:"x",fill:"white",stroke:"black",align:"left",uppercase:true,scale:"100",name:"1. Top caption"}))?
-    assert style.inspector.is_none() && style.options.len()==1
-    let step:CompositionUpdate=std.json.decode(compose(["compose",raw,"next","",""]))?
-    let .Some(next)=step.inspector else {assert false;return}
-    assert !next.focus && next.refocus && step.options[1].pressed
-    assert step.strip.is_none()
+    assert drag.commands.is_empty()
+    let step:CompositionUpdate=std.json.decode(apply_edit(raw,.next))?
+    assert step.commands.len()==5 && step.commands[3] is .Reveal {refocus:true,..}
+    assert step.commands[4] is .Inspect {..}
 }
 
 test "sticky focus and layer scrolling move only obscured controls" {

@@ -6,6 +6,8 @@ export function bridge(module, canvas) {
     withBytes,
     exports: { still_format },
   } = instantiate(module, (read) => ({
+    canvas_caption: (index) => canvas.caption(index),
+    canvas_image: (index) => canvas.image(index),
     canvas_advance: (ptr, len) => canvas.advance(read(ptr, len)),
     canvas_font: (size, stroke) => canvas.font(size, stroke),
     canvas_line: (ptr, len, ...args) => canvas.line(read(ptr, len), ...args),

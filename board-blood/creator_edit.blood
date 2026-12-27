@@ -8,7 +8,7 @@ priv enum LayerEdit {
     Select { index:u64 },
     Insert { image:str, width:u64, height:u64 },
     Geometry { field:Coordinate, x:str, y:str, width:str },
-    Style { caption:str, fill:str, stroke:str, align:str, uppercase:bool, scale:str, name:str },
+    Style { caption:str, fill:str, stroke:str, align:CaptionAlign, uppercase:bool, scale:str, name:str },
     Transform { action:LayerGesture, dx:f64, dy:f64 },
     Move { dx:i64, dy:i64 },
     Resize { delta:i64 },
@@ -32,10 +32,8 @@ priv fn layer_button(action:str,index:str) -> Option<LayerEdit> {
 }
 
 priv fn compose(args:Vec<str>) -> str {
-    if args.len()<3 {return "Invalid composition."}
-    let edit:LayerEdit=if args.len()==3 {
-        std.json.decode(args[2]) ?? return "Invalid edit."
-    } else {layer_button(args[2],args[3]) ?? return "Invalid command."}
+    if args.len()!=3 {return "Invalid composition."}
+    let edit:LayerEdit=std.json.decode(args[2]) ?? return "Invalid edit."
     apply_edit(args[1],edit)
 }
 
@@ -58,10 +56,10 @@ priv fn reduce_layer(raw:str,edit:LayerEdit) -> Result<CompositionUpdate,str> {
             if n>=64 || n==63 && edit is .pair {return .Err("Too many layers.")}
             state.selected=n
             if edit is .pair {
-                state.layers.push(caption(w,h,"top"))
-                state.layers.push(caption(w,h,"bottom"))
+                state.layers.push(caption(w,h,.top))
+                state.layers.push(caption(w,h,.bottom))
             } else {
-                let layer=caption(w,h,"center")
+                let layer=caption(w,h,.center)
                 if edit is .Insert {image,width,height} {
                     if width==0 || height==0 || width>100000 || height>100000 || image=="" {return .Err("Invalid image.")}
                     layer.image=image.clone()
@@ -133,7 +131,7 @@ priv fn edit_layer(mut layer:Layer,edit:LayerEdit,w:u64,h:u64) {
             layer.text=caption.clone()
             layer.color=fill.clone()
             layer.stroke=stroke.clone()
-            layer.align=align.clone()
+            layer.align=align
             layer.uppercase=uppercase
             layer.scale=std.num.clamp(std.num.parse_u64(scale) ?? 100,50,150)
         },
@@ -183,4 +181,45 @@ test "creator paste leaves text, dialogs and locked work alone" {
     data.modal=false
     data.pick=false
     assert studio_paste(std.json.encode(data))=="[]"
+}
+
+// A drag changes only the artwork. Structural edits rebuild the strip before
+// labelling its buttons; reveal the selection before moving focus to a field.
+priv fn layer_update(move state:Composition,edit:LayerEdit,move removed:str) -> CompositionUpdate {
+    let commands:Vec<InspectorCommand> = []
+    if edit is .Transform {..} {return CompositionUpdate {state,commands}}
+    if removed!="" {
+        let retained=for layer in state.layers {
+            if layer.image==removed {break true}
+        } else {false}
+        if !retained {commands.push(.Release {image:removed})}
+    }
+    match edit {
+        .pair | .caption | .Insert {..} | .remove | .duplicate => commands.push(.Rebuild {strip:layer_strip(state)}),
+        _ => (),
+    }
+    let index=state.selected
+    let n=state.layers.len()
+    if n==0 {commands.push(.Focus {target:.addCaption})}
+    if index>=n {return CompositionUpdate {state,commands}}
+    let active=state.layers[index]
+    commands.push(.Scale {text:"${active.scale}%"})
+    if edit is .Style {name,..} {
+        commands.push(.Label {label:layer_label(index,index,active,name.clone())})
+        return CompositionUpdate {state,commands}
+    }
+    let images=Set.new<str>()
+    for i in 0..n {
+        let layer=state.layers[i]
+        let kind=if layer.image!="" {if images.insert(layer.image.clone()) {"Image"} else {"Image copy"}}
+            else if layer.y < state.height/3 {"Top caption"}
+            else if layer.y + layer.height > 2*state.height/3 {"Bottom caption"}
+            else {"Center caption"}
+        commands.push(.Label {label:layer_label(i,index,layer,"${i+1}. $kind")})
+    }
+    let refocus=edit is .remove || edit is .duplicate || edit is .previous || edit is .next
+    commands.push(.Reveal {index,refocus})
+    commands.push(.Inspect {controls:layer_inspector(active,index,n)})
+    if edit is .caption || edit is .pair {commands.push(.Focus {target:.caption})}
+    CompositionUpdate {state,commands}
 }

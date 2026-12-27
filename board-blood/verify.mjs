@@ -97,7 +97,10 @@ await test("only the creator imports canvas operations; each dispatcher imports 
     const module = new WebAssembly.Module(readFileSync(new URL(path, import.meta.url)));
     const expected = ["web_reply"];
 
-    if (path === "dist/canvas.wasm") expected.push("canvas_advance", "canvas_font", "canvas_line");
+    if (path === "dist/canvas.wasm") {
+      expected.push("canvas_caption", "canvas_image");
+      expected.push("canvas_advance", "canvas_font", "canvas_line");
+    }
 
     const imports = WebAssembly.Module.imports(module).map(
       ({ module, kind, name }) => `${module}:${kind}:${name}`,

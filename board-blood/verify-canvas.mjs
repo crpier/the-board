@@ -11,8 +11,11 @@ await test("creator Wasm measures graphemes once per caption and paints in layer
   const calls = [];
   const advances = [];
 
-  const board = canvasBridge(wasm, {
-    canvas: { width: 2400, height: 600 },
+  const ctx = {
+    drawImage(image, ...box) {
+      assert.deepEqual(box, [1, 2, 3, 4]);
+      calls.push(image);
+    },
     measureText(text) {
       if (this.font.startsWith("1000px")) advances.push(text);
 
@@ -24,24 +27,30 @@ await test("creator Wasm measures graphemes once per caption and paints in layer
     fillText(text) {
       calls.push(`fill:${text}`);
     },
-  });
+  };
 
-  const state = board("creator-image", "decoded", 2400, 600);
-  const [layer] = board.plan("compose", state, "caption", "", "").state.layers;
-  const metrics = [];
+  const board = canvasBridge(wasm, ctx, new Map([["bitmap", "image"]]));
+
+  const display = JSON.stringify({ width: 2400, height: 600, coarse: false });
+  const base = board("creator-image", "decoded", 2400, 600);
+  const { state } = board.plan("compose", base, JSON.stringify("caption"));
+  const [layer] = state.layers;
   layer.text = "ß 👩‍💻👩‍💻\n\né";
-  board.drawText(layer, metrics, 0);
+  const view = board.paint(state, display);
   assert.deepEqual(advances, ["SS", "S", "👩‍💻👩‍💻", "👩‍💻", "", "É", " "]);
-  assert.equal(metrics[0].ink, 502.75);
-  calls.push("image");
-  board.drawText(layer, metrics, 0);
+  assert.ok(view.detail.source[2] >= 503 && view.detail.source[2] < layer.width);
+  assert.ok(layer.text.startsWith("ß"));
+  assert.equal(view.detail.source[3], layer.height);
+  state.layers.push({ ...layer, image: "bitmap", x: 1, y: 2, width: 3, height: 4 });
+  board.paint(state, display);
   assert.equal(advances.length, 7);
   const painted = ["stroke:SS 👩‍💻👩‍💻", "fill:SS 👩‍💻👩‍💻", "stroke:", "fill:", "stroke:É", "fill:É"];
-  assert.deepEqual(calls, [...painted, "image", ...painted]);
+  assert.deepEqual(calls, [...painted, ...painted, "image"]);
 
   for (const text of ["a ".repeat(1000), "a".repeat(2000)]) {
     calls.length = 0;
-    board.drawText({ ...layer, text }, metrics, 0);
+    layer.text = text;
+    board.paint(state, display);
     assert.equal(
       calls
         .filter((call) => call.startsWith("fill:"))

@@ -283,6 +283,19 @@ test "only a definitive first rejection reopens editing and stops the template" 
     assert uncertain.mode is .pending && uncertain.status=="Meme: Rejected"
 }
 
+@derive(Copy,std.Json)
+priv enum CaptionAlign { left, center, right }
+
+// The text anchor and the panorama's sample origin must use the same
+// fraction of their available horizontal space.
+priv fn alignment_offset(align:CaptionAlign,space:f64) -> f64 {
+    match align { .left=>0.0, .center=>space/2.0, .right=>space }
+}
+
+priv fn alignment_label(align:CaptionAlign) -> str {
+    match align { .left=>"left", .center=>"center", .right=>"right" }
+}
+
 // Coordinates and type size are stored in original pixels. Browser zoom only
 // changes how a pointer maps to this coordinate system.
 @derive(std.Json)
@@ -297,7 +310,7 @@ priv struct Layer {
     priv aspect_height: u64,
     priv color: str,
     priv stroke: str,
-    priv align: str,
+    priv align: CaptionAlign,
     priv uppercase: bool,
     priv scale: u64,
 }
@@ -356,12 +369,14 @@ test "caption measurement preserves emoji clusters, accents and trailing blank l
 // Canvas supplies advances in thousandths of an em. Keep wrapping and
 // baseline placement in source coordinates for both preview and download.
 pub service Canvas {
+    fn caption(index:u64)
+    fn image(index:u64)
     fn advance(text:str) -> u64
     fn font(size:f64,stroke:f64)
     fn line(text:str,x:f64,y:f64,width:f64,panorama:bool) -> f64
 }
 
-@derive(Copy, std.Json)
+@derive(Copy)
 priv struct Painted {
     priv y:u64,
     priv height:u64,
@@ -369,12 +384,7 @@ priv struct Painted {
     priv stroke:f64,
 }
 
-priv fn paint_caption(args:Vec<str>) -> str needs { Canvas } {
-    if args.len()!=4 {return "invalid"}
-    let layer:Layer=std.json.decode(args[1]) ?? return "invalid"
-    let canvas=std.num.parse_u64(args[2]) ?? return "invalid"
-    if canvas==0 || layer.aspect_width==0 {return "invalid"}
-    let panorama=(std.num.parse_u64(args[3]) ?? 0)>3*canvas
+priv fn paint_caption(layer:Layer,canvas:u64,panorama:bool) -> Painted needs { Canvas } {
     let words=caption_words(layer.text)
     for word in mut words {
         word.width=Canvas.advance(word.text)
@@ -387,7 +397,7 @@ priv fn paint_caption(args:Vec<str>) -> str needs { Canvas } {
         let width=Canvas.line(layout.lines[i],layout.anchor,layout.baselines[i],layer.width.to_f64(),panorama)
         if width>ink {ink=width}
     }
-    std.json.encode(Painted {y:layout.y,height:layout.height,ink,stroke:if panorama {layout.stroke} else {0.0}})
+    Painted {y:layout.y,height:layout.height,ink,stroke:if panorama {layout.stroke} else {0.0}}
 }
 
 priv fn lettering(layer:Layer,words:Vec<Measured>,space:u64,canvas:u64) -> Lettering {
@@ -431,9 +441,7 @@ priv fn lettering(layer:Layer,words:Vec<Measured>,space:u64,canvas:u64) -> Lette
     let y=if layer.y+layer.height==canvas {canvas-height} else {bounded(layer.y,canvas-height)}
     let step=height.to_f64()/lines.len().to_f64()
     let first=y.to_f64()+step/2.0
-    let anchor=layer.x.to_f64()
-    if layer.align=="center" {anchor+=layer.width.to_f64()/2.0}
-    if layer.align=="right" {anchor+=layer.width.to_f64()}
+    let anchor=layer.x.to_f64()+alignment_offset(layer.align,layer.width.to_f64())
     let font=step/1.15
     let stroke=if font<12.0 {1.0} else {font*0.09}
     let baselines:Vec<f64> = []
@@ -442,7 +450,7 @@ priv fn lettering(layer:Layer,words:Vec<Measured>,space:u64,canvas:u64) -> Lette
 }
 
 test "caption layout keeps explicit blank lines and centers the text" {
-    let layer=caption(500,500,"top")
+    let layer=caption(500,500,.top)
     let words=caption_words("a\n\nb")
     words[0].width=400
     words[2].width=400
@@ -482,11 +490,11 @@ priv fn drag_delta(fraction:f64,extent:u64) -> i64 {
 
 test "creator drag scales from the initial layer and clamps both edges" {
     let layers: Vec<Layer> = []
-    layers.push(caption(500,500,"center"))
+    layers.push(caption(500,500,.center))
     let state=Composition {width:500,height:500,selected:0,layers}
     let raw=std.json.encode(state)
     let moved:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.8,dy: -1.2}))?
-    assert moved.state.layers[0].x==50 && moved.state.layers[0].y==0 && moved.options.is_empty()
+    assert moved.state.layers[0].x==50 && moved.state.layers[0].y==0 && moved.commands.is_empty()
     let sized:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.stretch,dx: -0.25,dy:0.0}))?
     assert sized.state.layers[0].width==325
 }
@@ -533,10 +541,10 @@ priv fn resize_target(state:Composition,x:u64,y:u64) -> str {
 
 test "topmost caption wins and crowded resize controls stay hidden" {
     let layers: Vec<Layer> = []
-    layers.push(caption(500,500,"center"))
+    layers.push(caption(500,500,.center))
     let state=Composition {width:500,height:500,selected:0,layers}
     assert resize_target(state,16,16)=="resize"
-    state.layers.push(caption(500,500,"center"))
+    state.layers.push(caption(500,500,.center))
     assert resize_target(state,16,16)=="none"
     assert (layer_target(state,125.0,125.0,250.0,250.0) ?? 0)==1
     assert layer_target(state,-0.1,125.0,250.0,250.0).is_none()
@@ -553,12 +561,15 @@ priv fn positive(value: u64) -> u64 {
     if value == 0 { 1 } else { value }
 }
 
-priv fn caption(w: u64, h: u64, at: str) -> Layer {
+@derive(Copy)
+priv enum CaptionPosition { top, center, bottom }
+
+priv fn caption(w: u64, h: u64, at: CaptionPosition) -> Layer {
     let height = positive(bounded(h/5, w/7))
-    let y = if at == "top" { h/30 } else if at == "bottom" { h-height-h/30 } else { (h-height)/2 }
+    let y = match at { .top => h/30, .bottom => h-height-h/30, .center => (h-height)/2 }
     let width=w-2*(w/20)
     Layer { image:"", text:"", x:w/20, y, width, height,aspect_width:width,aspect_height:height,
-        color:"#ffffff",stroke:"#000000",align:"center",uppercase:true,scale:100 }
+        color:"#ffffff",stroke:"#000000",align:.center,uppercase:true,scale:100 }
 }
 
 priv fn place(mut layer: Layer,w: u64,h: u64,x: u64,y: u64) {
@@ -588,7 +599,7 @@ priv fn resize(mut layer: Layer,w: u64,h: u64,size: u64) {
 }
 
 test "one pixel resize does not replace the original image aspect" {
-    let layer=caption(512,512,"center")
+    let layer=caption(512,512,.center)
     layer.aspect_width=160
     layer.aspect_height=90
     resize(mut layer,512,512,1)
@@ -600,48 +611,7 @@ test "one pixel resize does not replace the original image aspect" {
 @derive(std.Json)
 priv struct CompositionUpdate {
     priv state: Composition,
-    priv options: Vec<LayerLabel>,
-    priv strip: Option<LayerStrip>,
-    priv focusAdd: bool,
-    priv scale: str,
-    priv inspector: Option<LayerInspector>,
-    priv release: str,
-}
-
-// Dragging or typing must leave the active controls intact. Duplicate image
-// layers share a bitmap until the last reference is removed.
-priv fn layer_update(move state:Composition,edit:LayerEdit,move removed:str) -> CompositionUpdate {
-    let options: Vec<LayerLabel> = []
-    let index=state.selected
-    let n=state.layers.len()
-    let release=move removed
-    match edit {
-        .Transform {..}=>(),
-        .Style {name,..}=>{
-            if index<n {options.push(layer_label(index,index,state.layers[index],name.clone()))}
-        },
-        _=>{
-            let images=Set.new<str>()
-            for layer in state.layers {
-                if layer.image==release {release=""}
-                let kind=if layer.image!="" {if images.insert(layer.image.clone()) {"Image"} else {"Image copy"}}
-                    else if layer.y < state.height/3 {"Top caption"}
-                    else if layer.y + layer.height > 2*state.height/3 {"Bottom caption"}
-                    else {"Center caption"}
-                let i=options.len()
-                options.push(layer_label(i,index,layer,"${i+1}. $kind"))
-            }
-        },
-    }
-    let inspector:Option<LayerInspector> = if index<n && !options.is_empty() && !(edit is .Style {..}) {
-        .Some(layer_inspector(state.layers[index],index,n,edit))
-    } else {.None}
-    let scale=if index<n && !options.is_empty() {"${state.layers[index].scale}%"} else {""}
-    let strip:Option<LayerStrip> = match edit {
-        .pair | .caption | .Insert {..} | .remove | .duplicate=>.Some(layer_strip(state)),
-        _=>.None,
-    }
-    CompositionUpdate {state,options,strip,focusAdd:n==0,scale,inspector,release}
+    priv commands: Vec<InspectorCommand>,
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {
@@ -649,8 +619,14 @@ test "duplicate image layers retain their bitmap until the last removal" {
     let edits:Vec<LayerEdit> = [.Insert {image:"bitmap",width:50,height:50},.duplicate,.remove,.remove]
     for edit in edits {
         let change:CompositionUpdate=std.json.decode(apply_edit(raw,edit))?
-        if change.state.layers.is_empty() {assert change.release=="bitmap"}
-        else {assert change.release=="" && change.options[0].name=="1. Image"}
+        if change.state.layers.is_empty() {
+            let .Release {image}=change.commands[0] else {assert false;return}
+            assert image=="bitmap" && change.commands[2] is .Focus {target:.addCaption}
+        } else {
+            assert change.commands[0] is .Rebuild {..}
+            let .Label {label}=change.commands[2] else {assert false;return}
+            assert label.name=="1. Image"
+        }
         raw=std.json.encode(change.state)
     }
 }
@@ -676,8 +652,8 @@ priv fn insert_image(mut layer:Layer,state:Composition) {
 }
 
 test "inserted image fits the free space in a landscape caption pair" {
-    let state=Composition {width:800,height:550,selected:0,layers:[caption(800,550,"top"),caption(800,550,"bottom")]}
-    let layer=caption(800,550,"center")
+    let state=Composition {width:800,height:550,selected:0,layers:[caption(800,550,.top),caption(800,550,.bottom)]}
+    let layer=caption(800,550,.center)
     layer.image="image"
     layer.x=0
     layer.y=0
@@ -688,8 +664,9 @@ test "inserted image fits the free space in a landscape caption pair" {
     assert layer.y>state.layers[0].y+state.layers[0].height
     state.layers.push(layer.clone())
     state.selected=2
-    let copy:CompositionUpdate=std.json.decode(compose(["compose",std.json.encode(state),"duplicate","",""]))?
-    assert copy.options[3].name=="4. Image copy"
+    let copy:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.duplicate))?
+    let .Label {label}=copy.commands[5] else {assert false;return}
+    assert label.name=="4. Image copy"
     assert copy.state.layers[3].x==layer.x+layer.width/2
     assert resize_target(copy.state,22,22)=="resize"
 }
@@ -702,7 +679,7 @@ priv fn settled_pixel(raw:str,previous:u64,extent:u64) -> u64 {
 }
 
 test "creator geometry restores incomplete entries and rounds before clamping" {
-    let layer=caption(500,500,"center")
+    let layer=caption(500,500,.center)
     let before=layer.clone()
     edit_layer(mut layer,.Geometry {field:.width,x:"",y:"",width:""},500,500)
     edit_layer(mut layer,.Geometry {field:.x,x:"",y:"-",width:""},500,500)
@@ -713,7 +690,7 @@ test "creator geometry restores incomplete entries and rounds before clamping" {
 }
 
 test "keyboard movement and scaling respect image bounds" {
-    let layer=caption(500,500,"center")
+    let layer=caption(500,500,.center)
     let before=layer.y
     edit_layer(mut layer,.Move {dx:0,dy:10},500,500)
     assert layer.y==before+10
@@ -932,7 +909,8 @@ priv fn caption_controls(mut v:web.View<u32>) {
             v.text("Alignment")
             v.select { v =>
                 v.name_attr("align")
-                for align in ["left","center","right"] {v.option { v => v.text(align) }}
+                let options:Vec<CaptionAlign> = [.left,.center,.right]
+                for align in options {v.option { v => v.text(alignment_label(align)) }}
             }
         }
         v.text("\n              ")

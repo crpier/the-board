@@ -22,11 +22,28 @@ export async function prepareFont(signal) {
   loadedFont = font;
 }
 
-export function canvasBridge(module, ctx) {
-  // The cache belongs to one editor, and only the active layer binds it during paint.
+export function canvasBridge(module, ctx, images, metrics = []) {
+  let layers;
   let widths;
 
   const board = bridge(module, {
+    image(index) {
+      const { image, x, y, width, height } = layers[index];
+      ctx.drawImage(images.get(image), x, y, width, height);
+    },
+    caption(index) {
+      const { text, align, color, stroke } = layers[index];
+
+      if (metrics[index]?.text !== text) {
+        metrics[index] = { text, widths: new Map() };
+        ctx.font = "1000px Anton, sans-serif";
+      }
+
+      widths = metrics[index].widths;
+      ctx.textAlign = align;
+      ctx.strokeStyle = stroke;
+      ctx.fillStyle = color;
+    },
     advance(text) {
       if (!widths.has(text)) widths.set(text, Math.round(ctx.measureText(text).width));
 
@@ -44,32 +61,21 @@ export function canvasBridge(module, ctx) {
     },
   });
 
-  board.drawText = (layer, metrics, index) => {
-    const text = layer.uppercase ? layer.text.toUpperCase() : layer.text;
-
-    if (metrics[index]?.text !== text) {
-      metrics[index] = { text, widths: new Map() };
-      ctx.font = "1000px Anton, sans-serif";
-    }
-
-    widths = metrics[index].widths;
-    ctx.textAlign = layer.align;
+  board.paint = (state, display) => {
+    // Native full Unicode casing can expand a scalar (ß → SS). Keep these
+    // strings local to this frame, separate from the editable captions.
+    layers = state.layers.map((layer) =>
+      layer.uppercase ? { ...layer, text: layer.text.toUpperCase() } : layer,
+    );
+    metrics.length = layers.length;
     ctx.textBaseline = "middle";
     ctx.lineJoin = "round";
-    ctx.strokeStyle = layer.stroke;
-    ctx.fillStyle = layer.color;
+    const { wraps, view } = board.plan("paint", JSON.stringify({ ...state, layers }), display);
+    layers = widths = undefined;
 
-    const { y, height, ink, stroke } = board.plan(
-      "paint",
-      JSON.stringify({ ...layer, text }),
-      ctx.canvas.height,
-      ctx.canvas.width,
-    );
+    for (const { index, y, height } of wraps) Object.assign(state.layers[index], { y, height });
 
-    widths = undefined;
-    layer.y = y;
-    layer.height = height;
-    Object.assign(metrics[index], { ink, stroke });
+    return view;
   };
 
   return board;
@@ -80,7 +86,9 @@ export function setupCanvas(module, browser) {
   const field = (name) => form.elements.namedItem(name);
   const canvas = form.querySelector("canvas");
   const ctx = canvas.getContext("2d");
-  const board = canvasBridge(module, ctx);
+  const images = new Map();
+  const metrics = [];
+  const board = canvasBridge(module, ctx, images, metrics);
   const bindings = board.plan("creator-bindings", "");
 
   const value = (name) =>
@@ -90,8 +98,6 @@ export function setupCanvas(module, browser) {
 
   const panel = form.querySelector("#composition");
   const details = form.querySelector("#publish-details");
-  const images = new Map();
-  const metrics = [];
   const controller = new AbortController();
   const { signal } = controller;
   let state;
@@ -207,27 +213,18 @@ export function setupCanvas(module, browser) {
 
   transition("reset");
 
-  function projectCanvas() {
-    const box = canvas.getBoundingClientRect();
-    const measured = metrics[state.selected];
+  function displaySize() {
+    const { width, height } = canvas.getBoundingClientRect();
 
-    const view = board.plan(
-      "canvas-view",
-      JSON.stringify(state),
-      measured?.ink ?? 0,
-      measured?.stroke ?? 0,
-      box.width,
-      box.height,
-      matchMedia("(pointer: coarse)").matches,
-    );
-
-    inspectorNodes.handle.hidden = !view.handle;
-
-    return view;
+    return JSON.stringify({ width, height, coarse: matchMedia("(pointer: coarse)").matches });
   }
 
   const observer = new ResizeObserver(() => {
-    if (base && !outline.hidden) projectCanvas();
+    if (base && !outline.hidden) {
+      const handle = board.plan("canvas-handle", JSON.stringify(state), displaySize());
+      inspectorNodes.handle.hidden = !handle;
+    }
+
     // Rotating a phone may move the inspector into its own scrollport.
     const active = document.activeElement;
     const inspector = active?.closest("#composition .inspector");
@@ -256,36 +253,13 @@ export function setupCanvas(module, browser) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(base, 0, 0);
 
-    metrics.length = state.layers.length;
-
-    for (const [index, layer] of state.layers.entries()) {
-      if (layer.image)
-        ctx.drawImage(images.get(layer.image), layer.x, layer.y, layer.width, layer.height);
-      else board.drawText(layer, metrics, index);
-    }
-
-    const layer = state.layers[state.selected];
-    const view = projectCanvas();
+    const view = board.paint(state, displaySize());
     workspace.classList.toggle("centered", view.centered);
     applyControls(inspectorNodes, view.controls);
     magnify(view.detail);
-    workspace.ariaLabel = view.accessible;
     dimensions.dataset.layer = view.count;
 
-    if (!layer) return;
     Object.assign(outline.style, view.outline);
-
-    for (const name of bindings.geometry) field(name).value = String(layer[name]);
-  }
-
-  function labelLayer(label) {
-    const { index, pressed } = label;
-    const button = chooser.children[index];
-    button.ariaPressed = String(pressed);
-    button.dataset.name = label.name;
-    button.ariaLabel = button.title = label.title;
-    button.lastChild.textContent = label.preview;
-    layerSelect.options[index].text = label.option;
   }
 
   function update(edit) {
@@ -296,51 +270,51 @@ export function setupCanvas(module, browser) {
     applyChange(JSON.parse(result));
   }
 
-  function applyChange(change) {
-    state = change.state;
-
-    if (change.release) {
-      images.get(change.release)?.close();
-      images.delete(change.release);
-    }
-
-    draw();
-    const { inspector } = change;
-
-    const refocus = chooser.contains(document.activeElement);
-
-    if (change.strip) {
-      layerSelect.innerHTML = change.strip.options;
-      chooser.innerHTML = change.strip.buttons;
+  const inspect = bindCommands({
+    Release({ image }) {
+      images.get(image)?.close();
+      images.delete(image);
+    },
+    Rebuild({ strip }) {
+      layerSelect.innerHTML = strip.options;
+      chooser.innerHTML = strip.buttons;
 
       for (const thumb of chooser.querySelectorAll("canvas")) {
         const layer = state.layers[thumb.parentElement.dataset.layer];
         thumb.getContext("2d").drawImage(images.get(layer.image), 0, 0, thumb.width, thumb.height);
       }
-    }
+    },
+    Scale({ text }) {
+      scaleLabel.textContent = field("scale").ariaValueText = text;
+    },
+    Label({ label }) {
+      const button = chooser.children[label.index];
+      button.ariaPressed = String(label.pressed);
+      button.dataset.name = label.name;
+      button.ariaLabel = button.title = label.title;
+      button.lastChild.textContent = label.preview;
+      layerSelect.options[label.index].text = label.option;
+    },
+    Reveal({ index, refocus }, hadFocus) {
+      const active = chooser.children[index];
 
-    if (change.focusAdd) return focus(addCaption);
+      if (hadFocus || refocus) focus(active);
+      const { offsetLeft, offsetWidth } = active;
+      const { scrollLeft, clientWidth } = chooser;
+      chooser.scrollLeft = Number(
+        layout({ Strip: { offsetLeft, offsetWidth, scrollLeft, clientWidth } }),
+      );
+    },
+    Inspect: ({ controls }) => applyControls(inspectorNodes, controls),
+    Focus: ({ target }) => focus(inspectorNodes[target]),
+  });
 
-    if (change.scale) scaleLabel.textContent = field("scale").ariaValueText = change.scale;
+  function applyChange({ state: next, commands }) {
+    state = next;
+    draw();
+    const hadFocus = chooser.contains(document.activeElement);
 
-    change.options.forEach(labelLayer);
-
-    if (!inspector) return;
-    layerSelect.selectedIndex = state.selected;
-    layerSelect.ariaLabel = inspector.picker;
-    const active = chooser.children[state.selected];
-
-    if (refocus || inspector.refocus) focus(active);
-    const { offsetLeft, offsetWidth } = active;
-    const { scrollLeft, clientWidth } = chooser;
-    const strip = { offsetLeft, offsetWidth, scrollLeft, clientWidth };
-    chooser.scrollLeft = Number(layout({ Strip: strip }));
-    applyControls(inspectorNodes, inspector.controls);
-
-    for (const [name, value] of Object.entries(inspector.values)) field(name).value = value;
-    field("uppercase").checked = inspector.uppercase;
-
-    if (inspector.focus) focus(field("caption"));
+    for (const command of commands) inspect(command, hadFocus);
   }
 
   function replacePreview(file) {
