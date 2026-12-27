@@ -55,25 +55,6 @@ priv fn reading_places(args:Vec<str>) -> str {
     std.json.encode(result)
 }
 
-// A new post can push the anchor just past the last mounted page. Limit
-// recovery to three extra pages so a removed post never triggers a full scan.
-priv fn restore_step(saved:u64,loaded:u64,anchor:str,found:bool) -> str {
-    if loaded<saved {return "append"}
-    if anchor=="" {return "offset"}
-    if found {return "anchor"}
-    if loaded-saved<3 {"append"} else {"offset"}
-}
-
-test "restoration preserves depth and bounds the search for a shifted card" {
-    assert restore_step(3,1,"p",true)=="append"
-    assert restore_step(3,3,"p",false)=="append"
-    assert restore_step(3,4,"p",true)=="anchor"
-    assert restore_step(3,4,"p",false)=="append"
-    assert restore_step(3,5,"p",false)=="append"
-    assert restore_step(3,6,"p",false)=="offset"
-    assert restore_step(3,3,"",false)=="offset"
-}
-
 priv fn session_transition(args:Vec<str>) -> str {
     if args.len()!=6 {return "ignore"}
     let mounting=args[5]=="mount"

@@ -17,7 +17,7 @@ priv struct DropSite {
     priv handoff:bool,
 }
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv enum DropTarget {
     blocked
     transfer

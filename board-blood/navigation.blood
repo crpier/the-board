@@ -86,8 +86,7 @@ priv struct Page {
     priv random: bool,
     priv refresh: bool,
     priv read_ms: u64,
-    priv restore_ms: u64,
-    priv correction_ms: u64,
+    priv restoration: Restoration,
     priv refresh_ms: u64,
     priv adapter: str,
     priv loading: str,
@@ -188,7 +187,7 @@ priv fn page(args:Vec<str>) -> str {
     std.json.encode(Page {
         route,id,q,shared,stream,random,refresh,adapter,loading,clear,
         cursor:query.cursor ?? "", selection, reports:query.reports.clone(),
-        read_ms:15000,restore_ms:10000,correction_ms:3000,refresh_ms:15000,
+        read_ms:15000,restoration:restoration(),refresh_ms:15000,
     })
 }
 

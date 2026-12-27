@@ -196,9 +196,17 @@ export function rememberPosition(board, app, pages, preferred) {
 
   if (preferred) cards.unshift(preferred);
   const key = history.state?.place ?? crypto.randomUUID();
-  const positions = JSON.stringify(cards.map(cardBounds));
-
-  const place = board.plan("reading-anchor", header, innerHeight, positions, key, pages, scrollY);
+  const place = board.plan(
+    "reading-anchor",
+    JSON.stringify({
+      header,
+      viewport: innerHeight,
+      cards: cards.map(cardBounds),
+      key,
+      pages,
+      y: scrollY,
+    }),
+  );
 
   try {
     sessionStorage.setItem(
@@ -231,7 +239,15 @@ export function restorePosition(app, position, signal) {
     if (!anchor.isConnected || signal.aborted) return;
     const rect = anchor.getBoundingClientRect();
 
-    const delta = browser.plan("reading-delta", rect.height, innerHeight, position.top, rect.top);
+    const delta = browser.plan(
+      "reading-delta",
+      JSON.stringify({
+        height: rect.height,
+        viewport: innerHeight,
+        saved: position.top,
+        top: rect.top,
+      }),
+    );
 
     if (delta) scrollBy({ top: delta, behavior: "instant" });
   }

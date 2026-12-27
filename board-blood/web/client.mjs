@@ -299,17 +299,18 @@ function beginRestore() {
   restore.abort();
   restore = new AbortController();
   const control = restore;
+  const { interrupt, message, delay, deadline } = page.restoration;
 
   const delayed = setTimeout(() => {
     if (position && !control.signal.aborted && !status.querySelector("button"))
-      status.textContent = "Restoring your place…";
-  }, 180);
+      status.textContent = message;
+  }, delay);
 
   control.signal.addEventListener("abort", () => clearTimeout(delayed), { once: true });
 
-  for (const type of ["wheel", "touchstart", "keydown", "pointerdown"])
+  for (const type of interrupt)
     window.addEventListener(type, () => control.abort(), { signal: control.signal, passive: true });
-  setTimeout(() => control.abort(), page.restore_ms);
+  setTimeout(() => control.abort(), deadline);
 }
 
 if (position) beginRestore();
@@ -667,21 +668,22 @@ async function mountPage({
       while (!restoring.signal.aborted) {
         const more = app.querySelector('[value="next"]');
 
-        if (!more) break;
-
-        const found = Boolean(cardAt(app, position.anchor));
-
-        if (board("restore-step", position.pages, state.pages, position.anchor, found) !== "append")
-          break;
+        const cursor = historyPlan("replay-cursor", {
+          saved: position.pages,
+          loaded: state.pages,
+          anchor: position.anchor,
+          found: Boolean(cardAt(app, position.anchor)),
+          cursor: more?.dataset.id ?? null,
+        });
+        if (cursor === null) break;
 
         try {
-          if (!(await appendPage(more.dataset.id, AbortSignal.any([signal, restoring.signal]))))
-            return;
+          if (!(await appendPage(cursor, AbortSignal.any([signal, restoring.signal])))) return;
         } catch (error) {
           if (signal.aborted) return;
 
           if (!restoring.signal.aborted) {
-            more.textContent = "Retry loading posts";
+            more.textContent = page.restoration.retry;
             restoreError = error;
           }
 
@@ -718,7 +720,7 @@ async function mountPage({
     restorePosition(app, placeReader, restoring.signal);
 
     if (!restoring.signal.aborted) refocus?.();
-    setTimeout(() => restoring.abort(), page.correction_ms);
+    setTimeout(() => restoring.abort(), page.restoration.correction);
   }
 
   if (mount.report) {

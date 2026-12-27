@@ -242,38 +242,3 @@ test "drag commitment requires a neighbor and keeps the marker inside the lifted
     assert blocked.commit=="" && blocked.translate=="-28.0px 0.0px"
     assert drag_marker(["drag-marker","300","600","200","100"])=="172.0px"
 }
-
-priv fn reading_anchor(args:Vec<str>) -> str {
-    if args.len()!=7 {return "null"}
-    let header=std.num.max(0.0,std.num.parse_f64(args[1]) ?? 0.0)
-    let viewport=std.num.parse_f64(args[2]) ?? 0.0
-    let cards:Vec<CardBounds> = std.json.decode(args[3]) ?? []
-    let place=ReadingPlace {key:args[4].clone(),pages:std.num.parse_u64(args[5]) ?? 0,
-        y:std.num.parse_f64(args[6]) ?? 0.0,anchor:"",top:0.0}
-    for card in cards {
-        if card.bottom>header && card.top<viewport && card.bottom>card.top {
-            place.anchor=card.place.clone()
-            place.top=card.top
-            break
-        }
-    }
-    std.json.encode(place)
-}
-
-priv fn reading_delta(args:Vec<str>) -> str {
-    if args.len()!=5 {return "0"}
-    let height=std.num.parse_f64(args[1]) ?? return "0"
-    let viewport=std.num.parse_f64(args[2]) ?? return "0"
-    let saved=std.num.parse_f64(args[3]) ?? return "0"
-    let top=std.num.parse_f64(args[4]) ?? return "0"
-    let inset=std.num.max(1.0-height,std.num.min(viewport-1.0,saved))
-    let delta=top-inset
-    if delta>0.5 || delta< -0.5 {std.json.encode(delta)} else {"0"}
-}
-
-test "reading anchors exclude occluded and zero-height cards and retain one visible pixel" {
-    let place:ReadingPlace=std.json.decode(reading_anchor(["reading-anchor","50","400",r#"[{"top":10,"bottom":50},{"top":100,"bottom":100},{"top":200,"bottom":250,"place":"post"}]"#,"key","2","130.5"]))?
-    assert place.anchor=="post" && place.top==200.0 && place.pages==2 && place.y==130.5
-    assert reading_delta(["reading-delta","200","400","-500","0"])=="199.0"
-    assert reading_delta(["reading-delta","200","400","800","399.5"])=="0"
-}

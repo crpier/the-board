@@ -1,0 +1,98 @@
+namespace board_blood
+
+// A reader can interrupt both page replay and any later layout corrections.
+@derive(std.Json)
+priv struct Restoration {
+    priv interrupt:Vec<str>,
+    priv deadline:u64=10000,
+    priv correction:u64=3000,
+    priv delay:u64=180,
+    priv message:str="Restoring your place…",
+    priv retry:str="Retry loading posts",
+}
+
+priv fn restoration() -> Restoration {
+    Restoration {interrupt:["wheel","touchstart","keydown","pointerdown"]}
+}
+
+@derive(std.Json)
+priv struct ReadingSample {
+    priv header:f64,
+    priv viewport:f64,
+    priv cards:Vec<CardBounds>,
+    priv key:str,
+    priv pages:u64,
+    priv y:f64,
+}
+
+priv fn reading_anchor(raw:str) -> str {
+    let sample:ReadingSample=std.json.decode(raw) ?? return "null"
+    let header=std.num.max(0.0,sample.header)
+    let place=ReadingPlace {key:sample.key.clone(),pages:sample.pages,y:sample.y,anchor:"",top:0.0}
+    for card in sample.cards {
+        if card.bottom>header && card.top<sample.viewport && card.bottom>card.top {
+            place.anchor=card.place.clone()
+            place.top=card.top
+            break
+        }
+    }
+    std.json.encode(place)
+}
+
+@derive(std.Json)
+priv struct ReplaySample {
+    priv saved:u64,
+    priv loaded:u64,
+    priv anchor:str,
+    priv found:bool,
+    priv cursor:Option<str>,
+}
+
+// A new post can shift the anchor past the last mounted page. Never scan
+// the whole feed looking for a removed post. Even a visible anchor needs
+// the original depth restored so the reader can keep scrolling below it.
+priv fn replay_cursor(raw:str) -> str {
+    let s:ReplaySample=std.json.decode(raw) ?? return "null"
+    let deeper=s.loaded<s.saved
+    if deeper || (!s.found && s.anchor!="" && s.loaded-s.saved<3) {
+        return std.json.encode(s.cursor)
+    }
+    "null"
+}
+
+@derive(std.Json)
+priv struct AnchorSample {
+    priv height:f64,
+    priv viewport:f64,
+    priv saved:f64,
+    priv top:f64,
+}
+
+priv fn reading_delta(raw:str) -> str {
+    let s:AnchorSample=std.json.decode(raw) ?? return "0"
+    let inset=std.num.max(1.0-s.height,std.num.min(s.viewport-1.0,s.saved))
+    let delta=s.top-inset
+    if delta>0.5 || delta< -0.5 {std.json.encode(delta)} else {"0"}
+}
+
+test "restoration bounds the search and stops immediately at the end of the stream" {
+    let s=ReplaySample {saved:3,loaded:1,anchor:"p",found:true,cursor:.Some("next")}
+    assert replay_cursor(std.json.encode(s))==std.json.encode("next")
+    s.loaded=3
+    assert replay_cursor(std.json.encode(s))=="null"
+    s.found=false
+    s.loaded=5
+    assert replay_cursor(std.json.encode(s))==std.json.encode("next")
+    s.loaded=6
+    assert replay_cursor(std.json.encode(s))=="null"
+    s.loaded=1
+    s.cursor=.None
+    assert replay_cursor(std.json.encode(s))=="null"
+}
+
+test "reading anchors exclude occluded and zero-height cards and retain one visible pixel" {
+    let place:ReadingPlace=std.json.decode(reading_anchor(r#"{"header":50,"viewport":400,"cards":[{"top":10,"bottom":50},{"top":100,"bottom":100},{"top":200,"bottom":250,"place":"post"}],"key":"key","pages":2,"y":130.5}"#))?
+    assert place.anchor=="post" && place.top==200.0 && place.pages==2 && place.y==130.5
+    assert reading_delta(r#"{"height":200,"viewport":400,"saved":-500,"top":0}"#)=="199.0"
+    assert reading_delta(r#"{"height":200,"viewport":400,"saved":800,"top":399.5}"#)=="0"
+}
