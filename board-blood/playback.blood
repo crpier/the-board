@@ -300,6 +300,7 @@ priv fn sound_plan(action:SoundAction,raw:str,muted:bool,saved:str,session:str) 
         else {.None}
     let percent=(level*100.0+0.5).to_u64()
     let feedback=if action==.preview && muted && level>0.0 {"Release to unmute · $percent%"}
+        else if action==.preview && !muted && level==0.0 {"Release to mute"}
         else if silent && level>0.0 {"Muted · saved $percent%"}
         else if silent {"Muted"}
         else if action==.preview {"Release for $percent%"}
@@ -324,6 +325,8 @@ test "Play enables sound after muted autoplay but respects a deliberate mute or 
 test "zero volume restores the session default; a positive slider enables audio" {
     let preview=sound_plan(.preview,"0.5",true,"0.75","")
     assert !preview.apply && preview.share.is_none() && preview.preference.is_none() && preview.feedback=="Release to unmute · 50%"
+    let zero=sound_plan(.preview,"0",false,"0.75","on")
+    assert !zero.apply && zero.feedback=="Release to mute"
     let restored=sound_plan(.toggle,"0",true,"0","")
     assert restored.level==0.75 && !restored.muted && restored.preference==.Some(.on) && restored.share.is_some()
     assert sound_plan(.volume,"0.1",true,"","").label=="Mute"

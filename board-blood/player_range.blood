@@ -75,7 +75,10 @@ priv fn video_range_input(mut plan:VideoUpdate,sample:VideoSample,saved:str,sess
                 if seek && !sample.paused && contact.phase!=.preview {plan.commands.push(.Rate {rate:0.0})}
                 contact.phase=.preview
                 if contact.touch && !seek {
-                    video_audio(mut plan,sound_plan(.preview,pointer.value,sample.muted,saved,session),sample)
+                    // Only the slider previews the pending level. The sound button
+                    // still describes what the viewer hears until release.
+                    let audio=sound_plan(.preview,pointer.value,sample.muted,saved,session)
+                    plan.commands.push(.Volume {level:audio.level,percent:audio.percent,feedback:audio.feedback})
                 } else {apply_range(mut plan,target,pointer.value,sample,saved,session)}
                 video_adjust(mut plan,.Some(target),0)
             }
@@ -131,8 +134,8 @@ test "touch volume defers taps, previews horizontal input and commits consent on
     sample.pointer=.Some(pointer.clone())
     sample.event=.input
     let preview=video_step(sample,"0.4","")
-    assert preview.commands.len()==4 && preview.commands[1] is .Volume {..}
-    assert preview.commands[3] is .Timer {event:.dismiss,delay:0}
+    assert preview.commands.len()==3 && preview.commands[0] is .Volume {..}
+    assert preview.commands[2] is .Timer {event:.dismiss,delay:0}
     pointer.press=preview.press
     sample.pointer=.Some(pointer.clone())
     sample.event=.cancel
