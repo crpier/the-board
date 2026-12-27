@@ -140,8 +140,10 @@ Focus and visibility changes before handoff revoke the opening response;
 activation then requests fresh data. An already focused search opens the
 palette even if nothing has been typed.
 
-The first image gets priority. Scrolling or activating the application
-releases the remaining images to native lazy loading. Search and ordinary
+The lead image gets priority. Scrolling or activating the application starts
+watching other images and video metadata. Release them as they approach
+within 200 px below the viewport, rather than letting several screens of
+media compete with the first search or settings download. Search and ordinary
 links work before activation. Unbound actions stay inert. The first client
 read consumes the response once and attaches handlers to the existing nodes,
 retaining the reader’s scroll, typed query and decoded picture. A rows-only
@@ -152,6 +154,8 @@ To compare cold visits, run from the root after `pnpm build`:
 ```sh
 node scripts/browser/cold.mjs 3
 node scripts/browser/cold.mjs 3 slow
+node scripts/browser/cold.mjs 3 immediate
+node scripts/browser/cold.mjs 3 slow immediate
 ```
 
 Each sample launches a fresh hardware Chromium profile at 412 × 850 with
@@ -164,8 +168,14 @@ The default download is 1 Mbps with 150 ms latency; `slow` is 400 kbps with
 of the transfer. `suggestions` includes typing after both paint and activation
 and waiting for a real autocomplete option. The check requires a single feed
 read and a single lead image request. This is a relative lab comparison, not
-a field percentile: the preview uses small synthetic images and local SQLite,
-not the production edge, R2 latency, real phones or device CPU throttling.
+a field percentile: the preview uses local SQLite, not the production edge,
+R2 latency, real phones or device CPU throttling.
+
+The default test uses small synthetic media. `immediate` uses a full page
+of synthetic posts with padded 801 KiB images. It taps and types about 150 ms
+after activation **without waiting for image paint**. The image timing can
+therefore be absent. Suggestions must still appear within the existing deadline
+and a distant image must acquire its source on scroll, not before.
 
 ## Measuring the implementation
 
