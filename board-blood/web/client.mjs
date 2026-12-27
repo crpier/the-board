@@ -428,7 +428,7 @@ async function load(initial = [], background = false, published) {
     Fetch: ({ request }) => read(request),
   });
 
-  async function read({ path, decode, window }) {
+  async function read({ path, decode, window, cursor }) {
     const response = await fetch(path, { signal: readSignal(signal) });
     const { status } = response;
     const body = decode.includes(status) ? await response.json() : null;
@@ -443,6 +443,7 @@ async function load(initial = [], background = false, published) {
       admin,
       error,
       depth,
+      cursor,
       target: location.pathname + location.search,
       ids: rows?.slice(0, window).map((row) => row.id ?? ""),
     };

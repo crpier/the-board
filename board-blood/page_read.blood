@@ -39,6 +39,7 @@ priv struct PageAddress {
 @derive(std.Json)
 priv struct PageFetch {
     priv path:str,
+    priv cursor:str,
     priv decode:Vec<u64>,
     priv window:u64=21,
 }
@@ -51,7 +52,7 @@ priv fn page_fetch(address:PageAddress,correction:bool) -> PageFetch {
     std.url.push_query(mut path,"cursor",address.cursor)
     let decode:Vec<u64> = [200]
     if correction && address.route=="search" {decode.push(400)}
-    PageFetch {path,decode}
+    PageFetch {path,decode,cursor:address.cursor.clone()}
 }
 
 @derive(std.Json)
@@ -97,6 +98,7 @@ priv struct PageReply {
     priv error:Option<str> = .None,
     priv ids:Option<Vec<str>> = .None,
     priv depth:u64=1,
+    priv cursor:str="",
 }
 
 @derive(std.Json)
@@ -161,7 +163,7 @@ priv fn receive_page(state:Application,ticket:ReadTicket,reply:PageReply,activit
     else if active {
         if depth<ticket.pages && ids.len()>20 {
             // Row 21 is lookahead; consuming it would skip a post.
-            if ids[19]=="" || ids[19]==address.cursor {return failure}
+            if ids[19]=="" || ids[19]==address.cursor || ids[19]==reply.cursor {return failure}
             let more=address.clone()
             more.cursor=ids[19].clone()
             next.action=.Some(.Fetch {request:page_fetch(more,false)})
@@ -226,6 +228,10 @@ test "a refresh uses the twentieth row and stops when the mounted page changes" 
     tail.depth=2
     assert receive_page(state,ticket,tail,activity,address).action is .Some(.Mount)
     state.pages=3
+    ticket.pages=3
+    tail.cursor=request.cursor.clone()
+    assert receive_page(state,ticket,tail,activity,address).action is .Some(.Fail {..})
+    ticket.pages=2
     assert receive_page(state,ticket,tail,activity,address).action.is_none()
     state.pages=2
     activity.typing=true
