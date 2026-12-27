@@ -4,15 +4,15 @@ import { labelCard } from "./interactions.mjs";
 
 export async function details(board, article, mutate, visit, checkViewer) {
   const id = article.dataset.post;
-  article.insertAdjacentHTML("beforeend", board("edit-dialog", ""));
+  const mount = board.plan("details-mount", id);
+  article.insertAdjacentHTML("beforeend", mount.html);
   const dialog = article.querySelector("dialog");
-  const form = dialog.querySelector("form");
 
   const nodes = Object.fromEntries(
     Array.from(dialog.querySelectorAll("[data-detail]"), (node) => [node.dataset.detail, node]),
   );
 
-  const { title, tags } = nodes;
+  const { title, tags, form } = nodes;
   nodes.focused = title;
   let session = {};
   let timer;
@@ -26,59 +26,43 @@ export async function details(board, article, mutate, visit, checkViewer) {
   );
 
   async function current() {
-    const signal = AbortSignal.any([
-      guard.signal,
-      AbortSignal.timeout(Number(board("editor-deadline", "details"))),
-    ]);
+    const signal = AbortSignal.any([guard.signal, AbortSignal.timeout(mount.deadline)]);
+    const response = await fetch(mount.url, { signal });
 
-    const response = await fetch(`/api/meme?${new URLSearchParams({ id })}`, { signal });
-
-    if (!response.ok) throw Error("Couldn’t load the latest details.");
+    if (!response.ok) return dispatch("unavailable");
     const { viewer, admin, rows } = await response.json();
     signal.throwIfAborted();
+    const accepted = dialog.open && article.isConnected && checkViewer(viewer, admin);
+    const paused = article.querySelector("img")?.ariaHidden === "true";
+    dispatch("loaded", { id, viewer: accepted ? viewer : "", paused }, rows);
+  }
 
-    if (!dialog.open || !article.isConnected || !checkViewer(viewer, admin))
-      throw Error("Post unavailable.");
+  function refresh(card) {
     const image = article.querySelector("img");
-
-    const markup = board(
-      "editor-card",
-      id,
-      viewer,
-      JSON.stringify(rows),
-      image?.ariaHidden === "true",
-    );
-
-    if (markup === "unavailable") throw Error("Post unavailable.");
-    const template = document.createElement("template");
-    template.innerHTML = markup;
-    const [label, media, links] = template.content.children;
     const heading = article.querySelector(":scope > h1, :scope > :is(h2,h3) > a");
-    heading.textContent = label.textContent;
-    article.querySelector('a[href^="/profile/"]').textContent = rows[0].name;
+    heading.textContent = card.title;
+    article.querySelector('a[href^="/profile/"]').textContent = card.name;
     labelCard(board, article);
 
-    if (heading.matches("h1")) document.title = label.textContent;
+    if (heading.matches("h1")) document.title = card.title;
 
     if (image) {
-      image.alt = media.alt;
-      image.closest("a")?.setAttribute("aria-label", label.dataset.imageLink);
+      image.alt = card.alt;
+      image.closest("a")?.setAttribute("aria-label", card.imageLink);
     }
 
     const video = article.querySelector("video");
 
     if (video) {
-      video.ariaLabel = media.alt;
-      article.querySelector('[value="play"]').ariaDescription = media.alt;
+      video.ariaLabel = card.alt;
+      article.querySelector('[value="play"]').ariaDescription = card.alt;
     }
 
-    article.querySelector(".gif")?.setAttribute("aria-label", media.getAttribute("aria-label"));
-    article.querySelector(":scope > .tags").replaceWith(links);
-
-    return { title: rows[0].title, tags: rows[0].tags };
+    article.querySelector(".gif")?.setAttribute("aria-label", card.gif);
+    article.querySelector(":scope > .tags").outerHTML = card.links;
   }
 
-  function plan(event, extra) {
+  function plan(event, extra, rows) {
     return board.plan(
       "details-event",
       JSON.stringify(session),
@@ -88,13 +72,18 @@ export async function details(board, article, mutate, visit, checkViewer) {
         cancelFocused: document.activeElement === nodes.cancel,
         ...extra,
       }),
+      JSON.stringify(rows) ?? "",
     );
   }
 
-  function dispatch(event, extra) {
+  function dispatch(event, extra, rows) {
     if (!dialog.open && event !== "saved") return;
-    const update = plan(event, extra);
+    const update = plan(event, extra, rows);
     session = update.session;
+
+    if (update.clearTimer) clearTimeout(timer);
+
+    if (update.card) refresh(update.card);
 
     if (update.status) dialog.dataset.state = update.status;
 
@@ -110,24 +99,17 @@ export async function details(board, article, mutate, visit, checkViewer) {
     title.readOnly = tags.readOnly = update.freeze;
     applyControls(nodes, update.controls);
     form.inert = session.confirming;
-    nodes.fields.inert = !nodes.conflict.hidden;
+    nodes.fields.inert = update.blockFields;
 
     if (update.focus === "comparisonTitle") nodes.comparison.scrollTop = 0;
     nodes[update.focus]?.focus({ preventScroll: update.focus === "heading" });
 
-    if (update.timer)
-      timer = setTimeout(() => dispatch(update.timer.event), Number(update.timer.delay));
+    if (update.timer) timer = setTimeout(() => dispatch(update.timer.event), update.timer.delay);
 
     switch (update.effect) {
       case "read":
-        return current()
-          .finally(() => clearTimeout(timer))
-          .then(
-            (remote) => dispatch("loaded", { remote }),
-            ({ name, message }) => dispatch("unavailable", { name, message }),
-          );
+        return current().catch(({ name, message }) => dispatch("unavailable", { name, message }));
       case "write": {
-        clearTimeout(timer);
         const data = new FormData();
 
         for (const [name, value] of Object.entries(session.pending)) data.set(name, value);
@@ -166,25 +148,17 @@ export async function details(board, article, mutate, visit, checkViewer) {
   form.addEventListener("focusin", ({ target }) => {
     if (target.matches("input")) nodes.focused = target;
   });
-  form.oninput = ({ target, isComposing }) => {
-    clearTimeout(timer);
-    dispatch(target === tags ? "typing" : "edit", { composing: isComposing });
-  };
 
-  tags.onblur = () => {
-    clearTimeout(timer);
-    dispatch("blur");
-  };
+  for (const { target, event, action } of mount.bindings) {
+    nodes[target].addEventListener(event, (native) => {
+      if (event === "submit") {
+        native.preventDefault();
+        native.stopPropagation();
+      }
 
-  dialog.onclick = ({ target }) => {
-    if (target.matches('button[type="button"], #discard-edit button')) dispatch(target.value);
-  };
-
-  form.onsubmit = (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    dispatch("submit");
-  };
+      dispatch(action, { composing: native.isComposing });
+    });
+  }
 
   dialog.showModal();
   await dispatch("open");

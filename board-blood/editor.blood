@@ -86,33 +86,26 @@ priv fn read_message(operation:str,name:str,reason:str) -> str {
 
 // Upload failures cannot commit a change. After submission, transport
 // errors and 5xx replies leave the outcome unknown for either editor.
-priv fn editor_failure(args:Vec<str>) -> str {
-    if args.len()!=5 {return "uncertain"}
-    let status=std.num.parse_u64(args[2]) ?? 0
-    edit_failure(args[1],status,args[3],args[4]=="true")
+priv fn unconfirmed_status(status:u64) -> bool {
+    status==0 || status>=500 || status==408
 }
 
 priv fn edit_failure(operation:str,status:u64,name:str,aborted:bool) -> str {
-    if status==409 {return if operation=="details" {"conflict"} else {"stale"}}
+    if status==409 {return "stale"}
     if operation=="upload" {
         if aborted {return "canceled"}
         if name=="TimeoutError" {return "timeout"}
         return "review"
     }
-    if status==0 || status>=500 || status==408 {return "uncertain"}
+    if unconfirmed_status(status) {return "uncertain"}
     "review"
 }
 
 test "unconfirmed edits lock the submitted snapshot but uploads remain adjustable" {
-    let args: Vec<str> = std.json.decode(r#"["editor-failure","details","503","Error","false"]"#)?
-    assert editor_failure(args)=="uncertain"
-    args[1]="upload"
-    assert editor_failure(args)=="review"
-    args[1]="crop"
-    args[2]="410"
-    assert editor_failure(args)=="review"
-    args[2]="409"
-    assert editor_failure(args)=="stale"
+    assert edit_failure("crop",503,"Error",false)=="uncertain"
+    assert edit_failure("upload",503,"Error",false)=="review"
+    assert edit_failure("crop",410,"Error",false)=="review"
+    assert edit_failure("crop",409,"Error",false)=="stale"
 }
 
 @derive(std.Json)
@@ -248,7 +241,7 @@ priv fn detail_discard(mut v:web.View<u32>) {
         v.div { v =>
             v.class("edit-actions")
             v.button { v => v.attr("value","keep"); v.data("detail","keep"); v.text("Keep editing") }
-            editor_action(mut v,"discard","Discard changes")
+            v.button { v => v.attr("value","discard"); v.data("detail","confirmDiscard"); v.text("Discard changes") }
         }
         v.text("\n      ")
     }
@@ -270,6 +263,7 @@ priv fn edit_dialog() -> str {
         }
         v.text("\n      ")
         v.form { v =>
+            v.data("detail","form")
             v.fieldset { v =>
                 v.disabled(true); v.data("detail","fields")
                 v.text("\n        ")
@@ -315,7 +309,7 @@ priv fn edit_dialog() -> str {
 
 test "details initially locks inputs and only Save submits the form" {
     let html=edit_dialog()
-    assert html.contains("<form><fieldset disabled ")
+    assert html.contains(r#"<form data-detail="form"><fieldset disabled "#)
     for action in ["latest","mine","cancel","reload"] {
         assert html.contains("<button type=\"button\" value=\"$action\"")
     }
@@ -326,62 +320,78 @@ test "details initially locks inputs and only Save submits the form" {
 @derive(std.Json)
 priv struct Details { priv title: str, priv tags: str }
 
-@derive(std.Json)
+@derive(Copy,std.Eq)
+priv enum DetailAction { edit, typing, conflict, mine, latest }
+
+@derive(Copy,std.Json,std.Eq)
+priv enum DetailPhase { loading, unavailable, edit, review, conflict, saving, retrying, refreshing, uncertain }
+
+@derive(Copy,std.Json,std.Eq)
+priv enum DetailExit { leave, wait, confirm }
+
+@derive(Copy,std.Eq)
+priv enum DetailSubmit { ignore, write, retry }
+
+@derive(Copy,std.Eq)
+priv enum DetailField { none, title, tags }
+
+priv fn DetailField.label(field:DetailField) -> str {
+    match field {.title=>"title", .tags=>"tags", .none=>""}
+}
+
 priv struct DetailPlan {
-    priv values: Details, priv field: str, priv exit: str, priv save: bool, priv invalid: bool, priv message: str,
+    priv values: Details, priv field: DetailField, priv exit: DetailExit, priv save: bool, priv invalid: bool, priv message: str,
 }
 
 // Compare all three versions. Only divergent edits to the same field need a
 // decision. Resolve title first; a second choice must not undo the first.
-priv fn detail_plan(original:Details, local:Details, latest:Details, action:str) -> DetailPlan {
-    let resolving=action=="conflict" || action=="latest" || action=="mine"
+priv fn detail_plan(original:Details, local:Details, latest:Details, action:DetailAction) -> DetailPlan {
+    let resolving=action==.conflict || action==.latest || action==.mine
     let title=local.title.trim()
     let tags=canonical_tags(local.tags)
     let original_tags=canonical_tags(original.tags)
     let draft=local.clone()
-    let field=""
+    let field:DetailField = .none
     if resolving {
         let saved_tags=canonical_tags(latest.tags)
         if title==original.title || title==latest.title {draft.title=latest.title.clone()}
-        else if original.title!=latest.title {field="title"}
+        else if original.title!=latest.title {field=.title}
         if tags==original_tags || tags==saved_tags {draft.tags=latest.tags.clone()}
-        else if original_tags!=saved_tags && field=="" {field="tags"}
-        if action=="latest" {
-            if field=="title" {draft.title=latest.title.clone()}
-            if field=="tags" {draft.tags=latest.tags.clone()}
+        else if original_tags!=saved_tags && field==.none {field=.tags}
+        if action==.latest {
+            if field==.title {draft.title=latest.title.clone()}
+            if field==.tags {draft.tags=latest.tags.clone()}
         }
     }
-    let pending=action=="conflict" && field!=""
+    let pending=action==.conflict && field!=.none
     let base=if resolving && !pending {latest} else {original}
     let invalid=tags=="invalid"
     let changed=draft.title.trim()!=base.title || canonical_tags(draft.tags)!=canonical_tags(base.tags)
-    let state=if invalid {"invalid"} else if changed {"changed"} else {"same"}
-    let message=if pending {"Choose which $field to use. Review before saving."}
-        else if invalid && action!="typing" {"Add a closing quote to finish the tag."}
+    let message=if pending {"Choose which ${field.label()} to use. Review before saving."}
+        else if invalid && action!=.typing {"Add a closing quote to finish the tag."}
         else if resolving && changed {"Your edits are ready to review."}
         else if resolving {"Latest details loaded."}
         else {r#"Quote tags that include commas: "red, blue"."#}
-    DetailPlan {values:draft,field,invalid:invalid && action!="typing",exit:editor_exit(state),save:changed && !invalid && !pending,message}
+    DetailPlan {values:draft,field,invalid:invalid && action!=.typing,exit:if invalid || changed {.confirm} else {.leave},save:changed && !invalid && !pending,message}
 }
 
 test "accepting a conflicting title keeps local tags and vice versa" {
     let base=Details {title:"old",tags:"one"}
     let local=Details {title:"draft",tags:"two"}
     let latest=Details {title:"other",tags:"one"}
-    let title=detail_plan(base,local,latest,"latest")
-    assert title.field=="title" && title.values.title=="other" && title.values.tags=="two" && title.save
+    let title=detail_plan(base,local,latest,.latest)
+    assert title.field==.title && title.values.title=="other" && title.values.tags=="two" && title.save
     latest.title="old"
     latest.tags="three"
-    let tags=detail_plan(base,local,latest,"latest")
-    assert tags.field=="tags" && tags.values.title=="draft" && tags.values.tags=="three" && tags.save
+    let tags=detail_plan(base,local,latest,.latest)
+    assert tags.field==.tags && tags.values.title=="draft" && tags.values.tags=="three" && tags.save
     latest.tags="TWO, two"
-    let same=detail_plan(base,local,latest,"conflict")
-    assert same.field=="" && same.save
+    let same=detail_plan(base,local,latest,.conflict)
+    assert same.field==.none && same.save
 }
 
-@derive(std.Json)
 priv struct DetailView {
-    priv plan:DetailPlan, priv base:Details, priv phase:str, priv status:str,
+    priv plan:DetailPlan, priv base:Details, priv phase:DetailPhase, priv status:str,
     priv saved:str, priv local:str, priv heading:str, priv accept:str, priv keep:str,
 }
 
@@ -389,94 +399,89 @@ priv fn draft_label(value:str) -> str {if value=="" {"—"} else {value.clone()}
 
 // A choice advances only the chosen baseline. Recompare immediately so a
 // second divergent field still uses its own original value.
-priv fn detail_view(original:Details, local:Details, latest:Details, action:str, phase:str) -> DetailView {
+priv fn detail_view(original:Details, local:Details, latest:Details, action:DetailAction, phase:DetailPhase) -> DetailView {
     let base=original.clone()
     let draft=local.clone()
-    let resolving=action=="conflict" || action=="latest" || action=="mine"
-    if action=="latest" || action=="mine" {
+    let resolving=action==.conflict || action==.latest || action==.mine
+    if action==.latest || action==.mine {
         let choice=detail_plan(original,local,latest,action)
-        if choice.field=="title" {
+        if choice.field==.title {
             base.title=latest.title.clone()
             draft.title=choice.values.title.clone()
-        } else if choice.field=="tags" {
+        } else if choice.field==.tags {
             base.tags=latest.tags.clone()
             draft.tags=choice.values.tags.clone()
         }
     }
-    let plan=detail_plan(base,draft,latest,if resolving {"conflict"} else {action.clone()})
-    let field=plan.field.clone()
-    let next=phase.clone()
-    if resolving && field=="" {base=latest.clone();next="edit"}
-    let saved=match field {"title"=>draft_label(latest.title),"tags"=>draft_label(latest.tags),_=>""}
-    let mine=match field {"title"=>draft_label(plan.values.title),"tags"=>draft_label(plan.values.tags),_=>""}
-    let status=if plan.invalid {"error"} else {next.clone()}
-    DetailView {plan,base,phase:next,status,saved,local:mine,heading:"The saved $field changed",
-        accept:"Use latest $field",keep:"Keep my $field"}
+    let plan=detail_plan(base,draft,latest,if resolving {.conflict} else {action})
+    let field=plan.field
+    let next=phase
+    if resolving && field==.none {base=latest.clone();next=.edit}
+    let saved=match field {.title=>draft_label(latest.title),.tags=>draft_label(latest.tags),_=>""}
+    let mine=match field {.title=>draft_label(plan.values.title),.tags=>draft_label(plan.values.tags),_=>""}
+    let status=if plan.invalid {"error"} else {match next {.conflict=>"conflict",.review=>"review",_=>"edit"}}
+    DetailView {plan,base,phase:next,status,saved,local:mine,heading:"The saved ${field.label()} changed",
+        accept:"Use latest ${field.label()}",keep:"Keep my ${field.label()}"}
 }
 
 test "successive conflict choices advance exactly one baseline at a time" {
     let base=Details {title:"old",tags:"one"}
     let local=Details {title:"my title",tags:""}
     let latest=Details {title:"new",tags:"two"}
-    let first=detail_view(base,local,latest,"mine","conflict")
-    assert first.phase=="conflict" && first.plan.field=="tags" && !first.plan.save
+    let first=detail_view(base,local,latest,.mine,.conflict)
+    assert first.phase==.conflict && first.plan.field==.tags && !first.plan.save
     assert first.base.title=="new" && first.base.tags=="one" && first.local=="—"
-    let second=detail_view(first.base,first.plan.values,latest,"latest",first.phase)
-    assert second.phase=="edit" && second.plan.field=="" && second.plan.save
+    let second=detail_view(first.base,first.plan.values,latest,.latest,first.phase)
+    assert second.phase==.edit && second.plan.field==.none && second.plan.save
     assert second.plan.values.title=="my title" && second.plan.values.tags=="two"
-    assert second.base.tags=="two" && second.plan.exit=="confirm"
+    assert second.base.tags=="two" && second.plan.exit==.confirm
 }
 
-@derive(std.Json)
 priv struct DetailSave {
-    priv phase:str,
     priv freeze:bool,
     priv label:str,
     priv cancel:str,
     priv message:str,
-    priv exit:str,
-    priv submit:str,
+    priv submit:DetailSubmit,
 }
 
 // A rejected retry says nothing about whether the original request reached
 // storage. Only a conflict supplies a new base for editing.
-priv fn detail_save(state:str, frozen:bool, valid:bool) -> DetailSave {
-    let phase=state.clone()
-    if phase=="review" && frozen {phase="uncertain"}
-    let freeze=phase=="uncertain"
-    let submit=match phase {
-        "uncertain"=>"retry",
-        "edit" | "review" if valid=>"write",
-        _=>"ignore",
+priv fn detail_rejection(phase:DetailPhase,status:u64) -> DetailPhase {
+    if phase==.refreshing {return .edit}
+    if status==409 {return .refreshing}
+    if phase==.retrying || unconfirmed_status(status) {return .uncertain}
+    DetailPhase.review
+}
+
+priv fn detail_save(phase:DetailPhase, valid:bool) -> DetailSave {
+    let freeze=phase==.uncertain
+    let submit:DetailSubmit=match phase {
+        .uncertain=>.retry,
+        .edit | .review if valid=>.write,
+        _=>.ignore,
     }
-    let exit=match phase {
-        "retrying"=>"wait",
-        "unavailable"=>"leave",
-        "saving" | "loading" | "uncertain"=>editor_exit(phase),
-        _=>"draft",
-    }
-    DetailSave {phase:phase.clone(),freeze,submit,exit,
-        label:if freeze {"Retry save"} else if phase=="saving" {"Saving…"} else {"Save"},
+    DetailSave {freeze,submit,
+        label:if freeze {"Retry save"} else if phase==.saving {"Saving…"} else {"Save"},
         cancel:if freeze {"Close"} else {"Cancel"},
-        message:match phase {"saving"=>"Updating post details…","uncertain"=>unconfirmed_save,_=>""}}
+        message:match phase {.saving=>"Updating post details…",.uncertain=>unconfirmed_save,_=>""}}
 }
 
 test "details remain frozen after a rejected retry until conflict reconciliation" {
-    let retry=detail_save("review",true,true)
-    assert retry.freeze && retry.submit=="retry" && retry.exit=="leave"
-    let conflict=detail_save("conflict",true,true)
-    assert !conflict.freeze && conflict.submit=="ignore" && conflict.exit=="draft"
-    let saving=detail_save("saving",true,true)
-    assert saving.submit=="ignore" && saving.exit=="wait"
+    assert detail_rejection(.saving,400)==.review
+    assert detail_rejection(.saving,408)==.uncertain
+    assert detail_rejection(.retrying,400)==.uncertain
+    assert detail_rejection(.retrying,409)==.refreshing
+    assert detail_rejection(.refreshing,503)==.edit
 }
 
 test "keeping a title preserves concurrent tag changes even after CSV reformatting" {
     let base=Details {title:"old",tags:"one, two"}
     let draft=Details {title:"mine",tags:"\"one\",two"}
     let latest=Details {title:"other",tags:"three"}
-    let plan=detail_plan(base,draft,latest,"mine")
+    let plan=detail_plan(base,draft,latest,.mine)
     assert plan.values.title=="mine" && plan.values.tags=="three" && plan.save
-    assert plan.exit=="confirm"
+    assert plan.exit==.confirm
 }
 
 @derive(Copy, std.Json)
@@ -1122,8 +1127,8 @@ test "near vertical preset corner drags use vertical motion" {
 test "unfinished quoted tags guard Save without interrupting typing" {
     let base=Details {title:"",tags:""}
     let draft=Details {title:"",tags:"\"clay"}
-    let typing=detail_plan(base,draft,base,"typing")
-    let paused=detail_plan(base,draft,base,"edit")
-    assert !typing.save && !typing.invalid && typing.exit=="confirm"
+    let typing=detail_plan(base,draft,base,.typing)
+    let paused=detail_plan(base,draft,base,.edit)
+    assert !typing.save && !typing.invalid && typing.exit==.confirm
     assert paused.invalid && !paused.save
 }

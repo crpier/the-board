@@ -1,0 +1,29 @@
+namespace board_blood
+
+@derive(std.Json)
+priv struct DetailCard {
+    priv title:str, priv name:str, priv imageLink:str, priv alt:str, priv gif:str, priv links:str,
+}
+
+@derive(std.Json)
+priv struct DetailMount {
+    priv html:str, priv url:str, priv deadline:u64,
+    priv bindings:Vec<blood_web.Subscription<DetailNode,DetailEvent>>,
+}
+
+// Bind intent to the mounted controls, not arbitrary button values. The native
+// submit event covers both the Save button and Enter from either field.
+priv fn detail_mount(id:str) -> DetailMount {
+    DetailMount {html:edit_dialog(),url:with_query("/api/meme","id",id),deadline:editor_timeout("details"),bindings:[
+        blood_web.Subscription {target:.title,event:.input,action:.edit},
+        blood_web.Subscription {target:.tags,event:.input,action:.typing},
+        blood_web.Subscription {target:.tags,event:.blur,action:.blur},
+        blood_web.Subscription {target:.form,event:.submit,action:.submit},
+        blood_web.Subscription {target:.cancel,event:.click,action:.cancel},
+        blood_web.Subscription {target:.reload,event:.click,action:.reload},
+        blood_web.Subscription {target:.accept,event:.click,action:.latest},
+        blood_web.Subscription {target:.mine,event:.click,action:.mine},
+        blood_web.Subscription {target:.keep,event:.click,action:.keep},
+        blood_web.Subscription {target:.confirmDiscard,event:.click,action:.discard},
+    ]}
+}

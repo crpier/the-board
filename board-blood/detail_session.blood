@@ -11,8 +11,8 @@ priv enum DetailEffect { none, read, write, close, stay, discard, restore }
 
 @derive(Copy,std.Json,std.Eq)
 priv enum DetailNode {
-    fields, title, save, cancel, reload, message, conflict, heading, comparisonTitle,
-    saved, local, accept, mine, note, discard, draftTitle, draftTags, keep, focused,
+    form, fields, title, tags, save, cancel, reload, message, conflict, heading, comparisonTitle,
+    saved, local, accept, mine, note, discard, draftTitle, draftTags, keep, confirmDiscard, focused,
 }
 
 @derive(std.Json)
@@ -22,7 +22,7 @@ priv struct DetailWrite {priv title:str, priv tags:str, priv old_title:str, priv
 // it from live fields, even if autofill has changed them in the meantime.
 @derive(std.Json)
 priv struct DetailSession {
-    priv phase:str="loading",
+    priv phase:DetailPhase = .loading,
     priv base:Details=Details {title:"",tags:""},
     priv latest:Details=Details {title:"",tags:""},
     priv pending:Option<DetailWrite> = .None,
@@ -36,13 +36,16 @@ priv struct DetailInput {
     priv remote:Details=Details {title:"",tags:""},
     priv cancelFocused:bool=false,
     priv composing:bool=false,
+    priv id:str="",
+    priv viewer:str="",
+    priv paused:bool=false,
     priv message:str="",
     priv name:str="",
     priv status:u64=0,
 }
 
-@derive(std.Json)
-priv struct DetailTimer {priv event:DetailEvent, priv delay:str}
+@derive(Copy,std.Json)
+priv struct DetailTimer {priv event:DetailEvent, priv delay:u64}
 
 @derive(std.Json)
 priv struct DetailUpdate {
@@ -53,9 +56,12 @@ priv struct DetailUpdate {
     priv values:Option<Details> = .None,
     priv invalid:Option<bool> = .None,
     priv status:str="",
-    priv exit:str="",
+    priv exit:DetailExit = .leave,
     priv freeze:bool=false,
     priv timer:Option<DetailTimer> = .None,
+    priv clearTimer:bool=false,
+    priv blockFields:bool=false,
+    priv card:Option<DetailCard> = .None,
 }
 
 priv fn DetailUpdate.notice(mut update:DetailUpdate,status:str,message:str) {
@@ -69,11 +75,11 @@ priv fn DetailUpdate.refresh(mut update:DetailUpdate,view:DetailView) {
     update.controls.push(blood_web.Control {target:.save,disabled:.Some(!view.plan.save)})
 }
 
-priv fn DetailUpdate.compare(mut update:DetailUpdate,local:Details,action:str) {
-    let view=detail_view(update.session.base,local,update.session.latest,action,"conflict")
-    let pending=view.plan.field!=""
+priv fn DetailUpdate.compare(mut update:DetailUpdate,local:Details,action:DetailAction) {
+    let view=detail_view(update.session.base,local,update.session.latest,action,.conflict)
+    let pending=view.plan.field!=.none
     update.session.base=view.base.clone()
-    update.session.phase=view.phase.clone()
+    update.session.phase=view.phase
     update.values=.Some(view.plan.values.clone())
     update.controls=[
         blood_web.Control {target:.fields,disabled:.Some(false)},
@@ -94,15 +100,18 @@ priv fn DetailUpdate.compare(mut update:DetailUpdate,local:Details,action:str) {
 
 priv fn DetailUpdate.depart(mut update:DetailUpdate,input:DetailInput) {
     let state=update.session
-    let save=detail_save(state.phase,state.pending.is_some(),false)
-    update.exit=if save.exit=="draft" {detail_plan(state.base,input.local,state.latest,"edit").exit} else {save.exit.clone()}
-    if input.event==.departure || update.exit=="wait" {return}
-    if update.exit=="leave" {update.effect=.close;return}
+    update.exit=match state.phase {
+        .saving | .retrying | .refreshing=>.wait,
+        .unavailable | .loading | .uncertain=>.leave,
+        .edit | .review | .conflict=>detail_plan(state.base,input.local,state.latest,.edit).exit,
+    }
+    if input.event==.departure || update.exit==.wait {return}
+    if update.exit==.leave {update.effect=.close;return}
     if state.confirming {
         if input.event==.discard {update.effect=.discard}
         if input.event==.keep || input.event==.escape {
             update.effect=.stay
-            let pending=state.phase=="conflict"
+            let pending=state.phase==.conflict
             update.session.confirming=false
             update.controls=[blood_web.Control {target:.discard,hidden:.Some(true)}]
             update.focus=if pending {.Some(.comparisonTitle)} else {.Some(.focused)}
@@ -120,15 +129,16 @@ priv fn DetailUpdate.depart(mut update:DetailUpdate,input:DetailInput) {
 
 priv fn DetailUpdate.submit(mut update:DetailUpdate,local:Details) {
     let state=update.session
-    let valid=detail_plan(state.base,local,state.latest,"edit").save
-    let plan=detail_save(state.phase,state.pending.is_some(),valid)
-    if plan.submit=="ignore" || state.confirming {return}
-    if plan.submit=="write" {
+    let valid=state.phase!=.uncertain && detail_plan(state.base,local,state.latest,.edit).save
+    let plan=detail_save(state.phase,valid)
+    if plan.submit==.ignore || state.confirming {return}
+    if plan.submit==.write {
         update.session.pending=.Some(DetailWrite {title:local.title.clone(),tags:local.tags.clone(),
             old_title:state.base.title.clone(),old_tags:state.base.tags.clone()})
     }
-    update.session.phase=if plan.freeze {"retrying"} else {"saving"}
-    let saving=detail_save("saving",false,false)
+    update.session.phase=if plan.freeze {.retrying} else {.saving}
+    let saving=detail_save(.saving,false)
+    update.clearTimer=true
     update.effect=.write
     update.focus=.Some(.heading)
     update.controls=[
@@ -140,47 +150,45 @@ priv fn DetailUpdate.submit(mut update:DetailUpdate,local:Details) {
 }
 
 priv fn DetailUpdate.rejected(mut update:DetailUpdate,input:DetailInput) {
-    let reloadFailed=input.event==.unavailable
-    let reason=if reloadFailed {"edit"} else {editor_failure(["editor-failure","details","${input.status}",input.name.clone(),"false"])}
-    let valid=detail_plan(update.session.base,input.local,update.session.latest,"edit").save
-    let plan=detail_save(reason,update.session.phase=="retrying",valid)
-    let read=reason=="conflict"
+    let phase=detail_rejection(update.session.phase,input.status)
+    let valid=detail_plan(update.session.base,input.local,update.session.latest,.edit).save
+    let plan=detail_save(phase,valid)
+    let read=phase==.refreshing
+    update.session.phase=phase
     update.freeze=plan.freeze
     if !plan.freeze {update.session.pending=.None}
     update.controls=[
-        blood_web.Control {target:.save,disabled:.Some(plan.submit=="ignore"),text:.Some(plan.label.clone())},
+        blood_web.Control {target:.save,disabled:.Some(plan.submit==.ignore),text:.Some(plan.label.clone())},
         blood_web.Control {target:.cancel,disabled:.Some(read),text:.Some(plan.cancel.clone())},
         blood_web.Control {target:.fields,disabled:.Some(read)},
     ]
     // A conflict read is still part of the save. Block departure until it
     // resolves; a failed refresh must not replace the previous baseline.
     if read {
-        update.session.phase="saving"
         update.effect=.read
     } else {
-        update.session.phase=plan.phase.clone()
         update.notice("error",if plan.message=="" {input.message.clone()} else {plan.message.clone()})
         update.focus=if plan.freeze {.Some(.save)} else {.Some(.focused)}
     }
 }
 
 priv fn detail_step(session:DetailSession,input:DetailInput) -> DetailUpdate {
-    let update=DetailUpdate {session:session.clone(),freeze:session.phase=="uncertain" || session.phase=="retrying"}
+    let update=DetailUpdate {session:session.clone(),freeze:session.phase==.uncertain || session.phase==.retrying}
     match input.event {
-        .open | .progress=>{
+        .open | .progress if session.phase==.loading=>{
             update.notice("loading","Loading current details…")
             if input.event==.open {update.effect=.read;update.focus=.Some(.heading)}
         },
         .reload=>{
-            if session.phase=="unavailable" {
-                update.session.phase="loading"
+            if session.phase==.unavailable {
+                update.session.phase=.loading
                 update.effect=.read
                 update.controls=[blood_web.Control {target:.reload,ariaDisabled:.Some(true)}]
-                update.timer=.Some(DetailTimer {event:.progress,delay:editor_deadline("progress")})
+                update.timer=.Some(DetailTimer {event:.progress,delay:editor_timeout("progress")})
             }
         },
-        .unavailable if session.phase=="loading"=>{
-            update.session.phase="unavailable"
+        .unavailable if session.phase==.loading=>{
+            update.session.phase=.unavailable
             update.controls=[
                 blood_web.Control {target:.reload,hidden:.Some(false),ariaDisabled:.Some(false)},
                 blood_web.Control {target:.save,hidden:.Some(true)},
@@ -188,8 +196,8 @@ priv fn detail_step(session:DetailSession,input:DetailInput) -> DetailUpdate {
             update.notice("unavailable",if input.name=="TimeoutError" {"Loading timed out."} else {input.message.clone()})
             if !input.cancelFocused {update.focus=.Some(.reload)}
         },
-        .loaded if session.phase=="loading"=>{
-            update.session.phase="edit"
+        .loaded if session.phase==.loading=>{
+            update.session.phase=.edit
             update.session.base=input.remote.clone()
             update.values=.Some(input.remote.clone())
             update.controls=[
@@ -197,36 +205,55 @@ priv fn detail_step(session:DetailSession,input:DetailInput) -> DetailUpdate {
                 blood_web.Control {target:.save,hidden:.Some(false)},
                 blood_web.Control {target:.fields,disabled:.Some(false)},
             ]
-            update.refresh(detail_view(input.remote,input.remote,session.latest,"edit","edit"))
+            update.refresh(detail_view(input.remote,input.remote,session.latest,.edit,.edit))
             if !input.cancelFocused {update.focus=.Some(.title)}
         },
-        .loaded=>{
+        .loaded if session.phase==.refreshing=>{
             update.session.latest=input.remote.clone()
-            update.compare(input.local,"conflict")
+            update.compare(input.local,.conflict)
         },
-        .mine=>update.compare(input.local,"mine"),
-        .latest=>update.compare(input.local,"latest"),
+        .mine if session.phase==.conflict=>update.compare(input.local,.mine),
+        .latest if session.phase==.conflict=>update.compare(input.local,.latest),
         .edit | .typing | .blur=>{
-            if session.phase=="edit" || session.phase=="review" {
+            update.clearTimer=true
+            if session.phase==.edit || session.phase==.review {
                 let typing=input.event==.typing
-                update.refresh(detail_view(session.base,input.local,session.latest,if typing {"typing"} else {"edit"},session.phase))
+                update.refresh(detail_view(session.base,input.local,session.latest,if typing {.typing} else {.edit},session.phase))
                 if typing && !input.composing {
-                    update.timer=.Some(DetailTimer {event:.edit,delay:editor_deadline("tag-pause")})
+                    update.timer=.Some(DetailTimer {event:.edit,delay:editor_timeout("tag-pause")})
                 }
             }
         },
         .submit=>update.submit(input.local),
-        .saved=>{update.effect=.restore},
-        .unavailable | .rejected=>update.rejected(input),
+        .saved if session.phase==.saving || session.phase==.retrying=>{update.effect=.restore},
+        .unavailable if session.phase==.refreshing=>update.rejected(input),
+        .rejected if session.phase==.saving || session.phase==.retrying=>update.rejected(input),
+        .open | .progress | .loaded | .unavailable | .rejected | .mine | .latest | .saved=>{},
         .departure | .cancel | .escape | .keep | .discard=>update.depart(input),
     }
+    if input.event==.loaded || input.event==.unavailable {update.clearTimer=true}
+    update.blockFields=update.session.phase==.conflict
     update
 }
 
 priv fn details_event(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
+    if args.len()<3 {return "invalid"}
     let session:DetailSession=std.json.decode(args[1]) ?? return "invalid"
     let input:DetailInput=std.json.decode(args[2]) ?? return "invalid"
+    if input.event==.loaded {
+        // Metadata and the edit baseline must come from the same authorized row.
+        let rows:Vec<Post> = std.json.decode(args.get_cloned(3) ?? "") ?? []
+        if (session.phase==.loading || session.phase==.refreshing) && input.viewer!="" &&
+            rows.len()==1 && rows[0].id==input.id && rows[0].author==input.viewer {
+            input.remote=Details {title:rows[0].title.clone(),tags:rows[0].tags.clone()}
+            let update=detail_step(session,input)
+            update.card=.Some(editor_card(rows[0],input.paused))
+            return std.json.encode(update)
+        }
+        input.event=.unavailable
+        input.message="Post unavailable."
+    }
+    if input.event==.unavailable && input.message=="" {input.message="Couldn’t load the latest details."}
     std.json.encode(detail_step(session,input))
 }
 
@@ -236,23 +263,25 @@ test "editor retries keep the original snapshot, guard saving and reconcile only
     let submit=DetailInput {event:.submit,local:local.clone()}
     let failed=DetailInput {event:.rejected,status:503,local:local.clone()}
     let leave=DetailInput {event:.departure,local:local.clone()}
-    let first=detail_step(DetailSession {phase:"edit",base},submit)
-    assert first.effect==.write && detail_step(first.session,leave).exit=="wait"
+    let first=detail_step(DetailSession {phase:.edit,base},submit)
+    assert first.effect==.write && detail_step(first.session,leave).exit==.wait
     let uncertain=detail_step(first.session,failed)
-    assert uncertain.freeze && detail_step(uncertain.session,leave).exit=="leave"
+    assert uncertain.freeze && detail_step(uncertain.session,leave).exit==.leave
     submit.local.title="autofill"
     let retry=detail_step(uncertain.session,submit)
     let .Some(snapshot)=retry.session.pending.clone() else {assert false;return}
-    assert snapshot.title=="changed" && detail_step(retry.session,leave).exit=="wait"
+    assert snapshot.title=="changed" && detail_step(retry.session,leave).exit==.wait
     failed.status=400
     assert detail_step(retry.session,failed).freeze
     failed.status=409
     let read=detail_step(retry.session,failed)
-    assert read.effect==.read && detail_step(read.session,leave).exit=="wait"
+    let offline=detail_step(read.session,DetailInput {event:.unavailable,local:local.clone()})
+    assert offline.session.phase==.edit && offline.session.base.title=="first" && !offline.freeze
+    assert read.effect==.read && detail_step(read.session,leave).exit==.wait
     let loaded=detail_step(read.session,DetailInput {event:.loaded,local:local.clone(),remote:Details {title:"remote",tags:"also"}})
     assert loaded.focus==.Some(.comparisonTitle) && loaded.session.pending.is_none()
     let mine=detail_step(loaded.session,DetailInput {event:.mine,local:local.clone()})
-    assert mine.session.base.title=="remote" && mine.session.phase=="conflict"
+    assert mine.session.base.title=="remote" && mine.session.phase==.conflict
     let confirm=detail_step(mine.session,DetailInput {event:.escape,local:local.clone()})
     assert confirm.session.confirming && confirm.focus==.Some(.keep)
     assert detail_step(confirm.session,DetailInput {event:.escape,local:local.clone()}).focus==.Some(.comparisonTitle)
@@ -270,14 +299,27 @@ test "editor retries defer progress and respect cancel focus" {
 
 test "editor wire starts without draft data and round trips the session" {
     let input=r#"{"event":"open","local":{"title":"","tags":""}}"#
-    let opened:DetailUpdate=std.json.decode(details_event(["details-event","{}",input.clone()]))?
+    let opened:DetailUpdate=std.json.decode(details_event(["details-event","{}",input]))?
     assert opened.effect==.read
-    let loaded:DetailUpdate=std.json.decode(details_event(["details-event",std.json.encode(opened.session),input.replace("open","loaded")]))?
-    assert loaded.session.phase=="edit"
+    let response=r#"{"event":"loaded","id":"p","viewer":"a","local":{"title":"","tags":""}}"#
+    let rows=r#"[{"id":"p","created":10,"title":"<title>","author":"a","name":"A&B","kind":"video","visibility":"public","tags":"dogs","description":"clip","transcript":"","ocr":"","ai_tags":"","indexed":1,"corrected":0,"revision":7,"provider":"","model":"","safety":"","reported":0,"alternates":0,"original":""}]"#
+    let args:Vec<str> = ["details-event",std.json.encode(opened.session),response,rows]
+    let loaded:DetailUpdate=std.json.decode(details_event(args))?
+    let .Some(card)=loaded.card else {assert false;return}
+    assert loaded.session.phase==.edit && loaded.clearTimer && card.title==loaded.session.base.title
+    assert card.name=="A&B" && card.links.contains("dogs") && card.alt=="clip"
+    args[2]=args[2].replace("\"a\"","\"other\"")
+    let wrong:DetailUpdate=std.json.decode(details_event(args))?
+    assert wrong.session.phase==.unavailable && wrong.card.is_none() && wrong.values.is_none()
 }
 
 test "detail controls have unique handles in the mounted dialog" {
-    let html=edit_dialog()
+    let mount=detail_mount("a&b")
+    assert mount.url=="/api/meme?id=a%26b" && mount.deadline==15000
+    let html=mount.html
+    for binding in mount.bindings {
+        assert html.split("data-detail=${std.json.encode(binding.target)}").len()==2
+    }
     let controls:Vec<DetailNode> = [.fields,.title,.save,.cancel,.reload,.message,.conflict,.heading,.comparisonTitle,
         .saved,.local,.accept,.mine,.note,.discard,.draftTitle,.draftTags,.keep]
     for node in controls {
@@ -286,14 +328,16 @@ test "detail controls have unique handles in the mounted dialog" {
 }
 
 test "tag composition postpones diagnostics without allowing an invalid save" {
-    let state=DetailSession {phase:"edit"}
+    let state=DetailSession {phase:.edit}
     let input=DetailInput {event:.typing,local:Details {title:"new",tags:"\"unfinished"},composing:true}
     let typing=detail_step(state,input)
-    assert typing.timer.is_none() && typing.invalid==.Some(false)
+    assert typing.clearTimer && typing.timer.is_none() && typing.invalid==.Some(false)
     input.composing=false
-    assert detail_step(state,input).timer.is_some()
+    let .Some(timer)=detail_step(state,input).timer else {assert false;return}
+    assert timer.event==.edit && timer.delay==800
     input.event=.blur
-    assert detail_step(state,input).invalid==.Some(true)
+    let blurred=detail_step(state,input)
+    assert blurred.clearTimer && blurred.invalid==.Some(true)
     input.event=.submit
     assert detail_step(state,input).effect==.none
 }

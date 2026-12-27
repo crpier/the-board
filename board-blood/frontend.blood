@@ -111,19 +111,12 @@ priv fn next_page(mut v:web.View<u32>,label:str,id:str) {
 
 // Refresh only metadata when opening the editor. Replacing the whole card
 // would detach playback controls and the dialog's current focus target.
-priv fn editor_card(args:Vec<str>) -> str {
-    if args.len()!=5 || args[2]=="" {return "unavailable"}
-    let rows: Vec<Post> = std.json.decode(args[3]) ?? return "unavailable"
-    if rows.len()!=1 || rows[0].id!=args[1] || rows[0].author!=args[2] {return "unavailable"}
-    let post=rows[0]
+priv fn editor_card(post:Post,paused:bool) -> DetailCard {
     let title=card_title(post)
     let alt=accessible_text(post,title)
-    let gif=if args[4]=="true" {"Play"} else {"Stop"}
-    let v=web.View.new<u32>()
-    v.span { v => v.data("image-link",image_link(title,alt)); v.text(title) }
-    v.el("img") { v => v.alt(alt); v.aria_label("$gif GIF: $alt") }
-    v.raw_html(web.SafeHtml.raw_trusted(tag_links(post.tags)))
-    v.render_html(.Static)
+    let gif=if paused {"Play"} else {"Stop"}
+    DetailCard {name:post.name.clone(),imageLink:image_link(title,alt),gif:"$gif GIF: $alt",
+        links:tag_links(post.tags),title,alt}
 }
 
 priv fn image_link(title:str,alt:str) -> str {
