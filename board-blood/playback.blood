@@ -190,7 +190,7 @@ test "mobile header ignores jitter and stays visible near the top and during int
     assert header_motion(110.0,100.0,true,false)==.Show
 }
 
-// Unselected arrow navigation starts from the first card. Keyboard stepping
+// Arrow navigation follows the reading position after scrolling. Keyboard stepping
 // still focuses it on the first keystroke, even in a one-card collection.
 @derive(Copy,std.Eq,std.Json)
 priv struct Arrows { priv previous:bool=false, priv next:bool=false }

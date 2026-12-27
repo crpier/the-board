@@ -439,6 +439,25 @@ export function browse(app, board, route, routeBusy) {
 
   let frame = 0;
 
+  function scheduleFrame() {
+    frame ||= requestAnimationFrame(() => {
+      frame = 0;
+
+      // Hit-test the card itself, not a floating menu or other descendant.
+      const middle = arrows[0]?.getClientRects().length
+        ? document.elementsFromPoint(innerWidth / 2, innerHeight / 2)
+        : [];
+
+      const center = cards.indexOf(middle.find((node) => node.matches("article[data-post]")));
+      const limit = document.documentElement.scrollHeight - innerHeight;
+      send({
+        Frame: { mobile: mobile.matches, engaged: header.matches(mount.engaged), center, limit },
+      });
+    });
+  }
+
+  scheduleFrame();
+
   const point = (event) => ({
     pointer: event.pointerId,
     x: Math.round(event.clientX),
@@ -460,16 +479,16 @@ export function browse(app, board, route, routeBusy) {
     mount.bindings,
     {
       help,
-      observe,
+      observe() {
+        observe();
+        scheduleFrame();
+      },
       reset: () => send("Breakpoint"),
       editing: () => send("Editing"),
       random: (event) => send({ Random: sample(event, mount.modifiers) }, event),
       scroll() {
         send("Scroll");
-        frame ||= requestAnimationFrame(() => {
-          frame = 0;
-          send({ Frame: { mobile: mobile.matches, engaged: header.matches(mount.engaged) } });
-        });
+        scheduleFrame();
       },
       reveal: () =>
         send({ Header: { mobile: mobile.matches, hidden: header.classList.contains("away") } }),

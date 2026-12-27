@@ -7,6 +7,8 @@ priv struct CardStream {
     priv detail:bool,
     priv blocked:bool,
     priv count:i64,
+    // A scroll can move the arrow origin, never authorize a post command.
+    priv arrow_origin:i64 = 0,
     priv selected:i64 = -1,
     priv selected_y:f64 = 0.0,
     priv last_y:f64,
@@ -23,7 +25,7 @@ priv enum CardEvent {
     Player {input:PlaybackEvent},
     Moved {index:i64},
     Scroll,
-    Frame {mobile:bool, engaged:bool},
+    Frame {mobile:bool, engaged:bool, center:i64, limit:f64},
     Header {mobile:bool, hidden:bool},
     Breakpoint,
     CancelPrefix,
@@ -75,7 +77,8 @@ priv struct CardUpdate {
 
 priv fn update_arrows(mut plan:CardUpdate) {
     let state=plan.state
-    let enabled=arrow_state(state.detail,state.count,state.selected,state.blocked)
+    let origin=if state.selected>=0 {state.selected} else {state.arrow_origin}
+    let enabled=arrow_state(state.detail,state.count,origin,state.blocked)
     plan.effects.push(.Arrows {previous:enabled.previous,next:enabled.next})
 }
 
@@ -189,7 +192,16 @@ priv fn card_update(state:CardStream,event:CardEvent,y:f64) -> CardUpdate {
             plan.effects.push(.Autoplay {reason:.step,index})
         },
         .Scroll=>check_selection(mut plan,y),
-        .Frame {mobile,engaged}=>{
+        .Frame {mobile,engaged,center,limit}=>{
+            if !state.detail && state.count>0 {
+                // Keep the last reading position across gaps between cards.
+                let origin=if y<=0.0 {0} else if y>=limit-1.0 {state.count-1}
+                    else if center>=0 && center<state.count {center} else {state.arrow_origin}
+                if origin!=state.arrow_origin {
+                    plan.state.arrow_origin=origin
+                    if state.selected<0 {update_arrows(mut plan)}
+                }
+            }
             if state.last_y!=y {
                 let motion=header_motion(state.header_y,y,mobile,engaged)
                 if motion!=.Keep {
@@ -222,7 +234,7 @@ priv fn card_update(state:CardStream,event:CardEvent,y:f64) -> CardUpdate {
         },
         .Arrow {direction}=>{
             check_selection(mut plan,y)
-            move_card(mut plan,direction,0,false)
+            move_card(mut plan,direction,state.arrow_origin,false)
         },
         .Key {input,focused,playing}=>card_key(mut plan,input.clone(),focused,playing,y),
         .Touch {input,index}=>card_touch(mut plan,touch_input(input,index),index,y),
@@ -341,7 +353,7 @@ test "append unlocks next without losing selection, then step settles at actual 
     let landed=card_update(step.state,.Moved {index:1},150.5)
     assert landed.state.selected==1 && landed.state.header_y==150.5
     assert landed.effects[1] is .Autoplay {reason:.step,index:1}
-    assert card_update(landed.state,.Frame {mobile:true,engaged:false},150.5).effects.is_empty()
+    assert card_update(landed.state,.Frame {mobile:true,engaged:false,center:1,limit:500.0},150.5).effects.is_empty()
     let header=card_update(landed.state,.Header {mobile:true,hidden:true},0.0)
     let .Restore {y}=header.effects[1] else {assert false;return}
     assert y==150.5
@@ -387,4 +399,21 @@ test "replacement restores only an explicit selection on the same card and pixel
     let scrolled=card_update(state,remember,1.0)
     assert scrolled.restore.is_none() && scrolled.state.selected== -1
     assert std.json.encode(scrolled.effects)==r#"[{"Arrows":{"previous":false,"next":true}}]"#
+}
+
+test "scrolling moves only the side arrow origin, including at the ends of the feed" {
+    let state=CardStream {detail:false,blocked:false,count:8,last_y:100.0,header_y:100.0,selected:1,selected_y:100.0}
+    let away=card_update(state,.Scroll,600.0)
+    let frame=CardEvent.Frame {mobile:false,engaged:false,center:5,limit:800.0}
+    let read=card_update(away.state,frame,600.0)
+    assert read.state.selected== -1 && read.state.arrow_origin==5
+    assert read.effects[0] is .Arrows {previous:true,next:true}
+    let next=card_update(read.state,.Arrow {direction:.next},600.0)
+    assert next.effects[3] is .Move {index:6,..}
+    let end=card_update(read.state,frame,800.0)
+    assert end.effects[0] is .Arrows {previous:true,next:false}
+    let previous=card_update(end.state,.Arrow {direction:.previous},800.0)
+    assert previous.effects[3] is .Move {index:6,..}
+    let top=card_update(end.state,frame,0.0)
+    assert top.effects[0] is .Arrows {previous:false,next:true}
 }
