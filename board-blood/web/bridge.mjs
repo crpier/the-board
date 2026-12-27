@@ -8,44 +8,39 @@ function scalar(value) {
 
 // A request owns its Wasm heap. Never retain one viewer's buffers for the next.
 export function bridge(module) {
-  const instance = new WebAssembly.Instance(module);
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const read = (ptr, len) => decoder.decode(new Uint8Array(memory.buffer, ptr >>> 0, len));
+  let reply;
+
+  const instance = new WebAssembly.Instance(module, {
+    env: {
+      // Blood lends the result only until this synchronous import returns.
+      board_reply(ptr, len) {
+        if (len > 0 && len <= 16 * 1024 * 1024) reply = read(ptr, len);
+      },
+    },
+  });
+
   instance.exports.__wasm_call_ctors?.();
   const { blood_alloc, blood_free, memory, board_dispatch, still_format } = instance.exports;
 
   function board(...args) {
     const bytes = new TextEncoder().encode(JSON.stringify(args.map(scalar)));
 
-    // Search plans carry separate creator and content patterns for up to 24 terms.
-    const large =
-      args[0] === "query" ||
-      args[0] === "statement" ||
-      (args[0] === "view" && args[1] === "create");
-
-    // Each one-character word may expand into both a word and a glyph record.
-    const capacity =
-      args[0] === "caption-words"
-        ? 8192 + bytes.length * 64
-        : (large ? 65536 : 8192) + bytes.length * 8;
-
-    if (capacity > 16 * 1024 * 1024) throw Error("Board page too large");
-    // Wasm i32 results arrive in JavaScript as signed integers.
+    if (bytes.length > 2 * 1024 * 1024) throw Error("Board page too large");
     const input = blood_alloc(bytes.length, 16) >>> 0;
-    let output = 0;
 
     if (!input) throw Error("Board allocation failed");
 
     try {
-      output = blood_alloc(capacity, 16) >>> 0;
-
-      if (!output) throw Error("Board allocation failed");
       new Uint8Array(memory.buffer, input, bytes.length).set(bytes);
-      const length = board_dispatch(input, bytes.length, output, capacity);
+      board_dispatch(input, bytes.length);
 
-      if (!length) throw Error("Unknown operation or output too large");
+      if (!reply) throw Error("Unknown operation or output too large");
 
-      return new TextDecoder().decode(new Uint8Array(memory.buffer, output, length));
+      return reply;
     } finally {
-      if (output) blood_free(output, capacity);
+      reply = undefined;
       blood_free(input, bytes.length);
     }
   }

@@ -1,10 +1,10 @@
 namespace board_blood
 
 // Keep snapshot-specific rules out of both online dispatch tables.
-pub fn offline(input:[u8],mut output:[u8]) -> u32 {
-    let text=std.text.from_utf8_slice(input) ?? return 0
-    let args: Vec<str> = std.json.decode(text) ?? return 0
-    respond(convert_record(args),mut output)
+pub fn offline(input:[u8]) -> str {
+    let text=std.text.from_utf8_slice(input) ?? return ""
+    let args: Vec<str> = std.json.decode(text) ?? return ""
+    convert_record(args)
 }
 
 @derive(std.Json)

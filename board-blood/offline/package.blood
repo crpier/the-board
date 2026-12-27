@@ -3,5 +3,8 @@ Package {
     entry: "board_offline.dispatch"
     deps: [Dep { name: "board_blood" }]
     caps: []
-    ffi: Ffi { symbols: ["board_dispatch"] }
+    ffi: Ffi {
+        symbols: ["board_dispatch","board_reply"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
 }

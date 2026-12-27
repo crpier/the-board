@@ -3,5 +3,8 @@ Package {
     entry: "board_browser.dispatch"
     deps: [Dep { name: "board_blood" }]
     caps: []
-    ffi: Ffi { symbols: ["board_dispatch","still_format"] }
+    ffi: Ffi {
+        symbols: ["board_dispatch","still_format","board_reply"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
 }

@@ -52,27 +52,44 @@ await test("control plans preserve native focusability and unchanged live text",
   );
 });
 
-await test("Wasm initialization runs once and failed output allocation releases input", (t) => {
+await test("Wasm replies are borrowed synchronously, bounded and cleared on every exit", (t) => {
   const calls = [];
-  t.mock.method(WebAssembly, "Instance", function () {
-    let allocations = 0;
-
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  let mode = "grow";
+  t.mock.method(WebAssembly, "Instance", function (_, { env }) {
     return {
       exports: {
+        memory,
         __wasm_call_ctors: () => calls.push("init"),
-        blood_alloc() {
-          allocations++;
-
-          return allocations % 2 ? -16 : 0;
-        },
+        blood_alloc: () => (mode === "oom" ? 0 : 16),
         blood_free: (ptr) => calls.push(ptr),
+        board_dispatch() {
+          if (mode === "oversize") return env.board_reply(0, 16 * 1024 * 1024 + 1);
+
+          if (mode === "empty") return;
+          memory.grow(1);
+          const bytes = new TextEncoder().encode("☀ café");
+          const view = new Uint8Array(memory.buffer, 65536, bytes.length);
+          view.set(bytes);
+          env.board_reply(65536, bytes.length);
+          view.fill(0);
+
+          if (mode === "trap") throw Error("trap");
+        },
       },
     };
   });
   const dispatch = bridge(wasm);
+  assert.equal(dispatch("query", "feed"), "☀ café");
+  mode = "trap";
+  assert.throws(() => dispatch("query", "feed"), /trap/);
+  mode = "empty";
+  assert.throws(() => dispatch("query", "feed"), /Unknown operation/);
+  mode = "oversize";
+  assert.throws(() => dispatch("query", "feed"), /output too large/);
+  mode = "oom";
   assert.throws(() => dispatch("query", "feed"), /allocation failed/);
-  assert.throws(() => dispatch("query", "feed"), /allocation failed/);
-  assert.deepEqual(calls, ["init", 0xfffffff0, 0xfffffff0]);
+  assert.deepEqual(calls, ["init", 16, 16, 16, 16]);
 });
 
 await test("browser and Worker exports only dispatch their own operations", () => {

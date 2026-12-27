@@ -14,11 +14,11 @@ test "media and discovery share the ready audience predicate" {
     }
 }
 
-pub fn server(input: [u8], mut output: [u8]) -> u32 {
+pub fn server(input:[u8]) -> str {
     let text = std.text.from_utf8_slice(input) ?? ""
     let args: Vec<str> = std.json.decode(text) ?? []
-    if args.len() < 2 { return 0 }
-    let result = match args[0] {
+    if args.len() < 2 { return "" }
+    match args[0] {
         "preview-target" => preview_target(args),
         "still-limit" => "${still_megabytes*1048576}",
         "unfurl" => if args.len()==7 { unfurl(args) } else { "" },
@@ -62,14 +62,13 @@ pub fn server(input: [u8], mut output: [u8]) -> u32 {
         "sample" => if args.len()==3 {normalize_sample(args[1],args[2])} else {"invalid"},
         _ => "",
     }
-    respond(result,mut output)
 }
 
-pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
-    let text=std.text.from_utf8_slice(input) ?? return 0
-    let args: Vec<str> = std.json.decode(text) ?? return 0
-    if args.len()<2 {return 0}
-    let result=match args[0] {
+pub fn canvas(input:[u8]) -> str {
+    let text=std.text.from_utf8_slice(input) ?? return ""
+    let args: Vec<str> = std.json.decode(text) ?? return ""
+    if args.len()<2 {return ""}
+    match args[0] {
         "creator-request" => creator_request(args[1]),
         "studio" => studio_event(args),
         "template-intent" => template_intent(args),
@@ -108,14 +107,13 @@ pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
         "confirmation" => confirmation(args),
         _=>"",
     }
-    respond(result,mut output)
 }
 
-pub fn browser(input: [u8], mut output: [u8]) -> u32 {
+pub fn browser(input:[u8]) -> str {
     let text = std.text.from_utf8_slice(input) ?? ""
     let args: Vec<str> = std.json.decode(text) ?? []
-    if args.len() < 2 { return 0 }
-    let result = match args[0] {
+    if args.len() < 2 { return "" }
+    match args[0] {
         "view" => render(args),
         "app" => application(args),
         "notice" => notice_clock(args),
@@ -213,11 +211,4 @@ pub fn browser(input: [u8], mut output: [u8]) -> u32 {
         "selection" => selection_json(args),
         _ => "",
     }
-    respond(result,mut output)
-}
-
-priv fn respond(result:str,mut output:[u8]) -> u32 {
-    if result.len() > output.len() { return 0 }
-    for i in 0..result.len() { output[i] = std.text.byte(result, i) }
-    result.len().to_u32()
 }

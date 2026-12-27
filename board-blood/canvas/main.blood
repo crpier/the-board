@@ -1,6 +1,10 @@
 namespace board_canvas
 
+priv extern service Host {
+    fn reply(text:[u8]) = "board_reply"
+}
+
 @export("board_dispatch")
-pub fn dispatch(input:[u8],mut output:[u8]) -> u32 {
-    board_blood.canvas(input,mut output)
+pub fn dispatch(input:[u8]) needs { Host } {
+    Host.reply(board_blood.canvas(input))
 }
