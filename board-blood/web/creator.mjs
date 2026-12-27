@@ -316,7 +316,7 @@ export function setupCanvas(board, browser) {
     if (action !== "drag" && action !== "stretch") stopDrag();
     const origin = dragging?.origin ?? JSON.stringify(state);
 
-    const result = board("compose", origin, action, String(a), String(b), ...extra);
+    const result = board("compose", origin, action, a, b, ...extra);
 
     if (!result.startsWith("{")) throw Error(result);
     const change = JSON.parse(result);
@@ -419,7 +419,7 @@ export function setupCanvas(board, browser) {
       action,
       ids[0] ?? "",
       accepted ?? String(Boolean(pending)),
-      String(ids.length),
+      ids.length,
     );
 
     if (effect === "clear") {
@@ -448,7 +448,7 @@ export function setupCanvas(board, browser) {
   }
 
   async function decode(file, effect, templateId, request) {
-    const check = board("creator-image", file.type, String(file.size));
+    const check = board("creator-image", file.type, file.size);
 
     if (check !== "ok") throw Error(check);
 
@@ -459,7 +459,7 @@ export function setupCanvas(board, browser) {
 
     if (request !== studio.ticket || !form.isConnected) return image.close();
 
-    const initial = board("creator-image", "decoded", String(image.width), String(image.height));
+    const initial = board("creator-image", "decoded", image.width, image.height);
 
     if (!initial.startsWith("{")) {
       image.close();
@@ -689,10 +689,10 @@ export function setupCanvas(board, browser) {
     const action = board(
       "creator-key",
       event.key,
-      String(Boolean(dragging)),
-      String(state.layers.length),
+      Boolean(dragging),
+      state.layers.length,
       scope,
-      String(event.altKey || event.metaKey || event.ctrlKey),
+      event.altKey || event.metaKey || event.ctrlKey,
     );
 
     if (action === "ignore") return;
@@ -733,10 +733,10 @@ export function setupCanvas(board, browser) {
         "target",
         JSON.stringify(state),
         "hit",
-        String(event.clientX - box.left),
-        String(event.clientY - box.top),
-        String(box.width),
-        String(box.height),
+        event.clientX - box.left,
+        event.clientY - box.top,
+        box.width,
+        box.height,
       );
 
       if (index === "none") return;
@@ -925,7 +925,7 @@ export function setupCanvas(board, browser) {
         const request = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
         const result = await transfer(action, pending[form], request);
         signal.throwIfAborted();
-        const reply = board("upload-reply", action, String(lookup), JSON.stringify(result));
+        const reply = board("upload-reply", action, lookup, JSON.stringify(result));
 
         if (reply.startsWith("{")) return JSON.parse(reply);
 
@@ -994,7 +994,7 @@ export function setupCanvas(board, browser) {
       reset();
       void loadTemplate();
 
-      return board("upload-receipt", result.id, String(result.processing), "creator", "");
+      return board("upload-receipt", result.id, result.processing, "creator", "");
     },
     suspend() {
       templateRequest?.abort();

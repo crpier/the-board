@@ -45,7 +45,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
       id,
       viewer,
       JSON.stringify(rows),
-      String(image?.ariaHidden === "true"),
+      image?.ariaHidden === "true",
     );
 
     if (markup === "unavailable") throw Error("Post unavailable.");
@@ -232,13 +232,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
 
       if (!visit.aborted) restoreAction(board, id, "edit");
     } catch (error) {
-      const state = board(
-        "editor-failure",
-        "details",
-        String(error.status ?? 0),
-        error.name,
-        "false",
-      );
+      const state = board("editor-failure", "details", error.status ?? 0, error.name, "false");
 
       const next = savePlan(state);
       retry = next.freeze ? data : null;

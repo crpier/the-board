@@ -7,7 +7,7 @@ async function save(request) {
   try {
     board = bridge(await WebAssembly.compileStreaming(fetch("/creator.wasm")));
     const mime = request.headers.get("content-type") ?? "";
-    const raw = board("share-policy", mime, String(Boolean(request.body)));
+    const raw = board("share-policy", mime, Boolean(request.body));
 
     if (!raw.startsWith("{")) throw Error(raw);
     const policy = JSON.parse(raw);

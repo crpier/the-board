@@ -41,10 +41,10 @@ async function media(request, env, query, board, resource) {
   const read = board(
     "media-read",
     request.method,
-    String(Boolean(row)),
-    String(resource.versioned),
+    Boolean(row),
+    resource.versioned,
     versions.length === 1 ? versions[0] : "",
-    String(row?.revision ?? ""),
+    row?.revision ?? "",
     requested,
   );
 
@@ -57,7 +57,7 @@ async function media(request, env, query, board, resource) {
 
   const plan = board(
     "storage-delivery",
-    String(object.size),
+    object.size,
     range,
     object.range ? JSON.stringify(object.range) : "",
     read,
@@ -85,7 +85,7 @@ export async function handle(request, env, board, user, context) {
   const query = (action, data) =>
     statement(env.DB, board, action, { ...data, viewer, now: Date.now() });
 
-  const route = board("resource", request.method, pathname, String(searchParams.has("v")));
+  const route = board("resource", request.method, pathname, searchParams.has("v"));
 
   if (route === "missing") return fail(404);
   const resource = JSON.parse(route);
@@ -112,7 +112,7 @@ export async function handle(request, env, board, user, context) {
       row?.kind || "",
       target === "shell" ? origin : app,
       id,
-      String(row?.revision ?? ""),
+      row?.revision ?? "",
       target,
     );
 
@@ -123,7 +123,7 @@ export async function handle(request, env, board, user, context) {
   }
 
   if (resource.operation !== "api") return media(request, env, query, board, resource);
-  const policy = board("policy", request.method, action, viewer, String(admin));
+  const policy = board("policy", request.method, action, viewer, admin);
 
   if (/^4\d\d$/.test(policy)) return fail(Number(policy));
 
@@ -136,12 +136,10 @@ export async function handle(request, env, board, user, context) {
     });
 
   if (policy === "read") {
-    const { secondary, ...requestData } = JSON.parse(
-      board(
-        "read-plan",
-        action,
-        ...["q", "type", "cursor", "id"].map((name) => searchParams.get(name) || ""),
-      ),
+    const { secondary, ...requestData } = board.plan(
+      "read-plan",
+      action,
+      ...["q", "type", "cursor", "id"].map((name) => searchParams.get(name) || ""),
     );
 
     try {
@@ -152,7 +150,7 @@ export async function handle(request, env, board, user, context) {
 
         const people =
           secondary === "people"
-            ? JSON.parse(board("search-people", JSON.stringify(creators.results)))
+            ? board.plan("search-people", JSON.stringify(creators.results))
             : creators.results;
 
         return json({ viewer, admin, rows: posts.results, people });
@@ -175,7 +173,7 @@ export async function handle(request, env, board, user, context) {
     "write-plan",
     action,
     policy,
-    String(Boolean(env.OPTIMIZER)),
+    Boolean(env.OPTIMIZER),
     request.headers.get("Content-Length") ?? "",
   );
 
@@ -213,8 +211,8 @@ export async function handle(request, env, board, user, context) {
     action,
     viewer,
     policy,
-    String(files),
-    String(file instanceof File),
+    files,
+    file instanceof File,
     ...fields,
   );
 
@@ -251,9 +249,7 @@ export async function handle(request, env, board, user, context) {
     if (!reservation) {
       const row = await query("retry", { operation }).first();
 
-      const { seconds, error } = JSON.parse(
-        board("throttle", String(row?.retry ?? ""), String(Date.now())),
-      );
+      const { seconds, error } = board.plan("throttle", row?.retry ?? "", Date.now());
 
       return Response.json(
         { error },
@@ -299,11 +295,11 @@ export async function handle(request, env, board, user, context) {
       "upload-target",
       rawPlan,
       file.type,
-      String(file.size),
+      file.size,
       bytes.toHex(),
       data.name,
       data.visibility,
-      String(data.creator),
+      data.creator,
       crypto.randomUUID(),
     );
 
@@ -331,7 +327,7 @@ export async function handle(request, env, board, user, context) {
       const saved = await env.MEDIA.get(data.key);
 
       const verify = (digest) =>
-        board("stored-bytes", data.digest, String(file.size), String(saved?.size ?? ""), digest);
+        board("stored-bytes", data.digest, file.size, saved?.size ?? "", digest);
 
       let state = verify("");
 

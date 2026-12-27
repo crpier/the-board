@@ -8,7 +8,7 @@ const cookie = (request, key) =>
     ?.slice(key.length + 1);
 
 function cookies(board, event) {
-  const rules = JSON.parse(board("cookies", event));
+  const rules = board.plan("cookies", event);
 
   return {
     read(request, slot) {

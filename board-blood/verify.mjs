@@ -19,6 +19,16 @@ const browser = bridge(
   new WebAssembly.Module(readFileSync(new URL("dist/board.wasm", import.meta.url))),
 );
 
+await test("text and plan calls share scalar conversion, never implicit object serialization", () => {
+  const handle = { toString: assert.fail, toJSON: assert.fail };
+  assert.throws(() => browser("view", handle), /scalar Blood argument/);
+  assert.throws(() => browser.plan("view", handle), /scalar Blood argument/);
+  assert.deepEqual(
+    browser.plan("control-label", "play", false),
+    JSON.parse(browser("control-label", "play", "false")),
+  );
+});
+
 await test("control plans preserve native focusability and unchanged live text", () => {
   const retry = { disabled: false };
 

@@ -2,7 +2,7 @@ import { statement } from "./http.mjs";
 import { boundedText } from "./response.mjs";
 
 async function processor(env, board, operation, mime, body, signal) {
-  const { endpoint, limit, timeout, ...request } = JSON.parse(board("processor", operation, mime));
+  const { endpoint, limit, timeout, ...request } = board.plan("processor", operation, mime);
 
   signal ??= AbortSignal.timeout(timeout);
 
@@ -64,7 +64,7 @@ async function processPage(env, board, query, { operation, page, success, failur
 export function backfillSamples(env, board, cursor = "") {
   const query = (action, values) => statement(env.DB, board, action, values);
 
-  return processPage(env, board, query, JSON.parse(board("backfill", "samples")), cursor);
+  return processPage(env, board, query, board.plan("backfill", "samples"), cursor);
 }
 
 async function compare(board, query) {
@@ -73,8 +73,11 @@ async function compare(board, query) {
   if (!job) return;
   const { results } = await query("samples", job).all();
 
-  const { pairs, next, last } = JSON.parse(
-    board("comparison-writes", job.fingerprint, job.kind, JSON.stringify(results)),
+  const { pairs, next, last } = board.plan(
+    "comparison-writes",
+    job.fingerprint,
+    job.kind,
+    JSON.stringify(results),
   );
 
   for (const pair of pairs) await query("similar", { ...job, ...pair }).run();
@@ -90,7 +93,7 @@ async function optimize(env, board, query, job) {
 
   const raw = board(
     "delivery-plan",
-    String(response.ok),
+    response.ok,
     job.kind,
     response.headers.get("content-type") ?? "",
     response.headers.get("content-length") ?? "",
@@ -116,14 +119,7 @@ async function optimize(env, board, query, job) {
       const sample = await env.MEDIA.get(key, { range: { offset: 0, length: prefix } });
       const bytes = new Uint8Array(await sample.arrayBuffer());
 
-      const check = board(
-        "delivery-check",
-        job.kind,
-        mime,
-        String(size),
-        String(saved.size),
-        bytes.toHex(),
-      );
+      const check = board("delivery-check", job.kind, mime, size, saved.size, bytes.toHex());
 
       if (check !== "verified") throw Error("Invalid stored delivery");
     },
@@ -139,7 +135,7 @@ async function optimize(env, board, query, job) {
 // Large clips stay streamed. The provider binding owns credentials and
 // forwards only the Google Files and inference API paths.
 async function withUploadedFile(board, service, object, mime, consume) {
-  const raw = board("file-service", "start", String(object.size), mime);
+  const raw = board("file-service", "start", object.size, mime);
 
   if (raw === "invalid") throw Error("Invalid file upload");
   const plan = JSON.parse(raw);
@@ -170,7 +166,7 @@ async function withUploadedFile(board, service, object, mime, consume) {
 
   try {
     for (let i = 0; ; i++) {
-      const step = board("file-service", "progress", String(i), rawFile, name, mime);
+      const step = board("file-service", "progress", i, rawFile, name, mime);
 
       if (step.startsWith("[")) return await consume(JSON.parse(step));
 
@@ -193,7 +189,7 @@ async function index(env, board, query, job) {
 
   if (!object) throw Error("Media unavailable");
   const mime = object.httpMetadata?.contentType || "application/octet-stream";
-  const input = board("model-input", job.kind, String(object.size));
+  const input = board("model-input", job.kind, object.size);
 
   if (input === "frames") {
     const raw = await processor(env, board, "gif-frames", mime, object.body);
@@ -217,7 +213,7 @@ async function index(env, board, query, job) {
 async function infer(env, board, query, job, parts) {
   const { vocabulary } = await query("vocabulary").first();
 
-  const plan = board("inference", env.MODEL, job.kind, vocabulary, String(parts.length));
+  const plan = board("inference", env.MODEL, job.kind, vocabulary, parts.length);
 
   if (plan === "invalid") throw Error("Invalid model request");
   const { target, body, provider, model, limit, method, headers, timeout } = JSON.parse(plan);
@@ -259,14 +255,12 @@ export async function maintain(env, board, clock = Date.now, trigger = "") {
     }
   }
 
-  const tasks = JSON.parse(
-    board(
-      "maintenance",
-      String(Boolean(env.OPTIMIZER)),
-      String(Boolean(env.GEMINI && env.MODEL)),
-      env.MEDIA_SCAN ?? "",
-      ...(trigger ? [trigger] : []),
-    ),
+  const tasks = board.plan(
+    "maintenance",
+    Boolean(env.OPTIMIZER),
+    Boolean(env.GEMINI && env.MODEL),
+    env.MEDIA_SCAN ?? "",
+    ...(trigger ? [trigger] : []),
   );
 
   for (const task of tasks) {

@@ -135,7 +135,7 @@ function receipts(board, viewer, main, signal, limits) {
       element.innerHTML = board(
         "upload-receipt",
         result.id,
-        String(Boolean(result.processing)),
+        Boolean(result.processing),
         mode,
         name,
         audience,
@@ -440,7 +440,7 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
           current.revision ?? "",
           JSON.stringify(current.metadata) ?? "",
           JSON.stringify(metadata()),
-          String(Boolean(current.file)),
+          Boolean(current.file),
         );
 
         if (decision.startsWith("block:")) return block(Error(decision.slice(6)));

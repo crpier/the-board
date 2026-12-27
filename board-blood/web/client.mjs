@@ -125,7 +125,7 @@ dispatch("init");
 templateActions(app);
 
 function reconcile(viewer, admin, source = "secondary") {
-  const effect = board("session", state.account, String(state.role), viewer, String(admin), source);
+  const effect = board("session", state.account, state.role, viewer, admin, source);
 
   if (effect === "reset") clearEditors();
 
@@ -346,7 +346,7 @@ function appendRows(rows, mounted) {
     "view",
     route,
     state.account,
-    String(state.role),
+    state.role,
     JSON.stringify(rows),
     q,
     "[]",
@@ -531,8 +531,8 @@ async function renderPage(initial, background, signal, version, published) {
     while (depth > 1) {
       const step = board(
         "refresh-cursor",
-        String(depth),
-        String(refreshed.length + 1),
+        depth,
+        refreshed.length + 1,
         ...batch.map((row) => row.id),
       );
 
@@ -590,7 +590,7 @@ async function renderPage(initial, background, signal, version, published) {
     "view",
     route,
     viewer,
-    String(admin),
+    admin,
     JSON.stringify(rows),
     q,
     route === "meme" ? searchOrigin(board) : JSON.stringify(people),
@@ -646,15 +646,7 @@ async function renderPage(initial, background, signal, version, published) {
 
         const found = Boolean(cardAt(app, position.anchor));
 
-        if (
-          board(
-            "restore-step",
-            String(position.pages),
-            String(state.pages),
-            position.anchor,
-            String(found),
-          ) !== "append"
-        )
+        if (board("restore-step", position.pages, state.pages, position.anchor, found) !== "append")
           break;
 
         try {
@@ -697,7 +689,7 @@ async function renderPage(initial, background, signal, version, published) {
       id,
       viewer,
       JSON.stringify(intents),
-      String(discovery && Boolean(app.querySelector('[value="next"]'))),
+      discovery && Boolean(app.querySelector('[value="next"]')),
     );
     url.searchParams.delete("report");
     history.replaceState(history.state, "", url);
@@ -840,8 +832,8 @@ async function write(action, id, fields, { progress, signal, owner = state.accou
     const error = board(
       "write-error",
       action,
-      String(response.status),
-      String(Boolean(response.headers.get("content-type")?.includes("json"))),
+      response.status,
+      Boolean(response.headers.get("content-type")?.includes("json")),
     );
 
     throw Object.assign(Error(error === "message" ? (await response.json()).error : error), {
@@ -1150,11 +1142,11 @@ async function submit(event) {
 
   const effect = board(
     "form",
-    String(event.target.hasAttribute("action")),
+    event.target.hasAttribute("action"),
     action,
     event.target.id,
     route,
-    String(discovery),
+    discovery,
   );
 
   if (effect === "native") return;
@@ -1335,11 +1327,11 @@ async function commitForm(form, button, action, effect) {
 
       const destination = board(
         "creator-destination",
-        String(editor === creator),
-        String(form.isConnected),
-        String(version === state.generation && visit === state.visit),
+        editor === creator,
+        form.isConnected,
+        version === state.generation && visit === state.visit,
         result.id,
-        String(result.processing),
+        result.processing,
       );
 
       if (destination === "ignore") return;

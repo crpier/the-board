@@ -1815,7 +1815,12 @@ try {
     });
     await form.getByText("Add top + bottom").click();
     await form.getByLabel("Caption", { exact: true }).fill("BEFORE");
-    await form.getByRole("button", { name: "2. Bottom caption" }).click();
+    const bottomLayer = form.getByRole("button", { name: "2. Bottom caption" });
+    await bottomLayer.click();
+    await bottomLayer.press("ArrowLeft");
+    assert.equal(await bottomLayer.getAttribute("aria-pressed"), "false");
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await bottomLayer.getAttribute("aria-pressed"), "true");
     const captionTop = form.locator('[name="y"]');
     const initialTop = Number(await captionTop.inputValue());
     await form.getByLabel("Caption", { exact: true }).fill("BEFOREANDMOREWITHOUTSPACES\nAFTER");

@@ -21,7 +21,7 @@ export default {
       "worker",
       request.method,
       url.pathname,
-      String(request.headers.get("Origin") === url.origin),
+      request.headers.get("Origin") === url.origin,
     );
 
     if (operation.startsWith("{")) {

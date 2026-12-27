@@ -9,7 +9,7 @@ export async function crop(board, article, mutate, visit, upload) {
   if (visit.aborted || !article.isConnected || document.querySelector("dialog[open]")) return;
   const width = image.naturalWidth;
   const height = image.naturalHeight;
-  const call = (op, ...args) => board(op, String(width), String(height), ...args);
+  const call = (op, ...args) => board(op, width, height, ...args);
   const template = document.createElement("template");
   template.innerHTML = board("crop-dialog", "");
   const dialog = template.content.firstElementChild;
@@ -343,12 +343,7 @@ export async function crop(board, article, mutate, visit, upload) {
 
     const boxes = hits.map((handle) => handle.getBoundingClientRect());
 
-    const index = board(
-      "crop-hit",
-      String(event.clientX),
-      String(event.clientY),
-      JSON.stringify(boxes),
-    );
+    const index = board("crop-hit", event.clientX, event.clientY, JSON.stringify(boxes));
 
     const target = hits[index] ?? overlay;
     target.focus({ preventScroll: true });
@@ -422,10 +417,10 @@ export async function crop(board, article, mutate, visit, upload) {
       "crop-command",
       stage,
       action,
-      String(Boolean(pointer)),
-      String(!check.disabled),
+      Boolean(pointer),
+      !check.disabled,
       submission ?? "",
-      String(repeat),
+      repeat,
     );
   }
 
@@ -519,7 +514,7 @@ export async function crop(board, article, mutate, visit, upload) {
         const file = await untilAbort(new Promise((resolve) => preview.toBlob(resolve)), signal);
         signal.throwIfAborted();
 
-        if (!file || board("file-check", file.type, String(file.size)) !== "ok")
+        if (!file || board("file-check", file.type, file.size) !== "ok")
           throw Error("Choose a smaller crop.");
         fields.set("file", file, "crop.png");
         const result = await upload(id, fields, signal);
@@ -551,9 +546,9 @@ export async function crop(board, article, mutate, visit, upload) {
       const state = board(
         "editor-failure",
         transfer ? "upload" : "crop",
-        String(error.status ?? 0),
+        error.status ?? 0,
         error.name,
-        String(Boolean(transfer?.signal.aborted)),
+        Boolean(transfer?.signal.aborted),
       );
 
       if (state === "review") submission = staged = null;

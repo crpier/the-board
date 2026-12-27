@@ -1,3 +1,11 @@
+// Structured snapshots must be explicit at the call site. In particular,
+// never serialize native handles or invoke their conversion hooks here.
+function scalar(value) {
+  if (Object(value) === value) throw TypeError("Expected a scalar Blood argument");
+
+  return String(value);
+}
+
 // A request owns its Wasm heap. Never retain one viewer's buffers for the next.
 export function bridge(module) {
   const instance = new WebAssembly.Instance(module);
@@ -5,7 +13,7 @@ export function bridge(module) {
   const { blood_alloc, blood_free, memory, board_dispatch, still_format } = instance.exports;
 
   function board(...args) {
-    const bytes = new TextEncoder().encode(JSON.stringify(args));
+    const bytes = new TextEncoder().encode(JSON.stringify(args.map(scalar)));
 
     // Search plans carry separate creator and content patterns for up to 24 terms.
     const large =
@@ -42,9 +50,7 @@ export function bridge(module) {
     }
   }
 
-  // Blood dispatch accepts strings. Plans return JSON; keep snapshots explicit
-  // at the call site so native objects never cross the boundary by accident.
-  board.plan = (...args) => JSON.parse(board(...args.map(String)));
+  board.plan = (...args) => JSON.parse(board(...args));
 
   let stillLimit;
   board.stillLimit = () => (stillLimit ??= Number(board("still-limit", "")));

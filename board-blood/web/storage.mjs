@@ -73,7 +73,7 @@ export async function receive(files, board) {
         "receive",
         snapshot(existing.result),
         crypto.randomUUID(),
-        String(Date.now()),
+        Date.now(),
         metadata,
       );
 
@@ -125,8 +125,7 @@ export async function stillPending(board, id, mode, receiptId) {
 
   return (
     entry &&
-    board("pending-share", mode, receiptId, entry.id, entry.batchId ?? "", String(marked(id))) ===
-      "pending"
+    board("pending-share", mode, receiptId, entry.id, entry.batchId ?? "", marked(id)) === "pending"
   );
 }
 
@@ -160,9 +159,9 @@ export function pendingShares(board, mode, receiptId, active) {
           const check = board(
             "stored-blob",
             entry.type,
-            String(entry.size),
+            entry.size,
             blob?.type ?? "",
-            String(blob?.size ?? ""),
+            blob?.size ?? "",
           );
 
           // A known row with a missing or mismatched body remains removable
@@ -227,7 +226,7 @@ export function writeDraft(board, owner, revision, metadata, file, previousFile)
         crypto.randomUUID(),
         JSON.stringify(metadata),
         JSON.stringify(info),
-        String(file === previousFile),
+        file === previousFile,
       );
 
       if (!decision.startsWith("{")) return abort(decision);

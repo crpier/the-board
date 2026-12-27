@@ -38,8 +38,8 @@ export function restoreAction(board, id, command) {
 
   const action = board(
     "editor-restore",
-    String(Boolean(trigger?.getClientRects().length)),
-    String([document.body, trigger, button].includes(document.activeElement)),
+    Boolean(trigger?.getClientRects().length),
+    [document.body, trigger, button].includes(document.activeElement),
   );
 
   const target = { trigger, button }[action];
@@ -52,15 +52,7 @@ export function restoreAction(board, id, command) {
     const box = target.getBoundingClientRect();
     const top = document.querySelector("nav")?.getBoundingClientRect().bottom ?? 0;
 
-    if (
-      board(
-        "editor-reveal",
-        String(box.top),
-        String(box.bottom),
-        String(top),
-        String(innerHeight),
-      ) === "center"
-    )
+    if (board("editor-reveal", box.top, box.bottom, top, innerHeight) === "center")
       target.scrollIntoView({ block: "center", behavior: "instant" });
   }
 
@@ -102,10 +94,10 @@ export function guardEditor(board, dialog, visit, protect, ask) {
       const action = board(
         "editor-navigation",
         protect(),
-        String(event.cancelable),
-        String(event.canIntercept),
+        event.cancelable,
+        event.canIntercept,
         event.navigationType,
-        String(Boolean(destination)),
+        Boolean(destination),
       );
 
       if (action === "native") return;

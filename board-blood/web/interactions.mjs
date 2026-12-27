@@ -45,7 +45,7 @@ export function confirmAction(board, label, action = "local", commit, title) {
   let busy = false;
 
   const decide = (event, value = "", flag = false) =>
-    board("confirm-event", event, String(busy), value, String(flag));
+    board("confirm-event", event, busy, value, flag);
 
   dialog.onkeydown = (event) => {
     const modified =
@@ -235,9 +235,9 @@ function installGif(board, button, signal) {
     const label = board(
       "gif-step",
       event,
-      String(reduced.matches),
-      String(!canvas.hidden),
-      String(Boolean(img.naturalWidth)),
+      reduced.matches,
+      !canvas.hidden,
+      Boolean(img.naturalWidth),
     );
 
     if (label === "keep") return;
@@ -413,7 +413,7 @@ export function browse(app, board, route, routeBusy) {
     const created = new Date(Number(time.dataset.ms));
     time.dateTime = created.toISOString();
     time.title = date.format(created);
-    time.textContent = board("post-age", String(Math.max(0, Date.now() - created.getTime())));
+    time.textContent = board("post-age", Math.max(0, Date.now() - created.getTime()));
     labelCard(board, card);
     const menu = card.querySelector(".commands");
     const trigger = card.querySelector(".overflow");
@@ -573,10 +573,10 @@ export function browse(app, board, route, routeBusy) {
 
         const motion = board(
           "header-motion",
-          String(headerY),
-          String(scrollY),
-          String(mobile.matches),
-          String(header.matches(":focus-within") || Boolean(header.querySelector(":popover-open"))),
+          headerY,
+          scrollY,
+          mobile.matches,
+          header.matches(":focus-within") || Boolean(header.querySelector(":popover-open")),
         );
 
         if (motion !== "keep") {
@@ -611,9 +611,9 @@ export function browse(app, board, route, routeBusy) {
     const directions = board(
       "arrows",
       route,
-      String(cards.length),
-      String(cards.indexOf(selected)),
-      String(Boolean(previous?.disabled)),
+      cards.length,
+      cards.indexOf(selected),
+      Boolean(previous?.disabled),
     );
 
     for (const arrow of arrows)
@@ -632,9 +632,9 @@ export function browse(app, board, route, routeBusy) {
     const index = board(
       "card-step",
       direction,
-      String(cards.indexOf(currentCard())),
-      String(cards.indexOf(focused)),
-      String(cards.length),
+      cards.indexOf(currentCard()),
+      cards.indexOf(focused),
+      cards.length,
       route,
       source,
     );
@@ -750,7 +750,7 @@ export function browse(app, board, route, routeBusy) {
         if (event.pointerId === swipe?.id)
           dragCard(
             swipe.card,
-            Number(board("drag-hint", String(x - swipe.x), String(y - swipe.y))),
+            Number(board("drag-hint", x - swipe.x, y - swipe.y)),
             y,
             !detail && (x < swipe.x ? swipe.card !== cards.at(-1) : swipe.card !== cards[0]),
           );
