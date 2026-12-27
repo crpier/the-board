@@ -1,3 +1,4 @@
+import { applyControls } from "./controls.mjs";
 import {
   cardAt,
   cardPlace,
@@ -315,9 +316,10 @@ export function browse(app, board, route, routeBusy) {
         matchMedia("(prefers-reduced-motion: reduce)").matches,
       );
 
-      feedback.hidden = !plan.message;
-      feedback.querySelector("span").textContent = plan.message;
-      retry.hidden = !plan.retry;
+      applyControls(
+        { status: feedback, label: feedback.querySelector("span"), retry },
+        plan.controls,
+      );
 
       if (plan.reload === "image") media.setAttribute("src", media.src);
 

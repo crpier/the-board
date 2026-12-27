@@ -18,7 +18,7 @@ priv fn preload(args:Vec<str>) -> str {
 }
 
 @derive(std.Json)
-priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:bool, priv dismiss:u64 }
+priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:bool, priv dismiss:u64, priv controls:Vec<Control> = [] }
 
 priv fn media_feedback(args:Vec<str>) -> str {
     if args.len()!=5 && args.len()!=7 {return "invalid"}
@@ -39,6 +39,15 @@ priv fn media_feedback(args:Vec<str>) -> str {
         if failed {plan.retry=true;plan.message="Media unavailable."}
         else if ready {plan.message=""}
     }
+    if args[1]!="fullscreen" && args[1]!="waiting" {
+        // Unlike an image reload, a video retry stays in the tab order.
+        let pending=plan.reload=="video"
+        plan.controls=[
+            Control {target:"status",hidden:.Some(plan.message=="")},
+            Control {target:"label",text:.Some(plan.message.clone())},
+            Control {target:"retry",hidden:.Some(!plan.retry && !pending),ariaDisabled:if video {.Some(pending)} else {.None}},
+        ]
+    }
     std.json.encode(plan)
 }
 
@@ -49,6 +58,10 @@ test "media retry distinguishes broken images from pending frames and late video
     args[1]="retry"
     let retry:MediaFeedback=std.json.decode(media_feedback(args))?
     assert !retry.retry && retry.reload=="image"
+    assert retry.controls[2].hidden ?? false
+    args[2]="video"
+    let restart:MediaFeedback=std.json.decode(media_feedback(args))?
+    assert !(restart.controls[2].hidden ?? true) && (restart.controls[2].ariaDisabled ?? false)
     args[1]="observe"
     args[2]="video"
     args[3]="1"

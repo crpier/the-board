@@ -46,10 +46,9 @@ priv struct DraftState {
     priv busy: bool,
     priv warn: bool,
     priv effect: str,
-    priv locked: bool,
+    priv controls: Vec<Control> = [],
     priv retry: bool,
     priv message: str,
-    priv reload: bool,
     priv announce: bool,
     priv hint: str,
 }
@@ -57,7 +56,7 @@ priv struct DraftState {
 priv fn draft_event(args:Vec<str>) -> str {
     if args.len()!=4 {return "invalid"}
     let state:DraftState=if args[1]=="restore" {
-        DraftState {writes:0,failed:false,submitting:false,cleanup:false,busy:false,warn:false,effect:"",locked:false,retry:false,message:"",reload:false,announce:false,hint:""}
+        DraftState {writes:0,failed:false,submitting:false,cleanup:false,busy:false,warn:false,effect:"",retry:false,message:"",announce:false,hint:""}
     } else {std.json.decode(args[2]) ?? return "invalid"}
     state.effect="ok"
     state.message=""
@@ -91,9 +90,12 @@ priv fn draft_event(args:Vec<str>) -> str {
         _=>return "invalid",
     }
     state.busy=state.submitting || state.cleanup
-    state.locked=state.busy || state.failed
     state.warn=state.busy || state.failed || state.writes>0
-    state.reload=state.failed && !state.retry
+    state.controls=[
+        Control {target:"fieldset",disabled:.Some(state.busy || state.failed)},
+        Control {target:"reload",hidden:.Some(!state.failed || state.retry),disabled:.Some(state.busy)},
+        Control {target:"cleanup",hidden:.Some(!state.retry),disabled:.Some(state.busy)},
+    ]
     state.announce=state.message!="" && state.effect!="choose"
     state.hint=if state.writes>0 {"Saving locally…"} else if state.effect=="saved" {"File saved locally"} else {""}
     std.json.encode(state)

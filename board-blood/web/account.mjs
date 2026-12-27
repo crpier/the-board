@@ -1,3 +1,4 @@
+import { applyControls } from "./controls.mjs";
 import { browser } from "./runtime.mjs";
 
 // DOM continuity only. The client owns requests, confirmation and remounts;
@@ -6,19 +7,33 @@ const app = document.querySelector("#app");
 const actions = "form[data-account-action]";
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-function nameHint(input, invalid) {
+function nameHint(input, rejected) {
   const hint = input.form.querySelector("#name-hint");
+  const preview = input.form.querySelector(".name-preview");
   const changed = input.value !== input.defaultValue;
   input.form.toggleAttribute("data-edited", changed);
-  hint.firstElementChild.hidden = invalid || changed;
-  hint.querySelector("[data-dirty]").hidden = invalid || !changed;
-  hint.querySelector("[role=alert]").hidden = !invalid;
-  hint.querySelector("small").textContent = `${input.value.length} / ${input.maxLength}`;
-  input.ariaInvalid = String(invalid);
 
-  // Show the complete draft only when the single-line field clips it.
-  const preview = input.form.querySelector(".name-preview");
-  preview.hidden = !changed || !input.validity.valid || input.scrollWidth <= input.clientWidth;
+  const plan = browser.plan(
+    "name-hint",
+    changed,
+    input.validity.valid,
+    rejected,
+    input.scrollWidth > input.clientWidth,
+    input.value.length,
+    input.maxLength,
+  );
+
+  applyControls(
+    {
+      saved: hint.firstElementChild,
+      dirty: hint.querySelector("[data-dirty]"),
+      alert: hint.querySelector("[role=alert]"),
+      count: hint.querySelector("small"),
+      preview,
+    },
+    plan.controls,
+  );
+  input.ariaInvalid = String(plan.invalid);
   preview.querySelector("strong").textContent = preview.hidden ? "" : input.value;
 }
 
@@ -35,7 +50,7 @@ app.addEventListener(
 
 app.addEventListener("input", ({ target }) => {
   if (target.id !== "display-name") return;
-  nameHint(target, target.ariaInvalid === "true" && !target.validity.valid);
+  nameHint(target, target.ariaInvalid === "true");
   target.form.querySelector("output").hidden = true;
 });
 

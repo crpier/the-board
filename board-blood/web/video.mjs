@@ -1,3 +1,4 @@
+import { applyControls } from "./controls.mjs";
 import { preference } from "./preferences.mjs";
 
 export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
@@ -36,17 +37,13 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
 
   function update(event) {
     const plan = feedback(event);
-    const pending = plan.reload === "video";
 
     // Keep retry in the tab order across a failed attempt. Move focus only
     // when the button is disappearing and still owns the user's focus.
     if (!plan.message && document.activeElement === retry) toggle.focus({ preventScroll: true });
-    status.hidden = !plan.message;
-    status.querySelector("span").textContent = plan.message;
-    retry.hidden = !plan.retry && !pending;
-    retry.ariaDisabled = String(pending);
+    applyControls({ status, label: status.querySelector("span"), retry }, plan.controls);
 
-    if (pending) {
+    if (plan.reload === "video") {
       video.load();
       togglePlayback();
     }

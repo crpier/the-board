@@ -1,3 +1,4 @@
+import { applyControls } from "./controls.mjs";
 import { confirmAction } from "./interactions.mjs";
 import {
   pendingShares,
@@ -290,10 +291,7 @@ function draft(board, owner, publish, signal, status, receipt) {
   function advance(event) {
     state = board.plan("draft-event", event, JSON.stringify(state) ?? "", Boolean(file));
 
-    fieldset.disabled = state.locked;
-    reload.hidden = !state.reload;
-    cleanup.hidden = !state.retry;
-    reload.disabled = cleanup.disabled = state.busy;
+    applyControls({ fieldset, reload, cleanup }, state.controls);
 
     if (state.announce) {
       saveHint.textContent = state.hint;

@@ -1,3 +1,4 @@
+import { applyControls } from "./controls.mjs";
 import { guardEditor, restoreAction, untilAbort } from "./editor-session.mjs";
 import { readStill } from "./still.mjs";
 
@@ -69,22 +70,16 @@ export async function crop(board, article, mutate, visit, upload) {
     clearTimeout(pendingFocus);
     const plan = board.plan("crop-save", state, reason);
     const saveButton = find('[value="save"]');
-    saveButton.disabled = plan.lock;
-    saveButton.textContent = plan.save;
-    find('[value="adjust"]').disabled = !plan.adjust;
+    applyControls(
+      { save: saveButton, adjust: find('[value="adjust"]'), cancel, message },
+      plan.controls,
+    );
     stage = plan.phase;
     dialog.dataset.state = plan.status;
-    cancel.disabled = plan.cancelDisabled;
-    cancel.textContent = plan.cancel;
-
     dialog.toggleAttribute("data-recovery", plan.recovery);
     const checkPost = find(".crop-check");
     checkPost.inert = plan.lock;
     title.querySelector("span").textContent = plan.heading;
-
-    // A quick upload can finish within the next paint. Show its cancel
-    // action at once but don't announce a milestone that already passed.
-    message.textContent = plan.delayed ? "" : plan.message;
 
     if (plan.focus === "heading") {
       title.focus({ preventScroll: true });

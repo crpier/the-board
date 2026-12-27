@@ -31,3 +31,34 @@ test "review focus follows a refreshed report but clamps after removal" {
     let empty:ReviewLanding=std.json.decode(review_landing(args))?
     assert empty.index== -1 && empty.target=="h3 a"
 }
+
+// Native validation decides whether a name is legal. Show the alert only
+// after a rejected submit, and retire it on the first valid edit.
+@derive(std.Json)
+priv struct NameHint { priv invalid:bool, priv controls:Vec<Control> }
+
+priv fn name_hint(args:Vec<str>) -> str {
+    if args.len()!=7 {return "invalid"}
+    let changed=args[1]=="true"
+    let valid=args[2]=="true"
+    let invalid=!valid && args[3]=="true"
+    let preview=changed && valid && args[4]=="true"
+    let controls:Vec<Control> = [
+        Control {target:"saved",hidden:.Some(invalid || changed)},
+        Control {target:"dirty",hidden:.Some(invalid || !changed)},
+        Control {target:"alert",hidden:.Some(!invalid)},
+        Control {target:"count",text:.Some("${args[5]} / ${args[6]}")},
+        Control {target:"preview",hidden:.Some(!preview)},
+    ]
+    std.json.encode(NameHint {invalid,controls})
+}
+
+test "a clipped name previews only a valid unsaved edit" {
+    let args:Vec<str> = ["name-hint","true","false","true","true","8","80"]
+    let error:NameHint=std.json.decode(name_hint(args))?
+    assert error.invalid && (error.controls[4].hidden ?? false)
+    args[2]="true"
+    let valid:NameHint=std.json.decode(name_hint(args))?
+    assert !valid.invalid && !(valid.controls[4].hidden ?? true)
+    assert (valid.controls[3].text ?? "")=="8 / 80"
+}

@@ -11,12 +11,36 @@ import { maintain } from "./jobs.mjs";
 import { forwardModel } from "./provider-fetch.mjs";
 import { convert, verifyMedia, verifyBytes } from "./rehearse.mjs";
 import { bridge } from "./web/bridge.mjs";
+import { applyControls } from "./web/controls.mjs";
 
 const wasm = new WebAssembly.Module(readFileSync(new URL("server/worker.wasm", import.meta.url)));
 
 const browser = bridge(
   new WebAssembly.Module(readFileSync(new URL("dist/board.wasm", import.meta.url))),
 );
+
+await test("control plans preserve native focusability and unchanged live text", () => {
+  const retry = { disabled: false };
+
+  const label = {
+    get textContent() {
+      return "Loading media…";
+    },
+    set textContent(value) {
+      assert.fail(value);
+    },
+  };
+
+  const status = { hidden: true };
+  const nodes = { retry, label, status };
+  applyControls(nodes, browser.plan("media-feedback", "retry", "video", 0, true).controls);
+  assert.deepEqual(retry, { disabled: false, hidden: false, ariaDisabled: "true" });
+  assert.equal(status.hidden, false);
+  assert.throws(
+    () => applyControls(nodes, [{ target: "constructor", text: "ignored" }]),
+    /Unbound/,
+  );
+});
 
 await test("Wasm initialization runs once and failed output allocation releases input", (t) => {
   const calls = [];

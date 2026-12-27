@@ -75,11 +75,8 @@ priv struct CropSave {
     priv status: str,
     priv focus: str,
     priv delayed: bool,
-    priv cancelDisabled: bool,
-    priv save: str,
-    priv cancel: str,
+    priv controls: Vec<Control>,
     priv lock: bool,
-    priv adjust: bool,
     priv message: str,
 }
 
@@ -100,12 +97,21 @@ priv fn crop_save(phase:str,reason:str) -> str {
         _=>reason.clone(),
     }
     // Lock retries like any other write, without flashing first-save labels.
+    let lock=upload || saving || stale
+    let save=if uncertain {"Retry save"} else if retrying {"Retrying…"} else if upload || saving {"Saving…"} else {"Save crop"}
+    let cancel=if upload {"Cancel upload"} else if uncertain || retrying || stale {"Close"} else {"Cancel"}
+    let controls:Vec<Control> = [
+        Control {target:"save",disabled:.Some(lock),text:.Some(save)},
+        Control {target:"adjust",disabled:.Some(lock || uncertain)},
+        Control {target:"cancel",disabled:.Some(saving),text:.Some(cancel)},
+        Control {target:"message",text:.Some(if upload {""} else {message.clone()})},
+    ]
     std.json.encode(CropSave {phase:if saving {"saving"} else {phase.clone()},
         recovery:uncertain || retrying,
         status:if saving {"saving"} else if phase=="review" && reason!="" {"error"} else {phase.clone()},
         focus:if upload || saving {"heading"} else if stale {"cancel"} else if uncertain {"post"}
             else if message!="" {"save"} else {""},
-        delayed:upload,cancelDisabled:saving,
+        delayed:upload,controls,
         heading:match phase {
             "uncertain"=>"Save not confirmed",
             "retrying"=>"Confirming save…",
@@ -113,9 +119,7 @@ priv fn crop_save(phase:str,reason:str) -> str {
             "edit"=>"Edit image",
             _=>"Review crop",
         },
-        save:if uncertain {"Retry save"} else if retrying {"Retrying…"} else if upload || saving {"Saving…"} else {"Save crop"},
-        cancel:if upload {"Cancel upload"} else if uncertain || retrying || stale {"Close"} else {"Cancel"},
-        lock:upload || saving || stale,adjust:!upload && !saving && !uncertain && !stale,message})
+        lock,message})
 }
 
 @derive(Copy,std.Json)
@@ -213,11 +217,11 @@ test "pending crop retries keep their labels while protecting a submitted write"
     let uncertain:CropSave=std.json.decode(crop_save("uncertain",""))?
     let retry:CropSave=std.json.decode(crop_save("retrying",""))?
     let rejected:CropSave=std.json.decode(crop_save("review",""))?
-    assert rejected.heading=="Review crop" && rejected.adjust
-    assert retry.phase=="saving" && retry.lock && !retry.adjust
-    assert uncertain.heading=="Save not confirmed" && uncertain.save=="Retry save"
+    assert rejected.heading=="Review crop" && !(rejected.controls[1].disabled ?? true)
+    assert retry.phase=="saving" && retry.lock && (retry.controls[1].disabled ?? false)
+    assert uncertain.heading=="Save not confirmed" && (uncertain.controls[0].text ?? "")=="Retry save"
     assert uncertain.recovery && retry.recovery && !rejected.recovery
-    assert retry.save=="Retrying…" && retry.cancel==uncertain.cancel
+    assert (retry.controls[0].text ?? "")=="Retrying…" && (retry.controls[2].text ?? "")=="Close"
 }
 
 test "failed crop keeps correction through zoom and delays upload feedback only" {
@@ -228,7 +232,7 @@ test "failed crop keeps correction through zoom and delays upload feedback only"
     let rejected:CropSave=std.json.decode(crop_save("review","Try again"))?
     assert rejected.status=="error" && rejected.focus=="save" && rejected.message=="Try again"
     let upload:CropSave=std.json.decode(crop_save("uploading",""))?
-    assert upload.delayed && upload.focus=="heading" && !upload.cancelDisabled
+    assert upload.delayed && upload.focus=="heading" && !(upload.controls[2].disabled ?? true) && (upload.controls[3].text ?? "missing")==""
     let write:CropSave=std.json.decode(crop_save("retrying",""))?
-    assert !write.delayed && write.cancelDisabled && write.status=="saving"
+    assert !write.delayed && (write.controls[2].disabled ?? false) && write.status=="saving"
 }
