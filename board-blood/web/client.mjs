@@ -81,21 +81,14 @@ const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
 initializeRuntime(board);
 
 function describe(url) {
-  return board.plan(
-    "page",
-    url.pathname,
-    ...["tab", "q", "type", "exclude"].map((key) => url.searchParams.get(key) || ""),
-    ...["mode", "random"].flatMap((key) =>
-      url.searchParams.getAll(key).flatMap((value) => [key, value]),
-    ),
-  );
+  return board.plan("page", url.pathname, JSON.stringify([...url.searchParams]));
 }
 
 function currentPage() {
   const current = new URL(location.href);
   const page = describe(current);
 
-  if (page.clear.some((key) => current.searchParams.has(key))) {
+  if (page.clear.length) {
     for (const key of page.clear) current.searchParams.delete(key);
     history.replaceState(history.state, "", current);
   }
@@ -142,7 +135,6 @@ let creator;
 let creatorModule;
 let uploadEngine;
 
-let cursor = url.searchParams.get("cursor") || "";
 const queues = new Map();
 let activeQueue;
 let composition;
@@ -233,7 +225,6 @@ async function navigate(initial = [], direction = 0, published) {
     } else if (!status.querySelector("button[aria-busy=true]")) loading(page.loading);
     route = page.route;
     ({ id, q, stream: discovery } = page);
-    cursor = url.searchParams.get("cursor") || "";
     position = discovery ? savedPosition(board) : null;
 
     const returning = Boolean(position);
@@ -403,7 +394,7 @@ async function load(initial = [], background = false, published) {
   const effect = dispatch("read");
   const { visit, generation, pages } = state;
   const ticket = JSON.stringify({ visit, generation, pages, background, route });
-  const search = new URLSearchParams({ id, q, cursor });
+  const search = new URLSearchParams({ id, q, cursor: page.cursor });
 
   const assets =
     page.adapter && !(page.adapter === "creator" && composition)
@@ -711,7 +702,7 @@ async function mountPage({
 
   if (restoreError) showError(restoreError);
   else status.replaceChildren();
-  const intents = url.searchParams.getAll("report");
+  const intents = page.reports;
   let intent = "ignore";
 
   if (intents.length) {
@@ -723,6 +714,7 @@ async function mountPage({
       JSON.stringify(intents),
       discovery && Boolean(app.querySelector('[value="next"]')),
     );
+    page.reports = [];
     url.searchParams.delete("report");
     history.replaceState(history.state, "", url);
   }
@@ -797,7 +789,7 @@ async function mountPage({
   if (route === "upload") {
     if (version !== state.generation) return;
 
-    const selection = uploadSelection();
+    const { selection } = page;
     const { key } = selection;
 
     activeQueue = queues.get(key);
@@ -1390,14 +1382,6 @@ cue.id = "drop-cue";
 cue.hidden = true;
 
 document.body.append(cue);
-
-function uploadSelection() {
-  return board.plan(
-    "selection",
-    JSON.stringify(url.searchParams.getAll("share")),
-    JSON.stringify(url.searchParams.getAll("shared")),
-  );
-}
 
 function dropAction() {
   return board.plan(

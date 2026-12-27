@@ -209,7 +209,6 @@ pub fn browser(input:[u8]) -> str {
         "page-result" => page_result(args),
         "session" => session_transition(args),
         "drop" => drop_policy(args),
-        "selection" => selection_json(args),
         _ => "",
     }
 }

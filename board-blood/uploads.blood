@@ -306,12 +306,6 @@ priv fn upload_selection(single:Vec<str>,group:Vec<str>) -> UploadSelection {
     UploadSelection {mode:"invalid",id:"",key:"invalid",handoff:true}
 }
 
-priv fn selection_json(args:Vec<str>) -> str {
-    let single: Vec<str> = std.json.decode(args[1]) ?? return "invalid"
-    let group: Vec<str> = std.json.decode(args[2]) ?? return "invalid"
-    std.json.encode(upload_selection(single,group))
-}
-
 @derive(std.Json)
 priv struct DropPlan {
     priv action: str, priv prompt: str, priv destination: str,
@@ -363,18 +357,13 @@ test "drop requires a mounted manual queue before appending" {
 }
 
 test "ambiguous handoff URLs never open a manual queue or choose a receipt" {
-    let args: Vec<str> = std.json.decode(r#"["selection","[]","[]"]"#)?
-    let manual:UploadSelection=std.json.decode(selection_json(args))?
-    assert !manual.handoff
-    args[1]=r#"["a"]"#
-    let one:UploadSelection=std.json.decode(selection_json(args))?
+    assert !upload_selection([],[]).handoff
+    let one = upload_selection(["a"],[])
     assert one.key=="share=a" && one.handoff
-    args[2]=r#"["b"]"#
-    let both:UploadSelection=std.json.decode(selection_json(args))?
+    let both = upload_selection(["a"],["b"])
     assert both.mode=="invalid" && both.handoff
-    args[1]="[]"
-    args[2]=r#"["a","b"]"#
-    let repeated:UploadSelection=std.json.decode(selection_json(args))?
+    let page:Page = std.json.decode(page(["page","/upload",r#"[["shared","a"],["shared","b"]]"#]))?
+    let .Some(repeated) = page.selection else {assert false;return}
     assert repeated.mode=="invalid"
 }
 

@@ -135,17 +135,68 @@ priv struct Page {
     priv adapter: str,
     priv loading: str,
     priv clear: Vec<str>,
+    priv cursor:str,
+    priv selection:Option<UploadSelection>,
+    priv reports:Vec<str>,
 }
 
-priv fn page(args: Vec<str>) -> str {
-    if args.len()<6 { return "invalid" }
+// Keep repeated keys until the consumer decides whether ambiguity is safe.
+// A URLSearchParams snapshot is already decoded and retains source order.
+priv struct PageQuery {
+    priv tab:Option<str> = .None,
+    priv search:Option<str> = .None,
+    priv format:Option<str> = .None,
+    priv exclude:Option<str> = .None,
+    priv cursor:Option<str> = .None,
+    priv modes:u64 = 0,
+    priv random:bool = false,
+    priv single:Vec<str> = [],
+    priv group:Vec<str> = [],
+    priv reports:Vec<str> = [],
+    priv obsolete:Vec<str> = [],
+}
+
+priv fn page_query(pairs:Vec<Vec<str>>) -> PageQuery {
+    let query = PageQuery {}
+    for pair in pairs {
+        if pair.len()!=2 {continue}
+        let key = pair[0]
+        let value = pair[1]
+        match key {
+            "tab" if query.tab is .None => {query.tab = .Some(value.clone())},
+            "q" if query.search is .None => {query.search = .Some(value.clone())},
+            "type" if query.format is .None => {query.format = .Some(value.clone())},
+            "exclude" if query.exclude is .None => {query.exclude = .Some(value.clone())},
+            "cursor" if query.cursor is .None => {query.cursor = .Some(value.clone())},
+            "mode" | "random" => {
+                query.modes += 1
+                query.random = query.modes == 1 && random_mode(key,value)
+            },
+            "share" => query.single.push(value.clone()),
+            "shared" => query.group.push(value.clone()),
+            "report" => query.reports.push(value.clone()),
+            _ => (),
+        }
+        if (key == "type" || key == "sort") && !query.obsolete.contains(key) {
+            query.obsolete.push(key.clone())
+        }
+    }
+    query
+}
+
+priv fn page(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let pairs:Vec<Vec<str>> = std.json.decode(args[2]) ?? return "invalid"
+    let query = page_query(pairs)
+    let tab = query.tab ?? ""
+    let format = query.format ?? ""
     let segments = args[1].split("/")
     let route = "missing"
     let id = ""
     if segments.len()==2 {
         route = match segments[1] {
             "" => "feed",
-            "admin" => match args[2] {
+            "admin" => match tab {
                 "duplicates" => "duplicates", "safety" => "safety", "indexing" | "failures" => "failures", _ => "reports"
             },
             "search" | "about" | "upload" | "create" | "random" | "settings" => segments[1].clone(),
@@ -158,13 +209,13 @@ priv fn page(args: Vec<str>) -> str {
             id=segments[2].clone()
         }
     }
-    if route=="random" { id=args[5].clone() }
+    if route=="random" { id=query.exclude ?? "" }
     // Older preview links used random=1. Never guess between repeated modes.
-    let random=route=="meme" && args.len()==8 && random_mode(args[6],args[7])
-    let q=args[3].clone()
-    if route=="search" && (args[4]=="image" || args[4]=="gif" || args[4]=="video") {
+    let random=route=="meme" && query.random
+    let q=query.search ?? ""
+    if route=="search" && (format=="image" || format=="gif" || format=="video") {
         if q!="" { q.push(" ") }
-        q.push("type:${args[4]}")
+        q.push("type:$format")
     }
     let stream=route=="feed" || route=="profile" || route=="search" || route=="alternates" ||
         route=="failures" || route=="duplicates" || route=="safety" || route=="reports" || route=="users"
@@ -172,8 +223,15 @@ priv fn page(args: Vec<str>) -> str {
     let drop=route=="feed" || route=="search" || route=="meme" || route=="upload"
     let adapter=match route {"create"=>"creator","upload"=>"uploads",_=>""}
     let loading=if route=="meme" {visit_shell(true,false,false)} else {""}
-    let clear:Vec<str> = if route=="feed" {["type","sort"]} else {[]}
-    std.json.encode(Page { route,id,q,stream,random,refresh,drop,read_ms:15000,restore_ms:10000,correction_ms:3000,refresh_ms:15000,adapter,loading,clear })
+    let clear:Vec<str> = if route=="feed" {query.obsolete.clone()} else {[]}
+    let selection:Option<UploadSelection> = if route == "upload" {
+        .Some(upload_selection(query.single,query.group))
+    } else {.None}
+    std.json.encode(Page {
+        route,id,q,stream,random,refresh,drop,adapter,loading,clear,
+        cursor:query.cursor ?? "", selection, reports:query.reports.clone(),
+        read_ms:15000,restore_ms:10000,correction_ms:3000,refresh_ms:15000,
+    })
 }
 
 priv fn random_mode(key:str,value:str) -> bool {
@@ -211,15 +269,13 @@ priv fn previous_post(args:Vec<str>) -> str {
 }
 
 test "random aliases require a single mode and previous follows only a recorded detail step" {
-    let args:Vec<str> = ["page","/meme/first","","","","","mode","random"]
+    let args:Vec<str> = ["page","/meme/first",r#"[["mode","random"]]"#]
     let current:Page=std.json.decode(page(args))?
     assert current.random
-    args[6]="random"
-    args[7]="1"
+    args[2]=r#"[["random","1"]]"#
     let alias:Page=std.json.decode(page(args))?
     assert alias.random
-    args.push("mode")
-    args.push("random")
+    args[2]=r#"[["mode","random"],["random","1"]]"#
     let ambiguous:Page=std.json.decode(page(args))?
     assert !ambiguous.random
     let history:Vec<str> = ["previous-post","entry","entry","/meme/first","second"]
@@ -350,7 +406,7 @@ test "discovery preserves format, distinguishes failures and ignores stale respo
 }
 
 test "page routes are closed and legacy filters survive navigation" {
-    let args: Vec<str> = std.json.decode("[\"page\",\"/search\",\"\",\"summer\",\"gif\",\"\"]")?
+    let args:Vec<str> = ["page","/search",r#"[["q","summer"],["q","ignore"],["type","gif"]]"#]
     let state: Page = std.json.decode(page(args))?
     assert state.q=="summer type:gif" && state.stream && state.drop
     assert continuation("/profile/example",false,"","")=="next"
