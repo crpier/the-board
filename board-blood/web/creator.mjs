@@ -1,4 +1,4 @@
-import { applyControls } from "../platform/dom.mjs";
+import { applyControls, subscribe } from "../platform/dom.mjs";
 import { bindCommands, readScope, runEffects } from "../platform/effects.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmAction } from "./interactions.mjs";
@@ -106,7 +106,6 @@ export function setupCanvas(module, browser) {
   let snapshot;
   let submission;
   let original;
-  let publication;
   let pending;
   let loadedTemplate;
   const templates = readScope();
@@ -198,17 +197,17 @@ export function setupCanvas(module, browser) {
     update({ Select: { index: state.selected } });
   }
 
-  function transition(action, ticket = "", layer = "") {
-    const mode = publication?.mode ?? "editable";
-    studio = board.plan("studio", action, session(), ticket, mode, layer);
+  function showStudio(next) {
+    studio = next;
 
     if (studio.locked) stopDrag();
-
     applyControls(review, studio.controls);
     form.dataset.work = studio.session.work ?? "";
     form.setAttribute("aria-busy", String(studio.locked));
+  }
 
-    return studio.effect;
+  function transition(action) {
+    showStudio(board.plan("studio", action, session()));
   }
 
   transition("reset");
@@ -343,7 +342,6 @@ export function setupCanvas(module, browser) {
     metrics.length = 0;
     snapshot = null;
     original = pending = loadedTemplate = null;
-    publication = null;
     details.disabled = false;
     hint("reset");
 
@@ -353,14 +351,11 @@ export function setupCanvas(module, browser) {
 
   function launch(event) {
     const url = new URL(location.href);
-    const ids = url.searchParams.getAll("template");
-    const [id = ""] = ids;
     const current = pending?.entry?.key === globalThis.navigation?.currentEntry?.key;
 
     const request = {
       event,
-      id,
-      count: ids.length,
+      ids: url.searchParams.getAll("template"),
       loaded: loadedTemplate ?? "",
       ticket: studio.session.ticket,
       current,
@@ -387,225 +382,20 @@ export function setupCanvas(module, browser) {
     );
   }
 
-  async function command(action, layer, file, path = "") {
-    if (details.disabled) return;
-    const effect = transition(action, "", layer);
+  Object.assign(review, { message, templateLabel: templateName.parentElement });
+  const nodes = { ...review, ...inspectorNodes, window, form };
 
-    feedback();
-
-    if (effect === "edit") {
-      hint("clear");
-
-      if (sticky()) {
-        panel.scrollIntoView({ block: "start" });
-
-        return focus(chooser.children[state.selected] || addCaption);
-      }
-
-      return focus(panel.querySelector('[value="details"]'));
-    }
-
-    if (studio.edit) return update(studio.edit);
-
-    if (effect === "ignore") return;
-    const { ticket } = studio.session;
-    const { output } = studio;
-    const current = () => ticket === studio.session.ticket;
-    const { type: mime = "", size: bytes = 0 } = file ?? {};
-    const source = JSON.stringify({ ticket, action: effect, mime, size: bytes, path });
-
-    const plan = (stage) =>
-      board.plan("creator-work", session(), source, JSON.stringify(stage), path && launch("Check"));
-
-    const advance = (_, outcome, value) =>
-      plan(outcome === "error" ? { Failed: { message: value.message } } : value);
-
-    let image, encoded, key;
-    const size = () => ({ width: image.width, height: image.height });
-
-    const handlers = {
-      async identify() {
-        const mime = browser.still(new Uint8Array(await file.arrayBuffer()));
-
-        return { Identified: { mime: mime ?? "" } };
-      },
-      async decode() {
-        image = await createImageBitmap(file);
-
-        return { Decoded: size() };
-      },
-      async confirm({ label, dialog, warning }) {
-        if (!(await confirmAction(browser, label, dialog, undefined, warning))) return "Cancelled";
-
-        return image ? { Approved: size() } : "Confirmed";
-      },
-      async copy() {
-        await navigator.clipboard.write([new ClipboardItem({ "image/png": exportFile() })]);
-
-        return "Encoded";
-      },
-      async encode() {
-        encoded = await exportFile();
-
-        return "Encoded";
-      },
-    };
-
-    function preparing() {
-      if (!current() || !form.isConnected) return;
-
-      if (document.activeElement === document.body) workspace.focus({ preventScroll: true });
-      feedback(output.preparing);
-    }
-
-    const timer = output?.preparing && setTimeout(preparing, 100);
-
-    try {
-      const next = await runEffects(plan("Start"), handlers, advance, signal);
-
-      if (!next || !current() || !form.isConnected || details.disabled) return;
-
-      if (next.error) throw Error(next.error);
-
-      if (next.discard && transition("confirmed", ticket) === "clear") {
-        reset();
-        launch("Clear");
-        focus(field("base"));
-      } else if (next.insert) {
-        key = crypto.randomUUID();
-        images.set(key, image);
-        update({ Insert: { image: key, ...size() } });
-        image = null;
-        transition("finish", ticket);
-        focus(chooser.children[state.selected]);
-      } else if (next.initial) {
-        reset();
-        transition("finish", ticket);
-
-        if (next.local) launch("Clear");
-        base = image;
-        image = null;
-        loadedTemplate = path;
-        original = next.local ? file : null;
-        offer.hidden = !next.local;
-        state = next.initial;
-        canvas.width = state.width;
-        canvas.height = state.height;
-        draw();
-        focus(addCaption);
-      } else if (next.output && transition("finish", ticket) !== "ignore") {
-        feedback(next.output.success);
-        present(encoded, next.output, effect);
-      }
-    } finally {
-      clearTimeout(timer);
-
-      if (image && key) images.delete(key);
-      image?.close();
-
-      if (studio.locked && current() && transition("cancel", ticket) === "cancel")
-        focus(file ? field(effect) : panel.querySelector(`[value="${effect}"]`));
-    }
-  }
-
-  function present(file, output, effect) {
-    if (output.download) {
-      const anchor = document.createElement("a");
-      anchor.download = output.download;
-      anchor.href = URL.createObjectURL(file);
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
-    }
-
-    if (!studio.review) return focus(panel.querySelector(`[value="${effect}"]`));
-
-    snapshot = file;
-    submission = crypto.randomUUID();
-    replacePreview(snapshot);
-
-    if (details.getBoundingClientRect().top < 72 || sticky())
-      details.scrollIntoView({ block: "start" });
-    focus(field("title"));
-  }
-
-  form.onclick = (event) => {
-    const button = event.target.closest('button[type="button"]');
-
-    if (button) command(button.value, button.dataset.layer).catch(studioError);
+  const targets = {
+    ...nodes,
+    details: inspectorNodes.detailsButton,
+    get selection() {
+      return chooser.children[state.selected] || addCaption;
+    },
   };
 
-  function hint(action) {
-    const view = board.plan("template-field", action, contribute.checked);
-    message.textContent = view.message;
-    templateName.required = view.required;
-    templateName.parentElement.hidden = view.hidden;
-    templateName.ariaInvalid = view.invalid ? "true" : null;
-
-    if (view.invalid) templateName.setAttribute("aria-describedby", message.id);
-    else templateName.removeAttribute("aria-describedby");
-
-    if (view.focus) focus(templateName);
-  }
-
-  templateName.oninvalid = (event) => {
-    event.preventDefault();
-    hint("invalid");
-  };
-
-  form.onchange = (event) => {
-    const input = event.target;
-
-    if (input === layerSelect) return command("select", input.value).catch(studioError);
-
-    if (input === contribute) {
-      hint("change");
-
-      if (input.checked && publish.getBoundingClientRect().bottom > innerHeight - 20)
-        publish.scrollIntoView({ block: "end" });
-    }
-
-    if (input.type === "file") {
-      const file = input.files[0];
-      input.value = "";
-
-      if (file) command(input.name, undefined, file).catch(studioError);
-    }
-  };
-
-  form.addEventListener("focusout", ({ target: input }) => {
-    if (input.type !== "number" || input.disabled) return;
-
-    update({ Geometry: { field: input.name, ...values(bindings.geometry) } });
-  });
-
-  form.onkeydown = (event) => {
-    const scope = event.target.closest("[data-keys]")?.dataset.keys;
-
-    if (!scope || studio.locked) return;
-    const key = JSON.stringify(event, bindings.keyboard);
-    const action = board.plan("creator-key", key, Boolean(dragging), state.layers.length, scope);
-
-    if (!action) return;
-    event.preventDefault();
-
-    if (action === "Cancel") stopDrag(true);
-    else if (action === "Commit") {
-      event.target.blur();
-      focus(event.target);
-    } else update(action.Edit.edit);
-  };
-
-  form.oninput = (event) => {
-    if (details.contains(event.target) && !pending) hint("clear");
-
-    if (!event.target.closest(".typography")) return;
-    const name = chooser.children[state.selected].dataset.name;
-    update({ Style: { ...values(bindings.typography), name } });
-  };
-
-  const pointer = bindCommands({
-    CaptureLayer({ start }) {
-      if (start.select != null) update({ Select: { index: start.select } });
+  const execute = bindCommands({
+    CaptureLayer({ start, change }) {
+      if (change) applyChange(change);
       feedback();
       workspace.focus({ preventScroll: true });
       dragging = { id: start.id, start: JSON.stringify(start), origin: JSON.stringify(state) };
@@ -618,20 +408,174 @@ export function setupCanvas(module, browser) {
     Release({ restore }) {
       stopDrag(restore);
     },
+    Commit({ refocus }, input) {
+      input.blur();
+
+      if (refocus) focus(input);
+    },
+    Show: ({ studio }) => showStudio(studio),
+    Edit: ({ edit }) => update(edit),
+    Focus: ({ target }) => focus(targets[target]),
+    Notice: ({ text, error }) => feedback(text, error),
+    Resume({ sticky: mobile, desktop }) {
+      hint("clear");
+
+      if (!sticky()) return focus(targets[desktop]);
+      panel.scrollIntoView({ block: "start" });
+      focus(targets[mobile]);
+    },
+    Clear({ launch: event }) {
+      reset();
+
+      if (event) launch(event);
+    },
+    Insert({ width, height }, local) {
+      local.key = crypto.randomUUID();
+      images.set(local.key, local.image);
+      update({ Insert: { image: local.key, width, height } });
+      local.image = null;
+    },
+    Replace({ state: initial, local, path }, resources) {
+      base = resources.image;
+      resources.image = null;
+      loadedTemplate = path;
+      original = local ? resources.file : null;
+      offer.hidden = !local;
+      state = initial;
+      canvas.width = state.width;
+      canvas.height = state.height;
+      draw();
+    },
+    Download({ filename }, { encoded }) {
+      const anchor = document.createElement("a");
+      anchor.download = filename;
+      anchor.href = URL.createObjectURL(encoded);
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
+    },
+    Preview({ margin }, { encoded }) {
+      snapshot = encoded;
+      submission = crypto.randomUUID();
+      replacePreview(snapshot);
+
+      if (details.getBoundingClientRect().top < margin || sticky())
+        details.scrollIntoView({ block: "start" });
+    },
   });
+
+  async function command(action, layer, file, path = "") {
+    if (details.disabled) return;
+    const { type: mime, size } = file ?? {};
+    const input = { action, layer, path, frozen: Boolean(pending), mime, size };
+    const first = board.plan("creator-work", session(), JSON.stringify(input));
+    const local = { file };
+    const apply = (plan) => plan.commands.forEach((command) => execute(command, local));
+    feedback();
+    apply(first);
+
+    if (!first.source) return;
+
+    const source = JSON.stringify(first.source);
+    const current = () => first.source.ticket === studio.session.ticket;
+
+    const plan = (stage) =>
+      board.plan(
+        "creator-work",
+        session(),
+        source,
+        JSON.stringify(stage),
+        path && JSON.stringify(new URL(location.href).searchParams.getAll("template")),
+      );
+
+    const advance = (_, outcome, value) =>
+      plan(outcome === "error" ? { Failed: { message: value.message } } : value);
+
+    const bitmapSize = () => ({ width: local.image.width, height: local.image.height });
+
+    const handlers = {
+      async identify() {
+        const mime = browser.still(new Uint8Array(await file.arrayBuffer()));
+
+        return { Identified: { mime: mime ?? "" } };
+      },
+      async decode() {
+        local.image = await createImageBitmap(file);
+
+        return { Decoded: bitmapSize() };
+      },
+      async confirm({ label, dialog, warning }) {
+        if (!(await confirmAction(browser, label, dialog, undefined, warning))) return "Cancelled";
+
+        return local.image ? { Approved: bitmapSize() } : "Confirmed";
+      },
+      async copy() {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": exportFile() })]);
+
+        return "Encoded";
+      },
+      async encode() {
+        local.encoded = await exportFile();
+
+        return "Encoded";
+      },
+    };
+
+    const timer =
+      first.delay &&
+      setTimeout(() => {
+        if (!current() || !form.isConnected) return;
+
+        if (document.activeElement === document.body) workspace.focus({ preventScroll: true });
+        feedback(first.preparing);
+      }, first.delay);
+
+    try {
+      const next = await runEffects(first, handlers, advance, signal);
+
+      if (next && current() && form.isConnected && !details.disabled) apply(next);
+    } finally {
+      clearTimeout(timer);
+
+      if (local.image && local.key) images.delete(local.key);
+      local.image?.close();
+
+      if (studio.locked && current()) apply(plan("Cancelled"));
+    }
+  }
+
+  function revealPublish(margin) {
+    if (margin && form.isConnected && publish.getBoundingClientRect().bottom > innerHeight - margin)
+      publish.scrollIntoView({ block: "end" });
+  }
+
+  function hint(action) {
+    const view = board.plan("template-field", action, contribute.checked);
+    applyControls(review, view.controls);
+
+    if (view.invalid) templateName.setAttribute("aria-describedby", message.id);
+    else templateName.removeAttribute("aria-describedby");
+
+    if (view.focus) focus(templateName);
+    revealPublish(view.reveal);
+  }
+
+  function shortcut(event) {
+    const scope = event.target.closest("[data-keys]")?.dataset.keys;
+
+    if (!scope || studio.locked) return;
+    const key = JSON.stringify(event, bindings.keyboard);
+    const action = board.plan("creator-key", key, Boolean(dragging), state.layers.length, scope);
+
+    if (!action) return;
+    event.preventDefault();
+    execute(action, event.target);
+  }
 
   function gesture(event) {
     if (studio.locked || (!dragging && event.type !== "pointerdown")) return;
-    const active = document.activeElement;
 
-    if (
-      !dragging &&
-      event.isPrimary &&
-      !event.button &&
-      form.contains(active) &&
-      active.type === "number"
-    )
-      active.blur();
+    if (!dragging && event.isPrimary && !event.button)
+      form.querySelector('input[type="number"]:focus')?.blur();
     const sample = JSON.stringify(event, bindings.pointer);
     const start = dragging?.start ?? "null";
     const box = dragging ? "" : JSON.stringify(canvas.getBoundingClientRect());
@@ -640,12 +584,8 @@ export function setupCanvas(module, browser) {
     const handle = event.target.matches("span");
     const step = board.plan("creator-pointer", sample, start, box, handle, origin);
 
-    if (step) pointer(step);
+    if (step) execute(step);
   }
-
-  for (const name of bindings.gestures) workspace.addEventListener(name, gesture, { signal });
-
-  window.addEventListener("blur", () => stopDrag(true), { signal });
 
   function paste(event) {
     if (!form.isConnected || event.defaultPrevented || !event.clipboardData) return;
@@ -671,12 +611,45 @@ export function setupCanvas(module, browser) {
     }
   }
 
-  function warn(event) {
-    if (studio.base) event.preventDefault();
-  }
+  subscribe(
+    nodes,
+    bindings.events,
+    {
+      shortcut,
+      gesture,
+      paste,
+      cancel: () => stopDrag(true),
+      invalid: () => hint("invalid"),
+      optIn: () => hint("change"),
+      clearHint: () => {
+        if (!pending) hint("clear");
+      },
+      warn(event) {
+        if (studio.base) event.preventDefault();
+      },
+      tool({ target }) {
+        const button = target.closest('button[type="button"]');
 
-  window.addEventListener("paste", paste, { signal });
-  window.addEventListener("beforeunload", warn, { signal });
+        if (button) command(button.value, button.dataset.layer).catch(studioError);
+      },
+      select: () => command("select", layerSelect.value).catch(studioError),
+      file({ target: input }) {
+        const file = input.files[0];
+        input.value = "";
+
+        if (file) command(input.name, undefined, file).catch(studioError);
+      },
+      geometry({ target: input }) {
+        if (!input.disabled)
+          update({ Geometry: { field: input.name, ...values(bindings.geometry) } });
+      },
+      style() {
+        const name = chooser.children[state.selected].dataset.name;
+        update({ Style: { ...values(bindings.typography), name } });
+      },
+    },
+    signal,
+  );
 
   async function loadTemplate() {
     const entry = globalThis.navigation?.currentEntry;
@@ -717,28 +690,16 @@ export function setupCanvas(module, browser) {
 
   async function submit(action, transfer) {
     if (!snapshot || details.disabled) return;
-    const effect = transition(action);
-
-    if (effect === "ignore") return;
-
-    if (effect === "accepted") return publication.state.post;
-
     const metadata = { submission, size: snapshot.size, local: Boolean(original) };
     const draft = pending ? "" : JSON.stringify({ ...values(bindings.review), ...metadata });
+    const first = board.plan("creator-submit", action, session(), pending?.state ?? "", draft);
 
-    const request = board("publication", effect, JSON.stringify(publication?.state), draft, "");
+    if (!first) return;
 
-    if (!request.startsWith("{")) {
-      message.textContent = request;
-
-      return focus(message);
-    }
-
-    publication = JSON.parse(request);
-    pending ??= { entry: globalThis.navigation?.currentEntry };
+    if (first.forms.length) pending = { entry: globalThis.navigation?.currentEntry };
     const files = { snapshot, original };
 
-    for (const { operation, fields, file, filename } of publication.forms) {
+    for (const { operation, fields, file, filename } of first.forms) {
       const body = new FormData();
 
       for (const [key, value] of fields) body.set(key, value);
@@ -747,13 +708,8 @@ export function setupCanvas(module, browser) {
       pending[operation] = body;
     }
 
-    details.disabled = true;
-    message.textContent = "";
-    message.focus({ preventScroll: true });
-
-    function send({ action, form, timeout, label, message: status }) {
-      publish.textContent = label;
-      message.textContent = status;
+    function send({ action, form, timeout, controls }) {
+      applyControls(review, controls);
 
       return transfer(
         action,
@@ -775,31 +731,22 @@ export function setupCanvas(module, browser) {
     }
 
     try {
-      const next = await runEffects(publication, { transfer: send }, advance, signal);
+      const next = await runEffects(first, { transfer: send }, advance, signal);
 
       if (!next || signal.aborted) return;
-      publication = next;
+
+      if (next.launch) launch(next.launch);
+
+      if (next.mode === "accepted") return next.state.post;
 
       if (next.mode === "editable") pending = null;
-
-      if (next.mode === "accepted") {
-        launch("Published");
-
-        return publication.state.post;
-      }
-
+      else pending.state = JSON.stringify(next.state);
       applyControls(review, next.controls);
       message.innerHTML = next.status;
       focus(message);
+      revealPublish(next.reveal);
     } finally {
       details.disabled = false;
-
-      if (
-        message.textContent &&
-        form.isConnected &&
-        publish.getBoundingClientRect().bottom > innerHeight - 12
-      )
-        publish.scrollIntoView({ block: "end" });
     }
   }
 

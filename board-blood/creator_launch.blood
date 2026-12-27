@@ -4,8 +4,7 @@ namespace board_blood
 // arrives off-screen is consumed only on return to its original entry.
 @derive(std.Json)
 priv struct TemplateLaunch {
-    priv id:str,
-    priv count:u64,
+    priv ids:Vec<str>,
     priv frozen:bool,
     priv loaded:str,
     priv ticket:u64,
@@ -18,7 +17,6 @@ priv enum LaunchEvent {
     Visit { accepted:str },
     Published,
     Clear,
-    Check,
     Read { path:str, ticket:u64 },
     Failed { path:str, name:str, message:str },
 }
@@ -36,12 +34,16 @@ priv fn template_path(id:str,count:u64,frozen:bool) -> str {
     "/base/$id"
 }
 
+priv fn launch_path(ids:Vec<str>) -> str {
+    if ids.len()!=1 {return ""}
+    template_path(ids[0],1,false)
+}
+
 priv fn launch_plan(launch:TemplateLaunch) -> LaunchPlan {
-    let candidate=template_path(launch.id,launch.count,false)
+    let candidate=launch_path(launch.ids)
     let requested=if launch.frozen {""} else {candidate.clone()}
     match launch.event {
-        .Clear => LaunchPlan {clear:!launch.frozen && launch.count>0},
-        .Check => LaunchPlan {path:requested},
+        .Clear => LaunchPlan {clear:!launch.frozen && !launch.ids.is_empty()},
         .Published => {
             if !launch.current {return LaunchPlan {deferReceipt:launch.loaded.clone()}}
             LaunchPlan {clear:candidate!="" && launch.loaded==candidate}
@@ -65,7 +67,7 @@ priv fn creator_launch(raw:str) -> str {
 }
 
 test "creator launch consumes only the accepted entry and drops stale reads" {
-    let launch=TemplateLaunch {id:"picture",count:1,frozen:false,loaded:"",ticket:3,current:true,event:.Visit {accepted:""}}
+    let launch=TemplateLaunch {ids:["picture"],frozen:false,loaded:"",ticket:3,current:true,event:.Visit {accepted:""}}
     assert launch_plan(launch).path=="/base/picture"
     launch.event=.Read {path:"/base/picture",ticket:2}
     assert launch_plan(launch).path==""
@@ -82,10 +84,10 @@ test "creator launch consumes only the accepted entry and drops stale reads" {
     assert launch_plan(launch).clear
     launch.event=.Visit {accepted:launch.loaded.clone()}
     assert launch_plan(launch).clear
-    launch.id="other"
+    launch.ids=["other"]
     launch.frozen=false
     assert !launch_plan(launch).clear && launch_plan(launch).path=="/base/other"
-    launch.count=2
+    launch.ids.push("other")
     assert launch_plan(launch).path==""
     launch.event=.Clear
     assert launch_plan(launch).clear

@@ -51,7 +51,7 @@ priv fn capture_layer(point: PointerSample, box: StudioRect, handle: bool, raw: 
 
 @derive(std.Json)
 priv enum PointerStep {
-    CaptureLayer { start: Capture },
+    CaptureLayer { start: Capture, change:Option<CompositionUpdate> },
     Apply { change:CompositionUpdate },
     Release { restore: bool },
 }
@@ -60,7 +60,12 @@ priv fn pointer_step(point:PointerSample, active:Option<Capture>, box:str, handl
     let .Some(start)=active else {
         if !(point.type is .pointerdown) {return .None}
         let next=capture_layer(point,std.json.decode(box) ?? return .None,handle,raw) ?? return .None
-        return .Some(.CaptureLayer {start:next})
+        let change:Option<CompositionUpdate> = .None
+        if next.select is .Some(index) {
+            let .Ok(selected)=reduce_layer(raw,.Select {index}) else {return .None}
+            change=.Some(move selected)
+        }
+        return .Some(.CaptureLayer {start:next,change})
     }
     if point.pointerId!=start.id {return .None}
     match point.type {
@@ -81,4 +86,38 @@ priv fn creator_pointer(args:Vec<str>) -> str {
     let point:PointerSample=std.json.decode(args[1]) ?? return "null"
     let active:Option<Capture> = std.json.decode(args[2]) ?? return "null"
     std.json.encode(pointer_step(point,active,args[3],args[4]=="true",args[5]))
+}
+
+// Bind inspector samples to their own controls. In particular, changing
+// a review field must never trigger a geometry or typography edit.
+@derive(Copy,std.Json)
+priv enum StudioNode { window, form, workspace, typography, details, templateName, contribute, layerSelect, base, insert, x, y, width }
+
+@derive(Copy,std.Json)
+priv enum StudioListener { tool, select, file, geometry, style, clearHint, invalid, optIn, shortcut, gesture, cancel, paste, warn }
+
+priv fn studio_events() -> Vec<blood_web.Subscription<StudioNode,StudioListener>> {
+    let events:Vec<blood_web.Subscription<StudioNode,StudioListener>> = [
+        blood_web.Subscription {target:.form,event:.click,action:.tool},
+        blood_web.Subscription {target:.form,event:.keydown,action:.shortcut},
+        blood_web.Subscription {target:.layerSelect,event:.change,action:.select},
+        blood_web.Subscription {target:.typography,event:.input,action:.style},
+        blood_web.Subscription {target:.details,event:.input,action:.clearHint},
+        blood_web.Subscription {target:.templateName,event:.invalid,action:.invalid,prevent:true},
+        blood_web.Subscription {target:.contribute,event:.change,action:.optIn},
+        blood_web.Subscription {target:.window,event:.blur,action:.cancel},
+        blood_web.Subscription {target:.window,event:.paste,action:.paste},
+        blood_web.Subscription {target:.window,event:.beforeunload,action:.warn},
+    ]
+    for node in [StudioNode.base,StudioNode.insert] {
+        events.push(blood_web.Subscription {target:node,event:.change,action:.file})
+    }
+    for node in [StudioNode.x,StudioNode.y,StudioNode.width] {
+        events.push(blood_web.Subscription {target:node,event:.focusout,action:.geometry})
+    }
+    let gestures:Vec<blood_web.EventKind> = [.pointerdown,.pointermove,.pointerup,.pointercancel,.lostpointercapture]
+    for event in gestures {
+        events.push(blood_web.Subscription {target:.workspace,event,action:.gesture})
+    }
+    events
 }

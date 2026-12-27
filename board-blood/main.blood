@@ -63,7 +63,7 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
     let args: Vec<str> = std.json.decode(text) ?? return ""
     if args.len()<2 {return ""}
     match args[0] {
-        "creator-request" => creator_request(args[1]),
+        "creator-submit" => creator_submit(args),
         "studio" => studio_event(args),
         "template-intent" => template_intent(args),
         "creator-launch" => creator_launch(args[1]),
