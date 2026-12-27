@@ -64,105 +64,58 @@ priv struct FileUri { priv uri: str }
 @derive(std.Json)
 priv struct UploadedUri { priv file: FileUri }
 
-// Resolve the cleanup endpoint independently of readiness: even a failed
-// or incomplete processing response can name an object we must retire.
-priv fn file_progress(raw:str,name:str,polls:u64,mime:str) -> str {
-    let status:FileStatus=if polls==0 {
-        let upload:UploadedStatus=std.json.decode(raw) ?? return "invalid"
+@derive(std.Json)
+priv struct FileData { priv mimeType:str, priv fileUri:str }
+@derive(std.Json)
+priv struct FilePart { priv fileData:FileData }
+
+priv enum FileProgress { failed, pending, ready(FilePart) }
+
+// A status response may not name a different file, even at a valid origin.
+priv fn file_progress(raw:str,flow:FileFlow) -> FileProgress {
+    let status:FileStatus=if flow.phase is .upload {
+        let upload:UploadedStatus=std.json.decode(raw) ?? return .failed
         upload.file
-    } else {std.json.decode(raw) ?? return "invalid"}
-    if status.name!=name {return "invalid"}
-    if status.state=="PROCESSING" && polls<20 {return "poll"}
-    if status.state!="ACTIVE" {return "invalid"}
-    let file:FileUri=if polls==0 {
-        let upload:UploadedUri=std.json.decode(raw) ?? return "invalid"
+    } else {std.json.decode(raw) ?? return .failed}
+    if status.name!=flow.name {return .failed}
+    if status.state=="PROCESSING" && flow.polls<20 {return .pending}
+    if status.state!="ACTIVE" {return .failed}
+    let file:FileUri=if flow.phase is .upload {
+        let upload:UploadedUri=std.json.decode(raw) ?? return .failed
         upload.file
-    } else {std.json.decode(raw) ?? return "invalid"}
-    if file.uri!="https://generativelanguage.googleapis.com/v1beta/$name" &&
-        file.uri!="https://model.invalid/v1beta/$name" {return "invalid"}
-    "[{\"fileData\":{\"mimeType\":${std.json.encode(mime)},\"fileUri\":${std.json.encode(file.uri)}}}]"
+    } else {std.json.decode(raw) ?? return .failed}
+    if file.uri!="https://generativelanguage.googleapis.com/v1beta/${flow.name}" &&
+        file.uri!="https://model.invalid/v1beta/${flow.name}" {return .failed}
+    return .ready(FilePart {fileData:FileData {mimeType:flow.mime.clone(),fileUri:file.uri}})
 }
 
 test "file progress stays bound to the uploaded resource and stops after twenty reads" {
+    let flow=FileFlow {phase:.poll,mime:"video/mp4",name:"files/test",polls:19}
     let pending=r#"{"state":"PROCESSING","name":"files/test"}"#
-    assert file_progress(pending,"files/test",19,"video/mp4")=="poll"
-    assert file_progress(pending,"files/test",20,"video/mp4")=="invalid"
+    assert file_progress(pending,flow) is .pending
+    flow.polls=20
+    assert file_progress(pending,flow) is .failed
     let ready=r#"{"state":"ACTIVE","name":"files/test","uri":"https://model.invalid/v1beta/files/test"}"#
-    assert file_progress(ready,"files/test",20,"video/mp4").contains("fileData")
-    assert file_progress("{\"file\":$ready}","files/test",0,"video/mp4").contains("fileData")
-    assert file_progress(ready,"files/other",1,"video/mp4")=="invalid"
-    assert file_progress(ready.replace("v1beta/files/test","v1beta/files/other"),"files/test",1,"video/mp4")=="invalid"
+    assert file_progress(ready,flow) is .ready(_)
+    assert file_progress(ready.replace("v1beta/files/test","v1beta/files/other"),flow) is .failed
+    flow.phase=.upload
+    assert file_progress("{\"file\":$ready}",flow) is .ready(_)
+    flow.name="files/other"
+    assert file_progress("{\"file\":$ready}",flow) is .failed
 }
 
-// A maintenance invocation has a bounded number of effects. Reuse must
-// precede inference so a newly optimized copy can reuse an existing index.
 @derive(std.Json)
-priv struct Effect {
-    priv operation:str,
-    priv claim:str="",
-    priv cursor:str="",
-    priv source:str="",
-    priv workers:u64=1,
-    priv page:str="",
-    priv success:str="",
-    priv failure:str="",
-}
-
-// Only the explicit operator entry point gets this page. A failed sample
-// has no failure write: it remains missing for the next pass.
-priv fn sample_backfill() -> Effect {
-    Effect {operation:"sample",page:"missing-samples",success:"attach-sample"}
-}
-
-priv fn maintenance(args:Vec<str>) -> str {
-    let immediate=args.len()==5 && args[4]=="upload"
-    if !immediate && args.len()!=4 {return "[]"}
-    let tasks: Vec<Effect> = []
-    let workers:u64=if immediate {1} else {3}
-    if args[1]=="true" { tasks.push(Effect {operation:"optimize",claim:"lease-optimization",failure:"optimization-failed",workers}) }
-    if immediate {return std.json.encode(tasks)}
-    tasks.push(Effect {operation:"reuse-index"})
-    tasks.push(Effect {operation:"comparison-writes",cursor:"comparison",source:"samples"})
-    if args[2]=="true" {
-        let claim=if args[1]=="true" {"lease-index"} else {"lease-direct-index"}
-        tasks.push(Effect {operation:"index",claim,failure:"index-failure"})
-    }
-    tasks.push(Effect {operation:"expire-sessions"})
-    tasks.push(Effect {operation:"expire-crops"})
-    tasks.push(Effect {operation:"expire-creator"})
-    tasks.push(Effect {operation:"delete",page:"reclaim",success:"reclaimed",failure:"reclaim-failed"})
-    if args[3]=="dedicated" {tasks.push(Effect {operation:"scan-writes",cursor:"scan"})}
-    std.json.encode(tasks)
-}
-
-priv fn model_input(kind:str,size:str) -> str {
-    if kind=="gif" {return "frames"}
-    let bytes=std.num.parse_u64(size) ?? 0
-    if bytes>12582912 {return "stream"}
-    "inline"
-}
-
-test "maintenance skips unavailable providers and reuses before inference" {
-    let args: Vec<str> = std.json.decode(r#"["maintenance","false","true",""]"#)?
-    let tasks: Vec<Effect> = std.json.decode(maintenance(args))?
-    assert tasks[0].operation=="reuse-index" && tasks[2].claim=="lease-direct-index"
-    args[1]="true"
-    args[3]="dedicated"
-    let enabled: Vec<Effect> = std.json.decode(maintenance(args))?
-    assert enabled[enabled.len()-1].cursor=="scan"
-    let cleanup=enabled[enabled.len()-2]
-    assert cleanup.page=="reclaim" && cleanup.success=="reclaimed" && cleanup.failure=="reclaim-failed"
-    let samples=sample_backfill()
-    assert samples.failure=="" && samples.success=="attach-sample"
-    for task in enabled {assert task.page!=samples.page}
-    assert enabled[0].workers==3 && enabled[3].workers==1 && enabled[3].claim=="lease-index"
-    args.push("upload")
-    let queued:Vec<Effect> = std.json.decode(maintenance(args))?
-    assert queued.len()==1 && queued[0].claim==enabled[0].claim && queued[0].workers==1
-    args[1]="false"
-    assert maintenance(args)=="[]"
-    assert model_input("gif","20000000")=="frames"
-    assert model_input("video","12582913")=="stream"
+priv struct ModelFields { priv model:str, priv provider:str="Google" }
+@derive(std.Json)
+priv struct ModelSettings { priv responseMimeType:str="application/json" }
+@derive(std.Json)
+priv struct ModelBody { priv contents:Vec<ModelContent>, priv generationConfig:ModelSettings }
+@derive(std.Json)
+priv struct Inference {
+    priv call:ServiceCall,
+    priv body:ModelBody,
+    priv values:ModelFields,
+    priv success:blood_web.D1Template,
 }
 
 // Media parts stay in the host: a single inline video can exceed the
@@ -173,9 +126,17 @@ priv fn inference_request(args:Vec<str>) -> str {
     if model=="" || !valid_submission(model.replace(".","-")) {return "invalid"}
     let count=std.num.parse_u64(args[4]) ?? return "invalid"
     if count==0 || count>6 || (args[2]!="gif" && count!=1) {return "invalid"}
-    let text=std.json.encode(index_prompt(args[2],args[3]))
-    let target="https://model.invalid/v1beta/models/$model:generateContent"
-    "{\"target\":\"$target\",\"success\":\"index-success\",\"values\":{\"provider\":\"Google\",\"model\":\"$model\"},\"limit\":524288,\"timeout\":105000,\"request\":{\"method\":\"POST\",\"headers\":{\"Content-Type\":\"application/json\"}},\"body\":{\"contents\":[{\"parts\":[{\"text\":$text}]}],\"generationConfig\":{\"responseMimeType\":\"application/json\"}}}"
+    let text=ModelText {text:index_prompt(args[2],args[3])}
+    let headers:Map<str,str> = Map.new()
+    headers.insert("Content-Type","application/json")
+    std.json.encode(Inference {
+        call:ServiceCall {
+            endpoint:"https://model.invalid/v1beta/models/$model:generateContent",
+            request:ServiceRequest {method:"POST",headers},limit:524288,timeout:105000,
+        },
+        body:ModelBody {contents:[ModelContent {parts:[text]}],generationConfig:ModelSettings {}},
+        values:ModelFields {model:model.clone()},success:job_statement("index-success"),
+    })
 }
 
 test "model requests bound sampled frames and preserve quoted vocabulary" {
@@ -233,7 +194,7 @@ priv fn job_sql(action: str) -> str {
         "retire" => "INSERT OR IGNORE INTO retired VALUES(:key,:now+3600000)",
         // Listing never deletes objects. Recheck all claims in the ordinary
         // reclamation path even when another worker advances the cursor.
-        "scan" => "SELECT cursor,due,256 AS page_size FROM media_scan WHERE id=1 AND due<=:now",
+        "scan" => "SELECT cursor,due FROM media_scan WHERE id=1 AND due<=:now",
         "scan-page" => "WITH listed AS (SELECT value->>'key' AS media_key,value->>'uploaded' AS uploaded FROM json_each(:objects)) INSERT OR IGNORE INTO retired SELECT media_key,:now FROM listed r WHERE typeof(media_key)='text' AND media_key<>'' AND typeof(uploaded)='integer' AND uploaded>=0 AND uploaded<:now-3600000 AND $free",
         "scan-advance" => "UPDATE media_scan SET cursor=:next,due=CASE WHEN :next='' THEN :now+21600000 ELSE :now END WHERE id=1 AND cursor=:cursor AND due=:due",
         "reclaim" => "SELECT r.media_key AS key FROM retired r WHERE r.after_ms<=:now AND NOT EXISTS(SELECT 1 FROM reclaim_retry WHERE media_key=r.media_key AND due>:now) AND $free ORDER BY r.after_ms,r.media_key LIMIT 32",
@@ -259,6 +220,7 @@ priv struct IndexFields {
     priv ocr: str,
     priv transcript: str,
     priv tags: str,
+    priv tag_values:str,
     priv safety: str,
 }
 
@@ -285,6 +247,16 @@ priv fn index_fields(raw: str,kind:str) -> str {
     if tags.len()>1000 { return "invalid" }
     std.json.encode(IndexFields {
         description:row.description.clone(), ocr:row.ocr.clone(), transcript:row.transcript.clone(),
-        tags, safety: if row.offensive { "offensive" } else { "safe" }
+        tag_values:canonical_tags(tags),tags, safety: if row.offensive { "offensive" } else { "safe" }
     })
+}
+
+test "index completion binds the canonical tags without a second statement dispatch" {
+    let answer=IndexResult {description:"scene",ocr:"",transcript:"",tags:["blue, green","quote"],offensive:false}
+    let content=ModelContent {parts:[ModelText {text:std.json.encode(answer)}]}
+    let raw=std.json.encode(ModelResponse {candidates:[ModelCandidate {content}]})
+    let fields:IndexFields=std.json.decode(index_fields(raw,"image"))?
+    let expected:StatementPlan=std.json.decode(statement_plan("index-success","",fields.tags))?
+    assert fields.tag_values==expected.tag_values && fields.tag_values.contains("blue, green")
+    assert expected.slots.contains("lease") && expected.slots.contains("revision")
 }

@@ -80,34 +80,35 @@ test "storage ranges distinguish ignored, suffix and open bounds" {
 @derive(std.Json)
 priv struct PeerSample { priv id:str, priv revision:u64, priv fingerprint:str, priv kind:str }
 @derive(std.Json)
-priv struct CursorWrite {
-    priv action:str,
-    @std.Json(omit_empty)
-    priv peer:Option<str> = .None,
-    @std.Json(omit_empty)
-    priv other:Option<u64> = .None,
-    @std.Json(omit_empty)
-    priv sample:Option<str> = .None,
-    @std.Json(omit_empty)
-    priv last:Option<str> = .None,
-    @std.Json(omit_empty)
-    priv next:Option<str> = .None,
+priv struct PeerMatch { priv peer:str, priv other:u64, priv sample:str }
+
+// The checkpoint runs only after every write succeeds. Keep the template
+// separate from the matches so a full page does not repeat SQL 64 times.
+@derive(std.Json)
+priv enum CursorWrite {
+    matches { statement:blood_web.D1Template, rows:Vec<PeerMatch> },
+    compared { statement:blood_web.D1Template, last:str },
+    retire { statement:blood_web.D1Template },
+    scanned { statement:blood_web.D1Template, next:str },
 }
 
-// Pin each write to the exact revision and sample that were compared.
-// Advance past the last examined row, not just the last match.
 priv fn comparison_writes(args:Vec<str>) -> str {
     if args.len()!=4 {return "invalid"}
     let peers:Vec<PeerSample> = std.json.decode(args[3]) ?? return "invalid"
     let left=normalize_sample(args[1],args[2])
-    let writes:Vec<CursorWrite> = []
+    let matches:Vec<PeerMatch> = []
     for row in peers {
         if similar(left,normalize_sample(row.fingerprint,row.kind)) {
-            writes.push(CursorWrite {action:"similar",peer:.Some(row.id.clone()),other:.Some(row.revision),sample:.Some(row.fingerprint.clone())})
+            matches.push(PeerMatch {peer:row.id.clone(),other:row.revision,sample:row.fingerprint.clone()})
         }
     }
+    // Advance past the last examined row, not just the last match.
     let last=if peers.is_empty() {""} else {peers[peers.len()-1].id.clone()}
-    writes.push(CursorWrite {action:comparison_next(peers.len()),last:.Some(last)})
+    let writes:Vec<CursorWrite> = []
+    if !matches.is_empty() {
+        writes.push(.matches {statement:job_statement("similar"),rows:matches})
+    }
+    writes.push(.compared {statement:job_statement(comparison_next(peers.len())),last})
     std.json.encode(writes)
 }
 
@@ -120,13 +121,18 @@ priv fn comparison_next(count:u64) -> str {
 priv fn scan_writes(args:Vec<str>) -> str {
     if args.len()!=3 || (args[1]=="true" && args[2]=="") {return "invalid"}
     let next=if args[1]=="true" {args[2].clone()} else {""}
-    let writes:Vec<CursorWrite> = [CursorWrite {action:"scan-page"},CursorWrite {action:"scan-advance",next:.Some(next)}]
+    let writes:Vec<CursorWrite> = [
+        .retire(job_statement("scan-page")),
+        .scanned {statement:job_statement("scan-advance"),next},
+    ]
     std.json.encode(writes)
 }
 
 test "scan cursor follows retirement and resets only on the final page" {
     let page:Vec<CursorWrite> = std.json.decode(scan_writes(["scan-writes","true","abc"]))?
-    assert page[0].action=="scan-page" && page[1].action=="scan-advance" && (page[1].next ?? "")=="abc"
+    let .retire(statement)=page[0] else {assert false;return}
+    let .scanned {statement:checkpoint,next}=page[1] else {assert false;return}
+    assert statement.slots.contains("objects") && checkpoint.slots.contains("due") && next=="abc"
     assert scan_writes(["scan-writes","false","abc"]).contains("\"next\":\"\"")
     assert scan_writes(["scan-writes","true",""])=="invalid"
 }
@@ -136,8 +142,10 @@ test "comparisons retain peer guards and advance across unmatched samples" {
     let peers:Vec<PeerSample> = [PeerSample {id:"a",revision:2,fingerprint:sample.clone(),kind:"image"},PeerSample {id:"b",revision:3,fingerprint:"invalid",kind:"image"}]
     let args:Vec<str> = ["comparison-writes",sample.clone(),"image",std.json.encode(peers)]
     let writes:Vec<CursorWrite> = std.json.decode(comparison_writes(args))?
-    assert writes.len()==2 && (writes[0].other ?? 0)==2 && (writes[0].sample ?? "")==sample
-    assert (writes[1].last ?? "")=="b" && writes[1].action=="compared" && comparison_next(64)=="advance"
+    let .matches {rows,..}=writes[0] else {assert false;return}
+    let .compared {statement,last}=writes[1] else {assert false;return}
+    assert rows.len()==1 && rows[0].other==2 && rows[0].sample==sample
+    assert last=="b" && statement.sql.starts_with("DELETE") && comparison_next(64)=="advance"
 }
 
 // Both the service binding and the container adapter use the same allowlist
@@ -163,7 +171,7 @@ priv struct CodecPlan {
 priv fn codec_plan(args:Vec<str>) -> str {
     if args.len()!=4 || args[1]!="POST" || !args[2].starts_with("/") {return "404"}
     let path=args[2]
-    if processor_limit(path[1..]).is_none() {return "404"}
+    if processor_operation(path[1..]).is_none() {return "404"}
     let request=CodecUpload {headers:[["Content-Type",args[3].clone()]]}
     std.json.encode(CodecPlan {target:"http://codec$path",request,start:CodecStart {}})
 }

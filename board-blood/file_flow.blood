@@ -14,17 +14,10 @@ priv struct FileFlow {
 }
 
 @derive(std.Json)
-priv struct FileRequest {
-    priv method:str,
-    priv headers:Map<str,str>,
-    priv body:Option<str> = .None,
-}
-
-@derive(std.Json)
 priv struct FileCall {
     priv flow:FileFlow,
     priv endpoint:str,
-    priv request:FileRequest,
+    priv request:ServiceRequest,
     priv limit:u64=65536,
     priv timeout:u64=135000,
     priv delay:u64=0,
@@ -32,15 +25,25 @@ priv struct FileCall {
 
 priv const upload_endpoint:str="https://model.invalid/upload/v1beta/files"
 
+@derive(std.Json)
+priv enum IndexInput {
+    frames { request:ServiceCall },
+    inline { mimeType:str },
+    files { start:FileCall },
+}
+
 priv fn index_input(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
+    let .Some(input)=index_source(args) else {return "invalid"}
+    std.json.encode(input)
+}
+
+priv fn index_source(args:Vec<str>) -> Option<IndexInput> {
+    if args.len()!=4 {return .None}
     let mime=if args[3]=="" {"application/octet-stream"} else {args[3].clone()}
-    match model_input(args[1],args[2]) {
-        "frames"=>return processor_request(["processor","gif-frames",mime]),
-        "inline"=>return "{\"inlineData\":{\"mimeType\":${std.json.encode(mime)}}}",
-        _=>(),
-    }
-    if file_error(mime,args[2])!="ok" {return "invalid"}
+    if args[1]=="gif" {return .Some(IndexInput.frames {request:processor(.frames,mime)})}
+    let bytes=std.num.parse_u64(args[2]) ?? return .None
+    if bytes<=12582912 {return .Some(IndexInput.inline {mimeType:mime})}
+    if file_error(mime,args[2])!="ok" {return .None}
     let headers:Map<str,str> = Map.new()
     headers.insert("X-Goog-Upload-Protocol","resumable")
     headers.insert("X-Goog-Upload-Command","start")
@@ -48,8 +51,8 @@ priv fn index_input(args:Vec<str>) -> str {
     headers.insert("X-Goog-Upload-Header-Content-Type",mime.clone())
     headers.insert("Content-Type","application/json")
     let flow=FileFlow {phase:.start,mime}
-    let request=FileRequest {method:"POST",headers,body:.Some(r#"{"file":{"display_name":"Board indexing"}}"#)}
-    std.json.encode(FileCall {flow,endpoint:upload_endpoint,request})
+    let request=ServiceRequest {method:"POST",headers,body:.Some(r#"{"file":{"display_name":"Board indexing"}}"#)}
+    return .Some(IndexInput.files {start:FileCall {flow,endpoint:upload_endpoint,request,limit:0}})
 }
 
 priv fn send_file(move flow:FileFlow,args:Vec<str>) -> str {
@@ -60,7 +63,7 @@ priv fn send_file(move flow:FileFlow,args:Vec<str>) -> str {
     headers.insert("X-Goog-Upload-Offset","0")
     headers.insert("X-Goog-Upload-Command","upload, finalize")
     headers.insert("Content-Type",flow.mime.clone())
-    let request=FileRequest {method:"POST",headers}
+    let request=ServiceRequest {method:"POST",headers}
     std.json.encode(FileCall {flow,endpoint:upload_endpoint,request})
 }
 
@@ -81,23 +84,43 @@ priv fn file_event(args:Vec<str>) -> str {
         .poll=>(),
     }
     let endpoint="https://model.invalid/v1beta/${flow.name}"
-    let cleanup="{\"endpoint\":${std.json.encode(endpoint)},\"method\":\"DELETE\",\"timeout\":10000}"
-    let step=file_progress(raw,flow.name,flow.polls,flow.mime)
-    if step=="invalid" {return "{\"cleanup\":$cleanup,\"failed\":true}"}
-    if step!="poll" {return "{\"cleanup\":$cleanup,\"parts\":$step}"}
-    flow.phase=.poll
-    flow.polls+=1
-    let request=FileRequest {method:"GET",headers:Map.new()}
-    let next=FileCall {flow,endpoint,request,delay:2000}
-    "{\"cleanup\":$cleanup,\"next\":${std.json.encode(next)}}"
+    let cleanup=ServiceCall {
+        endpoint:endpoint.clone(),request:ServiceRequest {method:"DELETE",headers:Map.new()},timeout:10000,
+    }
+    let result:FileResult=match file_progress(raw,flow) {
+        .failed=>.failed(cleanup),
+        .ready(part)=>.ready {cleanup,parts:[part]},
+        .pending=>{
+            flow.phase=.poll
+            flow.polls+=1
+            let request=ServiceRequest {method:"GET",headers:Map.new()}
+            FileResult.poll {cleanup,next:FileCall {flow,endpoint,request,delay:2000}}
+        },
+    }
+    std.json.encode(result)
+}
+
+@derive(std.Json)
+priv enum FileResult {
+    failed { cleanup:ServiceCall },
+    ready { cleanup:ServiceCall, parts:Vec<FilePart> },
+    poll { cleanup:ServiceCall, next:FileCall },
 }
 
 test "files stay bound to the first safe name even when processing fails" {
-    let start:FileCall=std.json.decode(index_input(["index-input","video","20000000","video/mp4"]))?
+    let input:IndexInput=std.json.decode(index_input(["index-input","video","20000000","video/mp4"]))?
+    let .files(start)=input else {assert false;return}
     let session=std.json.encode(start.flow)
     assert file_event(["file-event",session.clone(),"true","https://other.invalid","/upload/v1beta/files"])=="invalid"
     let upload:FileCall=std.json.decode(file_event(["file-event",session,"true","https://model.invalid","/upload/v1beta/files"]))?
     let broken=file_event(["file-event",std.json.encode(upload.flow),r#"{"file":{"name":"files/original"}}"#])
     assert broken.contains("DELETE") && broken.contains("files/original") && broken.contains("failed")
     assert file_event(["file-event",std.json.encode(upload.flow),r#"{"file":{"name":"files/../other"}}"#])=="invalid"
+}
+
+test "GIF sampling precedes inline and streaming size rules" {
+    let gif:IndexInput=std.json.decode(index_input(["index-input","gif","20000000","image/gif"]))?
+    assert gif is .frames(_)
+    let small:IndexInput=std.json.decode(index_input(["index-input","video","12582912","video/mp4"]))?
+    assert small is .inline(_)
 }
