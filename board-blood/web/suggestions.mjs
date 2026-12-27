@@ -42,8 +42,7 @@ export function attachSuggestions(app, board) {
 
     if (!viewport) return;
     const bottom = viewport.offsetTop + viewport.height;
-    const space = bottom - input.getBoundingClientRect().bottom - 32;
-    list.style.setProperty("--search-space", `${Math.max(46, space)}px`);
+    list.style.setProperty("--available", `${bottom - input.getBoundingClientRect().bottom}px`);
     showEdges();
   }
 
@@ -65,7 +64,7 @@ export function attachSuggestions(app, board) {
     list.replaceChildren();
   }
 
-  function accept({ before, after, more }) {
+  function accept({ before, after, more }, inset) {
     close();
     // Programmatic selection alone can leave a newly inserted caret offscreen.
     // Measure the actual prefix in this input, including its native clear affordance.
@@ -76,7 +75,7 @@ export function attachSuggestions(app, board) {
     cursor = before.length;
     input.focus();
     input.setSelectionRange(cursor, cursor);
-    input.scrollLeft = overflow > 0 ? overflow + 16 : 0;
+    input.scrollLeft = overflow > 0 ? overflow + inset : 0;
 
     if (more) refresh();
   }
@@ -85,16 +84,18 @@ export function attachSuggestions(app, board) {
     list.dataset.group = group;
     clearTimeout(pending);
     note.textContent = "";
-    list.innerHTML = board.plan("suggestion-list", JSON.stringify(options));
+    const plan = board.plan("suggestion-list", JSON.stringify(options));
+    list.innerHTML = plan.html;
+    list.style.setProperty("--search-space", plan.space);
 
     for (const [index, option] of options.entries()) {
       const row = list.children[index];
       row.onmousedown = (event) => event.preventDefault();
-      row.onclick = () => accept(option);
+      row.onclick = () => accept(option, plan.inset);
     }
 
     list.scrollTop = 0;
-    list.hidden = !options.length;
+    list.hidden = !plan.html;
     input.ariaExpanded = String(!list.hidden);
 
     if (!list.hidden) {
@@ -121,7 +122,7 @@ export function attachSuggestions(app, board) {
     const { signal } = request;
 
     async function lookup() {
-      pending = setTimeout(() => (note.textContent = note.dataset.loading), 300);
+      pending = setTimeout(() => (note.textContent = note.dataset.loading), plan.pending);
 
       try {
         const read = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
@@ -175,13 +176,13 @@ export function attachSuggestions(app, board) {
 
   input.oninput = refresh;
   input.onselectionchange = () => {
-    const action = board(
+    const action = board.plan(
       "caret-action",
-      String(document.activeElement === input),
-      String(input.selectionStart),
-      String(input.selectionEnd),
-      String(cursor),
-      String(input.validity.valid),
+      document.activeElement === input,
+      input.selectionStart,
+      input.selectionEnd,
+      cursor,
+      input.validity.valid,
     );
 
     if (action === "ignore") return;
@@ -215,14 +216,14 @@ export function attachSuggestions(app, board) {
   input.onkeydown = (event) => {
     const rows = list.children;
 
-    const key = board(
+    const key = board.plan(
       "combobox-key",
       event.key,
-      String(selected),
-      String(rows.length),
-      String(composing || event.isComposing),
-      String(event.shiftKey || event.metaKey || event.ctrlKey || event.altKey),
-      String(list.hidden && !note.textContent),
+      selected,
+      rows.length,
+      composing || event.isComposing,
+      event.shiftKey || event.metaKey || event.ctrlKey || event.altKey,
+      list.hidden && !note.textContent,
     );
 
     if (key === "ignore") return;

@@ -156,9 +156,7 @@ priv fn page(args: Vec<str>) -> str {
     let refresh=stream || route=="meme"
     let drop=route=="feed" || route=="search" || route=="meme" || route=="upload"
     let adapter=match route {"create"=>"creator","upload"=>"uploads",_=>""}
-    let loading=if route=="meme" {
-        r#"<main aria-busy="true"><p role="status">Loading meme…</p><div class="placeholder" aria-hidden="true"></div></main>"#
-    } else {""}
+    let loading=if route=="meme" {visit_shell(true,false,false)} else {""}
     let clear:Vec<str> = if route=="feed" {["type","sort"]} else {[]}
     std.json.encode(Page { route,id,q,stream,random,refresh,drop,read_ms:15000,restore_ms:10000,correction_ms:3000,refresh_ms:15000,adapter,loading,clear })
 }
@@ -422,20 +420,32 @@ priv fn completion(args:Vec<str>) -> str {
 // Keep a Random session only when the replacement is a different post.
 // The browser already checked the complete parent chain before passing it.
 priv fn replacement(args:Vec<str>) -> str {
-    if args.len()!=5 {return "origin"}
-    if args[1]!="true" {return "origin"}
-    if args[2]=="start" {return "random"}
-    if args[4]=="" || args[3]==args[4] || !valid_submission(args[4]) {return "origin"}
-    random_destination(args[4])
+    if args.len()!=4 && args.len()!=5 {return "null"}
+    let target=Destination {path:if args[3]=="" {"/"} else {args[3].clone()},origin:"",error:"",step:false}
+    if args[1]=="true" {
+        if args.len()==4 {target.path=""}
+        else if args[4]!="" && args[4]!=args[2] && valid_submission(args[4]) {
+            target.path=random_destination(args[4])
+            target.origin=args[3].clone()
+        }
+    }
+    std.json.encode(target)
 }
 
-test "random deletion falls back on missing or repeated candidates" {
-    let args: Vec<str> = std.json.decode(r#"["replacement","true","finish","first","first"]"#)?
-    assert replacement(args)=="origin"
-    args[4]="second"
-    assert replacement(args)=="/meme/second?mode=random"
+test "random deletion preserves the origin but never reopens a removed post" {
+    let args:Vec<str> = ["replacement","true","first","/search?q=tree"]
+    let pending:Destination=std.json.decode(replacement(args))?
+    assert pending.path==""
+    args.push("second")
+    let next:Destination=std.json.decode(replacement(args))?
+    assert next.path=="/meme/second?mode=random" && next.origin==args[3]
+    args[4]="first"
+    let back:Destination=std.json.decode(replacement(args))?
+    assert back.path==args[3] && back.origin==""
     args[4]=""
-    assert replacement(args)=="origin"
+    assert replacement(args)==std.json.encode(back)
+    let latest:Destination=std.json.decode(replacement(["replacement","false","first",""]))?
+    assert latest.path=="/"
 }
 
 test "owner deletion offers undo and moderator removal is final" {
@@ -480,13 +490,13 @@ priv fn return_label(path: str) -> str {
     "invalid"
 }
 
-priv fn return_path(raw:str) -> str {
+priv fn return_path(raw:str) -> bool {
     if raw.len()>3500 || !raw.starts_with("/") || raw.starts_with("//") ||
-        raw.contains("\\") || raw.contains("#") || raw.trim()!=raw {return "invalid"}
+        raw.contains("\\") || raw.contains("#") || raw.trim()!=raw {return false}
     for i in 0..raw.len() {
-        if raw.byte(i)<32 || raw.byte(i)==127 {return "invalid"}
+        if raw.byte(i)<32 || raw.byte(i)==127 {return false}
     }
-    "local"
+    true
 }
 
 // URL decoding belongs to the browser. Each hop narrows the allowed
@@ -495,13 +505,13 @@ priv fn return_path(raw:str) -> str {
 priv struct ReturnHop { priv label: str, priv parent: str, priv level: str, priv clear: bool }
 
 priv fn return_hop(args:Vec<str>) -> str {
-    if args.len()<3 || args.len()%2==0 {return "invalid"}
+    if args.len()<3 || args.len()%2==0 {return "null"}
     let path=args[1]
     let label=return_label(path)
-    if label=="invalid" {return "invalid"}
+    if label=="invalid" {return "null"}
     let profile=path.starts_with("/profile/")
     let post=path.starts_with("/meme/")
-    if (profile && args[2]!="root") || (post && args[2]=="discovery") {return "invalid"}
+    if (profile && args[2]!="root") || (post && args[2]=="discovery") {return "null"}
     let keys: Vec<str> = []
     let result=label.clone()
     let parent=""
@@ -509,11 +519,11 @@ priv fn return_hop(args:Vec<str>) -> str {
     let i:u64=3
     while i<args.len() {
         let key=match args[i] {"from"=>"returnTo","random"=>"mode",_=>args[i].clone()}
-        for seen in keys {if seen==key {return "invalid"}}
+        for seen in keys {if seen==key {return "null"}}
         keys.push(key.clone())
         let value=args[i+1]
         let ok=match key {
-            "returnTo"=>{parent=value.clone();(profile || post) && return_path(value)=="local"},
+            "returnTo"=>{parent=value.clone();(profile || post) && return_path(value)},
             "q"=>{search=value.trim()!="" || search;path=="/search" && value.len()<=1024},
             "type"=>{search=true;(path=="/search" || path=="/") && (value=="image" || value=="gif" || value=="video")},
             "sort"=>(profile || path=="/") && value=="top",
@@ -522,16 +532,16 @@ priv fn return_hop(args:Vec<str>) -> str {
             "tab"=>{
                 result=match value {
                     "safety"=>"Back to safety flags","duplicates"=>"Back to duplicate suggestions",
-                    "indexing" | "failures"=>"Back to indexing failures",_=>return "invalid",
+                    "indexing" | "failures"=>"Back to indexing failures",_=>return "null",
                 }
                 path=="/admin"
             },
             _=>false,
         }
-        if !ok {return "invalid"}
+        if !ok {return "null"}
         i+=2
     }
-    if path=="/search" && !search {return "invalid"}
+    if path=="/search" && !search {return "null"}
     std.json.encode(ReturnHop {label:result,parent,level:if profile {"profile"} else {"discovery"},clear:path=="/"})
 }
 
@@ -539,12 +549,13 @@ test "return hops reject cycles, duplicate aliases and unrelated state" {
     let args: Vec<str> = std.json.decode(r#"["return-hop","/meme/a","profile","returnTo","/"]"#)?
     let hop:ReturnHop=std.json.decode(return_hop(args))?
     assert hop.label=="Back to post" && hop.parent=="/" && hop.level=="discovery"
+    assert !return_path("//other/meme/a")
     args[2]="discovery"
-    assert return_hop(args)=="invalid"
+    assert return_hop(args)=="null"
     args[2]="root"
     args.push("from")
     args.push("/")
-    assert return_hop(args)=="invalid"
+    assert return_hop(args)=="null"
     assert return_label("/profile/a/b")=="invalid"
 }
 
@@ -586,7 +597,7 @@ priv fn navbar(viewer: str, admin_view: bool, q: str) -> str {
 priv struct Suggestion { priv value: str }
 
 @derive(std.Json)
-priv struct Lookup { priv label:str, priv endpoint: str, priv q: str, priv timeout: u64, priv delay: u64 }
+priv struct Lookup { priv label:str, priv endpoint: str, priv q: str, priv timeout: u64, priv delay: u64, priv pending:u64=300 }
 
 @derive(std.Json)
 priv struct CompletionText { priv before: str, priv after: str, priv more: bool, priv label:str, priv hint:str }

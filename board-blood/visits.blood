@@ -5,26 +5,32 @@ namespace board_blood
 @derive(std.Json)
 priv struct VisitPlan {
     priv delay:u64=160,
-    priv shell:str=r#"<main aria-busy="true">
-        <p role="status">Loading…</p>
-        <div class="placeholder" aria-hidden="true"></div>
-      </main>"#,
+    priv shell:str,
     priv label:str,
     priv blocked:str,
     priv heading:str,
-    priv back:str,
+    priv depart:str,
     priv overlay:bool,
 }
 
+priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
+    let back=if cancellable {r#"<button type="button" class="cancel-visit">Back</button>"#} else {""}
+    let message=if detail {"Loading meme…"} else {"Loading…"}
+    let status="$back<p role=\"status\">$message</p>"
+    if overlay {return "<div class=\"opening\">$status</div>"}
+    "<main aria-busy=\"true\">$status<div class=\"placeholder\" aria-hidden=\"true\"></div></main>"
+}
+
 priv fn visit_plan(args:Vec<str>) -> str {
-    if args.len()!=4 {return "null"}
+    if args.len()!=6 {return "null"}
     let queue=args[1]
     let label=if queue!="" {"Loading $queue…"} else {"Loading…"}
     let tabs=args[2]=="true"
     let blocked=if tabs {":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])"} else {""}
     let heading="<h1 data-loading-queue>${escape(label)}</h1>"
-    let back=r#"<button type="button" class="cancel-visit">Back</button>"#
-    std.json.encode(VisitPlan {label,blocked,heading,back,overlay:args[3]=="true"})
+    let overlay=args[3]=="true"
+    let shell=visit_shell(args[4]=="true",overlay,args[5]=="true")
+    std.json.encode(VisitPlan {label,blocked,heading,shell,overlay,depart:if overlay {""} else {"article:has(>h1)"}})
 }
 
 priv fn focus_order(return_link:bool) -> str {
@@ -47,8 +53,11 @@ priv fn discovery_step(args:Vec<str>) -> str {
 }
 
 test "pending queue headings escape visible text and focus returns only to a declared opener" {
-    let pending:VisitPlan=std.json.decode(visit_plan(["visit-plan","<queue>","true","false"]))?
+    let pending:VisitPlan=std.json.decode(visit_plan(["visit-plan","<queue>","true","false","false","true"]))?
     assert pending.heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
+    assert pending.shell.contains("cancel-visit") && pending.shell.contains("placeholder")
+    let overlay=visit_shell(true,true,false)
+    assert overlay.contains("Loading meme…") && !overlay.contains("placeholder") && !overlay.contains("cancel-visit")
     let order:Vec<str> = std.json.decode(focus_order(true))?
     assert order[0]=="[data-opener]" && !focus_order(false).contains("opener")
 }

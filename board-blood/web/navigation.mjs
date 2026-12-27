@@ -5,16 +5,13 @@ const nav = globalThis.navigation;
 const path = (url) => url.pathname + url.search;
 
 function context(board, raw, level = "root") {
-  if (board("return-path", raw) !== "local") return;
+  if (level === "root" && !board.plan("return-path", raw)) return;
   const url = URL.parse(raw, location.origin);
 
   if (!url || url.origin !== location.origin) return;
-  const rawHop = board("return-hop", url.pathname, level, ...[...url.searchParams].flat());
+  const hop = board.plan("return-hop", url.pathname, level, ...[...url.searchParams].flat());
 
-  if (rawHop === "invalid") return;
-  const hop = JSON.parse(rawHop);
-
-  if (hop.parent && !context(board, hop.parent, hop.level)) return;
+  if (!hop || (hop.parent && !context(board, hop.parent, hop.level))) return;
 
   if (hop.clear) url.search = "";
 
@@ -95,31 +92,26 @@ export function searchOrigin(board) {
   );
 }
 
+function destination(plan, current) {
+  const url = new URL(plan.path, current);
+
+  if (plan.origin) url.searchParams.set("returnTo", plan.origin);
+
+  return url;
+}
+
 export async function afterDeletion(board, id, random, signal) {
   const current = new URL(location.href);
   const origin = parent(board)?.url;
+  const args = ["replacement", random, id, origin ? path(origin) : ""];
+  const plan = board.plan(...args);
 
-  const replacement = (phase, candidate = "") =>
-    board("replacement", String(random), phase, id, candidate);
+  if (plan.path) return destination(plan, current);
 
-  if (replacement("start") === "random") {
-    try {
-      const row = await discover(board, id, true, signal);
-      const pathToPost = replacement("finish", row?.id);
+  // Removal already committed: a failed read must still leave the deleted post.
+  const row = await discover(board, id, true, signal).catch(() => null);
 
-      if (pathToPost !== "origin") {
-        const destination = new URL(pathToPost, current);
-
-        if (origin) destination.searchParams.set("returnTo", path(origin));
-
-        return destination;
-      }
-    } catch {
-      // The removal already committed; return to discovery on read failure.
-    }
-  }
-
-  return origin || "/";
+  return destination(board.plan(...args, row?.id ?? ""), current);
 }
 
 let pending;
@@ -134,9 +126,7 @@ export function cancelStep() {
   movement?.();
 }
 
-async function discover(board, id, random, signal) {
-  const origin = parent(board)?.url;
-
+async function discover(board, id, random, signal, origin = random ? null : parent(board)?.url) {
   const { endpoint, params, timeout } = board.plan(
     "continuation",
     origin?.pathname || "",
@@ -246,7 +236,7 @@ async function follow(board, id, random, signal) {
   let outcome = "ok";
 
   try {
-    row = await (upcoming?.result ?? discover(board, id, random, signal));
+    row = await (upcoming?.result ?? discover(board, id, random, signal, origin));
   } catch {
     outcome = "failed";
   }
@@ -269,13 +259,11 @@ async function follow(board, id, random, signal) {
   }
 
   if (!plan.path) return;
-  const destination = new URL(plan.path, current);
+  const target = destination(plan, current);
 
-  if (plan.origin) destination.searchParams.set("returnTo", plan.origin);
-
-  if (!nav || !plan.step) return location.assign(destination);
+  if (!nav || !plan.step) return location.assign(target);
   const state = { previousPost: nav.currentEntry.key };
-  await nav.navigate(destination.href, { state, info: "detail-step" }).committed;
+  await nav.navigate(target.href, { state, info: "detail-step" }).committed;
 }
 
 const placesKey = "the-board:places";

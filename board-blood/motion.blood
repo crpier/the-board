@@ -18,6 +18,7 @@ priv struct CardMotion {
     priv index:u64,
     priv frames:Map<str,Vec<str>>,
     priv options:MotionOptions,
+    priv replace:bool=false,
 }
 
 priv fn pixels(n:f64) -> str {"${std.json.encode(n)}px"}
@@ -31,15 +32,16 @@ priv fn slide_home(index:u64,from:str,options:MotionOptions) -> CardMotion {
 priv fn arrival(index:u64,x:f64,y:f64,opacity:str) -> CardMotion {
     let result=slide_home(index,"${pixels(x)} ${pixels(y)}",MotionOptions {
         id:"arrive",duration:180,easing:"cubic-bezier(.17,.8,.25,1)"})
+    result.replace=true
     result.frames.insert("opacity",[opacity.clone(),"1"])
     result
 }
 
-priv fn resize_frame(start:f64,end:f64,options:MotionOptions) -> CardMotion {
+priv fn resize_frame(index:u64,start:f64,end:f64,options:MotionOptions) -> CardMotion {
     let frames:Map<str,Vec<str>> = Map.new()
     frames.insert("height",[pixels(start),pixels(end)])
     frames.insert("overflow",["clip","clip"])
-    CardMotion {index:0,frames,options:options.clone()}
+    CardMotion {index,frames,options:options.clone()}
 }
 
 @derive(std.Json)
@@ -49,6 +51,9 @@ priv struct MotionSnapshot {
     priv before:f64=0.0,
     priv after:f64=0.0,
     priv translate:str="",
+    priv shared:bool=false,
+    priv detail:bool=false,
+    priv heading:bool=false,
     priv interrupted:bool=false,
     priv dragged:i64= -1,
     priv x:f64=0.0,
@@ -108,19 +113,20 @@ priv fn card_frames(kind:str,s:MotionSnapshot) -> Vec<CardMotion> {
             frames.insert("opacity",["1","0.7"])
             [CardMotion {index:0,frames,options:MotionOptions {duration:135,fill:"forwards",easing:"ease-out"}}]
         },
-        "shared"=>[arrival(0,0.0,std.num.clamp(s.before-s.after,-48.0,48.0),"1")],
-        "heading"=>[arrival(0,0.0,4.0,"0.9")],
-        "detail"=>{
-            let result:Vec<CardMotion> = [arrival(0,s.direction*14.0,0.0,"0.8")]
+        // Targets are the matching image card, detail article and page heading.
+        "arrive"=>{
+            if s.shared {return [arrival(0,0.0,std.num.clamp(s.y,-48.0,48.0),"1")]}
+            if !s.detail {return if s.heading {[arrival(2,0.0,4.0,"0.9")]} else {[]}}
+            let result:Vec<CardMotion> = [arrival(1,s.direction*14.0,0.0,"0.8")]
             // Only interpolate nearby heights. Clip the frame, never scale the image.
             let limit=s.viewport*0.65
             let delta=s.before-s.after
             if s.before!=0.0 && delta> -limit && delta<limit {
-                result.push(resize_frame(s.before,s.after,MotionOptions {duration:185}))
+                result.push(resize_frame(1,s.before,s.after,MotionOptions {duration:185}))
             }
             result
         },
-        "disclosure"=>[resize_frame(s.before,s.after,MotionOptions {id:"expand-report",duration:165,easing:"cubic-bezier(.2,.7,.25,1)"})],
+        "disclosure"=>[resize_frame(0,s.before,s.after,MotionOptions {id:"expand-report",duration:165,easing:"cubic-bezier(.2,.7,.25,1)"})],
         "release"=>[slide_home(0,s.translate,MotionOptions {id:"return-drag",duration:145,easing:"ease-out"})],
         _=>[],
     }
@@ -148,9 +154,17 @@ test "arrivals distinguish new cards from retained ones and limit frame stretchi
     assert changes.len()==2 && changes[1].frames.contains("clipPath")
     let positions=changes[0].frames.get("translate")?
     assert positions[0]=="0.0px 120.0px"
-    assert card_frames("detail",s).len()==1
+    assert card_frames("arrive",s).is_empty()
+    s.heading=true
+    assert card_frames("arrive",s)[0].index==2
+    s.detail=true
+    assert card_frames("arrive",s).len()==1
     s.after=281.0
-    assert card_frames("detail",s).len()==2
+    let detail=card_frames("arrive",s)
+    assert detail.len()==2 && detail[1].index==1 && !detail[1].replace
+    s.shared=true
+    let shared=card_frames("arrive",s)
+    assert shared.len()==1 && shared[0].index==0 && shared[0].replace
 }
 
 @derive(std.Json)

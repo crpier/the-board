@@ -33,12 +33,6 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   nav?.classList.remove("away");
 
   for (const layer of app.querySelectorAll(":popover-open")) layer.hidePopover();
-  // Mirror the incoming direction, but never keep old pixels on top of a
-  // fresh authorized read (in particular, not across a viewer change).
-  const detail = outgoing.querySelector("article:has(>h1)");
-
-  if (detail && !shared) animate([detail], "departure", { direction });
-
   // Queue links are navigation, not stale actions. Keep the actual anchors
   // mounted so Tab and a second navigation can interrupt even a slow read.
   const tabs = outgoing.querySelector(".review-tabs:focus-within");
@@ -46,7 +40,18 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   const queue = tabs?.querySelector('[aria-busy="true"]')?.innerText;
   const pendingHeading = tabs?.parentElement.querySelector("[data-loading-queue]");
 
-  const plan = browser.plan("visit-plan", queue ?? "", Boolean(tabs), Boolean(shared));
+  const plan = browser.plan(
+    "visit-plan",
+    queue ?? "",
+    Boolean(tabs),
+    Boolean(shared),
+    Boolean(placeholder),
+    globalThis.navigation?.canGoBack,
+  );
+
+  const detail = plan.depart && outgoing.querySelector(plan.depart);
+
+  if (detail) animate([detail], "departure", { direction });
 
   if (pendingHeading) pendingHeading.textContent = plan.label;
 
@@ -65,19 +70,14 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   const timer = setTimeout(() => {
     if (!outgoing.isConnected || signal.aborted) return;
     const template = document.createElement("template");
-    template.innerHTML = placeholder || plan.shell;
-    const shell = template.content.querySelector("main");
-
-    if (globalThis.navigation?.canGoBack) shell.insertAdjacentHTML("afterbegin", plan.back);
+    template.innerHTML = plan.shell;
+    const shell = template.content.firstElementChild;
     const back = shell.querySelector(".cancel-visit");
 
     if (back) back.onclick = () => history.back();
 
     if (plan.overlay) {
-      shell.querySelector(".placeholder")?.remove();
-      wait = document.createElement("div");
-      wait.className = "opening";
-      wait.append(...shell.children);
+      wait = shell;
       nav.after(wait);
 
       return;
@@ -164,10 +164,10 @@ function animate(elements, kind, measurements, active) {
     JSON.stringify({ viewport: innerHeight, ...measurements }),
   );
 
-  for (const { index, frames, options } of plan) {
+  for (const { index, frames, options, replace } of plan) {
     const element = elements[index];
 
-    if (options.id === "arrive") {
+    if (replace) {
       for (const old of element.getAnimations()) if (old.id === options.id) old.cancel();
     }
 
@@ -183,28 +183,19 @@ function animate(elements, kind, measurements, active) {
 export function arrive(app, direction, shared, previousHeight) {
   if (reduced.matches) return;
 
-  if (shared) {
-    const card = app.querySelector(`article[data-post="${CSS.escape(shared.source)}"]`);
-    const media = card?.querySelector("img");
-
-    if (media)
-      return animate([card], "shared", {
-        before: shared.top,
-        after: media.getBoundingClientRect().top,
-      });
-  }
-
-  const card = app.querySelector("article[data-post]:has(>h1)");
-
-  if (card)
-    return animate([card], "detail", {
-      direction,
-      before: previousHeight,
-      after: card.offsetHeight,
-    });
+  const card = shared && app.querySelector(`article[data-post="${CSS.escape(shared.source)}"]`);
+  const media = card?.querySelector("img");
+  const detail = app.querySelector("article[data-post]:has(>h1)");
   const heading = app.querySelector("main > h1");
-
-  if (heading) animate([heading], "heading");
+  animate([card, detail, heading], "arrive", {
+    direction,
+    shared: Boolean(media),
+    detail: Boolean(detail),
+    heading: Boolean(heading),
+    y: media ? shared.top - media.getBoundingClientRect().top : 0,
+    before: previousHeight,
+    after: detail?.offsetHeight,
+  });
 }
 
 function bounds(card) {
