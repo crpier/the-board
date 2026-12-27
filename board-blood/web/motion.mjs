@@ -65,7 +65,7 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   const timer = setTimeout(() => {
     if (!outgoing.isConnected || signal.aborted) return;
     const template = document.createElement("template");
-    template.innerHTML = placeholder || document.querySelector("#pending-page").innerHTML;
+    template.innerHTML = placeholder || plan.shell;
     const shell = template.content.querySelector("main");
 
     if (globalThis.navigation?.canGoBack) shell.insertAdjacentHTML("afterbegin", plan.back);

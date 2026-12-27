@@ -450,63 +450,62 @@ async function renderPage(initial, background, signal, version, published) {
 
   if (effect === "ignore") return;
 
-  if (effect === "invalid-search") {
-    const { viewer, admin, error } = await response.json();
+  if (effect === "error") throw Error("Page unavailable.");
 
-    if (signal.aborted) return;
+  if (effect !== "render") {
+    let reason = "";
 
-    reconcile(viewer, admin, "mount");
-    dispatch("viewer", viewer, admin);
-    browsing?.release();
-    closeSuggestions?.();
-    app.innerHTML = board("view", "invalid", viewer, String(admin), "[]", q, error);
-    browsing = browse(app, board, route, routeBusy);
-    closeSuggestions = attachSuggestions(app, board);
-    status.replaceChildren();
-    app.querySelector("input[type=search]").focus();
+    if (effect === "invalid-search") {
+      const { viewer, admin, error } = await response.json();
 
-    return;
-  }
+      if (signal.aborted || version !== state.generation) return;
+      reconcile(viewer, admin, "mount");
+      dispatch("viewer", viewer, admin);
+      reason = error;
+    }
 
-  if (effect === "missing") {
-    browsing?.release();
-    closeSuggestions?.();
-    clipboard.abort();
-    restore.abort();
-    delete app.dataset.restoring;
-    document.querySelector("#crop")?.close();
-    app.replaceChildren();
-    snapshot = null;
-    app.append(document.querySelector("#unavailable").content.cloneNode(true));
-    status.replaceChildren();
-    app.querySelector("h1").focus({ preventScroll: true });
-    document.title = "The Board";
+    const recovery = board.plan(
+      "recovery-page",
+      effect,
+      route,
+      location.pathname + location.search,
+      state.account,
+      state.role,
+      q,
+      reason,
+    );
 
-    return;
-  }
-
-  if (effect === "signin") {
     browsing?.release();
     closeSuggestions?.();
     clipboard.abort();
     restore.abort();
     delete app.dataset.restoring;
     snapshot = null;
-    clearEditors();
-    app.innerHTML = board("view", "signin", "", "0", "[]", route);
-    const destination = board("login-destination", location.pathname + location.search);
 
-    for (const login of app.querySelectorAll('a[href="/login"]'))
-      login.href = `/login?${new URLSearchParams({ return: destination })}`;
-    browsing = browse(app, board, route, routeBusy);
-    closeSuggestions = attachSuggestions(app, board);
-    document.title = app.querySelector("h1").textContent;
+    if (recovery.reset) clearEditors();
+
+    if (!recovery.browse) document.querySelector("#crop")?.close();
+    app.innerHTML = recovery.html;
+
+    if (recovery.login) {
+      for (const login of app.querySelectorAll('a[href="/login"]'))
+        login.search = new URLSearchParams({ return: recovery.login });
+    }
+
+    if (recovery.browse) {
+      browsing = browse(app, board, route, routeBusy);
+      closeSuggestions = attachSuggestions(app, board);
+    }
+
     status.replaceChildren();
+
+    if (recovery.focus)
+      app.querySelector(recovery.focus).focus({ preventScroll: !recovery.browse });
+    document.title = recovery.title || app.querySelector("h1").textContent;
 
     return;
   }
 
-  if (effect !== "render") throw Error("Page unavailable.");
   const payload = await response.json();
   const { viewer, admin, rows, people = [] } = payload;
   const value = JSON.stringify(payload);

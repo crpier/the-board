@@ -5,6 +5,10 @@ namespace board_blood
 @derive(std.Json)
 priv struct VisitPlan {
     priv delay:u64=160,
+    priv shell:str=r#"<main aria-busy="true">
+        <p role="status">Loading…</p>
+        <div class="placeholder" aria-hidden="true"></div>
+      </main>"#,
     priv label:str,
     priv blocked:str,
     priv heading:str,
@@ -47,4 +51,48 @@ test "pending queue headings escape visible text and focus returns only to a dec
     assert pending.heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
     let order:Vec<str> = std.json.decode(focus_order(true))?
     assert order[0]=="[data-opener]" && !focus_order(false).contains("opener")
+}
+
+// A missing page says nothing about the identity behind retained drafts.
+// A sign-in challenge, in contrast, must detach those editors immediately.
+@derive(std.Json)
+priv struct RecoveryPage {
+    priv html:str,
+    priv focus:str="",
+    priv title:str="",
+    priv login:str="",
+    priv browse:bool=true,
+    priv reset:bool=false,
+}
+
+priv fn recovery_page(args:Vec<str>) -> str {
+    if args.len()!=8 {return "invalid"}
+    match args[1] {
+        "missing"=>std.json.encode(RecoveryPage {browse:false,focus:"h1",title:"The Board",html:r#"<main class="unavailable">
+        <section class="empty">
+          <span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          <h1 tabindex="-1">Page unavailable.</h1>
+          <p>This page may have moved or you may not have access.</p>
+          <a href="/">Browse latest memes</a>
+        </section>
+      </main>"#}),
+        "signin"=>std.json.encode(RecoveryPage {reset:true,login:login_destination(args[3]),
+            html:render(["view","signin","","0","[]",args[2].clone()])}),
+        "invalid-search"=>std.json.encode(RecoveryPage {focus:"input[type=search]",
+            html:render(["view","invalid",args[4].clone(),args[5].clone(),"[]",args[6].clone(),args[7].clone()])}),
+        _=>"invalid",
+    }
+}
+
+test "a missing page keeps editors but never displays previous viewer details" {
+    let args:Vec<str> = ["recovery-page","missing","upload","/upload","prior-viewer","1","","blocked"]
+    let missing:RecoveryPage=std.json.decode(recovery_page(args))?
+    assert !missing.browse && !missing.reset && !missing.html.contains("prior-viewer")
+    args[1]="signin"
+    let signin:RecoveryPage=std.json.decode(recovery_page(args))?
+    assert signin.reset && signin.login=="/upload" && !signin.html.contains("prior-viewer")
+    args[1]="invalid-search"
+    args[7]="<error>"
+    let search:RecoveryPage=std.json.decode(recovery_page(args))?
+    assert search.browse && search.html.contains("&lt;error&gt;")
 }
