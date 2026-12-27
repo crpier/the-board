@@ -44,7 +44,11 @@ test "reading positions require a matching key, a page and usable geometry" {
 priv fn reading_places(args:Vec<str>) -> str {
     if args.len()!=3 {return "[]"}
     let place:ReadingPlace=std.json.decode(args[2]) ?? return "[]"
-    let previous: Vec<ReadingPlace> = std.json.decode(args[1]) ?? []
+    updated_places(move place,args[1])
+}
+
+priv fn updated_places(move place:ReadingPlace,raw:str) -> str {
+    let previous: Vec<ReadingPlace> = std.json.decode(raw) ?? []
     let result: Vec<ReadingPlace> = []
     let key=place.key.clone()
     result.push(place)

@@ -18,23 +18,57 @@ priv struct ReadingSample {
     priv header:f64,
     priv viewport:f64,
     priv cards:Vec<CardBounds>,
+    priv preferred:Option<CardBounds> = .None,
     priv key:str,
+    priv known:bool,
     priv pages:u64,
     priv y:f64,
 }
 
-priv fn reading_anchor(raw:str) -> str {
-    let sample:ReadingSample=std.json.decode(raw) ?? return "null"
-    let header=std.num.max(0.0,sample.header)
-    let place=ReadingPlace {key:sample.key.clone(),pages:sample.pages,y:sample.y,anchor:"",top:0.0}
-    for card in sample.cards {
-        if card.bottom>header && card.top<sample.viewport && card.bottom>card.top {
-            place.anchor=card.place.clone()
-            place.top=card.top
-            break
-        }
+@derive(std.Json)
+priv struct ReadingHistory {priv place:str}
+
+@derive(std.Json)
+priv struct Bookmark {
+    priv place:ReadingPlace,
+    priv stored:str,
+    priv state:Option<ReadingHistory>,
+}
+
+priv fn visible_anchor(sample:ReadingSample,card:CardBounds) -> bool {
+    card.bottom>std.num.max(0.0,sample.header) && card.top<sample.viewport && card.bottom>card.top
+}
+
+// A clicked card takes priority only while it is actually on screen. The
+// first visible card is still the fallback for links outside the stream.
+priv fn reading_card(sample:ReadingSample) -> Option<CardBounds> {
+    if sample.preferred is .Some(card) {
+        if visible_anchor(sample,card) {return .Some(card.clone())}
     }
-    std.json.encode(place)
+    for card in sample.cards {
+        if visible_anchor(sample,card) {return .Some(card.clone())}
+    }
+    .None
+}
+
+priv fn reading_anchor(sample:ReadingSample) -> ReadingPlace {
+    let place=ReadingPlace {key:sample.key.clone(),pages:sample.pages,y:sample.y,anchor:"",top:0.0}
+    if reading_card(sample) is .Some(card) {
+        place.anchor=card.place
+        place.top=card.top
+    }
+    place
+}
+
+// Store geometry before publishing the key to history. An in-place refresh
+// still uses the measured place when session storage is unavailable.
+priv fn bookmark(args:Vec<str>) -> str {
+    if args.len()!=3 {return "null"}
+    let sample:ReadingSample=std.json.decode(args[1]) ?? return "null"
+    let place=reading_anchor(sample)
+    let stored=updated_places(place.clone(),args[2])
+    let state:Option<ReadingHistory> = if sample.known {.None} else {.Some(ReadingHistory {place:sample.key})}
+    std.json.encode(Bookmark {place,stored,state})
 }
 
 @derive(std.Json)
@@ -86,11 +120,34 @@ priv struct AnchorSample {
     priv top:f64,
 }
 
+@derive(std.Json)
+priv struct ScrollOffset {priv top:f64,priv behavior:str="instant"}
+
+@derive(std.Json)
+priv enum ReadingTarget {
+    Absolute {top:f64,behavior:str}
+    Track {index:u64,saved:f64}
+}
+
+// Never wait for unrelated images to load. Observe the anchor and preceding
+// cards only: their heights can change in opposite directions within main.
+priv fn reading_target(args:Vec<str>) -> str {
+    if args.len()!=3 {return "null"}
+    let place:ReadingPlace=std.json.decode(args[1]) ?? return "null"
+    let cards:Vec<str> = std.json.decode(args[2]) ?? []
+    for index in 0..cards.len() {
+        if place.anchor!="" && cards[index]==place.anchor {
+            return std.json.encode(ReadingTarget.Track {index,saved:place.top})
+        }
+    }
+    std.json.encode(ReadingTarget.Absolute {top:place.y,behavior:"instant"})
+}
+
 priv fn reading_delta(raw:str) -> str {
-    let s:AnchorSample=std.json.decode(raw) ?? return "0"
+    let s:AnchorSample=std.json.decode(raw) ?? return "null"
     let inset=std.num.max(1.0-s.height,std.num.min(s.viewport-1.0,s.saved))
     let delta=s.top-inset
-    if delta>0.5 || delta< -0.5 {std.json.encode(delta)} else {"0"}
+    if delta>0.5 || delta< -0.5 {std.json.encode(ScrollOffset {top:delta})} else {"null"}
 }
 
 test "restoration bounds the search and stops immediately at the end of the stream" {
@@ -109,10 +166,32 @@ test "restoration bounds the search and stops immediately at the end of the stre
 }
 
 test "reading anchors exclude occluded and zero-height cards and retain one visible pixel" {
-    let place:ReadingPlace=std.json.decode(reading_anchor(r#"{"header":50,"viewport":400,"cards":[{"top":10,"bottom":50},{"top":100,"bottom":100},{"top":200,"bottom":250,"place":"post"}],"key":"key","pages":2,"y":130.5}"#))?
+    let raw=r#"{"header":50,"viewport":400,"cards":[{"top":10,"bottom":50},{"top":100,"bottom":100},{"top":200,"bottom":250,"place":"post"}],"key":"key","known":true,"pages":2,"y":130.5}"#
+    let sample:ReadingSample=std.json.decode(raw)?
+    let place=reading_anchor(sample)
     assert place.anchor=="post" && place.top==200.0 && place.pages==2 && place.y==130.5
-    assert reading_delta(r#"{"height":200,"viewport":400,"saved":-500,"top":0}"#)=="199.0"
-    assert reading_delta(r#"{"height":200,"viewport":400,"saved":800,"top":399.5}"#)=="0"
+    let delta:ScrollOffset=std.json.decode(reading_delta(r#"{"height":200,"viewport":400,"saved":-500,"top":0}"#))?
+    assert delta.top==199.0 && delta.behavior=="instant"
+    assert reading_delta(r#"{"height":200,"viewport":400,"saved":800,"top":399.5}"#)=="null"
+}
+
+test "bookmarks publish one history key, prefer a visible opener and track the first matching card" {
+    let sample=ReadingSample {header:50.0,viewport:500.0,key:"tab",known:false,pages:3,y:900.0,
+        cards:[CardBounds {top:20.0,bottom:120.0,place:"first"}],
+        preferred:.Some(CardBounds {top:125.0,bottom:300.0,place:"second"})}
+    let saved:Bookmark=std.json.decode(bookmark(["bookmark",std.json.encode(sample),"invalid"]))?
+    assert saved.state is .Some(ReadingHistory {place:"tab"})
+    assert saved.place.anchor=="second"
+    let raw=saved_place(["saved-place",saved.stored.clone(),"tab"])
+    assert raw==std.json.encode(saved.place)
+    let tracked:ReadingTarget=std.json.decode(reading_target(["reading-target",raw.clone(),r#"["first","second","second"]"#]))?
+    assert tracked is .Track {index:1,..}
+    let fallback=reading_target(["reading-target",raw,"[]"])
+    assert fallback==r#"{"Absolute":{"top":900.0,"behavior":"instant"}}"#
+    sample.known=true
+    sample.preferred=.Some(CardBounds {top:501.0,bottom:600.0,place:"second"})
+    let refreshed:Bookmark=std.json.decode(bookmark(["bookmark",std.json.encode(sample),saved.stored]))?
+    assert refreshed.state.is_none() && refreshed.place.anchor=="first"
 }
 
 test "page replay distinguishes retry, reader interruption and supersession" {

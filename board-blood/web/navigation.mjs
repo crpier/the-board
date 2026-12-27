@@ -1,5 +1,5 @@
 import { bindCommands, getJson, readScope } from "../platform/effects.mjs";
-import { cardAt, cardBounds, rememberSize } from "./motion.mjs";
+import { cardPlace, cardBounds, rememberSize } from "./motion.mjs";
 import { browser } from "./runtime.mjs";
 
 const nav = globalThis.navigation;
@@ -12,6 +12,7 @@ export function addresses() {
   while (url?.origin === location.origin) {
     const params = [...url.searchParams];
     chain.push({ path: url.pathname, search: url.search, params });
+
     const parent =
       params.length && browser.plan("parent-address", JSON.stringify(params), chain.length);
 
@@ -37,6 +38,7 @@ export function attachNavigation(app, board) {
 
   if (back && links.back) {
     Object.assign(back, links.back);
+
     const entry = nav
       ?.entries()
       .findLast((item) => item.index < nav.currentEntry.index && item.url === back.href);
@@ -82,10 +84,12 @@ const follow = bindCommands({
       media.removeAttribute("src");
       media.load?.();
     };
+
     media.src = source;
   },
   Reject({ message }) {
     upcoming = null;
+
     if (message) throw Error(message);
   },
   Assign: ({ path }) => location.assign(path),
@@ -131,8 +135,10 @@ async function step(board, id, random, intent) {
       ({ id, kind, revision }) => ({ id, kind, revision }),
       () => null,
     );
+
     if (!lock) upcoming = { ticket, result };
   }
+
   const { signal } = pending;
   const release = lock && hold(lock);
   const href = location.href;
@@ -141,6 +147,7 @@ async function step(board, id, random, intent) {
     const row = await result;
 
     if (signal.aborted) return;
+
     const reply = {
       ticket,
       intent,
@@ -148,6 +155,7 @@ async function step(board, id, random, intent) {
       dialog: Boolean(document.querySelector("dialog[open]")),
       entry: nav?.currentEntry.key,
     };
+
     const command = board.plan("follow", JSON.stringify(reply), JSON.stringify(row));
 
     if (command) await follow(command, signal);
@@ -161,44 +169,47 @@ export const nextPost = (board, id, random) => step(board, id, random, "Advance"
 
 const placesKey = "the-board:places";
 
+function places() {
+  try {
+    const stored = sessionStorage.getItem(placesKey);
+
+    // Don't let a corrupt cache exhaust the bridge's input budget.
+    if (stored && stored.length <= 100_000) return stored;
+  } catch {
+    // Storage may be blocked.
+  }
+
+  return "[]";
+}
+
 export function savedPosition(board) {
   const key = history.state?.place;
 
-  if (!key) return null;
-
-  try {
-    return board.plan("saved-place", sessionStorage.getItem(placesKey) ?? "[]", key);
-  } catch {
-    return null;
-  }
+  return key ? board.plan("saved-place", places(), key) : null;
 }
 
+const articles = (app) => [...app.querySelectorAll("article[data-post]")];
+
 export function rememberPosition(board, app, pages, preferred) {
-  const header = app.querySelector("nav")?.getBoundingClientRect().bottom ?? 0;
-  const cards = [...app.querySelectorAll("article[data-post]")];
+  const key = history.state?.place;
 
-  if (preferred) cards.unshift(preferred);
-  const key = history.state?.place ?? crypto.randomUUID();
+  const sample = {
+    header: app.querySelector("nav")?.getBoundingClientRect().bottom ?? 0,
+    viewport: innerHeight,
+    cards: articles(app).map(cardBounds),
+    preferred: preferred && cardBounds(preferred),
+    key: key || crypto.randomUUID(),
+    known: Boolean(key),
+    pages,
+    y: scrollY,
+  };
 
-  const place = board.plan(
-    "reading-anchor",
-    JSON.stringify({
-      header,
-      viewport: innerHeight,
-      cards: cards.map(cardBounds),
-      key,
-      pages,
-      y: scrollY,
-    }),
-  );
+  const { state, stored, place } = board.plan("bookmark", JSON.stringify(sample), places());
 
   try {
-    sessionStorage.setItem(
-      placesKey,
-      board("places", sessionStorage.getItem(placesKey) ?? "[]", JSON.stringify(place)),
-    );
+    sessionStorage.setItem(placesKey, stored);
 
-    if (!history.state?.place) history.replaceState({ ...history.state, place: key }, "");
+    if (state) history.replaceState({ ...history.state, ...state }, "");
   } catch {
     // Blocked storage still allows position preservation during refresh.
   }
@@ -206,47 +217,32 @@ export function rememberPosition(board, app, pages, preferred) {
   return place;
 }
 
-// The list already reserves media space. Don't fetch and decode every image
-// above the reader: one unrelated stalled response must not block Back.
 export function restorePosition(app, position, signal) {
   if (!position || signal.aborted) return;
+  const cards = articles(app);
 
-  const anchor = cardAt(app, position.anchor);
+  const { Absolute, Track } = browser.plan(
+    "reading-target",
+    JSON.stringify(position),
+    JSON.stringify(cards.map(cardPlace)),
+  );
 
-  if (!anchor) {
-    scrollTo({ top: position.y, behavior: "instant" });
-
-    return;
-  }
+  if (Absolute) return scrollTo(Absolute);
+  const anchor = cards[Track.index];
 
   function align() {
     if (!anchor.isConnected || signal.aborted) return;
-    const rect = anchor.getBoundingClientRect();
+    const { top, height } = anchor.getBoundingClientRect();
+    const sample = { top, height, viewport: innerHeight, saved: Track.saved };
+    const offset = browser.plan("reading-delta", JSON.stringify(sample));
 
-    const delta = browser.plan(
-      "reading-delta",
-      JSON.stringify({
-        height: rect.height,
-        viewport: innerHeight,
-        saved: position.top,
-        top: rect.top,
-      }),
-    );
-
-    if (delta) scrollBy({ top: delta, behavior: "instant" });
+    if (offset) scrollBy(offset);
   }
 
   align();
-  // Correct late metadata, font or image sizing before paint. Observe cards
-  // as well as main: opposite changes can leave the total height unchanged.
   const observer = new ResizeObserver(align);
   observer.observe(app.querySelector("main"));
 
-  for (const card of app.querySelectorAll("article[data-post]")) {
-    observer.observe(card);
-
-    if (card === anchor) break;
-  }
-
+  for (const card of cards.slice(0, Track.index + 1)) observer.observe(card);
   signal.addEventListener("abort", () => observer.disconnect(), { once: true });
 }
