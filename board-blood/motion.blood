@@ -51,13 +51,12 @@ priv struct MotionSnapshot {
     priv before:f64=0.0,
     priv after:f64=0.0,
     priv translate:str="",
-    priv shared:bool=false,
+    priv shared:Option<SharedMedia> = .None,
+    priv media_top:Option<f64> = .None,
     priv detail:bool=false,
     priv heading:bool=false,
     priv interrupted:bool=false,
     priv dragged:i64= -1,
-    priv x:f64=0.0,
-    priv y:f64=0.0,
     priv prior:Vec<CardBounds> = [],
     priv cards:Vec<CardBounds> = [],
 }
@@ -66,6 +65,7 @@ priv fn step_frames(s:MotionSnapshot) -> Vec<CardMotion> {
     let delta=s.before-s.after
     if delta> -2.0 && delta<2.0 {return []}
     let travel=std.num.clamp(delta,-s.viewport,s.viewport)
+    let residual=s.translate.split(" ")
     let options=MotionOptions {duration:195}
     if s.interrupted {options.easing="cubic-bezier(.25,.3,.28,1)"}
     let result:Vec<CardMotion> = []
@@ -73,8 +73,8 @@ priv fn step_frames(s:MotionSnapshot) -> Vec<CardMotion> {
         let card=s.cards[i]
         if std.num.min(card.top,card.top+travel)>=s.viewport || std.num.max(card.bottom,card.bottom+travel)<=0.0 {continue}
         let dragged=i.to_i64()==s.dragged
-        let x=if dragged {s.x} else {0.0}
-        let y=if dragged {travel+s.y} else {travel}
+        let x=if dragged {drag_axis(residual,0)} else {0.0}
+        let y=if dragged {travel+drag_axis(residual,1)} else {travel}
         result.push(slide_home(i,"${pixels(x)} ${pixels(y)}",options))
     }
     result
@@ -115,7 +115,11 @@ priv fn card_frames(kind:str,s:MotionSnapshot) -> Vec<CardMotion> {
         },
         // Targets are the matching image card, detail article and page heading.
         "arrive"=>{
-            if s.shared {return [arrival(0,0.0,std.num.clamp(s.y,-48.0,48.0),"1")]}
+            if s.shared is .Some(from) {
+                if s.media_top is .Some(top) {
+                    return [arrival(0,0.0,std.num.clamp(from.top-top,-48.0,48.0),"1")]
+                }
+            }
             if !s.detail {return if s.heading {[arrival(2,0.0,4.0,"0.9")]} else {[]}}
             let result:Vec<CardMotion> = [arrival(1,s.direction*14.0,0.0,"0.8")]
             // Only interpolate nearby heights. Clip the frame, never scale the image.
@@ -139,7 +143,7 @@ priv fn motion_plan(args:Vec<str>) -> str {
 }
 
 test "steps skip subpixel drift and offscreen cards, continue from dragged coordinates" {
-    let s:MotionSnapshot=std.json.decode(r#"{"viewport":600,"before":900,"cards":[{"top":-720,"bottom":-610},{"top":-590,"bottom":-400},{"top":20,"bottom":80}],"dragged":1,"x":-24,"y":-12}"#)?
+    let s:MotionSnapshot=std.json.decode(r#"{"viewport":600,"before":900,"cards":[{"top":-720,"bottom":-610},{"top":-590,"bottom":-400},{"top":20,"bottom":80}],"dragged":1,"translate":"-24px -12px"}"#)?
     let steps=step_frames(s)
     assert steps.len()==2 && steps[0].index==1
     let drag=steps[0].frames.get("translate")?
@@ -162,9 +166,13 @@ test "arrivals distinguish new cards from retained ones and limit frame stretchi
     s.after=281.0
     let detail=card_frames("arrive",s)
     assert detail.len()==2 && detail[1].index==1 && !detail[1].replace
-    s.shared=true
+    s.shared=.Some(SharedMedia {source:"post",top:320.0})
+    assert card_frames("arrive",s)[0].index==1
+    s.media_top=.Some(40.0)
     let shared=card_frames("arrive",s)
     assert shared.len()==1 && shared[0].index==0 && shared[0].replace
+    let translate=shared[0].frames.get("translate")?
+    assert translate[0]=="0.0px 48.0px"
 }
 
 @derive(std.Json)

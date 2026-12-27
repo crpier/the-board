@@ -3,14 +3,31 @@ namespace board_blood
 // Keep focused queue links mounted throughout a slow read; a shared-media
 // opening instead overlays the existing screen until the new read completes.
 @derive(std.Json)
+priv struct VisitSnapshot {
+    priv queue:str="",
+    priv tabs:bool=false,
+    priv heading:bool=false,
+    priv focused:bool=false,
+    priv shared:bool=false,
+    priv detail:bool=false,
+    priv back:bool=false,
+}
+
+@derive(std.Json)
 priv struct VisitPlan {
     priv delay:u64=160,
     priv shell:str,
-    priv label:str,
-    priv blocked:str,
-    priv heading:str,
-    priv depart:str,
-    priv overlay:bool,
+    priv label:str="",
+    priv blocked:str="",
+    priv heading:str="",
+    priv depart:str="",
+    priv focus:bool=false,
+    priv mount:str,
+    priv scroll:bool,
+}
+
+priv fn visit_back(cancellable:bool) -> str {
+    if cancellable {r#"<button type="button" class="cancel-visit">Back</button>"#} else {""}
 }
 
 priv fn visit_status(mut v:web.View<u32>,detail:bool,cancellable:bool) {
@@ -44,35 +61,71 @@ priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
     v.render_html(.Static)
 }
 
-priv fn visit_plan(args:Vec<str>) -> str {
-    if args.len()!=6 {return "null"}
-    let queue=args[1]
-    let label=if queue!="" {"Loading $queue…"} else {"Loading…"}
-    let tabs=args[2]=="true"
-    let blocked=if tabs {":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])"} else {""}
-    let v=web.View.new<u32>()
-    v.h1 { v => v.bool_attr("data-loading-queue",true); v.text(label) }
-    let heading=v.render_html(.Static)
-    let overlay=args[3]=="true"
-    let shell=visit_shell(args[4]=="true",overlay,args[5]=="true")
-    std.json.encode(VisitPlan {label,blocked,heading,shell,overlay,depart:if overlay {""} else {"article:has(>h1)"}})
+priv fn pending_visit(s:VisitSnapshot) -> VisitPlan {
+    let mount=if s.shared {"overlay"} else if s.tabs {"queue"} else {"replace"}
+    let shell=if mount=="queue" {visit_back(s.back)} else {visit_shell(s.detail,s.shared,s.back)}
+    let plan=VisitPlan {mount,shell,scroll:!s.shared,focus:s.focused && !s.tabs}
+    if !s.shared {plan.depart="article:has(>h1)"}
+    if s.tabs {
+        plan.blocked=":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])"
+        plan.label=if s.queue!="" {"Loading ${s.queue}…"} else {"Loading…"}
+        if !s.heading && !s.shared {plan.heading="<h1 data-loading-queue>${escape(plan.label)}</h1>"}
+    }
+    plan
 }
 
-priv fn focus_order(return_link:bool) -> str {
-    let selectors:Vec<str> = []
-    if return_link {selectors.push("[data-opener]")}
-    for selector in ["[data-visit-focus]","main h1","main h2","main"] {selectors.push(selector.clone())}
-    std.json.encode(selectors)
+priv fn visit_plan(raw:str) -> str {
+    let snapshot:VisitSnapshot=std.json.decode(raw) ?? return "null"
+    std.json.encode(pending_visit(snapshot))
 }
 
-test "pending queue headings escape visible text and focus returns only to a declared opener" {
-    let pending:VisitPlan=std.json.decode(visit_plan(["visit-plan","<queue>","true","false","false","true"]))?
+// A comparison can contain the same post twice. Resolve the opener's
+// exact card before falling back to targets in the mounted document.
+@derive(std.Json)
+priv struct VisitFocus {
+    priv selector:str,
+    priv card:bool=false,
+    priv block:str="",
+    priv tab:bool=false,
+}
+
+priv fn focus_order(return_link:bool) -> Vec<VisitFocus> {
+    let order:Vec<VisitFocus> = [VisitFocus {card:true,selector:":is(h2,h3) a"}]
+    if return_link {order.push(VisitFocus {selector:"[data-opener]",block:"nearest"})}
+    for selector in ["[data-visit-focus]","main h1","main h2","main"] {
+        order.push(VisitFocus {selector:selector.clone(),tab:true})
+    }
+    order
+}
+
+test "focus prefers the precise card, revealing a return link only when declared" {
+    let order=focus_order(true)
+    assert order[0].card && !order[0].tab
+    assert order[1].selector=="[data-opener]" && order[1].block=="nearest"
+    let fallback=focus_order(false)
+    assert fallback[1].selector=="[data-visit-focus]" && fallback[1].tab
+}
+
+test "pending queue headings escape visible text and preserve focused tabs across visits" {
+    let s=VisitSnapshot {queue:"<queue>",tabs:true,back:true,focused:true}
+    let pending=pending_visit(s)
     assert pending.heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
-    assert pending.shell==r#"<main aria-busy="true"><button type="button" class="cancel-visit">Back</button><p role="status">Loading…</p><div class="placeholder" aria-hidden="true"></div></main>"#
-    let overlay=visit_shell(true,true,false)
-    assert overlay.contains("Loading meme…") && !overlay.contains("placeholder") && !overlay.contains("cancel-visit")
-    let order:Vec<str> = std.json.decode(focus_order(true))?
-    assert order[0]=="[data-opener]" && !focus_order(false).contains("opener")
+    assert pending.mount=="queue" && pending.shell.contains("cancel-visit") && !pending.shell.contains("placeholder")
+    assert !pending.focus && pending.scroll
+    s.heading=true
+    s.back=false
+    let repeated=pending_visit(s)
+    assert repeated.heading=="" && repeated.shell=="" && repeated.label=="Loading <queue>…"
+}
+
+test "only a shared opening keeps the outgoing layout and avoids departure motion" {
+    let s=VisitSnapshot {shared:true,detail:true,focused:true}
+    let overlay=pending_visit(s)
+    assert overlay.mount=="overlay" && overlay.focus && !overlay.scroll && overlay.depart==""
+    assert overlay.shell.contains("Loading meme…") && !overlay.shell.contains("placeholder") && !overlay.shell.contains("cancel-visit")
+    s.shared=false
+    let shell=pending_visit(s)
+    assert shell.mount=="replace" && shell.scroll && shell.shell.contains("placeholder") && shell.depart!=""
 }
 
 // A missing page says nothing about the identity behind retained drafts.

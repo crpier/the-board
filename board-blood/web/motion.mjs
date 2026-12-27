@@ -1,3 +1,4 @@
+import { focusTarget } from "../platform/dom.mjs";
 import { browser } from "./runtime.mjs";
 
 // Presentation only. Never reuse post data or imagery across reads. Retain
@@ -37,27 +38,30 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   // mounted so Tab and a second navigation can interrupt even a slow read.
   const tabs = outgoing.querySelector(".review-tabs:focus-within");
 
-  const queue = tabs?.querySelector('[aria-busy="true"]')?.innerText;
-  const pendingHeading = tabs?.parentElement.querySelector("[data-loading-queue]");
+  const heading = tabs?.parentElement.querySelector("[data-loading-queue]");
 
   const plan = browser.plan(
     "visit-plan",
-    queue ?? "",
-    Boolean(tabs),
-    Boolean(shared),
-    Boolean(placeholder),
-    globalThis.navigation?.canGoBack,
+    JSON.stringify({
+      queue: tabs?.querySelector('[aria-busy="true"]')?.innerText,
+      tabs: Boolean(tabs),
+      heading: Boolean(heading),
+      focused: outgoing.contains(document.activeElement),
+      shared: Boolean(shared),
+      detail: Boolean(placeholder),
+      back: globalThis.navigation?.canGoBack,
+    }),
   );
 
   const detail = plan.depart && outgoing.querySelector(plan.depart);
 
   if (detail) animate([detail], "departure", { direction });
 
-  if (pendingHeading) pendingHeading.textContent = plan.label;
+  if (heading) heading.textContent = plan.label;
 
   const blocked = plan.blocked ? outgoing.querySelectorAll(plan.blocked) : [outgoing];
 
-  if (!tabs && nav && outgoing.contains(document.activeElement)) {
+  if (plan.focus && nav) {
     nav.tabIndex = -1;
     nav.focus({ preventScroll: true });
   }
@@ -69,29 +73,21 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
 
   const timer = setTimeout(() => {
     if (!outgoing.isConnected || signal.aborted) return;
-    const template = document.createElement("template");
-    template.innerHTML = plan.shell;
-    const shell = template.content.firstElementChild;
-    const back = shell.querySelector(".cancel-visit");
+
+    if (plan.mount === "overlay") {
+      nav.insertAdjacentHTML("afterend", plan.shell);
+      wait = nav.nextElementSibling;
+    } else if (plan.mount === "queue") {
+      for (const node of blocked) node.remove();
+      outgoing.setAttribute("aria-busy", "true");
+      tabs.insertAdjacentHTML("afterend", plan.heading);
+      outgoing.insertAdjacentHTML("beforeend", plan.shell);
+    } else outgoing.outerHTML = plan.shell;
+    const back = app.querySelector(".cancel-visit");
 
     if (back) back.onclick = () => history.back();
 
-    if (plan.overlay) {
-      wait = shell;
-      nav.after(wait);
-
-      return;
-    }
-
-    if (tabs) {
-      for (const node of blocked) node.remove();
-      outgoing.setAttribute("aria-busy", "true");
-
-      if (!pendingHeading) tabs.insertAdjacentHTML("afterend", plan.heading);
-
-      if (back) outgoing.append(back);
-    } else outgoing.replaceWith(shell);
-    scrollTo(0, 0);
+    if (plan.scroll) scrollTo(0, 0);
   }, plan.delay);
 
   function release() {
@@ -118,41 +114,30 @@ export function cardAt(app, place) {
 }
 
 export function focusDestination(app) {
-  const source = history.state?.opener;
+  if (document.activeElement !== document.body) return;
+  const opener = history.state?.opener;
+  const order = browser.plan("focus-order", Boolean(history.state?.returnToLink));
 
-  const origin = source && cardAt(app, source)?.querySelector(":is(h2,h3) a");
+  for (const { card, selector, tab, block } of order) {
+    const root = card ? cardAt(app, opener) : app;
+    const node = root?.querySelector(selector);
 
-  const selectors = browser.plan("focus-order", Boolean(history.state?.returnToLink));
+    if (!node) continue;
 
-  let heading = origin;
+    if (tab && !node.matches("a,button,input")) node.tabIndex = -1;
 
-  for (const selector of selectors) {
-    if (heading) break;
-    heading = app.querySelector(selector);
+    return focusTarget(node, block);
   }
-
-  if (!heading || document.activeElement !== document.body) return;
-
-  if (!origin && !heading.matches("a,button,input")) heading.tabIndex = -1;
-  heading.focus({ preventScroll: true });
-
-  if (heading.hasAttribute("data-opener")) heading.scrollIntoView({ block: "nearest" });
 }
 
-// Keep the same picture visually connected across changes in chrome. Limit
-// travel for deep scroll positions; never animate an entire page of cards.
 export function sharedMedia(app, page) {
-  const source = page.route === "meme" ? page.id : history.state?.opener;
-
-  if (!source) return;
-  const media = cardAt(app, source)?.querySelector("img");
+  const source = page.shared ?? history.state?.opener;
+  const media = source && cardAt(app, source)?.querySelector("img");
 
   if (!media) return;
   const { top, bottom } = media.getBoundingClientRect();
 
-  if (top >= innerHeight || bottom <= 0) return;
-
-  return { source, top };
+  return browser.plan("shared-media", source, top, bottom, innerHeight);
 }
 
 function animate(elements, kind, measurements, active) {
@@ -189,10 +174,10 @@ export function arrive(app, direction, shared, previousHeight) {
   const heading = app.querySelector("main > h1");
   animate([card, detail, heading], "arrive", {
     direction,
-    shared: Boolean(media),
+    shared,
     detail: Boolean(detail),
     heading: Boolean(heading),
-    y: media ? shared.top - media.getBoundingClientRect().top : 0,
+    media_top: media?.getBoundingClientRect().top,
     before: previousHeight,
     after: detail?.offsetHeight,
   });
@@ -214,37 +199,32 @@ export function stepMotion(cards, signal) {
     animations.clear();
   }
 
-  // Do not move a hit target between pointerdown and pointerup. Cancelling
-  // the travel here can put a different card under the same fingertip.
-  const held = new Set();
-  const capture = { signal, capture: true, passive: true };
-  window.addEventListener(
-    "pointerdown",
-    (event) => {
-      if (!animations.size) return;
-      held.add(event.pointerId);
+  let held = [];
 
-      for (const animation of animations) {
+  function control({ type, pointerId }) {
+    if (!animations.size && !held.length) return;
+    const plan = browser.plan("travel-event", JSON.stringify(held), type, pointerId);
+    held = plan.held;
+
+    if (plan.action === "cancel") return cancel();
+
+    for (const animation of animations) {
+      if (plan.action === "play") animation.play();
+
+      if (plan.action === "pause") {
         const time = animation.currentTime;
         animation.pause();
         animation.currentTime = time;
       }
-    },
-    capture,
-  );
-
-  function resume(event) {
-    if (event.type === "blur") held.clear();
-    else if (!held.delete(event.pointerId)) return;
-
-    if (!held.size) for (const animation of animations) animation.play();
+    }
   }
 
-  for (const type of ["pointerup", "pointercancel", "blur"])
-    window.addEventListener(type, resume, { signal, passive: true, capture: type !== "blur" });
-
-  for (const type of ["wheel", "resize"])
-    window.addEventListener(type, cancel, { signal, passive: true });
+  for (const type of ["pointerdown", "pointerup", "pointercancel", "blur", "wheel", "resize"])
+    window.addEventListener(type, control, {
+      signal,
+      passive: true,
+      capture: type.startsWith("pointer"),
+    });
   signal.addEventListener("abort", cancel, { once: true });
 
   return (card, offset, gesture) => {
@@ -257,11 +237,7 @@ export function stepMotion(cards, signal) {
         node.getAnimations().some((animation) => animation.id === "return-drag"),
       );
 
-    const [dragX = 0, dragY = 0] = dragged
-      ? getComputedStyle(dragged)
-          .translate.split(" ")
-          .map((value) => parseFloat(value) || 0)
-      : [];
+    const translate = dragged ? getComputedStyle(dragged).translate : "";
 
     cancel();
     window.scrollBy({ top: card.getBoundingClientRect().top - offset, behavior: "instant" });
@@ -275,8 +251,7 @@ export function stepMotion(cards, signal) {
         after: card.getBoundingClientRect().top,
         interrupted,
         dragged: cards.indexOf(dragged),
-        x: dragX,
-        y: dragY,
+        translate,
         cards: cards.map(bounds),
       },
       animations,

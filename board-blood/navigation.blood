@@ -134,6 +134,7 @@ priv struct Page {
     priv refresh_ms: u64,
     priv adapter: str,
     priv loading: str,
+    priv shared: Option<str>,
     priv clear: Vec<str>,
     priv cursor:str,
     priv selection:Option<UploadSelection>,
@@ -222,13 +223,14 @@ priv fn page(args:Vec<str>) -> str {
     let refresh=stream || route=="meme"
     let drop=route=="feed" || route=="search" || route=="meme" || route=="upload"
     let adapter=match route {"create"=>"creator","upload"=>"uploads",_=>""}
+    let shared:Option<str> = if route=="meme" {.Some(id.clone())} else {.None}
     let loading=if route=="meme" {visit_shell(true,false,false)} else {""}
     let clear:Vec<str> = if route=="feed" {query.obsolete.clone()} else {[]}
     let selection:Option<UploadSelection> = if route == "upload" {
         .Some(upload_selection(query.single,query.group))
     } else {.None}
     std.json.encode(Page {
-        route,id,q,stream,random,refresh,drop,adapter,loading,clear,
+        route,id,q,shared,stream,random,refresh,drop,adapter,loading,clear,
         cursor:query.cursor ?? "", selection, reports:query.reports.clone(),
         read_ms:15000,restore_ms:10000,correction_ms:3000,refresh_ms:15000,
     })

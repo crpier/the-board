@@ -1,0 +1,84 @@
+namespace board_blood
+
+// Never move a hit target between pointerdown and pointerup. Pause at
+// the sampled time, and only resume after the last held pointer leaves.
+@derive(std.Json)
+priv struct TravelControl {
+    priv held:Vec<i64> = [],
+    priv action:str="",
+}
+
+priv fn travel_control(held:Vec<i64>,event:str,pointer:i64) -> TravelControl {
+    if event=="blur" {return TravelControl {action:"play"}}
+    if event=="pointerdown" {
+        let next=TravelControl {held:held.clone(),action:"pause"}
+        if !held.contains(pointer) {next.held.push(pointer)}
+        return next
+    }
+    if event=="pointerup" || event=="pointercancel" {
+        let remaining=held.filter { id => id!=pointer }
+        let resume=remaining.is_empty() && !held.is_empty()
+        return TravelControl {held:remaining,action:if resume {"play"} else {""}}
+    }
+    TravelControl {action:"cancel"}
+}
+
+priv fn travel_event(args:Vec<str>) -> str {
+    if args.len()!=4 {return "null"}
+    let held:Vec<i64> = std.json.decode(args[1]) ?? []
+    let pointer=std.num.parse_i64(args[3]) ?? 0
+    std.json.encode(travel_control(held,args[2],pointer))
+}
+
+test "travel ignores unrelated release, supports multiple pointers and resets on blur" {
+    let first=travel_control([],"pointerdown",1)
+    assert first.action=="pause"
+    let second=travel_control(first.held,"pointerdown",2)
+    let repeated=travel_control(second.held,"pointerdown",2)
+    assert repeated.held.len()==2
+    let remaining=travel_control(second.held,"pointercancel",1)
+    assert remaining.action=="" && remaining.held.len()==1
+    assert travel_control(remaining.held,"pointerup",1).action==""
+    assert travel_control(remaining.held,"pointerup",2).action=="play"
+    let blur=travel_control(remaining.held,"blur",0)
+    assert blur.action=="play" && blur.held.is_empty()
+    assert travel_control(remaining.held,"wheel",0).action=="cancel"
+}
+
+// CSSOM serializes the computed translation of a released drag in px.
+// A missing axis (or `none`) contributes no residual movement.
+priv fn drag_axis(parts:Vec<str>,axis:u64) -> f64 {
+    let .Some(value)=parts.get_view(axis) else {return 0.0}
+    if !value.ends_with("px") {return 0.0}
+    std.num.parse_f64(value[0..value.len()-2]) ?? 0.0
+}
+
+test "residual drag coordinates tolerate omitted axes, fractions and no transform" {
+    let drag="-18.5px 2px".split(" ")
+    assert drag_axis(drag,0)== -18.5 && drag_axis(drag,1)==2.0
+    assert drag_axis(["none"],0)==0.0 && drag_axis(["18px"],1)==0.0
+}
+
+// A shared opening holds the outgoing screen while the fresh read runs.
+// Only visible media can participate. Never carry pixels or a media URL.
+@derive(std.Json)
+priv struct SharedMedia {
+    priv source:str,
+    priv top:f64,
+}
+
+priv fn shared_media(args:Vec<str>) -> str {
+    if args.len()!=5 || args[1]=="" {return "null"}
+    let top=std.num.parse_f64(args[2]) ?? return "null"
+    let bottom=std.num.parse_f64(args[3]) ?? return "null"
+    let viewport=std.num.parse_f64(args[4]) ?? return "null"
+    if top>=viewport || bottom<=0.0 {return "null"}
+    std.json.encode(SharedMedia {source:args[1].clone(),top})
+}
+
+test "shared openings require media intersecting the viewport" {
+    assert shared_media(["shared-media","post","600","700","600"])=="null"
+    assert shared_media(["shared-media","post","-100","0","600"])=="null"
+    let shared:SharedMedia=std.json.decode(shared_media(["shared-media","post","-100","1","600"]))?
+    assert shared.top== -100.0 && shared.source=="post"
+}
