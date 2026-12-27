@@ -82,7 +82,7 @@ priv fn confirmation(args:Vec<str>) -> str {
         "local" | "discard-local" => "",
         _ => return "skip"
     }
-    let text=if action=="discard-local" {"Discard local draft"} else {escape(label)}
+    let text=if action=="discard-local" {"Discard local draft"} else {label.clone()}
     let warning=match action {
         "delete"=>"You can undo this from the confirmation message.",
         "remove" | "report-remove"=>"This permanently removes the post for everyone. It can’t be undone.",
@@ -93,9 +93,27 @@ priv fn confirmation(args:Vec<str>) -> str {
     let title=match action {"delete"=>"Delete this post?", "remove" | "report-remove"=>"Remove permanently?", "hide" | "report-hide"=>"Hide from guests?", _=>"$text?"}
     let accept=match action {"promote"=>"Make admin","demote"=>"Remove admin",_=>text}
     let tone=if action=="promote" || action=="demote" {"role"} else {"destructive"}
-    let subject=if args[3]=="" {""} else {"<p class=\"subject\" id=\"confirm-subject\">${escape(args[3])}</p>"}
-    let labelled=if subject=="" {"confirm-title"} else {"confirm-title confirm-subject"}
-    "<dialog data-confirmation aria-labelledby=\"$labelled\" aria-describedby=\"confirm-warning\"><form method=\"dialog\" class=\"$tone\"><h2 id=\"confirm-title\">$title</h2>$subject<p id=\"confirm-warning\">$warning</p><div><button autofocus value=\"no\">Cancel</button><button value=\"yes\">$accept</button></div><p hidden role=\"status\">$progress</p></form></dialog>"
+    let v=web.View.new<u32>()
+    v.dialog { v =>
+        v.bool_attr("data-confirmation",true)
+        v.attr("aria-labelledby",if args[3]=="" {"confirm-title"} else {"confirm-title confirm-subject"})
+        v.attr("aria-describedby","confirm-warning")
+        v.form { v =>
+            v.attr("method","dialog")
+            v.class(tone)
+            v.h2 { v => v.id("confirm-title"); v.text(title) }
+            if args[3]!="" {
+                v.p { v => v.class("subject"); v.id("confirm-subject"); v.text(args[3]) }
+            }
+            v.p { v => v.id("confirm-warning"); v.text(warning) }
+            v.div { v =>
+                v.button { v => v.bool_attr("autofocus",true); v.attr("value","no"); v.text("Cancel") }
+                v.button { v => v.attr("value","yes"); v.text(accept) }
+            }
+            v.p { v => v.hidden(true); v.attr("role","status"); v.text(progress) }
+        }
+    }
+    v.render_html(.Static)
 }
 
 test "confirmation names an escaped subject only when provided" {
@@ -579,18 +597,55 @@ priv fn navbar(viewer: str, admin_view: bool, q: str) -> str {
     if viewer != "" {
         html.push(r#"<a href="/create" class="desktop">Create</a><a href="/upload" aria-label="Upload"><span class="desktop">Upload</span><svg class="mobile" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 17A7 7 0 1 1 17 9a4 4 0 0 1 1 8M12 21V11m-4 4 4-4 4 4"/></svg></a>"#)
     }
-    html.push(r#"<button popovertarget="menu" aria-label="Menu"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button></div><div id="menu" popover>"#)
-    if viewer == "" { html.push(r#"<a href="/login">Sign in to post</a>"#) }
-    else {html.push(r#"<a class="mobile" href="/upload">Upload meme</a><a class="mobile" href="/create">Create meme</a>"#)}
-    html.push(r#"<a href="/random">Random</a>"#)
-    if viewer!="" {
-        html.push("<a class=\"divider\" href=\"/profile/${escape(viewer)}\">My posts</a><a href=\"/settings\">Settings</a>")
-        if admin_view {html.push(r#"<a class="divider" href="/admin/users">Users</a><a href="/admin">Reports</a>"#)}
-    }
-    html.push(r#"<a class="divider" href="/about">House rules</a>"#)
-    if viewer!="" {html.push("<form>${button("logout","Sign out","")}</form>")}
-    html.push("</div></nav>")
+    html.push(r#"<button popovertarget="menu" aria-label="Menu"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button></div>"#)
+    html.push(account_menu(viewer,admin_view))
+    html.push("</nav>")
     html
+}
+
+// A native popover needs neither hydration nor a second request on the feed.
+priv fn account_menu(viewer:str,admin_view:bool) -> str {
+    let v=web.View.new<u32>()
+    v.div { v =>
+        v.id("menu")
+        v.bool_attr("popover",true)
+        if viewer=="" {
+            v.a("/login") { v => v.text("Sign in to post") }
+        } else {
+            v.a("/upload") { v => v.class("mobile"); v.text("Upload meme") }
+            v.a("/create") { v => v.class("mobile"); v.text("Create meme") }
+        }
+        v.a("/random") { v => v.text("Random") }
+        if viewer!="" {
+            v.a("/profile/$viewer") { v => v.class("divider"); v.text("My posts") }
+            v.a("/settings") { v => v.text("Settings") }
+            if admin_view {
+                v.a("/admin/users") { v => v.class("divider"); v.text("Users") }
+                v.a("/admin") { v => v.text("Reports") }
+            }
+        }
+        v.a("/about") { v => v.class("divider"); v.text("House rules") }
+        if viewer!="" {
+            v.form { v =>
+                v.button { v =>
+                    v.name_attr("action")
+                    v.attr("value","logout")
+                    v.attr("data-id","")
+                    v.text("Sign out")
+                }
+            }
+        }
+    }
+    v.render_html(.Static)
+}
+
+test "native menu reflects permissions without requiring hydration" {
+    let guest=account_menu("",true)
+    assert guest.contains("/login") && !guest.contains("logout") && !guest.contains("/admin")
+    let member=account_menu("a&b",false)
+    assert member.contains("/profile/a&amp;b") && member.contains("logout") && !member.contains("/admin")
+    let admin=account_menu("sample",true)
+    assert admin.contains("/admin/users") && admin.contains("popover") && !admin.contains("data-bw-")
 }
 
 @derive(std.Json)

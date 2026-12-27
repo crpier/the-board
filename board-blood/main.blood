@@ -102,8 +102,6 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
         "batch-limits" => batch_limits(),
         "transfer-view" => transfer_view(args),
         "draft-preview" => draft_preview(args),
-        "confirm-event" => confirmation_event(args),
-        "confirmation" => confirmation(args),
         _=>"",
     }
 }

@@ -11,18 +11,10 @@ priv struct Settings {
     priv preview:bool=false,
 }
 
-@derive(Copy,std.Json)
-priv struct Field {
-    priv units:u64,
-    priv changed:bool,
-    priv valid:bool,
-    priv clipped:bool,
-}
-
-priv fn update(mut s:Settings, field:Field, rejected:bool) {
+priv fn update(mut s:Settings, field:blood_web.TextField) {
     s.units=field.units
     s.changed=field.changed
-    s.invalid=!field.valid && (rejected || s.invalid)
+    s.invalid=field.show_error()
     s.preview=field.changed && field.valid && field.clipped
 }
 
@@ -86,16 +78,19 @@ priv fn draw_settings(s:Settings, mut v:web.View<Msg>) {
 
 test "invalid feedback persists until correction without exposing a clipped invalid value" {
     let state=Settings {name:"Example",units:7}
-    let field=Field {changed:true,valid:false,clipped:true,units:1}
-    update(mut state,field,false)
+    let field=blood_web.TextField {event:.edit,changed:true,valid:false,reported:false,clipped:true,units:1,limit:80}
+    update(mut state,field)
     assert !state.invalid && !state.preview
-    update(mut state,field,true)
-    update(mut state,field,false)
+    field.event=.reject
+    update(mut state,field)
+    field.reported=state.invalid
+    field.event=.edit
+    update(mut state,field)
     assert state.invalid && !state.preview
     field.valid=true
-    update(mut state,field,false)
+    update(mut state,field)
     assert !state.invalid && state.preview
     field.changed=false
-    update(mut state,field,false)
+    update(mut state,field)
     assert !state.preview
 }

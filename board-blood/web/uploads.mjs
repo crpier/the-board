@@ -1,6 +1,7 @@
 import { applyControls } from "../platform/dom.mjs";
 import { delay, runEffects } from "../platform/effects.mjs";
 import { confirmAction } from "./interactions.mjs";
+import { browser } from "./runtime.mjs";
 import {
   pendingShares,
   forgetShare,
@@ -368,7 +369,7 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
   }
 
   reload.onclick = async () => {
-    if (await confirmAction(board, "Drop unsaved edits and reload")) await restore();
+    if (await confirmAction(browser, "Drop unsaved edits and reload")) await restore();
   };
 
   void restore();
@@ -411,7 +412,7 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
   }
 
   form.querySelector("#discard").onclick = async () => {
-    if (!(await confirmAction(board, "Discard draft"))) return;
+    if (!(await confirmAction(browser, "Discard draft"))) return;
     await clear();
     advance("discarded");
 

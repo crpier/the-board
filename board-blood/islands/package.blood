@@ -1,7 +1,7 @@
 Package {
     name: "board_islands"
     entry: "board_islands.root"
-    deps: [Dep { name: "web" }]
+    deps: [Dep { name: "web" }, Dep { name: "blood_web" }]
     caps: []
     ffi: Ffi { symbols: ["bw_open_entry", "bw_close", "bw_mount", "bw_notify", "bw_event", "bw_flush", "bw_root"] }
 }

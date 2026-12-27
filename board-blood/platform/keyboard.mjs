@@ -1,7 +1,20 @@
 // The owner binds keydown to the editor and resets before replacing options.
 // Focus stays on the editor; acceptance follows the option's normal click path.
-export function listboxKeys(input, list, { decide, close, onSelect }) {
+export function listboxKeys(input, list, { decide, close, onSelect, refresh }) {
   let selected = null;
+  let composing = false;
+
+  // Native keydown can omit isComposing during a composition session.
+  // Closing a list must not reset that session before compositionend.
+  input.addEventListener("compositionstart", () => {
+    composing = true;
+    close();
+  });
+  input.addEventListener("compositionend", () => {
+    composing = false;
+
+    if (input.ownerDocument.activeElement === input) void refresh();
+  });
 
   function reset() {
     if (selected !== null) list.children[selected].ariaSelected = "false";
@@ -9,7 +22,7 @@ export function listboxKeys(input, list, { decide, close, onSelect }) {
     input.removeAttribute("aria-activedescendant");
   }
 
-  function keydown(event, composing = false) {
+  function keydown(event) {
     const rows = list.children;
 
     const action = decide({
@@ -39,5 +52,11 @@ export function listboxKeys(input, list, { decide, close, onSelect }) {
     else rows[selected].scrollIntoView({ block: "nearest" });
   }
 
-  return { keydown, reset };
+  return {
+    keydown,
+    reset,
+    get composing() {
+      return composing;
+    },
+  };
 }

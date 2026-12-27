@@ -12,6 +12,7 @@ const board = bridge(
 await test("listbox snapshots drive native cancellation, selection and acceptance through Blood", () => {
   const events = [];
   const input = new EventTarget();
+  input.ownerDocument = { activeElement: input };
   const attributes = new Map();
   input.setAttribute = (name, value) => attributes.set(name, value);
   input.removeAttribute = (name) => attributes.delete(name);
@@ -28,11 +29,11 @@ await test("listbox snapshots drive native cancellation, selection and acceptanc
   const keys = listboxKeys(input, list, {
     decide: (snapshot) => board.plan("combobox-key", JSON.stringify(snapshot), list.hidden),
     close: () => events.push("close"),
+    refresh: () => events.push("refresh"),
     onSelect: () => events.push("select"),
   });
 
-  let composing = false;
-  input.addEventListener("keydown", (event) => keys.keydown(event, composing));
+  input.addEventListener("keydown", keys.keydown);
 
   function native(key, overrides) {
     const event = new Event("keydown", { cancelable: true });
@@ -48,9 +49,17 @@ await test("listbox snapshots drive native cancellation, selection and acceptanc
   assert.ok(native("Tab"));
   assert.ok(native("Enter"));
   assert.ok(native("ArrowUp", { isComposing: true }));
-  composing = true;
+  input.dispatchEvent(new Event("compositionstart"));
+  keys.reset();
+  assert.ok(keys.composing);
   assert.ok(native("Escape"));
-  composing = false;
+  input.dispatchEvent(new Event("compositionend"));
+  assert.deepEqual(events.splice(0), ["close", "refresh"]);
+  input.dispatchEvent(new Event("compositionstart"));
+  input.ownerDocument.activeElement = null;
+  input.dispatchEvent(new Event("compositionend"));
+  assert.deepEqual(events.splice(0), ["close"]);
+  input.ownerDocument.activeElement = input;
   assert.equal(native("ArrowUp"), false);
   assert.equal(children[1].ariaSelected, "true");
   assert.equal(attributes.get("aria-activedescendant"), "last");

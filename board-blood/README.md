@@ -16,18 +16,22 @@ local Wrangler rehearsal. The Chromium suite below is separate.
 The [blood_web package](platform/README.md) provides the shared Wasm host,
 typed controls, subscriptions, request plans and Cloudflare adapters. The test
 suite also compiles a separate app without the Board package. Browser builds
-serve the runtime, DOM, keyboard and effects modules under `/platform/`; include nested
+serve the runtime, DOM, keyboard, modal and effects modules under `/platform/`; include nested
 files when verifying the release. The Cloudflare adapter stays server-side.
 
-The [settings and search islands](../board-islands/README.md) use Anomaly's `web`
-package in a separate workspace; check its first-build prerequisites before
-running `sh build.sh`. `board-blood/workspace.blood` pins the other four targets. If the compiler is missing, run
+The [settings and search islands](islands/README.md) use Anomaly's `web`
+package alongside the Board's local `blood_web` bindings. The same workspace
+builds all five targets. Its menu and confirmations use `web.View` static
+HTML in the main browser module, not a second runtime download. `sh build.sh`
+verifies the framework automatically. For direct compiler commands, prepare
+it first. If the compiler is missing, run
 `blood toolchain install 0.0.25`. Run `blood --version` in this directory
 to check the active compiler. Blood 0.0.25 keeps the compiler store in the
 user cache; warnings about ignoring an older local `.blood/` store are
 expected. Run these commands from `board-blood/`:
 
 ```sh
+sh islands/prepare.sh
 blood check
 blood test
 blood lint
@@ -211,7 +215,7 @@ Upload and creator transfers bind to the account that started them.
 ### Where browser decisions live
 
 1. `visits.blood` and `combobox.blood` plan loading and recovery screens,
-   focus order and search keyboard actions. The [suggestions island](../board-islands/README.md#autocomplete) owns debounce, lookup feedback and option clicks. `motion.blood`
+   focus order and search keyboard actions. The [suggestions island](islands/README.md#autocomplete) owns debounce, lookup feedback and option clicks. `motion.blood`
    and `navigation.blood` turn layout snapshots into keyframes, reading anchors
    and scroll corrections. The host measures actual DOM elements.
 2. `player_range.blood` distinguishes a provisional touch from a committed

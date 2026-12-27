@@ -1,4 +1,4 @@
-import { textField } from "../platform/dom.mjs";
+import { bindField, focusTarget } from "../platform/dom.mjs";
 import { mountIsland } from "./islands.mjs";
 import { browser } from "./runtime.mjs";
 
@@ -12,38 +12,19 @@ const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 // editing. Only the compiled module is reusable, not an account's instance.
 let activeSettings;
 
-export async function prepareSettings(name, signal) {
+export function prepareSettings(name, signal) {
   const root = document.createElement("div");
 
-  const island = await mountIsland("settings", root, signal, {
+  return mountIsland("settings", root, signal, {
     initial: { name, units: name.length },
+    bind(island) {
+      bindField(root.querySelector("#display-name"), island, {
+        preview: root.querySelector(".name-preview"),
+        mirror: root.querySelector(".name-preview strong"),
+        output: root.querySelector("output"),
+      });
+    },
   });
-
-  const input = root.querySelector("#display-name");
-
-  if (!input) {
-    island.close();
-    throw Error("Settings unavailable.");
-  }
-
-  const preview = root.querySelector(".name-preview");
-
-  function update(event) {
-    const rejected = event.type === "invalid";
-
-    if (rejected) event.preventDefault();
-    // HOST_CUSTOM carries only native validity and geometry, not the draft.
-    island.update(textField(input, rejected ? "reject" : "edit"), Number(rejected));
-    preview.querySelector("strong").textContent = preview.hidden ? "" : input.value;
-
-    if (rejected) input.focus();
-    else root.querySelector("output").hidden = true;
-  }
-
-  input.addEventListener("input", update);
-  input.addEventListener("invalid", update);
-
-  return { root, close: island.close };
 }
 
 export function showSettings(next) {
@@ -59,8 +40,7 @@ function returnToLink(target) {
 
 function land(target) {
   if (!target) return;
-  target.focus({ preventScroll: true });
-  target.scrollIntoView({ block: "nearest" });
+  focusTarget(target, "nearest");
 
   if (!reduced.matches)
     target.animate([{ boxShadow: "0 0 0 3px #8ceac55c" }, { boxShadow: "0 0 0 5px #8ceac500" }], {
@@ -120,7 +100,7 @@ export function beginAccountWrite(button) {
     if (document.activeElement !== document.body && !form.contains(document.activeElement)) return;
 
     if (form.isConnected) {
-      (field ?? button).focus({ preventScroll: true });
+      focusTarget(field ?? button);
 
       if (output && !output.hidden)
         (form.querySelector(".review-report .review-refresh") ?? output).scrollIntoView({
@@ -288,7 +268,7 @@ function mounted() {
 
   if (activeSettings) {
     if (!app.hasAttribute("aria-busy") && document.activeElement === document.body && initial) {
-      app.querySelector(".account-panel h1").focus({ preventScroll: true });
+      focusTarget(app.querySelector(".account-panel h1"));
     }
   }
 

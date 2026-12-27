@@ -1,5 +1,6 @@
-import { applyControls } from "../platform/dom.mjs";
+import { applyControls, focusTarget } from "../platform/dom.mjs";
 import { runEffects } from "../platform/effects.mjs";
+import { modalChoice } from "../platform/modal.mjs";
 import {
   cardAt,
   cardPlace,
@@ -42,68 +43,11 @@ export function confirmAction(board, label, action = "local", commit, title) {
   const content = board("confirmation", action, label, title ?? "");
 
   if (content === "skip") return commit();
-  const dialog = createDialog(content);
-  let busy = false;
 
-  const decide = (event, value = "", flag = false) =>
-    board("confirm-event", event, busy, value, flag);
-
-  dialog.onkeydown = (event) => {
-    const modified =
-      event.repeat ||
-      event.isComposing ||
-      event.altKey ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey;
-
-    if (decide("key", event.key, modified) === "block") event.preventDefault();
-  };
-
-  document.body.append(dialog);
-
-  return new Promise((resolve, reject) => {
-    dialog.oncancel = (event) => {
-      if (decide("cancel") === "block") event.preventDefault();
-    };
-
-    dialog.onsubmit = async (event) => {
-      const effect = decide("submit", event.submitter?.value, Boolean(commit));
-
-      if (effect === "native") return;
-      event.preventDefault();
-
-      if (effect !== "commit" || !dialog.open) return;
-      busy = true;
-
-      dialog.setAttribute("aria-busy", "true");
-
-      for (const button of dialog.querySelectorAll("button")) button.ariaDisabled = "true";
-      const status = dialog.querySelector("[role=status]");
-
-      if (status.textContent)
-        dialog.querySelector("[value=yes]").replaceChildren(status.textContent);
-      status.remove();
-
-      try {
-        await commit();
-        dialog.close("yes");
-      } catch (error) {
-        if (!dialog.open) return;
-        dialog.close("no");
-        reject(error);
-      }
-    };
-
-    dialog.onclose = () => {
-      dialog.remove();
-
-      if (document.activeElement === document.body)
-        document.querySelector("#undo-notice [value=restore]")?.focus({ preventScroll: true });
-      resolve(dialog.returnValue === "yes");
-    };
-
-    dialog.showModal();
+  return modalChoice(createDialog(content), {
+    commit,
+    decide: (event, busy, value, flag) => board("confirm-event", event, busy, value, flag),
+    fallback: () => document.querySelector("#undo-notice [value=restore]"),
   });
 }
 
@@ -640,7 +584,7 @@ export function browse(app, board, route, routeBusy) {
 
     if (!card) return;
     header.classList.remove("away");
-    card.querySelector(":is(h2,h3) a")?.focus({ preventScroll: true });
+    focusTarget(card.querySelector(":is(h2,h3) a"));
     const offset = app.querySelector("nav").offsetHeight + 12;
     move(card, offset, source === "gesture");
     lastY = headerY = scrollY;
@@ -782,7 +726,7 @@ export function browse(app, board, route, routeBusy) {
 
       if (!detail) {
         selectCard(card);
-        card?.querySelector(":is(h2,h3) a")?.focus({ preventScroll: true });
+        focusTarget(card?.querySelector(":is(h2,h3) a"));
       }
 
       step(direction, "gesture");

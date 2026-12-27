@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keep upstream web isolated from the application's blood_web workspace.
+# Verify the pinned framework before either static or interactive builds.
 set -eu
 cd "$(dirname "$0")"
 export LC_ALL=C
@@ -21,9 +21,3 @@ if [ ! -d .wrangler/upstream ]; then
   mv "$tmp/web" .wrangler/upstream
 fi
 verify .wrangler/upstream || { echo 'Unexpected blood-web files or digest' >&2; exit 1; }
-out=../board-blood/dist
-rm -f "$out/settings.wasm"
-mkdir -p "$out"
-blood build board_islands.root --release --opt z --emit cdylib --target wasm32-unknown-unknown -o "$out/islands.wasm"
-node ../scripts/build-island-host.mjs
-cp .wrangler/upstream/LICENSE "$out/blood-web-license.txt"

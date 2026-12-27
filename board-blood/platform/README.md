@@ -66,9 +66,10 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
    `field.show_error()` for deferred validation: show errors on rejection,
    keep them during invalid edits, and clear them on correction. Render the
    returned state into `aria-invalid` before taking the next snapshot.
-2. `listboxKeys(input, list, { decide, close, onSelect })` from `keyboard.mjs`
+2. `listboxKeys(input, list, { decide, close, onSelect, refresh })` from `keyboard.mjs`
    owns one active option among the direct children of `list`. Give each
-   option a unique ID and a click handler. Forward `keydown(event, composing)`
+   option a unique ID and a click handler. Bind once per input. The controller tracks `composing`, closes on IME start
+   and calls `refresh` only if still focused at IME end. Forward `keydown(event)`
    to the returned controller. Its synchronous `decide` callback passes a
    `ListboxKey` snapshot to Blood and returns the decoded `ListboxAction`
    from `blood_web.listbox_key`, optionally refining `Dismiss` to `Blur`.
@@ -86,3 +87,27 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
    Otherwise the host uses fetch with redirects disabled. The optional `send`
    override is for a fetch-compatible transport, not XHR. A canceled write
    may already have reached the server.
+
+## Mounted components
+
+1. `effects.mjs`: `bindCommands(handlers)` accepts one Blood enum payload
+   `{Variant: fields}` and request ID. Only named own handlers are callable.
+   Bind `Get` with `jsonReader(endpoints, scope, { current, select, reply })`.
+   Start the read scope before dispatch and abort on replacement or disposal.
+   A current success replies with `select(value)` and the original ID, a
+   failed read with `null` and the ID. Retired reads do not reply. `send`
+   can supply a synthetic transport. See the [weather example](../../scripts/verify-web/weather.mjs).
+2. `dom.mjs`: `bindField(input, {signal, update}, {preview, mirror, output})`
+   sends native edit and invalid snapshots to `update` synchronously until
+   aborted. Optional `preview` and `mirror` keep clipped text local; `output`
+   hides on edit. `caretSnapshot` splits at the native UTF-16 position and
+   checks that position and value again before delivery. `insertAtCaret`
+   measures the inserted prefix before restoring the suffix and scroll.
+   `focusTarget(node, block?)` prevents implicit scrolling and optionally
+   brings the node into view. Pass references, not document selectors.
+3. `modal.mjs`: `modalChoice(dialog, {decide, commit, fallback})` attaches
+   and removes a native `method="dialog"` confirmation. Provide `yes`/`no`
+   buttons and a `[role=status]` progress label. `decide` chooses `native`,
+   `block` or `commit` from key, submit and cancel events. Block cancellation
+   and repeated submission during writes. `fallback` resolves a live focus
+   target only when native restoration left focus on the document body.

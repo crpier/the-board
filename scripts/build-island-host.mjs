@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 import { minifySync } from "vite-plus";
 
-const source = readFileSync(".wrangler/upstream/js/blood-dom.js", "utf8");
+const source = readFileSync("islands/.wrangler/upstream/js/blood-dom.js", "utf8");
 
 const host = source.replace("initialOutCap = 4096", "onCommand, initialOutCap = 4096").replace(
   "switch (kind) {\n      case 1: { // CMD_RAF",
@@ -20,4 +20,4 @@ const { code, errors } = minifySync("blood-dom.js", host);
 
 if (errors.length) throw Error(errors[0].message);
 
-writeFileSync("../board-blood/dist/blood-dom.mjs", code);
+writeFileSync("dist/blood-dom.mjs", code);

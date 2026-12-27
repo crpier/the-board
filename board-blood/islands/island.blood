@@ -47,9 +47,9 @@ pub fn notify(handle:u64,kind:u32,id:u32,input:[u8],mut out:[u8]) -> u32 {
     let previous=std.mem.replace(mut h.state,State.Suggestions(Search {}))
     h.state=match previous {
         .Form(form) => {
-            if kind==web.HOST_CUSTOM.to_u32() && id<=1u32 {
-                let field:Option<Field> = std.json.decode(raw) ?? .None
-                if field is .Some(snapshot) {update(mut form,snapshot,id==1u32)}
+            if kind==web.HOST_CUSTOM.to_u32() && id==0u32 {
+                let field:Option<blood_web.TextField> = std.json.decode(raw) ?? .None
+                if field is .Some(snapshot) {update(mut form,snapshot)}
             }
             State.Form(move form)
         },

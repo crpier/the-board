@@ -1,1 +1,1 @@
-Workspace { members: [".", "browser", "server", "offline", "canvas", "platform"], toolchain: "0.0.25" }
+Workspace { members: [".", "browser", "server", "offline", "canvas", "platform", "islands", "islands/.wrangler/upstream/pkg/web"], toolchain: "0.0.25" }

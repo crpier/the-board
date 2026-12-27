@@ -43,27 +43,22 @@ test "option titles, hints and complete query labels are escaped independently" 
 priv enum Msg { Choose(u64) }
 
 @derive(std.Json)
-priv struct Request {
-    priv endpoint:str,
-    priv query:Map<str,str>,
-    priv timeout:u64,
-}
-
-@derive(std.Json)
 priv struct Lookup {
     priv label:str,
-    priv request:Request,
+    priv request:blood_web.GetJson,
     priv delay:u32,
     priv pending:u32,
 }
 
+@derive(Copy,std.Json)
+priv enum Feedback { loading, failed }
+
 @derive(std.Json)
 priv enum Command {
-    Get {request:Request}
+    Get {request:blood_web.GetJson}
     Display {group:str}
     Accept {before:str, after:str, more:bool, inset:u64}
-    Loading
-    Failed
+    Notice {message:Feedback}
 }
 
 // The pinned host forwards this application command after applying the DOM
@@ -113,7 +108,7 @@ priv fn transition(mut s:Search,kind:u32,id:u32,raw:str,mut cmds:web.Cmds<Msg>) 
                 Phase.Reading(lookup.label)
             },
             .Reading(label) => {
-                emit(mut cmds,id,.Loading)
+                emit(mut cmds,id,.Notice {message:.loading})
                 Phase.Pending(move label)
             },
             other => move other,
@@ -125,7 +120,7 @@ priv fn transition(mut s:Search,kind:u32,id:u32,raw:str,mut cmds:web.Cmds<Msg>) 
             .Pending(label) => move label,
             other => {s.phase=move other; return},
         }
-        if raw=="null" {emit(mut cmds,id,.Failed);return}
+        if raw=="null" {emit(mut cmds,id,.Notice {message:.failed});return}
         s.rows=std.json.decode(raw) ?? []
         emit(mut cmds,id,.Display {group})
     }

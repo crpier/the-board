@@ -94,7 +94,7 @@ async function check(origin) {
     readFileSync(new URL("dist/board.wasm", import.meta.url)),
   );
 
-  for (const name of ["dom", "effects", "keyboard", "runtime"]) {
+  for (const name of ["dom", "effects", "keyboard", "modal", "runtime"]) {
     const asset = await get(`/platform/${name}.mjs`);
     assert.match(asset.headers.get("content-type"), /javascript/);
     assert.deepEqual(

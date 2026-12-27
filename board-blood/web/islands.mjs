@@ -11,7 +11,7 @@ async function compile() {
   return { mountWasm, module };
 }
 
-export async function mountIsland(entry, root, signal, { initial, onCommand }) {
+export async function mountIsland(entry, root, signal, { initial, onCommand, bind }) {
   loading ??= compile().catch((error) => {
     loading = undefined;
     throw error;
@@ -25,15 +25,27 @@ export async function mountIsland(entry, root, signal, { initial, onCommand }) {
     onCommand,
   });
 
-  if (signal.aborted) {
-    island.close();
-    signal.throwIfAborted();
-  }
+  // The initiating read may expire after the mount. Only explicit disposal
+  // ends the component's lifetime once ownership transfers to the page.
+  const lifetime = new AbortController();
+  lifetime.signal.addEventListener("abort", island.close, { once: true });
 
-  return {
-    close: island.close,
+  const mounted = {
+    root,
+    signal: lifetime.signal,
+    close: () => lifetime.abort(),
     update(value, id = 0) {
       island.notify(15, id, JSON.stringify(value)); // web.HOST_CUSTOM
     },
   };
+
+  try {
+    signal.throwIfAborted();
+    bind?.(mounted);
+
+    return mounted;
+  } catch (error) {
+    mounted.close();
+    throw error;
+  }
 }
