@@ -1,3 +1,4 @@
+import { bindD1 } from "./platform/cloudflare.mjs";
 import { boundedText } from "./response.mjs";
 
 const cookie = (request, key) =>
@@ -27,140 +28,124 @@ const digest = async (value) => {
   });
 };
 
-export async function identity(request, db, board) {
-  if (!request.headers.has("Cookie")) return null;
-  const { name, sql } = board.plan("session-plan", "identity");
-  const token = cookie(request, name);
+const secret = () => crypto.randomUUID() + crypto.randomUUID();
 
-  return token
-    ? db
-        .prepare(sql)
-        .bind(await digest(token), Date.now())
-        .first()
-    : null;
-}
-
-export async function logout(request, db, board) {
-  const { name, sql, response } = board.plan("session-plan", "logout");
-  await db
-    .prepare(sql)
-    .bind(await digest(cookie(request, name) || ""))
-    .run();
-
-  return reply(response);
-}
-
-export async function google(request, env, board, providerFetch = fetch) {
+// Native handles and credentials stay request-local. A Response terminates
+// the request; otherwise the result is the viewer for the board handler.
+export async function authenticate(request, env, board, send = fetch) {
   const url = new URL(request.url);
 
-  const login = board.plan("login-cookies", "");
-  const read = (slot) => cookie(request, login.find((rule) => rule.slot === slot).name);
-  const [expected, verifier, ...extra] = (read("state") || "").split(".");
+  const { reject, logout, identify, google } = board.plan(
+    "entry",
+    request.method,
+    url.pathname,
+    request.headers.get("Origin") === url.origin,
+    request.headers.has("Cookie"),
+  );
 
-  const single = (key) =>
-    url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : null;
+  if (reject) return new Response(reject.message, reject);
+
+  if (google) return oauth(url, request, google, env, board, send);
+  const session = identify ?? logout;
+
+  if (!session) return null;
+  const token = cookie(request, session.cookie);
+
+  if (identify && !token) return null;
+
+  const query = bindD1(env.DB, session.statement, {
+    digest: await digest(token || ""),
+    now: Date.now(),
+  });
+
+  if (identify) return query.first();
+  await query.run();
+
+  return reply(logout.response);
+}
+
+async function oauth(url, request, cookies, env, board, send) {
+  const parts = (cookie(request, cookies.state) || "").split(".");
+  const [expected, code_verifier] = parts;
+
+  const single = (key) => {
+    const values = url.searchParams.getAll(key);
+
+    return values.length === 1 ? values[0] : null;
+  };
 
   const code = single("code");
+  const { GOOGLE_CLIENT_ID: client_id, GOOGLE_CLIENT_SECRET: client_secret } = env;
 
-  const provider = board.plan(
+  const { refuse, authorize, exchange } = board.plan(
     "sign-in",
     JSON.stringify({
       path: url.pathname,
-      configured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+      configured: Boolean(client_id && client_secret),
       local: url.origin === env.APP_ORIGIN,
       code: Boolean(code),
-      state: Boolean(expected && verifier && !extra.length && expected === single("state")),
+      matches: Boolean(expected && code_verifier && expected === single("state")),
+      parts: parts.length,
       denied: url.searchParams.has("error"),
+      destination: single("return") || "/",
     }),
-    single("return") || "/",
   );
 
-  if (provider.status) return reply(provider);
-  const client_id = env.GOOGLE_CLIENT_ID;
-  const redirect_uri = env.APP_ORIGIN + provider.callback;
+  if (refuse) return reply(refuse.response);
+  const redirect_uri = env.APP_ORIGIN + (authorize ?? exchange).callback;
+  const form = (fields) => new URLSearchParams({ client_id, redirect_uri, ...fields });
 
-  if (provider.params) {
-    const challengeVerifier = crypto.randomUUID() + crypto.randomUUID();
-    const nonce = crypto.randomUUID();
+  if (authorize) {
+    const verifier = secret();
+    const state = crypto.randomUUID();
 
-    const params = new URLSearchParams({
-      client_id,
-      redirect_uri,
-      ...provider.params,
-      state: nonce,
-      code_challenge: await digest(challengeVerifier),
-    });
+    const params = form({ ...authorize.params, state, code_challenge: await digest(verifier) });
 
     return reply(
-      provider.response,
-      {
-        state: `${nonce}.${challengeVerifier}`,
-        destination: encodeURIComponent(provider.destination),
-      },
-      `${provider.endpoint}?${params}`,
+      authorize.response,
+      { state: `${state}.${verifier}`, destination: authorize.destination },
+      `${authorize.endpoint}?${params}`,
     );
   }
 
-  const signal = AbortSignal.timeout(provider.timeout);
+  const signal = AbortSignal.timeout(exchange.timeout);
 
-  async function exchange(endpoint, options) {
-    // workerd does not support redirect: "error". Return 3xx to boundedText,
-    // which rejects non-2xx responses before reading the provider body.
-    const response = await providerFetch(endpoint, { ...options, signal, redirect: "manual" });
+  async function read({ endpoint, ...init }, options) {
+    const response = await send(endpoint, { ...init, ...options, signal });
 
-    return JSON.parse(await boundedText(response, provider.limit));
+    return JSON.parse(await boundedText(response, exchange.limit));
   }
 
-  const token = await exchange(provider.endpoint, {
-    method: "POST",
-    body: new URLSearchParams({
-      client_id,
-      redirect_uri,
-      client_secret: env.GOOGLE_CLIENT_SECRET,
-      code,
-      code_verifier: verifier,
-      grant_type: provider.grant_type,
-    }),
-  }).catch(() => null);
-
-  // Keep the bearer credential local and require the RFC 6750 token grammar.
-  const bearer = token?.access_token;
-
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Do not coerce JSON arrays or objects into credentials.
-  if (typeof bearer !== "string" || !/^[a-zA-Z0-9._~+/-]+=*$/.test(bearer))
-    return reply(provider.failure);
-
-  const profile = await exchange(provider.profile, {
-    headers: { Authorization: `Bearer ${bearer}` },
-  }).catch(() => null);
-
-  if (!profile) return reply(provider.failure);
-  let destination = "/";
+  let profile;
 
   try {
-    destination = decodeURIComponent(read("destination") || "/");
+    const body = form({ client_secret, code, code_verifier, grant_type: exchange.grant_type });
+
+    const token = await read(exchange.token, { body });
+    const bearer = token?.access_token;
+
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Never coerce credentials into RFC 6750 tokens.
+    if (typeof bearer !== "string" || !/^[a-zA-Z0-9._~+/-]+=*$/.test(bearer))
+      return reply(exchange.failure);
+    profile = await read(exchange.profile, { headers: { Authorization: `Bearer ${bearer}` } });
   } catch {
-    // A damaged optional return cookie must not interrupt a valid sign-in.
+    return reply(exchange.failure);
   }
 
-  const { sub, name, picture } = profile;
+  const { sub, name, picture } = profile ?? {};
 
-  const plan = board.plan(
+  const { refuse: failure, issue } = board.plan(
     "registration",
     JSON.stringify({ sub, name, picture }),
-    destination,
+    cookie(request, cookies.destination) ?? "",
     Date.now(),
   );
 
-  if (plan.status) return reply(plan);
-  const session = crypto.randomUUID() + crypto.randomUUID();
-  const values = { ...plan.values, id: crypto.randomUUID(), digest: await digest(session) };
-  await env.DB.batch(
-    plan.statements.map(([sql, ...slots]) =>
-      env.DB.prepare(sql).bind(...slots.map((slot) => values[slot])),
-    ),
-  );
-  const target = new URL(plan.destination, url.origin);
+  if (failure) return reply(failure.response);
+  const session = secret();
+  const values = { ...issue.values, id: crypto.randomUUID(), digest: await digest(session) };
+  await env.DB.batch(issue.statements.map((statement) => bindD1(env.DB, statement, values)));
+  const target = new URL(issue.destination, url.origin);
 
-  return reply(plan.response, { session }, target.origin === url.origin ? target.href : "/");
+  return reply(issue.response, { session }, target.origin === url.origin ? target.href : "/");
 }

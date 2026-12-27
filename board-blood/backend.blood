@@ -157,13 +157,13 @@ priv fn query(action: str) -> str {
     let source = "FROM memes m JOIN users u ON u.id=m.author WHERE $visible"
     let posts = "SELECT m.created,$columns,$alternate $source"
     match action {
-        "identity" => "SELECT viewer,admin FROM sessions JOIN users ON viewer=users.id WHERE digest=? AND expires>?",
-        "logout" => "DELETE FROM sessions WHERE digest=?",
-        "register" => "INSERT INTO users(id,google_sub,name,admin) VALUES(?,?,?,NOT EXISTS(SELECT 1 FROM users)) ON CONFLICT(google_sub) DO NOTHING",
-        "avatar" => "UPDATE users SET avatar=? WHERE google_sub=?",
+        "identity" => auth_statement(.identity).sql,
+        "logout" => auth_statement(.logout).sql,
+        "register" => auth_statement(.register).sql,
+        "avatar" => auth_statement(.avatar).sql,
         "settings" => "SELECT id,name,avatar,joined FROM users WHERE id=:viewer",
         "profile-header" => "SELECT id,name,avatar,joined FROM users WHERE id=:id",
-        "session" => "INSERT INTO sessions(digest,viewer,expires) SELECT ?,id,? FROM users WHERE google_sub=?",
+        "session" => auth_statement(.session).sql,
         "unfurl" => "SELECT title,kind,revision FROM memes WHERE id=:id AND status='ready' AND visibility='public'",
         "feed" => "$posts$representative$page",
         // A format alone browses the feed. Keep its audience representative

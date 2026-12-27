@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { google, identity, logout } from "./auth.mjs";
+import { authenticate } from "./auth.mjs";
 import { handle, statement } from "./http.mjs";
 import { maintain } from "./jobs.mjs";
 import { applyControls, textField } from "./platform/dom.mjs";
@@ -487,7 +487,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
 
   const target = "/upload?shared=example";
 
-  const login = await google(
+  const login = await authenticate(
     new Request(`${origin}/login?${new URLSearchParams({ return: target })}`),
     env,
     board,
@@ -510,7 +510,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   for (const suffix of ["&code=duplicate", "&state=duplicate", "&error=access_denied"]) {
     const ambiguous = new Request(callback.url + suffix, { headers: callback.headers });
 
-    const refusal = await google(ambiguous, env, board, () =>
+    const refusal = await authenticate(ambiguous, env, board, () =>
       assert.fail("Unexpected token exchange"),
     );
 
@@ -525,7 +525,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   ]) {
     let calls = 0;
 
-    const failure = await google(callback, env, board, async () => {
+    const failure = await authenticate(callback, env, board, async () => {
       calls++;
 
       return reply;
@@ -539,7 +539,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   for (const redirectAt of [1, 2]) {
     let calls = 0;
 
-    const failure = await google(callback, env, board, async (endpoint, options) => {
+    const failure = await authenticate(callback, env, board, async (endpoint, options) => {
       const request = new Request(endpoint, options);
       assert.equal(request.redirect, "manual");
       calls++;
@@ -555,12 +555,22 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   }
 
   const responses = [{ access_token: "fixture" }, { sub: "subject", name: "Provider name" }];
-  const result = await google(callback, env, board, async () => Response.json(responses.shift()));
+
+  const result = await authenticate(callback, env, board, async () =>
+    Response.json(responses.shift()),
+  );
+
   assert.equal(result.headers.get("location"), origin + target);
   const signedIn = new Request(origin, { headers: { cookie: cookies(result) } });
-  assert.equal((await identity(signedIn, env.DB, board)).viewer, "a");
+  assert.equal((await authenticate(signedIn, env, board)).viewer, "a");
   assert.equal(db.prepare("SELECT name FROM users WHERE id='a'").get().name, "Example");
-  const signedOut = await logout(signedIn, env.DB, board);
+
+  const revoke = new Request(`${origin}/api/logout`, {
+    method: "POST",
+    headers: { cookie: cookies(result), origin },
+  });
+
+  const signedOut = await authenticate(revoke, env, board);
 
   for (const [response, ages] of [
     [login, [600, 600]],
@@ -574,7 +584,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
       assert.ok(headers[i].endsWith(`; Max-Age=${age}; Secure; HttpOnly; SameSite=Lax; Path=/`));
   }
 
-  assert.equal(await identity(signedIn, env.DB, board), null);
+  assert.equal(await authenticate(signedIn, env, board), null);
   db.close();
 });
 

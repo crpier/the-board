@@ -1,52 +1,78 @@
 namespace board_blood
 
-priv fn worker_route(args:Vec<str>) -> str {
-    if args.len()!=4 {return "404"}
+// Both entry points use the same gate. The fixture server substitutes its
+// own login, while the Worker receives executable cookie and D1 bindings.
+@derive(std.Json)
+priv enum EntryPlan {
+    reject { status:u64, message:Option<str>, headers:Vec<Vec<str>> },
+    google { state:str, destination:str },
+    logout { cookie:str, statement:blood_web.D1Template, response:AuthResponse },
+    identify { cookie:str, statement:blood_web.D1Template },
+    guest,
+}
+
+priv fn refused(status:u64) -> EntryPlan {
+    .reject {status,message:.None,headers:[]}
+}
+
+priv fn worker_entry(args:Vec<str>) -> EntryPlan {
+    if args.len()!=4 && args.len()!=5 {return refused(404)}
     let method=args[1]
     let path=args[2]
-    // A share that reached the server missed the device's receiver.
-    // Never open the body, authenticate the sender or redirect to a form.
+    // Never open the body or authenticate a share that missed its receiver.
     if path=="/share-target" {
-        let message=if method=="HEAD" {"null"} else {
-            std.json.encode("Share not saved. Open The Board once in Chrome, then share again. No files were published.")
+        let message:Option<str> = if method=="HEAD" {.None} else {
+            .Some("Share not saved. Open The Board once in Chrome, then share again. No files were published.")
         }
-        return r#"{"status":503,"message":@message,"headers":{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}}"#.replace("@message",message)
+        return .reject {status:503,message,headers:[
+            ["Content-Type","text/plain; charset=utf-8"],["Cache-Control","no-store"],["X-Content-Type-Options","nosniff"],
+        ]}
     }
-    if method=="POST" && args[3]!="true" {return "403"}
-    if path=="/login" || path=="/callback" {return if method=="GET" {"google"} else {"405"}}
-    if path=="/api/logout" {return if method=="POST" {"logout"} else {"405"}}
-    if path.starts_with("/meme/") && (method=="GET" || method=="HEAD") {return "preview"}
-    "board"
+    if method=="POST" && args[3]!="true" {return refused(403)}
+    if path=="/login" || path=="/callback" {
+        if method!="GET" {return refused(405)}
+        return .google {state:state_cookie,destination:return_cookie}
+    }
+    if path=="/api/logout" {
+        if method!="POST" {return refused(405)}
+        return .logout {cookie:session_cookie,statement:auth_statement(.logout),response:logged_out()}
+    }
+    if path.starts_with("/meme/") && (method=="GET" || method=="HEAD") {return .guest}
+    if args.len()==5 && args[4]=="false" {return .guest}
+    return .identify {cookie:session_cookie,statement:auth_statement(.identity)}
 }
 
-// The synthetic preview uses the raw operation to substitute its fixture
-// login. Only the deployed entry point needs identity and response effects.
+priv fn preview_route(args:Vec<str>) -> str {
+    match worker_entry(args) {
+        .reject {status,message,..}=>{
+            if status!=503 {return "$status"}
+            std.json.encode(PreviewRefusal {status,message})
+        },
+        .google {..}=>"google",
+        .logout {..}=>"logout",
+        .guest=>"preview",
+        .identify {..}=>"board",
+    }
+}
+
 @derive(std.Json)
-priv struct EntryPlan { priv effect:str, priv identity:bool }
+priv struct PreviewRefusal { priv status:u64, priv message:Option<str> }
 
-priv fn worker_entry(args:Vec<str>) -> str {
-    let op=worker_route(args)
-    if op.starts_with("{") {return op}
-    match op {
-        "board" | "preview"=>std.json.encode(EntryPlan {effect:"handle",identity:op=="board"}),
-        "google" | "logout"=>std.json.encode(EntryPlan {effect:op,identity:false}),
-        _=>"{\"status\":$op}",
-    }
-}
-
-test "only the public post shell can skip viewer resolution" {
-    let args: Vec<str> = ["worker","GET","/meme/post","false"]
-    assert worker_route(args)=="preview"
-    let shell:EntryPlan=std.json.decode(worker_entry(args))?
-    assert !shell.identity
+test "only the public post shell can skip viewer resolution with cookies" {
+    let args: Vec<str> = ["entry","GET","/meme/post","false","true"]
+    assert worker_entry(args) is .guest
     args[1]="HEAD"
-    assert worker_route(args)=="preview"
+    assert worker_entry(args) is .guest
     for path in ["/api/meme","/media/post/post","/source/post","/base/post"] {
         args[2]=path.clone()
-        assert worker_route(args)=="board"
-        let guarded:EntryPlan=std.json.decode(worker_entry(args))?
-        assert guarded.identity
+        let .identify {statement,..} = worker_entry(args) else {
+            assert false
+            return
+        }
+        assert statement.slots[0]=="digest" && statement.slots[1]=="now"
     }
+    args[4]="false"
+    assert worker_entry(args) is .guest
 }
 
 priv fn write_error(args:Vec<str>) -> str {
@@ -77,15 +103,15 @@ priv fn write_error(args:Vec<str>) -> str {
 
 test "only same-origin POST can end a session and sign-in uses GET" {
     let args: Vec<str> = std.json.decode(r#"["worker","POST","/api/logout","false"]"#)?
-    assert worker_route(args)=="403"
+    assert preview_route(args)=="403"
     args[3]="true"
-    assert worker_route(args)=="logout"
+    assert preview_route(args)=="logout"
     args[2]="/callback"
-    assert worker_route(args)=="405"
+    assert preview_route(args)=="405"
     args[1]="GET"
-    assert worker_route(args)=="google"
+    assert preview_route(args)=="google"
     args[2]="/api/logout"
-    assert worker_route(args)=="405"
+    assert preview_route(args)=="405"
 }
 
 @derive(std.Json)

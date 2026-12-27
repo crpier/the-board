@@ -1,31 +1,31 @@
 export function forwardModel(request, env, board, send) {
-  const url = new URL(request.url);
+  const { origin, pathname, search } = new URL(request.url);
 
-  const plan = board(
+  const { refuse, forward } = board.plan(
     "provider",
-    url.origin,
-    request.method,
-    url.pathname,
-    env.MODEL ?? "",
-    String(Boolean(url.search)),
-    String(Boolean(env.GEMINI_API_KEY)),
+    JSON.stringify({
+      origin,
+      path: pathname,
+      method: request.method,
+      model: env.MODEL ?? "",
+      query: Boolean(search),
+      configured: Boolean(env.GEMINI_API_KEY),
+    }),
   );
 
-  if (!plan.startsWith("{")) return new Response(null, { status: Number(plan) });
-  const { target, headers: allowed } = JSON.parse(plan);
+  if (refuse) return new Response(null, refuse);
   const headers = new Headers();
 
-  for (const name of allowed) {
+  for (const name of forward.headers) {
     if (request.headers.has(name)) headers.set(name, request.headers.get(name));
   }
 
-  headers.set("x-goog-api-key", env.GEMINI_API_KEY);
+  headers.set(forward.credential, env.GEMINI_API_KEY);
 
-  return send(target + url.search, {
-    method: request.method,
+  return send(forward.target + search, {
+    ...forward.init,
     headers,
     body: request.body,
-    redirect: "error",
     signal: request.signal,
   });
 }

@@ -1,56 +1,5 @@
 namespace board_blood
 
-// Keep the credential and request streams outside Wasm. Only upload
-// requests need the resumable transport headers.
-priv fn provider_plan(args:Vec<str>) -> str {
-    if args.len()!=7 || args[6]!="true" || args[4]=="" {return "503"}
-    let request: Vec<str> = []
-    for i in 0..6 {request.push(args[i].clone())}
-    let target=provider_target(request)
-    if target=="invalid" {return "404"}
-    let headers: Vec<str> = []
-    if args[2]=="POST" {headers.push("content-type")}
-    if args[3]=="/upload/v1beta/files" {
-        for key in ["protocol","command","header-content-length","header-content-type","offset"] {
-            headers.push("x-goog-upload-$key")
-        }
-    }
-    "{\"target\":${std.json.encode(target)},\"headers\":${std.json.encode(headers)}}"
-}
-
-// Only the private provider adapter has a credential. It accepts a fixed
-// model and the Files operations used by this job, never an arbitrary URL.
-priv fn provider_target(args:Vec<str>) -> str {
-    if args.len()!=6 || args[1]!="https://model.invalid" {return "invalid"}
-    let method=args[2]
-    let path=args[3]
-    let model=args[4]
-    let query=args[5]=="true"
-    let base="https://generativelanguage.googleapis.com"
-    if method=="POST" && path=="/upload/v1beta/files" {return "$base$path"}
-    if query {return "invalid"}
-    if method=="GET" || method=="DELETE" {
-        let parts=path.split("/")
-        if parts.len()==4 && parts[0]=="" && parts[1]=="v1beta" && parts[2]=="files" &&
-            parts[3]!="" && valid_submission(parts[3]) {return "$base$path"}
-    }
-    if method=="POST" && model!="" && valid_submission(model.replace(".","-")) &&
-        path=="/v1beta/models/$model:generateContent" {return "$base$path"}
-    "invalid"
-}
-
-test "provider requests stay on the configured model and Files routes" {
-    let args: Vec<str> = std.json.decode(r#"["provider","https://model.invalid","POST","/v1beta/models/sample.1:generateContent","sample.1","false"]"#)?
-    assert provider_target(args)=="https://generativelanguage.googleapis.com/v1beta/models/sample.1:generateContent"
-    args[4]="other"
-    assert provider_target(args)=="invalid"
-    args[2]="DELETE"
-    args[3]="/v1beta/files/test"
-    assert provider_target(args)!="invalid"
-    args[3]="/v1beta/files/"
-    assert provider_target(args)=="invalid"
-}
-
 @derive(std.Json)
 priv struct FileName { priv name: str }
 @derive(std.Json)
