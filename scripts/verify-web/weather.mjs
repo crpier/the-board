@@ -4,8 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { bindD1 } from "./platform/cloudflare.mjs";
-import { applyControls, subscribe, textField } from "./platform/dom.mjs";
-import { getJson, postForm } from "./platform/effects.mjs";
+import { applyControls, subscribe, textField, bindField, caretSnapshot } from "./platform/dom.mjs";
+import { getJson, postForm, bindCommands, jsonReader, readScope } from "./platform/effects.mjs";
 import { instantiate } from "./platform/runtime.mjs";
 
 const module = new WebAssembly.Module(readFileSync("weather.wasm"));
@@ -96,4 +96,60 @@ await test("Blood validates the city and supplies metadata without reading the s
 
   const { value } = await postForm({ saveCity: "/cities" }, save(), form, { send });
   assert.deepEqual(value, { saved: true });
+});
+
+await test("a mounted native field stops reporting when its owner closes", () => {
+  const input = Object.assign(new EventTarget(), {
+    value: "A🚲",
+    defaultValue: "",
+    validity: { valid: true },
+    maxLength: 64,
+    scrollWidth: 80,
+    clientWidth: 70,
+    selectionStart: 3,
+    selectionEnd: 3,
+  });
+
+  const owner = new AbortController();
+  const snapshots = [];
+  bindField(input, { signal: owner.signal, update: (field) => snapshots.push(field) });
+  input.dispatchEvent(new Event("input"));
+  const caret = caretSnapshot(input);
+  assert.ok(caret.current());
+  input.selectionStart = 0;
+  assert.ok(!caret.current());
+  owner.abort();
+  input.dispatchEvent(new Event("input"));
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].units, 3);
+  assert.equal(snapshots[0].clipped, true);
+});
+
+await test("forecast commands reject unknown handlers and ignore superseded reads", async () => {
+  const scope = readScope();
+  const replies = [];
+  const slow = Promise.withResolvers();
+  let requests = 0;
+
+  const command = bindCommands({
+    Get: jsonReader({ weather: "/forecast" }, scope, {
+      current: () => true,
+      select: ({ forecast }) => forecast,
+      reply: (value, id) => replies.push([id, value]),
+      send: () =>
+        requests++ ? Promise.resolve(Response.json({ forecast: "17°C" })) : slow.promise,
+    }),
+  });
+
+  const request = call.plan("refresh");
+  assert.throws(() => command({ toString: {} }, 1), /Unbound/);
+  assert.throws(() => command({ Get: { request }, Other: {} }, 1), /Unbound/);
+  scope.start();
+  const first = command({ Get: { request } }, 1);
+  scope.start();
+  slow.resolve(Response.json({ forecast: "stale" }));
+  await first;
+  assert.deepEqual(replies, []);
+  await command({ Get: { request } }, 2);
+  assert.deepEqual(replies.at(-1), [2, "17°C"]);
 });

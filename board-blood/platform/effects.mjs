@@ -144,3 +144,36 @@ export async function postForm(
 
   return { response, value: response.ok ? await response[decode]() : undefined };
 }
+
+// Bind Blood payload variants encoded as {Variant: fields}.
+// Resolve only explicit capabilities on this mount, never prototype methods.
+export function bindCommands(handlers) {
+  return (command, id) => {
+    const names = Object.keys(command);
+    const [name] = names;
+
+    if (names.length !== 1 || !Object.hasOwn(handlers, name))
+      throw Error(`Unbound command: ${name}`);
+
+    return handlers[name](command[name], id);
+  };
+}
+
+// Capture the read generation at dispatch. A superseded or detached reader
+// must not deliver even a failure into its successor's command channel.
+export function jsonReader(endpoints, scope, { current, select, reply, send }) {
+  return async ({ request }, id) => {
+    const { signal } = scope;
+    let value;
+
+    try {
+      value = await getJson(endpoints, request, signal, send);
+    } catch {
+      if (!signal.aborted && current()) reply(null, id);
+
+      return;
+    }
+
+    if (!signal.aborted && current()) reply(select(value), id);
+  };
+}

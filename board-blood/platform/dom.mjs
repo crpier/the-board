@@ -46,3 +46,55 @@ export function textField(input, event) {
     limit: input.maxLength,
   };
 }
+
+// Let the caller supply a live reference, not an unrestricted selector.
+export function focusTarget(node, block) {
+  node?.focus({ preventScroll: true });
+
+  if (block) node?.scrollIntoView({ block });
+}
+
+// The island returns visibility synchronously. Mirror the live value locally
+// only when requested, preserving native selection and composition.
+export function bindField(input, { signal, update }, { preview, mirror, output } = {}) {
+  function changed(event) {
+    const rejected = event.type === "invalid";
+
+    if (rejected) event.preventDefault();
+    update(textField(input, rejected ? "reject" : "edit"));
+
+    if (mirror) mirror.textContent = preview.hidden ? "" : input.value;
+
+    if (rejected) input.focus();
+    else if (output) output.hidden = true;
+  }
+
+  input.addEventListener("input", changed, { signal });
+  input.addEventListener("invalid", changed, { signal });
+}
+
+// The native caret may already have moved before selectionchange fires.
+export function caretSnapshot(input) {
+  const value = input.value;
+  const start = input.selectionStart;
+
+  return {
+    parts: [value.slice(0, start), value.slice(start)],
+    current: () =>
+      input.value === value && input.selectionStart === start && input.selectionEnd === start,
+  };
+}
+
+// Preserve the browser's own clear affordance and measure the actual prefix
+// before appending the suffix. Selection alone may leave the caret offscreen.
+export function insertAtCaret(input, { before, after, inset }) {
+  input.value = before;
+  const overflow = input.scrollWidth - input.clientWidth;
+
+  if (after) input.value += after;
+  input.focus();
+  input.setSelectionRange(before.length, before.length);
+  input.scrollLeft = overflow > 0 ? overflow + inset : 0;
+
+  return before.length;
+}
