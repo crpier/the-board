@@ -220,8 +220,11 @@ The product should let guests browse public content immediately, let authenticat
   gesture. Each player offers an explicit sound control; enabling it applies to
   later videos in the current browsing session, while a browser rejection falls
   back to muted playback (ADR 0052). In Blood, explicit mute and volume choices
-  update all mounted players without starting or stopping playback. Explicit Play
-  keeps the chosen sound setting. A rejected audible autoplay mutes only that
+  update all mounted players without starting or stopping playback. Clicking an autoplaying video pauses it immediately without changing sound.
+  Clicking again (or pressing Play) resumes with sound at the saved volume
+  and enables audible autoplay for subsequent videos in this tab. The two
+  clicks need no special timing. Play respects explicit mute and zero volume.
+  Reload resets audible autoplay, so Play can enable it again. A rejected audible autoplay mutes only that
   player, without revoking session consent; a native pause cancels any pending
   fallback. The timestamp stays a secondary permalink.
   Repeated Share, Report, and timestamp controls expose

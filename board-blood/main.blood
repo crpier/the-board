@@ -155,7 +155,7 @@ pub fn browser(input: [u8], mut output: [u8]) -> u32 {
         "arrows" => arrow_state(args),
         "card-step" => card_step(args),
         "control-label" => if args.len()==3 {control_label(args[1],args[2]=="true")} else {"invalid"},
-        "sound" => if args.len()==5 {std.json.encode(sound_plan(args[1],args[2],args[3]=="true",args[4]))} else {"invalid"},
+        "sound" => if args.len()==6 {std.json.encode(sound_plan(args[1],args[2],args[3]=="true",args[4],args[5]))} else {"invalid"},
         "timeline" => if args.len()==4 {std.json.encode(timeline(args[1],args[2],args[3]))} else {"invalid"},
         "return-path" => return_path(args[1]),
         "return-hop" => return_hop(args),
