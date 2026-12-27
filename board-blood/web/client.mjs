@@ -17,7 +17,8 @@ import {
   rememberSize,
 } from "./motion.mjs";
 import {
-  afterDeletion,
+  addresses,
+  discover,
   cancelStep,
   discovering,
   attachNavigation,
@@ -953,124 +954,111 @@ function offerUndo({ notice, duration, undo }, id) {
 async function mutate(action, id, fields) {
   const source = location.href;
   const owner = state.account;
-  const { signal } = journey;
-  const request = write(action, id, fields);
-  const deadline = Number(board("editor-deadline", "write"));
+  let { signal } = journey;
+  let settle;
 
-  const result = await confirmed(request, deadline).catch((error) => {
-    if (error.name !== "TimeoutError" && error.name !== "SyntaxError") throw error;
-
-    return null;
+  const feedback = bindCommands({
+    Announce: ({ message, duration }) => announce(message, duration),
+    Undo: (offer) => offerUndo(offer, id),
   });
 
-  const plan = board("complete", action, route, id, JSON.stringify(result));
+  const execute = bindCommands({
+    Reject({ message }, error) {
+      throw message ? Error(message) : error;
+    },
+    Finish({ notice }) {
+      settle?.();
 
-  if (!plan.startsWith("{")) throw Error(plan);
+      if (notice) feedback(notice);
+    },
+    Reported({ cards, remaining, notice }) {
+      for (const card of app.querySelectorAll(cards)) {
+        const form = card.querySelector("[data-report]");
+        const focused = Boolean(form?.contains(document.activeElement));
+        form?.closest(":popover-open")?.hidePopover();
+        form?.remove();
 
-  const completion = JSON.parse(plan);
-  const { effect, message } = completion;
+        const post = card.hasAttribute("data-post");
+        const site = { post, focused, remaining: Boolean(card.querySelector(remaining)) };
+        const patch = board.plan("receipt-patch", JSON.stringify(site));
+        const before = patch.before && card.querySelector(patch.before);
 
-  if (signal.aborted || location.href !== source) return;
+        if (before) before.insertAdjacentHTML("beforebegin", notice);
+        else card.insertAdjacentHTML("beforeend", notice);
 
-  if (effect === "notify") {
-    announce(message);
+        for (const selector of patch.remove) card.querySelector(selector)?.remove();
 
-    return;
+        if (patch.focus) focusTarget(card.querySelector(patch.focus));
+      }
+    },
+    Open({ path }) {
+      history.pushState({}, "", path);
+
+      return navigate();
+    },
+    Logout({ path }) {
+      clearEditors();
+      // A local navigation would be canceled by the outstanding form lock.
+      history.replaceState(null, "", path);
+      loading();
+      location.reload();
+    },
+    async Discover({ ticket, request }) {
+      const row = await discover(request, signal).catch(() => null);
+
+      return send({ Candidate: { ticket, candidate: row?.id ?? "" } });
+    },
+    async Replace({ path }) {
+      history.replaceState(null, "", path);
+      const mounted = navigate();
+      signal = journey.signal;
+      await mounted;
+
+      return send("Mounted");
+    },
+    async Refresh({ pages, measure }) {
+      if (pages) {
+        position = rememberPosition(board, app, pages);
+        beginRestore();
+      }
+
+      if (measure) settle = reflow(app);
+      await load();
+
+      return send("Mounted");
+    },
+  });
+
+  function send(event, error) {
+    const sameUrl = location.href === source;
+    const snapshot = { action, id, owner, state, event, aborted: signal.aborted, sameUrl };
+    const command = board.plan("complete", JSON.stringify(snapshot));
+
+    if (command) return execute(command, error);
   }
 
-  if (effect === "reported") {
-    const receipt = document.createElement("template");
-    receipt.innerHTML = completion.notice;
+  const deadline = Number(board("editor-deadline", "write"));
 
-    for (const card of app.querySelectorAll("article[data-post],article[data-template]")) {
-      if ((card.dataset.post ?? card.dataset.template) !== id) continue;
-      const note = receipt.content.firstElementChild.cloneNode(true);
-      const form = card.querySelector("[data-report]");
-      const menu = form?.closest(":popover-open");
-      const focused = form?.contains(document.activeElement);
-      menu?.hidePopover();
-      form?.remove();
+  return confirmed(write(action, id, fields), deadline).then(
+    (result) => {
+      const reply = JSON.stringify(result);
+      const { route, random, stream } = page;
 
-      const patch = board.plan(
-        "receipt-patch",
-        JSON.stringify({
-          post: card.hasAttribute("data-post"),
-          focused: Boolean(focused),
-          remaining: Boolean(
-            card.querySelector('.commands :is(button,a),.template-menu [value="discard"]'),
-          ),
-        }),
-      );
-
-      const trigger = patch.before && card.querySelector(patch.before);
-
-      if (trigger) trigger.before(note);
-      else card.append(note);
-
-      for (const selector of patch.remove) card.querySelector(selector)?.remove();
-
-      if (patch.focus) focusTarget(card.querySelector(patch.focus));
-    }
-
-    return;
-  }
-
-  if (effect.startsWith("/")) {
-    history.pushState({}, "", effect);
-
-    return navigate();
-  }
-
-  if (effect === "logout") {
-    clearEditors();
-    // The form still holds its write lock. A normal local navigation would
-    // be canceled; replace this entry and reload with a fresh guest heap.
-    history.replaceState(null, "", "/");
-    loading();
-
-    return location.reload();
-  }
-
-  let destinationSignal = signal;
-
-  if (effect === "leave") {
-    const destination = await afterDeletion(board, id, page.random, signal);
-
-    if (signal.aborted || location.href !== source) return;
-    history.replaceState(null, "", destination);
-    const mounted = navigate();
-    destinationSignal = journey.signal;
-    await mounted;
-  } else {
-    if (discovery && state.pages > 1) {
-      position = rememberPosition(board, app, state.pages);
-      beginRestore();
-    }
-
-    const settle = completion.reflow && reflow(app);
-    await load();
-
-    if (!destinationSignal.aborted && settle) settle();
-  }
-
-  if (destinationSignal.aborted) return;
-  const feedback = dispatch({ Feedback: { owner } });
-
-  if (feedback === "ignore") return;
-
-  if (completion.undo) offerUndo(completion, id);
-  else if (message) announce(message);
+      return send({ Receipt: { reply, route, random, stream, addresses: addresses() } });
+    },
+    (error) => send({ Failed: { name: error.name } }, error),
+  );
 }
 
 // Brief feedback belongs to the action that produced it. Never clear a newer
 // message, even if a subsequent operation produced the same string.
 let transient;
 
-function announce(message) {
+function announce(message, duration = Number(board("announcement-ms", ""))) {
   const text = document.createTextNode(message);
   transient = text;
   status.replaceChildren(text);
-  setTimeout(() => text.remove(), 4200);
+  setTimeout(() => text.remove(), duration);
 }
 
 function showError(error) {
@@ -1304,13 +1292,16 @@ async function publish(form, action) {
 }
 
 const cue = Object.assign(document.createElement("div"), { id: "drop-cue", hidden: true });
+
 document.body.append(cue);
 
 function fileDrag(event) {
   if (event.type === "drop") cue.hidden = true;
   const data = event.dataTransfer;
+
   if (!data.types.includes("Files")) return;
   event.preventDefault();
+
   const plan = board.plan(
     "drop",
     JSON.stringify({
@@ -1324,25 +1315,34 @@ function fileDrag(event) {
       mounted: Boolean(activeQueue),
     }),
   );
+
   cue.hidden = !plan.prompt;
   cue.textContent = plan.prompt;
+
   if (event.type === "dragover") data.dropEffect = plan.effect;
+
   if (plan.message) status.innerHTML = plan.message;
+
   if (!plan.files) return;
 
   const { destination, remember, empty } = plan.files;
   const { files } = data;
+
   if (!files.length) return status.replaceChildren(empty);
+
   if (!destination) return activeQueue.addFiles(files);
+
   if (remember) rememberPosition(board, app, state.pages);
   history.pushState({}, "", destination);
   navigate([...files]).catch(showError);
 }
 
 for (const type of ["dragover", "drop"]) document.addEventListener(type, fileDrag);
+
 document.addEventListener("dragleave", (event) => {
   if (!event.relatedTarget) cue.hidden = true;
 });
+
 window.addEventListener("dragend", () => {
   cue.hidden = true;
 });

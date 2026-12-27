@@ -36,7 +36,6 @@ priv enum TabEvent {
     write
     Restore {owner:str, transferring:bool}
     Written {visit:u64}
-    Feedback {owner:str}
     Refresh {activity:Activity}
     Viewer {visit:u64, generation:u64, activity:Activity}
     Refreshed {visit:u64, generation:u64, failed:bool}
@@ -104,10 +103,6 @@ priv fn update_tab(mut state:Application,event:TabEvent) -> str {
         .Written {visit} => {
             if state.visit != visit {return "ignore"}
             if state.writes > 0 {state.writes -= 1}
-        },
-        .Feedback {owner} => {
-            if !state.loaded || state.account != owner {return "ignore"}
-            return "page"
         },
         .Refresh {activity} => {
             if state.checking {return "wait"}

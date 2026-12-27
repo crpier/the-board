@@ -7,7 +7,7 @@ const endpoints = { next: "/api/next", random: "/api/random", search: "/api/sear
 
 // Snapshot the current address and at most profile → post → discovery.
 // Blood checks every raw reference, including ambiguous aliases, before use.
-function addresses() {
+export function addresses() {
   const chain = [];
   let url = new URL(location.href);
 
@@ -79,7 +79,7 @@ function planStep(board, input) {
   return board.plan("discovery-step", JSON.stringify(input), addresses());
 }
 
-async function discover(request, signal) {
+export async function discover(request, signal) {
   const { rows } = await getJson(endpoints, request, signal);
 
   return rows[0] ?? {};
@@ -89,13 +89,6 @@ function follow(board, ticket, row, current) {
   const dialog = Boolean(document.querySelector("dialog[open]"));
 
   return board.plan("follow", JSON.stringify(ticket), row?.id ?? "", !row, current, dialog);
-}
-
-export async function afterDeletion(board, id, random, signal) {
-  const { request, ticket } = planStep(board, { id, random, removed: true });
-  const row = request && (await discover(request, signal).catch(() => null));
-
-  return follow(board, ticket, row, !signal.aborted).path;
 }
 
 // Keep one candidate in this document. The destination still makes a
