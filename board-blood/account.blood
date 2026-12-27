@@ -53,6 +53,8 @@ priv struct AccountBindings {
     priv busy:str=r#"[data-refresh][aria-busy="true"]"#,
     priv report:str=".review-report",
     priv ready:str="main:not([aria-busy])",
+    // Leave the native toggle in charge while focus is on the invoker.
+    priv unfocusedMenu:str="nav:not(:has([popovertarget=menu]:focus)) > #menu:popover-open:not(:focus-within)",
 }
 
 priv fn account_bindings(navigation:bool) -> AccountBindings {

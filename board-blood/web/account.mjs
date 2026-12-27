@@ -144,6 +144,8 @@ function repeat(event) {
 }
 
 function focus({ target }) {
+  app.querySelector(bindings.unfocusedMenu)?.hidePopover();
+
   if (state.follow) change({ Focus: { busy: app.hasAttribute("aria-busy"), tab: tabOf(target) } });
   const report = target.closest(bindings.report);
 
