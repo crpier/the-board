@@ -665,8 +665,8 @@ priv fn render(args:Vec<str>) -> str {
     let route=args[1]
     let viewer=args[2]
     let is_admin=args[3]=="1"
-    let html=navbar(viewer,is_admin,if route=="create" || route=="signin" {""} else {args[5].clone()})
     let v=web.View.new<u32>()
+    navbar(mut v,viewer,is_admin,if route=="create" || route=="signin" {""} else {args[5].clone()})
     v.main_el { v =>
         if route=="feed" || route=="profile" || route=="search" || route=="alternates" || route=="meme" {
             v.div { v =>
@@ -696,8 +696,7 @@ priv fn render(args:Vec<str>) -> str {
             if rows.len()>20 {next_page(mut v,"More reports",rows[19].id)}
         } else {feed(mut v,args,route,viewer,is_admin)}
     }
-    html.push(v.render_html(.Static))
-    html
+    v.render_html(.Static)
 }
 
 priv fn profile_header(mut v:web.View<u32>,profile:Profile,viewer:str) {

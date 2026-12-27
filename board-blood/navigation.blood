@@ -455,64 +455,150 @@ priv fn tag_links(text: str) -> str {
     html
 }
 
-priv fn navbar(viewer: str, admin_view: bool, q: str) -> str {
-    let html = r#"<nav aria-label="Site header"><a href="/" aria-label="The Board"><span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>The Board</span></a>"#
-    html.push(r#"<form role="search" method="get" action="/search" novalidate><input enterkeyhint="search" spellcheck="false" autocapitalize="none" aria-description="Use arrow keys to highlight a suggestion. Enter or Tab accepts it. Escape dismisses suggestions." aria-describedby="search-note" name="q" role="combobox" aria-expanded="false" aria-label="Search memes and creators" aria-autocomplete="list" aria-controls="suggestions" autocomplete="off" type="search" placeholder="Search…" value=""#)
-    html.push(escape(q))
-    html.push(r#""><button type="button" class="search-done" aria-label="Close search"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button><div role="listbox" aria-label="Search suggestions" id="suggestions" hidden></div><div id="search-note" role="status" data-failed="Suggestions unavailable. You can still search." data-loading="Looking for suggestions…"></div></form>"#)
-    html.push(r#"<div class="nav-actions"><button type="button" id="shortcuts" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg></button>"#)
-    if viewer != "" {
-        html.push(r#"<a href="/create" class="desktop">Create</a><a href="/upload" aria-label="Upload"><span class="desktop">Upload</span><svg class="mobile" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 17A7 7 0 1 1 17 9a4 4 0 0 1 1 8M12 21V11m-4 4 4-4 4 4"/></svg></a>"#)
+priv struct HeaderAccount { priv id:str, priv admin:bool }
+
+priv fn navbar(mut v:web.View<u32>,viewer:str,admin_view:bool,q:str) {
+    let account:Option<HeaderAccount> = if viewer=="" {.None} else {
+        .Some(HeaderAccount {id:viewer.clone(),admin:admin_view})
     }
-    html.push(r#"<button popovertarget="menu" aria-label="Menu"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button></div>"#)
-    html.push(account_menu(viewer,admin_view))
-    html.push("</nav>")
-    html
+    v.nav { v =>
+        v.aria_label("Site header")
+        v.a("/") { v =>
+            v.aria_label("The Board")
+            v.span { v =>
+                v.class("board-mark"); v.aria_hidden()
+                for _ in 0..4 {v.el("i") { _ => () }}
+            }
+            v.span { v => v.text("The Board") }
+        }
+        site_search(mut v,q)
+        nav_actions(mut v,account.is_some())
+        account_menu(mut v,account)
+    }
+}
+
+priv fn site_search(mut v:web.View<u32>,q:str) {
+    v.form { v =>
+        v.role("search")
+        v.attr("method","get")
+        v.attr("action","/search")
+        v.bool_attr("novalidate",true)
+        v.input { v =>
+            v.attr("enterkeyhint","search")
+            v.attr("spellcheck","false")
+            v.attr("autocapitalize","none")
+            v.aria("description","Use arrow keys to highlight a suggestion. Enter or Tab accepts it. Escape dismisses suggestions.")
+            v.aria("describedby","search-note")
+            v.name_attr("q")
+            v.role("combobox")
+            v.aria("expanded","false")
+            v.aria_label("Search memes and creators")
+            v.aria("autocomplete","list")
+            v.aria("controls","suggestions")
+            v.attr("autocomplete","off")
+            v.type_attr("search")
+            v.placeholder("Search…")
+            v.attr("value",q)
+        }
+        v.button { v =>
+            v.type_attr("button"); v.class("search-done"); v.aria_label("Close search")
+            v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path("M20 12H4m7-7-7 7 7 7") }
+        }
+        v.div { v =>
+            v.role("listbox"); v.aria_label("Search suggestions")
+            v.id("suggestions"); v.hidden(true)
+        }
+        v.div { v =>
+            v.id("search-note"); v.role("status")
+            v.data("failed","Suggestions unavailable. You can still search.")
+            v.data("loading","Looking for suggestions…")
+        }
+    }
+}
+
+priv fn nav_actions(mut v:web.View<u32>,signed_in:bool) {
+    v.div { v =>
+        v.class("nav-actions")
+        v.button { v =>
+            v.type_attr("button"); v.id("shortcuts")
+            v.attr("title","Keyboard shortcuts (?)"); v.aria_label("Keyboard shortcuts")
+            v.svg("0 0 24 24") { v =>
+                v.aria_hidden()
+                v.svg_rect { v =>
+                    v.attr("x","2"); v.attr("y","5")
+                    v.width_attr("20"); v.height_attr("14"); v.attr("rx","2")
+                }
+                v.svg_path("M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8")
+            }
+        }
+        if signed_in {
+            v.a("/create") { v => v.class("desktop"); v.text("Create") }
+            v.a("/upload") { v =>
+                v.aria_label("Upload")
+                v.span { v => v.class("desktop"); v.text("Upload") }
+                v.svg("0 0 24 24") { v =>
+                    v.class("mobile"); v.aria_hidden()
+                    v.svg_path("M6 17A7 7 0 1 1 17 9a4 4 0 0 1 1 8M12 21V11m-4 4 4-4 4 4")
+                }
+            }
+        }
+        v.button { v =>
+            v.attr("popovertarget","menu"); v.aria_label("Menu")
+            v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path("M3 6h18M3 12h18M3 18h18") }
+        }
+    }
 }
 
 // A native popover needs neither hydration nor a second request on the feed.
-priv fn account_menu(viewer:str,admin_view:bool) -> str {
-    let v=web.View.new<u32>()
+priv fn account_menu(mut v:web.View<u32>,account:Option<HeaderAccount>) {
     v.div { v =>
         v.id("menu")
         v.bool_attr("popover",true)
-        if viewer=="" {
+        if account.is_none() {
             v.a("/login") { v => v.text("Sign in to post") }
         } else {
             v.a("/upload") { v => v.class("mobile"); v.text("Upload meme") }
             v.a("/create") { v => v.class("mobile"); v.text("Create meme") }
         }
         v.a("/random") { v => v.text("Random") }
-        if viewer!="" {
-            v.a("/profile/$viewer") { v => v.class("divider"); v.text("My posts") }
+        if account is .Some(member) {
+            v.a("/profile/${member.id}") { v => v.class("divider"); v.text("My posts") }
             v.a("/settings") { v => v.text("Settings") }
-            if admin_view {
+            if member.admin {
                 v.a("/admin/users") { v => v.class("divider"); v.text("Users") }
                 v.a("/admin") { v => v.text("Reports") }
             }
         }
         v.a("/about") { v => v.class("divider"); v.text("House rules") }
-        if viewer!="" {
-            v.form { v =>
-                v.button { v =>
-                    v.name_attr("action")
-                    v.attr("value","logout")
-                    v.attr("data-id","")
-                    v.text("Sign out")
-                }
-            }
+        if account.is_some() {
+            v.form { v => button(mut v,"logout","Sign out","") }
         }
     }
-    v.render_html(.Static)
 }
 
 test "native menu reflects permissions without requiring hydration" {
-    let guest=account_menu("",true)
+    let guest=render(["view","about","","1","",""])
     assert guest.contains("/login") && !guest.contains("logout") && !guest.contains("/admin")
-    let member=account_menu("a&b",false)
+    assert !guest.contains("/settings") && !guest.contains("/create")
+    let member=render(["view","about","a&b","0","",""])
     assert member.contains("/profile/a&amp;b") && member.contains("logout") && !member.contains("/admin")
-    let admin=account_menu("sample",true)
+    assert member.contains("/settings") && member.contains("/upload") && member.contains("/create")
+    let admin=render(["view","about","sample","1","",""])
     assert admin.contains("/admin/users") && admin.contains("popover") && !admin.contains("data-bw-")
+}
+
+test "header preserves native search, keyboard controls and route-specific query isolation" {
+    let html=render(["view","about","","0","",r#"cats & "dogs""#])
+    assert html.contains(r#"role="search" method="get" action="/search" novalidate"#)
+    assert html.contains(r#"value="cats &amp; &quot;dogs&quot;""#)
+    assert html.contains(r#"aria-controls="suggestions""#) && html.contains(r#"id="suggestions" hidden"#)
+    assert html.contains(r#"aria-describedby="search-note""#) && html.contains(r#"id="search-note" role="status""#)
+    assert html.contains(r#"id="shortcuts" title="Keyboard shortcuts (?)""#)
+    assert html.contains(r#"popovertarget="menu""#) && html.contains("</nav><main>")
+    for route in ["signin","create"] {
+        let page_html=render(["view",route.clone(),"","0","","example"])
+        assert page_html.contains(r#"placeholder="Search…" value="""#)
+    }
 }
 
 @derive(std.Json)
