@@ -1,4 +1,6 @@
-import { delay, readScope, runEffects } from "./effects.mjs";
+import { delay, getJson, readScope, runEffects } from "../platform/effects.mjs";
+
+const endpoints = { authors: "/api/authors", tags: "/api/tags" };
 
 export function attachSuggestions(app, board) {
   const input = app.querySelector('nav [role="combobox"]');
@@ -125,17 +127,8 @@ export function attachSuggestions(app, board) {
         return delay(lookup.delay, signal);
       },
       async request() {
-        const { endpoint, q, timeout, pending: wait } = plan.lookup;
-        pending = setTimeout(() => (note.textContent = note.dataset.loading), wait);
-        const read = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-
-        const response = await fetch(`/api/${endpoint}?${new URLSearchParams({ q })}`, {
-          signal: read,
-        });
-
-        if (!response.ok) throw Error();
-        const { rows } = await response.json();
-        read.throwIfAborted();
+        pending = setTimeout(() => (note.textContent = note.dataset.loading), plan.lookup.pending);
+        const { rows } = await getJson(endpoints, plan.lookup.request, signal);
 
         return JSON.stringify(rows);
       },

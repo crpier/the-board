@@ -59,3 +59,26 @@ export async function runEffects(plan, handlers, advance, signal) {
     if (!signal?.aborted) plan = advance(plan, outcome, result);
   }
 }
+
+// The host binds names to fixed paths without query strings or fragments.
+// A timeout is a read failure; runEffects drops superseded reads entirely.
+export async function getJson(endpoints, { endpoint, query, timeout }, signal, send = fetch) {
+  if (!Object.hasOwn(endpoints, endpoint)) throw Error(`Unbound endpoint: ${endpoint}`);
+  const read = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+  read.throwIfAborted();
+  const params = new URLSearchParams(query);
+  const path = endpoints[endpoint];
+
+  const response = await send(params.size ? `${path}?${params}` : path, {
+    signal: read,
+    redirect: "error",
+  });
+
+  read.throwIfAborted();
+
+  if (!response.ok) throw Error(`GET failed: ${response.status}`);
+  const value = await response.json();
+  read.throwIfAborted();
+
+  return value;
+}

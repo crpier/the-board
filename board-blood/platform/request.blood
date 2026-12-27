@@ -1,0 +1,19 @@
+namespace blood_web
+
+// Endpoint names select host bindings, never URLs. Timeout is in milliseconds.
+@derive(std.Json)
+pub struct GetJson {
+    pub endpoint: str,
+    pub query: Map<str, str>,
+    pub timeout: u64,
+}
+
+test "GET query values cross the host boundary as strings" {
+    let query: Map<str, str> = Map.new()
+    query.insert("term", "a&b")
+    let plan = GetJson { endpoint: "items", query, timeout: 500 }
+    let raw = std.json.encode(plan)
+    assert raw.contains(r#""query":{"term":"a&b"}"#)
+    let decoded: GetJson = std.json.decode(raw)?
+    assert decoded.query.get("term")? == "a&b"
+}

@@ -597,7 +597,7 @@ priv fn navbar(viewer: str, admin_view: bool, q: str) -> str {
 priv struct Suggestion { priv value: str }
 
 @derive(std.Json)
-priv struct Lookup { priv label:str, priv endpoint: str, priv q: str, priv timeout: u64, priv delay: u64, priv pending:u64=300 }
+priv struct Lookup { priv label:str, priv request:blood_web.GetJson, priv delay: u64, priv pending:u64=300 }
 
 @derive(std.Json)
 priv struct CompletionText { priv before: str, priv after: str, priv more: bool, priv label:str, priv hint:str }
@@ -736,7 +736,11 @@ priv fn suggestions(args: Vec<str>) -> str {
             let q=token[at..token.len()].clone().replace("\\\"","\"").replace("\\\\","\\")
             if endpoint=="authors" && q.starts_with("@") {q=q[1..q.len()].clone()}
             if q.trim()=="" {return "[]"}
-            return std.json.encode(Lookup {label:if field=="author:" {"Creators matching “$q”"} else {"Tags matching “$q”"},endpoint,q:q.trim(),timeout:15000,delay:120})
+            let params: Map<str, str> = Map.new()
+            params.insert("q",q.trim())
+            let request=blood_web.GetJson {endpoint,query:params,timeout:15000}
+            let label=if field=="author:" {"Creators matching “$q”"} else {"Tags matching “$q”"}
+            return std.json.encode(Lookup {label,request,delay:120})
         }
         let rows: Vec<Suggestion> = std.json.decode(args[3]) ?? []
         for row in rows {
@@ -747,6 +751,14 @@ priv fn suggestions(args: Vec<str>) -> str {
         }
     }
     std.json.encode(result)
+}
+
+test "remote suggestions plan the normalized query and deadline" {
+    let author:Lookup = std.json.decode(suggestions(["suggest","author:@Ex",""]))?
+    assert author.request.endpoint=="authors" && author.request.query.get("q")? == "ex"
+    assert author.request.timeout==15000 && author.delay==120 && author.pending==300
+    let tag:Lookup = std.json.decode(suggestions(["suggest","tag:Sa",""]))?
+    assert tag.request.endpoint=="tags" && tag.request.query.get("q")? == "sa"
 }
 
 test "field palette preserves earlier clauses and only offers formats after type" {
