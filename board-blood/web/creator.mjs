@@ -1,6 +1,6 @@
 import { applyControls } from "../platform/dom.mjs";
+import { runEffects } from "../platform/effects.mjs";
 import { bridge } from "./bridge.mjs";
-import { runEffects } from "./effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 
 let loadedFont;

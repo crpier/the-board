@@ -1,7 +1,7 @@
+import { readScope, runEffects } from "../platform/effects.mjs";
 import { attachNameEvents, beginAccountWrite, reviewLanding } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
-import { readScope, runEffects } from "./effects.mjs";
 import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
 import {
   reflow,

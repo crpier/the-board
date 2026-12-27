@@ -1,5 +1,5 @@
 import { applyControls } from "../platform/dom.mjs";
-import { runEffects } from "./effects.mjs";
+import { runEffects } from "../platform/effects.mjs";
 import {
   cardAt,
   cardPlace,

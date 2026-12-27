@@ -1,10 +1,10 @@
 namespace board_server
 
 priv extern service Host {
-    fn reply(text:[u8]) = "board_reply"
+    fn reply(text:[u8]) = "web_reply"
 }
 
-@export("board_dispatch")
+@export("web_dispatch")
 pub fn dispatch(input:[u8]) needs { Host } {
     Host.reply(board_blood.server(input))
 }

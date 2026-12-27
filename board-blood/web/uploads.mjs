@@ -1,5 +1,5 @@
 import { applyControls } from "../platform/dom.mjs";
-import { delay, runEffects } from "./effects.mjs";
+import { delay, runEffects } from "../platform/effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 import {
   pendingShares,

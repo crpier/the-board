@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { readScope, runEffects } from "./web/effects.mjs";
+import { readScope, runEffects } from "./platform/effects.mjs";
 
 await test("effects start immediately and cancellation drops both late values and failures", async () => {
   for (const settle of ["resolve", "reject"]) {

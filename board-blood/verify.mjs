@@ -60,7 +60,7 @@ await test("only the creator imports canvas operations; every target imports one
     "offline/convert.wasm",
   ]) {
     const module = new WebAssembly.Module(readFileSync(new URL(path, import.meta.url)));
-    const expected = ["board_reply"];
+    const expected = ["web_reply"];
 
     if (path === "dist/creator.wasm") expected.push("canvas_advance", "canvas_font", "canvas_line");
 
@@ -70,7 +70,7 @@ await test("only the creator imports canvas operations; every target imports one
 
     assert.deepEqual(
       imports.sort(),
-      expected.map((name) => `env:function:${name}`),
+      expected.sort().map((name) => `env:function:${name}`),
       path,
     );
   }
@@ -87,15 +87,15 @@ await test("Wasm replies are borrowed synchronously, bounded and cleared on ever
         __wasm_call_ctors: () => calls.push("init"),
         blood_alloc: () => (mode === "oom" ? 0 : 16),
         blood_free: (ptr) => calls.push(ptr),
-        board_dispatch() {
-          if (mode === "oversize") return env.board_reply(0, 16 * 1024 * 1024 + 1);
+        web_dispatch() {
+          if (mode === "oversize") return env.web_reply(0, 16 * 1024 * 1024 + 1);
 
           if (mode === "empty") return;
           memory.grow(1);
           const bytes = new TextEncoder().encode("☀ café");
           const view = new Uint8Array(memory.buffer, 65536, bytes.length);
           view.set(bytes);
-          env.board_reply(65536, bytes.length);
+          env.web_reply(65536, bytes.length);
           view.fill(0);
 
           if (mode === "trap") throw Error("trap");
@@ -1091,7 +1091,7 @@ await test("creator previews cap at three per profile and honor audience and med
   );
   assert.equal(run("search", "", { q: "author:ample title:latest" }).length, 0);
   assert.equal(browser("suggest", "tag:", ""), "[]");
-  assert.equal(JSON.parse(browser("suggest", "author:@Ex", "")).q, "ex");
+  assert.equal(JSON.parse(browser("suggest", "author:@Ex", "")).request.query.q, "ex");
   assert.deepEqual(
     run("authors", "", { q: "@Exampel the" }).map((row) => row.value),
     ["The Example"],
