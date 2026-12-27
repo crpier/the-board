@@ -1,0 +1,91 @@
+namespace board_blood
+
+@derive(std.Json)
+priv struct CopyPlan {
+    priv action:str,
+    priv message:str,
+    priv label:str,
+    priv dialog:str,
+    priv delay:u64,
+}
+
+priv fn manual_link(image:bool,touch:bool,mac:bool) -> str {
+    let hint=if touch {"Touch and hold the selected link, then choose Copy."}
+        else if mac {"Press <kbd>⌘</kbd> + <kbd>C</kbd> to copy the selected link."}
+        else {"Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to copy the selected link."}
+    let html=r#"<dialog class="manual-link" aria-labelledby="manual-link-title"><form method="dialog">
+      <h2 id="manual-link-title">Copy the media link</h2>
+      <p id="manual-link-help">"#
+    if image {html.push("Couldn’t copy the image. Copy its link instead.<br><br>")}
+    html.push(hint)
+    html.push(r#"</p>
+      <textarea rows="3" readonly autofocus aria-label="Media link" aria-describedby="manual-link-help"></textarea>
+      <button>Done</button>
+    </form></dialog>"#)
+    html
+}
+
+@derive(std.Json)
+priv struct CopyContext {
+    priv kind:str,
+    priv current:bool,
+    priv supported:bool,
+    priv dialog:bool,
+    priv touch:bool,
+    priv mac:bool,
+}
+
+// A revision change suppresses both fallback writes and success feedback.
+// A denied link write is the only path to a manual copy dialog.
+priv fn copy_plan(context:CopyContext,event:str,ok:bool,mime:str) -> CopyPlan {
+    let image=context.kind=="image"
+    let plan=CopyPlan {action:"stop",message:"",label:"",dialog:"",delay:2400}
+    if !context.current {return plan}
+    if !ok {
+        if event=="link" && !context.dialog {
+            plan.action="manual"
+            plan.dialog=manual_link(image,context.touch,context.mac)
+        } else if event=="manual" || event=="link" {plan.message="Couldn’t copy"}
+        else {plan.action="link"}
+    } else if event=="start" {plan.action=if image && context.supported {"fetch"} else {"link"}}
+    else if event=="fetch" {plan.action=if mime=="image/png" {"pixels"} else {"convert"}}
+    else if event=="convert" {plan.action="pixels"}
+    else if event=="pixels" || event=="link" {
+        plan.action="receipt"
+        plan.message=if event=="pixels" {"Image copied"} else if image {"Link copied instead of image"} else {"Link copied"}
+        plan.label=if image && event=="link" {"Link copied instead"} else {plan.message.clone()}
+    }
+    plan
+}
+
+priv fn copy_step(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let context:CopyContext=std.json.decode(args[4]) ?? return "invalid"
+    std.json.encode(copy_plan(context,args[1],args[2]=="true",args[3]))
+}
+
+test "manual copy explains the changed payload and device-specific action" {
+    let context=CopyContext {kind:"image",current:true,supported:true,dialog:false,touch:true,mac:true}
+    let touch=copy_plan(context,"link",false,"")
+    assert touch.action=="manual" && touch.dialog.contains("Copy its link instead") && touch.dialog.contains("Touch and hold")
+    let mac=manual_link(false,false,true)
+    assert mac.contains("⌘") && !mac.contains("image")
+    assert manual_link(false,false,false).contains("Ctrl")
+    context.dialog=true
+    assert copy_plan(context,"link",false,"").message=="Couldn’t copy"
+}
+
+test "clipboard fallback and completion stop when the media changes" {
+    let context=CopyContext {kind:"gif",current:true,supported:true,dialog:false,touch:false,mac:false}
+    assert copy_plan(context,"start",true,"").action=="link"
+    assert copy_plan(context,"link",true,"").message=="Link copied"
+    context.kind="image"
+    assert copy_plan(context,"start",true,"").action=="fetch"
+    assert copy_plan(context,"fetch",true,"image/png").action=="pixels"
+    assert copy_plan(context,"convert",false,"").action=="link"
+    let receipt=copy_plan(context,"link",true,"")
+    assert receipt.message=="Link copied instead of image" && receipt.label=="Link copied instead"
+    context.current=false
+    assert copy_plan(context,"link",false,"").action=="stop"
+    assert copy_plan(context,"pixels",true,"").message==""
+}

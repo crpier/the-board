@@ -30,9 +30,10 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
   function notice(event) {
     clearTimeout(noteTimer);
     clearTimeout(bufferTimer);
-    note.textContent = event ? feedback(event).message : "";
+    const plan = event && feedback(event);
+    note.textContent = plan?.message ?? "";
 
-    if (event === "fullscreen") noteTimer = setTimeout(() => notice(), 2500);
+    if (plan?.dismiss) noteTimer = setTimeout(() => notice(), plan.dismiss);
   }
 
   function update(event) {
@@ -121,9 +122,9 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     if (output.value !== plan.label) output.value = plan.label;
   }
 
-  function levelDisplay(level) {
+  function levelDisplay({ level, percent }) {
     volume.value = String(level);
-    volume.ariaValueText = `${Math.round(level * 100)}%`;
+    volume.ariaValueText = percent;
     volume.nextElementSibling.textContent = volume.ariaValueText;
     fill(volume, level);
   }
@@ -141,7 +142,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     );
 
     label(sound, plan);
-    levelDisplay(plan.level);
+    levelDisplay(plan);
 
     if (plan.apply) {
       video.volume = plan.level;
@@ -150,8 +151,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
 
     // Broadcast deliberate choices only. An autoplay rejection mutes just
     // its own player, even if the browser queues volumechange afterwards.
-    if (action !== "shared" && (plan.preference || plan.share))
-      shareSound(plan.level, plan.preference ? plan.muted : undefined);
+    if (plan.share) shareSound(plan);
 
     if (plan.preference) preference("audio", plan.preference);
     volume.nextElementSibling.textContent = plan.feedback || volume.ariaValueText;
@@ -202,11 +202,11 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     seek.removeAttribute("data-adjusting");
   }
 
-  function showAdjustment(input, held = false) {
+  function showAdjustment(input, delay = 700) {
     clearAdjustments();
     input.toggleAttribute("data-adjusting", true);
 
-    if (!held) timer = setTimeout(clearAdjustments, input === seek && !video.paused ? 180 : 700);
+    if (delay) timer = setTimeout(clearAdjustments, delay);
   }
 
   // Native ranges may finish off-track. Use one listener lifetime per press
@@ -229,81 +229,72 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     signal.addEventListener("abort", release, options);
   }
 
-  // Browsers can fire input on touch-down, before disambiguating a tap
-  // from vertical scrolling. Defer that value until release or the first
-  // native slider input during horizontal travel. No speculative seeks or
-  // sound consent while the page is still deciding which gesture won.
   player.addEventListener("pointerdown", clearAdjustments, { signal });
 
-  function bindRange(input, apply) {
-    let contact;
+  function bindRange(input) {
+    let press = null;
+
+    function dispatch(event, pointer) {
+      const plan = JSON.parse(
+        board(
+          "player-range",
+          event,
+          JSON.stringify(press),
+          JSON.stringify({
+            seek: input === seek,
+            paused: video.paused,
+            value: input.value,
+            time: String(video.currentTime),
+            x: pointer?.clientX ?? 0,
+            y: pointer?.clientY ?? 0,
+            touch: pointer?.pointerType === "touch",
+          }),
+        ),
+      );
+
+      press = plan.press;
+
+      if (plan.freeze) {
+        try {
+          video.playbackRate = 0;
+        } catch {
+          // Some browsers only support live seeking.
+        }
+      }
+
+      if (plan.action === "reset") input.value = plan.value;
+      else if (plan.action === "sync") audio("sync");
+      else if (plan.action) {
+        if (input === seek) timeline(plan.action, plan.value);
+        else audio(plan.action, plan.value);
+      }
+
+      if (plan.show) showAdjustment(input, plan.delay);
+    }
+
     input.onpointerdown = (event) => {
-      if (!event.isPrimary || event.button !== 0 || contact) return;
-      const touch = event.pointerType === "touch";
+      if (!event.isPrimary || event.button !== 0 || press) return;
       input.toggleAttribute("data-held", true);
       const rate = video.playbackRate;
-      const start = video.currentTime;
-      contact = {
-        touch,
-        horizontal: !touch,
-        x: event.clientX,
-        y: event.clientY,
-        initial: input.value,
-      };
+      dispatch("down", event);
       onRelease(event, (committed) => {
-        const { target, preview } = contact;
-        contact = undefined;
         input.removeAttribute("data-held");
 
         if (input === seek && !video.playbackRate) video.playbackRate = rate;
 
-        if (signal.aborted || target === undefined) return;
-
-        if (committed) {
-          if (!preview || (touch && input === volume)) apply(target, false);
-          showAdjustment(input);
-        } else if (input === volume) audio("sync");
-        else timeline(preview ? "seek" : "progress", preview ? start : video.currentTime);
+        if (!signal.aborted) dispatch(committed ? "commit" : "cancel");
       });
     };
 
     input.onpointermove = (event) => {
-      if (contact && Math.abs(event.clientX - contact.x) > Math.abs(event.clientY - contact.y))
-        contact.horizontal = true;
+      if (press && !press.horizontal) dispatch("move", event);
     };
 
-    input.oninput = () => {
-      const value = input.valueAsNumber;
-
-      if (contact) {
-        contact.target = value;
-
-        if (!contact.horizontal) {
-          input.value = contact.initial;
-
-          return;
-        }
-
-        // Freeze the clock, not ownership. Release cannot restart playback
-        // after pause or handoff. Some browsers only support live seeking.
-        if (!contact.preview && input === seek && !video.paused) {
-          try {
-            video.playbackRate = 0;
-          } catch {
-            // Preserve native live seeking and cancellation.
-          }
-        }
-
-        contact.preview = true;
-      }
-
-      apply(value, contact?.touch);
-      showAdjustment(input, Boolean(contact));
-    };
+    input.oninput = () => dispatch("input");
   }
 
-  bindRange(seek, (value) => timeline("seek", value));
-  bindRange(volume, (value, pending) => audio(pending ? "preview" : "volume", value));
+  bindRange(seek);
+  bindRange(volume);
 
   screen.hidden = !document.fullscreenEnabled;
   screen.onclick = () => {
@@ -347,12 +338,13 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
 
   // volumechange is queued by the browser. Reflect the shared level on
   // the slider in the same turn as the underlying media element.
-  function setSound(level, muted) {
-    levelDisplay(level);
+  function setSound(plan) {
+    levelDisplay(plan);
+    const { level, muted } = plan;
 
     if (video.volume !== level) video.volume = level;
 
-    if (muted !== undefined) {
+    if (plan.preference) {
       video.muted = muted;
       audio("shared");
     }

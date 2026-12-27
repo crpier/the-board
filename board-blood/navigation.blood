@@ -71,7 +71,10 @@ test "modified Enter cannot confirm and in-flight actions cannot be dismissed or
     assert confirmation_event(args)=="block"
 }
 
-priv fn confirmation(action:str,label:str) -> str {
+priv fn confirmation(args:Vec<str>) -> str {
+    if args.len()!=4 {return "skip"}
+    let action=args[1]
+    let label=args[2]
     let progress=match action {
         "delete" | "remove" | "discard" | "report-remove" | "report-discard" => "Deleting…",
         "hide" | "report-hide" => "Hiding…",
@@ -90,7 +93,15 @@ priv fn confirmation(action:str,label:str) -> str {
     let title=match action {"delete"=>"Delete this post?", "remove" | "report-remove"=>"Remove permanently?", "hide" | "report-hide"=>"Hide from guests?", _=>"$text?"}
     let accept=match action {"promote"=>"Make admin","demote"=>"Remove admin",_=>text}
     let tone=if action=="promote" || action=="demote" {"role"} else {"destructive"}
-    "<form method=\"dialog\" class=\"$tone\"><h2 id=\"confirm-title\">$title</h2><p id=\"confirm-warning\">$warning</p><div><button autofocus value=\"no\">Cancel</button><button value=\"yes\">$accept</button></div><p hidden role=\"status\">$progress</p></form>"
+    let subject=if args[3]=="" {""} else {"<p class=\"subject\" id=\"confirm-subject\">${escape(args[3])}</p>"}
+    let labelled=if subject=="" {"confirm-title"} else {"confirm-title confirm-subject"}
+    "<dialog data-confirmation aria-labelledby=\"$labelled\" aria-describedby=\"confirm-warning\"><form method=\"dialog\" class=\"$tone\"><h2 id=\"confirm-title\">$title</h2>$subject<p id=\"confirm-warning\">$warning</p><div><button autofocus value=\"no\">Cancel</button><button value=\"yes\">$accept</button></div><p hidden role=\"status\">$progress</p></form></dialog>"
+}
+
+test "confirmation names an escaped subject only when provided" {
+    let html=confirmation(["confirmation","delete","Delete","<test>"])
+    assert html.contains("confirm-title confirm-subject") && html.contains("&lt;test&gt;")
+    assert !confirmation(["confirmation","local","Discard",""]).contains("confirm-subject")
 }
 
 @derive(std.Json)

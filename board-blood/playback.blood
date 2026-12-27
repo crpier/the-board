@@ -18,13 +18,14 @@ priv fn preload(args:Vec<str>) -> str {
 }
 
 @derive(std.Json)
-priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str }
+priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:bool, priv dismiss:u64 }
 
 priv fn media_feedback(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
+    if args.len()!=5 && args.len()!=7 {return "invalid"}
     let video=args[2]=="video"
-    let plan=MediaFeedback {message:"Loading media…",retry:false,reload:""}
-    if args[1]=="fullscreen" {plan.message="Fullscreen unavailable"}
+    let fade=args.len()==7 && args[1]=="load" && args[2]=="image" && args[5]=="true" && args[6]=="false"
+    let plan=MediaFeedback {message:"Loading media…",retry:false,reload:"",fade,dismiss:0}
+    if args[1]=="fullscreen" {plan.message="Fullscreen unavailable";plan.dismiss=2500}
     else if args[1]=="waiting" {
         // Waiting can arrive after buffered playback has already recovered.
         plan.message=if args[3]=="2" && args[4]!="true" {"Buffering…"} else {""}
@@ -62,6 +63,15 @@ test "media retry distinguishes broken images from pending frames and late video
     assert failed.retry
 }
 
+test "only a pending still fades in, respecting reduced motion" {
+    let args:Vec<str> = ["media-feedback","load","image","true","500","true","false"]
+    let ready:MediaFeedback=std.json.decode(media_feedback(args))?
+    assert ready.fade
+    args[6]="true"
+    let reduced:MediaFeedback=std.json.decode(media_feedback(args))?
+    assert !reduced.fade
+}
+
 test "a queued wait cannot cover a recovered player or duplicate startup feedback" {
     for state in ["0","1","2","3","4"] {
         let plan:MediaFeedback=std.json.decode(media_feedback(["media-feedback","waiting","video",state.clone(),"false"]))?
@@ -80,67 +90,6 @@ test "preloading requires a distinct post and known media revision" {
     assert preload(args)=="skip"
     args[2]="a/b"
     assert preload(args)=="skip"
-}
-
-// Recheck ownership before every clipboard write and after each asynchronous
-// completion. A changed media revision suppresses both fallback and feedback.
-priv fn copy_step(args:Vec<str>) -> str {
-    if args.len()!=5 || args[2]!="true" {return "stop"}
-    match args[1] {
-        "start"=>if args[3]=="image" && args[4]=="true" {"fetch"} else {"link"},
-        "loaded"=>if args[3]=="image/png" {"pixels"} else {"convert"},
-        "converted"=>"pixels",
-        "unavailable"=>"link",
-        "pixels"=>"Image copied",
-        "fallback-label"=>"Link copied instead",
-        "link"=>if args[3]=="image" {"Link copied instead of image"} else {"Link copied"},
-        "denied"=>"manual",
-        "manual" | "manual-image"=>{
-            let hint=match args[3] {
-                "touch"=>"Touch and hold the selected link, then choose Copy.",
-                "mac"=>"Press <kbd>⌘</kbd> + <kbd>C</kbd> to copy the selected link.",
-                _=>"Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to copy the selected link.",
-            }
-            let html=r#"<form method="dialog">
-              <h2 id="manual-link-title">Copy the media link</h2>
-              <p id="manual-link-help">"#
-            if args[1]=="manual-image" {html.push("Couldn’t copy the image. Copy its link instead.<br><br>")}
-            html.push(hint)
-            html.push(r#"</p>
-              <textarea rows="3" readonly autofocus aria-label="Media link" aria-describedby="manual-link-help"></textarea>
-              <button>Done</button>
-            </form>"#)
-            html
-        },
-        _=>"Couldn’t copy",
-    }
-}
-
-test "manual copy explains the changed payload and device-specific action" {
-    let touch=copy_step(["copy-step","manual-image","true","touch","true"])
-    assert touch.contains("Copy its link instead") && touch.contains("Touch and hold")
-    let mac=copy_step(["copy-step","manual","true","mac","true"])
-    assert mac.contains("⌘") && !mac.contains("image")
-    assert copy_step(["copy-step","manual","true","keyboard","true"]).contains("Ctrl")
-}
-
-test "clipboard fallback and completion stop when the media changes" {
-    let args: Vec<str> = std.json.decode(r#"["copy-step","start","true","image","true"]"#)?
-    assert copy_step(args)=="fetch"
-    args[3]="gif"
-    assert copy_step(args)=="link"
-    args[1]="unavailable"
-    assert copy_step(args)=="link"
-    args[1]="link"
-    assert copy_step(args)=="Link copied"
-    args[3]="image"
-    assert copy_step(args)=="Link copied instead of image"
-    args[1]="denied"
-    assert copy_step(args)=="manual"
-    args[2]="false"
-    assert copy_step(args)=="stop"
-    args[1]="pixels"
-    assert copy_step(args)=="stop"
 }
 
 // Native animated images don't expose a timeline. Canvas captures the
@@ -207,10 +156,12 @@ test "arrows reflect collection boundaries without limiting detail discovery" {
 }
 
 priv fn card_step(args:Vec<str>) -> str {
-    if args.len()!=5 {return "none"}
+    if args.len()!=7 {return "none"}
+    if args[5]=="meme" {return if args[1]=="next" {"continue"} else {"back"}}
     let count=std.num.parse_u64(args[4]) ?? 0
     if count==0 {return "none"}
-    let start=std.num.parse_u64(args[2]) ?? std.num.parse_u64(args[3]) ?? count
+    let origin=if args[6]=="arrow" {0} else {std.num.parse_u64(args[3]) ?? count}
+    let start=std.num.parse_u64(args[2]) ?? origin
     if start>=count {return "0"}
     if args[1]=="next" && start+1<count {return "${start+1}"}
     if args[1]=="previous" && start>0 {return "${start-1}"}
@@ -231,8 +182,13 @@ priv fn control_label(control:str,active:bool) -> str {
 }
 
 test "movement respects focused controls and clamps the last card" {
-    let args: Vec<str> = std.json.decode(r#"["card-step","next","-1","1","3"]"#)?
+    let args: Vec<str> = std.json.decode(r#"["card-step","next","-1","1","3","feed","key"]"#)?
     assert card_step(args)=="2"
+    args[6]="arrow"
+    assert card_step(args)=="1"
+    args[5]="meme"
+    assert card_step(args)=="continue"
+    args[5]="feed"
     args[2]="2"
     assert card_step(args)=="2"
     args[1]="previous"
@@ -242,6 +198,7 @@ test "movement respects focused controls and clamps the last card" {
 @derive(std.Json)
 priv struct Sound {
     priv level: f64,
+    priv percent: str,
     priv muted: bool,
     priv apply: bool,
     priv share: bool,
@@ -268,7 +225,8 @@ priv fn sound_plan(action:str, raw:str, muted:bool, saved:str, session:str) -> S
     // Only explicit input changes session consent; propagate a new level once.
     let explicit=activate || action=="toggle" || action=="volume"
     let percent=(level*100.0+0.5).to_u64()
-    Sound {level,muted:silent,apply:explicit || action=="init",share:action!="preview" && level!=remembered,
+    Sound {level,percent:"$percent%",muted:silent,apply:explicit || action=="init",
+        share:explicit || (action!="shared" && action!="preview" && level!=remembered),
         preference:if !explicit {""} else if silent {"off"} else {"on"},
         feedback:if action=="preview" && muted && level>0.0 {"Release to unmute · $percent%"}
             else if silent && level>0.0 {"Muted · saved $percent%"} else if silent {"Muted"} else if action=="preview" {"Release for $percent%"} else {"Unmuted · $percent%"},
@@ -279,6 +237,8 @@ test "Play enables sound after muted autoplay but respects a deliberate mute or 
     let start=sound_plan("init","1",true,"0.4","")
     assert start.muted && start.preference==""
     let play=sound_plan("play","0.4",true,"0.4","")
+    assert play.share && play.percent=="40%"
+    assert !sound_plan("shared","0.4",false,"0.5","").share
     assert play.apply && !play.muted && play.preference=="on" && play.level==0.4
     assert !sound_plan("init","1",true,"0.4",play.preference).muted
     assert !sound_plan("play","0.4",true,"0.4","off").apply
@@ -301,26 +261,38 @@ test "zero volume restores the session default; a positive slider enables audio"
     assert !external.apply && external.share && external.preference==""
 }
 
+@derive(std.Json)
+priv struct CardAction { priv index:i64, priv selector:str, priv disclose:bool }
+
 // Only M may target the playing card in the absence of an explicit selection.
+priv fn card_action(command:str,detail:bool,selected:i64,playing:i64,busy:bool) -> CardAction {
+    let plan=CardAction {index:-1,selector:"",disclose:false}
+    if busy {return plan}
+    plan.selector=match command {
+        "mute"=>r#".player [value="sound"]"#,
+        "report"=>r#"[value="report"]"#,
+        "edit" | "delete" | "remove" | "hide"=>"button[value=\"$command\"]",
+        _=>return plan,
+    }
+    plan.disclose=command=="report"
+    plan.index=if detail {0} else if selected>=0 {selected} else if command=="mute" {playing} else {-1}
+    plan
+}
+
 priv fn action_target(args:Vec<str>) -> str {
-    if args.len()!=6 || args[5]=="true" {return "none"}
-    if args[2]=="true" {return "0"}
-    if args[3]!="-1" {return args[3].clone()}
-    if args[1]=="mute" && args[4]!="-1" {return args[4].clone()}
-    "none"
+    if args.len()!=6 {return "invalid"}
+    std.json.encode(card_action(args[1],args[2]=="true",std.num.parse_i64(args[3]) ?? -1,
+        std.num.parse_i64(args[4]) ?? -1,args[5]=="true"))
 }
 
 test "a selected image takes precedence over a playing video" {
-    let args: Vec<str> = std.json.decode(r#"["target","mute","false","2","3","false"]"#)?
-    assert action_target(args)=="2"
-    args[3]="-1"
-    assert action_target(args)=="3"
-    args[1]="delete"
-    assert action_target(args)=="none"
-    args[2]="true"
-    assert action_target(args)=="0"
-    args[5]="true"
-    assert action_target(args)=="none"
+    assert card_action("mute",false,2,3,false).index==2
+    let mute=card_action("mute",false,-1,3,false)
+    assert mute.index==3 && mute.selector.contains("sound")
+    assert card_action("delete",false,-1,3,false).index== -1
+    assert card_action("delete",true,-1,3,false).index==0
+    assert card_action("delete",true,-1,3,true).index== -1
+    assert card_action("report",true,-1,3,false).disclose
 }
 
 priv fn player(url:str,alt:str) -> str {

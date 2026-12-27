@@ -31,25 +31,18 @@ export function closeConfirmations() {
     dialog.close("no");
 }
 
+function createDialog(content) {
+  const template = document.createElement("template");
+  template.innerHTML = content;
+
+  return template.content.firstElementChild;
+}
+
 export function confirmAction(board, label, action = "local", commit, title) {
-  const content = board("confirmation", action, label);
+  const content = board("confirmation", action, label, title ?? "");
 
   if (content === "skip") return commit();
-  const dialog = document.createElement("dialog");
-  dialog.dataset.confirmation = "";
-  dialog.innerHTML = content;
-  dialog.setAttribute("aria-labelledby", "confirm-title");
-  dialog.setAttribute("aria-describedby", "confirm-warning");
-
-  if (title) {
-    const subject = document.createElement("p");
-    subject.className = "subject";
-    subject.textContent = title;
-    dialog.querySelector("h2").after(subject);
-    dialog.setAttribute("aria-labelledby", "confirm-title confirm-subject");
-    subject.id = "confirm-subject";
-  }
-
+  const dialog = createDialog(content);
   let busy = false;
 
   const decide = (event, value = "", flag = false) =>
@@ -130,54 +123,51 @@ export async function copyMedia(board, card, signal) {
   const url = media.src;
   const supported = Boolean(navigator.clipboard?.write && globalThis.ClipboardItem);
 
-  const step = (event, value = "") =>
-    board(
-      "copy-step",
-      event,
-      String(!signal.aborted && media.isConnected && media.src === url && card.contains(media)),
-      value,
-      String(supported),
+  const step = (event, ok = true, mime = "") =>
+    JSON.parse(
+      board(
+        "copy-step",
+        event,
+        String(ok),
+        mime,
+        JSON.stringify({
+          kind: card.dataset.kind,
+          current:
+            !signal.aborted && media.isConnected && media.src === url && card.contains(media),
+          supported,
+          dialog: Boolean(document.querySelector("dialog[open]")),
+          touch: matchMedia("(pointer: coarse)").matches,
+          mac: /mac/i.test(navigator.platform),
+        }),
+      ),
     );
 
   const button = card.querySelector('[value="share"]');
   const receipt = button.nextElementSibling;
   receipt.textContent = "";
   delete button.dataset.copied;
-  let action = step("start", card.dataset.kind);
+  let plan = step("start");
   let blob;
-  let linkFallback = false;
 
-  while (action !== "stop") {
+  while (plan.action !== "stop") {
+    const { action } = plan;
+
     try {
       if (action === "fetch") {
         const response = await fetch(url, { signal });
-
-        if (!response.ok) throw Error("Unavailable");
-        blob = await response.blob();
-        action = step("loaded", blob.type);
+        blob = response.ok ? await response.blob() : null;
+        plan = step(action, Boolean(blob), blob?.type);
       } else if (action === "convert") {
         blob = await clipboardImage(media, signal);
-        action = step(blob ? "converted" : "unavailable");
+        plan = step(action, Boolean(blob));
       } else if (action === "pixels") {
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-        action = step("pixels");
+        plan = step(action);
       } else if (action === "link") {
-        linkFallback = card.dataset.kind === "image";
         await navigator.clipboard.writeText(url);
-        action = step("link", card.dataset.kind);
+        plan = step(action);
       } else if (action === "manual") {
-        if (document.querySelector("dialog[open]")) return step("failed");
-        const dialog = document.createElement("dialog");
-        dialog.className = "manual-link";
-        dialog.setAttribute("aria-labelledby", "manual-link-title");
-
-        const device = matchMedia("(pointer: coarse)").matches
-          ? "touch"
-          : /mac/i.test(navigator.platform)
-            ? "mac"
-            : "keyboard";
-
-        dialog.innerHTML = step(linkFallback ? "manual-image" : "manual", device);
+        const dialog = createDialog(plan.dialog);
         const input = dialog.querySelector("textarea");
         input.value = url;
         input.onclick = () => input.select();
@@ -218,27 +208,26 @@ export async function copyMedia(board, card, signal) {
           rect.top + rect.height / 2,
         );
 
-        if (!button.contains(target)) return action;
+        if (!button.contains(target)) return plan.message;
 
         const stamp = String(performance.now());
         button.dataset.copied = stamp;
-        receipt.textContent = action;
-        button.dataset.success = linkFallback ? step("fallback-label") : action;
+        receipt.textContent = plan.message;
+        button.dataset.success = plan.label;
         setTimeout(() => {
           if (button.dataset.copied !== stamp) return;
           delete button.dataset.copied;
           receipt.textContent = "";
-        }, 2400);
+        }, plan.delay);
 
         return "";
       }
     } catch {
-      if (action === "manual") return step("failed");
-      action = step(action === "link" ? "denied" : "unavailable");
+      plan = step(action, false);
     }
   }
 
-  return "";
+  return plan.message;
 }
 
 function installGif(board, button, signal) {
@@ -328,6 +317,8 @@ export function browse(app, board, route, routeBusy) {
           cards[0].dataset.kind,
           String(media.complete),
           String(media.naturalWidth),
+          String(!feedback.hidden && retry.hidden),
+          String(matchMedia("(prefers-reduced-motion: reduce)").matches),
         ),
       );
 
@@ -336,24 +327,13 @@ export function browse(app, board, route, routeBusy) {
       retry.hidden = !plan.retry;
 
       if (plan.reload === "image") media.setAttribute("src", media.src);
+
+      if (plan.fade)
+        media.animate([{ opacity: 0.42 }, { opacity: 1 }], { duration: 125, easing: "ease-out" });
     }
 
     const observe = () => update("observe");
-    media.addEventListener(
-      "load",
-      () => {
-        const loading = !feedback.hidden && retry.hidden;
-        observe();
-
-        if (
-          loading &&
-          cards[0].dataset.kind === "image" &&
-          !matchMedia("(prefers-reduced-motion: reduce)").matches
-        )
-          media.animate([{ opacity: 0.42 }, { opacity: 1 }], { duration: 125, easing: "ease-out" });
-      },
-      { signal },
-    );
+    media.addEventListener("load", () => update("load"), { signal });
     media.addEventListener("error", observe, { signal });
     retry.onclick = () => update("retry");
     observe();
@@ -567,10 +547,10 @@ export function browse(app, board, route, routeBusy) {
 
   const controls = [];
 
-  function shareSound(level, muted) {
-    preference("video-volume", level);
+  function shareSound(plan) {
+    preference("video-volume", plan.level);
 
-    for (const player of controls) player.setSound(level, muted);
+    for (const player of controls) player.setSound(plan);
   }
 
   function attachVideo(video) {
@@ -651,38 +631,32 @@ export function browse(app, board, route, routeBusy) {
 
   updateArrows();
 
-  for (const arrow of arrows)
-    arrow.onclick = () => {
-      if (!detail && !currentCard()) selectCard(cards[0]);
-      step(arrow.dataset.step === "next");
-    };
+  for (const arrow of arrows) arrow.onclick = () => step(arrow.dataset.step, "arrow");
 
   const move = stepMotion(cards, signal);
 
-  function step(next, gesture = false) {
-    if (detail) {
-      app.querySelector(next ? '[value="continue"]' : '[value="back"]')?.click();
-
-      return;
-    }
-
+  function step(direction, source = "key") {
     const focused = document.activeElement?.closest("article[data-post]");
 
     const index = board(
       "card-step",
-      next ? "next" : "previous",
+      direction,
       String(cards.indexOf(currentCard())),
       String(cards.indexOf(focused)),
       String(cards.length),
+      route,
+      source,
     );
 
+    if (index === "continue" || index === "back")
+      return app.querySelector(`[value="${index}"]`)?.click();
     const card = cards[index];
 
     if (!card) return;
     header.classList.remove("away");
     card.querySelector(":is(h2,h3) a")?.focus({ preventScroll: true });
     const offset = app.querySelector("nav").offsetHeight + 12;
-    move(card, offset, gesture);
+    move(card, offset, source === "gesture");
     lastY = headerY = scrollY;
     selectCard(card);
     autoplay("step", card.querySelector("video"));
@@ -735,21 +709,22 @@ export function browse(app, board, route, routeBusy) {
 
       if (command === "home") return location.assign("/");
 
-      if (command === "previous" || command === "next") return step(command === "next");
+      if (command === "previous" || command === "next") return step(command);
       const active = videos[playback?.owner];
       const playing = active && !active.paused ? active.closest("article[data-post]") : null;
 
-      const target =
-        cards[
-          board(
-            "action-target",
-            command,
-            String(detail),
-            String(cards.indexOf(currentCard())),
-            String(cards.indexOf(playing)),
-            String(routeBusy()),
-          )
-        ];
+      const plan = JSON.parse(
+        board(
+          "action-target",
+          command,
+          String(detail),
+          String(cards.indexOf(currentCard())),
+          String(cards.indexOf(playing)),
+          String(routeBusy()),
+        ),
+      );
+
+      const target = cards[plan.index];
 
       if (
         !target?.isConnected ||
@@ -759,21 +734,17 @@ export function browse(app, board, route, routeBusy) {
       )
         return;
 
-      if (command === "mute") {
-        const video = target.querySelector("video");
+      const control = target.querySelector(plan.selector);
 
-        video?.closest(".player")?.querySelector('[value="sound"]').click();
-      } else if (command === "report") {
-        const form = target?.querySelector(`[value="${command}"]`)?.closest("details");
+      if (!plan.disclose) return control?.click();
+      const form = control?.closest("details");
 
-        if (form) {
-          const commands = form.closest(".commands");
+      if (!form) return;
+      const commands = form.closest(".commands");
 
-          if (commands?.popover && !commands.matches(":popover-open")) commands.showPopover();
-          form.open = true;
-          form.querySelector("input:not([type=hidden]),select")?.focus();
-        }
-      } else target?.querySelector(`button[value="${command}"]`)?.click();
+      if (commands?.popover && !commands.matches(":popover-open")) commands.showPopover();
+      form.open = true;
+      form.querySelector("input:not([type=hidden]),select")?.focus();
     },
     { signal, capture: true },
   );
@@ -832,7 +803,7 @@ export function browse(app, board, route, routeBusy) {
         card?.querySelector(":is(h2,h3) a")?.focus({ preventScroll: true });
       }
 
-      step(direction === "next", true);
+      step(direction, "gesture");
     }
 
     for (const phase of ["pointerdown", "pointermove", "pointercancel", "pointerup"])

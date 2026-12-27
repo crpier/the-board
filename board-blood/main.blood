@@ -101,7 +101,7 @@ pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
         "batch-limits" => batch_limits(),
         "transfer-progress" => transfer_progress(args),
         "confirm-event" => confirmation_event(args),
-        "confirmation" => if args.len()==3 {confirmation(args[1],args[2])} else {"skip"},
+        "confirmation" => confirmation(args),
         _=>"",
     }
     respond(result,mut output)
@@ -159,6 +159,7 @@ pub fn browser(input: [u8], mut output: [u8]) -> u32 {
         "action-target" => action_target(args),
         "arrows" => arrow_state(args),
         "card-step" => card_step(args),
+        "player-range" => player_range(args),
         "control-label" => if args.len()==3 {control_label(args[1],args[2]=="true")} else {"invalid"},
         "sound" => if args.len()==6 {std.json.encode(sound_plan(args[1],args[2],args[3]=="true",args[4],args[5]))} else {"invalid"},
         "timeline" => if args.len()==4 {std.json.encode(timeline(args[1],args[2],args[3]))} else {"invalid"},
@@ -176,7 +177,7 @@ pub fn browser(input: [u8], mut output: [u8]) -> u32 {
         "report-intent" => report_intent(args),
         "replacement" => replacement(args),
         "confirm-event" => confirmation_event(args),
-        "confirmation" => if args.len()==3 {confirmation(args[1],args[2])} else {"skip"},
+        "confirmation" => confirmation(args),
         "places" => reading_places(args),
         "saved-place" => saved_place(args),
         "restore-step" => if args.len()==5 {restore_step(std.num.parse_u64(args[1]) ?? 0,
