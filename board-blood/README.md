@@ -13,6 +13,12 @@ installed, `pnpm test:blood` from the repository root runs the compiler checks,
 builds the codec and all four Wasm targets, then runs the Node suite and
 local Wrangler rehearsal. The Chromium suite below is separate.
 
+The [blood_web package](platform/README.md) provides the shared Wasm host,
+typed controls, subscriptions, request plans and Cloudflare adapters. The test
+suite also compiles a separate app without the Board package. Browser builds
+serve the runtime, DOM and effects modules under `/platform/`; include nested
+files when verifying the release. The Cloudflare adapter stays server-side.
+
 `board-blood/workspace.blood` pins all four targets. If the compiler is missing, run
 `blood toolchain install 0.0.23`. Run `blood --version` in this directory
 to check the active compiler. Blood 0.0.23 keeps the compiler store in the
@@ -136,10 +142,10 @@ Authorized Upload and Create visits load `dist/creator.wasm` alongside
 the route’s JavaScript adapter before showing the editor. A failed
 download can be retried. The compiled module is reused within the tab;
 upload queues share one instance per account and each new composition
-editor receives a fresh instance. `web/bridge.mjs` runs the Wasm constructor
+editor receives a fresh instance. `platform/runtime.mjs` runs the Wasm constructor
 once per instance and releases the input buffer even if dispatch fails.
 
-All four targets import `env.board_reply`. `board_dispatch` takes a UTF-8
+All four targets import `env.web_reply`. `web_dispatch` takes a UTF-8
 input slice (at most 2 MiB). Blood lends the actual reply bytes to the host
 for the duration of a synchronous call. The bridge reads at most 16 MiB,
 refreshes its memory view on each callback and retains no Wasm pointers.
@@ -211,7 +217,7 @@ Upload and creator transfers bind to the account that started them.
 
 ### Asynchronous effects
 
-`web/effects.mjs` runs one named operation at a time from a local handler
+`platform/effects.mjs` runs one named operation at a time from a local handler
 map. The first operation starts immediately so clipboard access can use the
 original gesture. The transition receives the previous plan, `ok` or `error`,
 and the native result. Only explicit snapshots cross into Blood. An empty
@@ -235,14 +241,16 @@ any changes after an internal await. Cancellation does not undo a server write.
 ### Host responsibilities
 
 The document initializes one browser dispatcher in `web/runtime.mjs`.
-`web/bridge.mjs` converts scalar arguments to strings for both `board(...)`
+`platform/runtime.mjs` converts scalar arguments to strings for both `board(...)`
 and `board.plan(...)`. The latter decodes structured replies. Native objects
 are rejected; callers explicitly serialize record snapshots.
 Use the raw dispatcher for HTML, text and mixed success/error replies.
 Worker requests and separate canvas instances never share browser state.
 
-`controls.blood` describes changes to existing elements by local name.
-`web/controls.mjs` binds only the nodes the caller supplies. An omitted or
+`platform/dom.blood` describes changes using a separate node enum per screen.
+The account form subscribes at the document's app root so that the invalid
+capture listener and input listener survive panel replacement.
+`platform/dom.mjs` binds only the nodes the caller supplies. An omitted or
 null property leaves the element alone; false and empty text clear state.
 Keep `ariaDisabled` separate from `disabled` when a pending action must
 stay focusable. The adapter updates text, not HTML, and skips unchanged
