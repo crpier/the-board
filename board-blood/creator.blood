@@ -170,6 +170,22 @@ priv struct Pending {
     priv message: str,
     priv errors: str,
     priv state: Publication,
+    priv controls: Vec<Control> = [],
+    priv status: str = "",
+}
+
+// Only a definitive rejection can reopen editing. Otherwise freeze every
+// field used by the retained forms while keeping receipt actions available.
+priv fn review_controls(label:str,skip:bool,discard:bool) -> Vec<Control> {
+    let changes:Vec<Control> = [
+        Control {target:"publish",text:.Some(label.clone())},
+        Control {target:"skip",hidden:.Some(!skip)},
+        Control {target:"discard",hidden:.Some(!discard)},
+    ]
+    for target in ["title","tags","visibility","contribute","templateName","back"] {
+        changes.push(Control {target:target.clone(),disabled:.Some(discard)})
+    }
+    changes
 }
 
 priv fn new_publication(requested:bool) -> Publication {
@@ -199,6 +215,12 @@ priv fn publication_event(args:Vec<str>) -> str {
     }
     // A retry starts a fresh status report, but retains both receipts.
     if args[1]=="settled" {plan.errors=std.mem.take(mut plan.state.errors)}
+    if plan.unlock || args[1]=="settled" && !plan.transfers.is_empty() {
+        plan.controls=review_controls(plan.label,plan.skip,plan.discard)
+        plan.status=escape(plan.errors)
+        if plan.unlock {plan.status=escape(plan.message)}
+        else if plan.message!="" {plan.status.push("<strong>${escape(plan.message)}</strong>")}
+    }
     std.json.encode(plan)
 }
 
@@ -224,7 +246,7 @@ priv fn publication_plan(move p:Publication) -> Pending {
         else if p.failure!="" {""}
         else if p.post {"Meme accepted."} else if p.saved {"Template saved."} else {""}
     let discard=p.attempted && !transfers.is_empty() && !unlock
-    let mode=if unlock {"editable"} else if p.post && template {"skippable"} else {"pending"}
+    let mode=if unlock {"editable"} else if transfers.is_empty() {"accepted"} else if p.post && template {"skippable"} else {"pending"}
     Pending {mode,transfers,skip:p.post && template,discard,label,unlock,message,errors:"",state:p}
 }
 
@@ -238,7 +260,7 @@ test "discard is available after an uncertain submission until all receipts arri
     assert partial.discard && !partial.skip
     p.post=true
     let accepted:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !accepted.discard
+    assert !accepted.discard && accepted.mode=="accepted"
 }
 
 test "creator retries only the missing receipt" {
@@ -748,11 +770,11 @@ priv fn settled_pixel(raw:str,previous:u64,extent:u64) -> u64 {
 test "creator geometry restores incomplete entries and rounds before clamping" {
     let layer=caption(500,500,"center")
     let before=layer.clone()
-    edit_layer(mut layer,["compose","","size","",""],500,500)
-    edit_layer(mut layer,["compose","","move","","-"],500,500)
+    edit_layer(mut layer,["compose","","width","","",""],500,500)
+    edit_layer(mut layer,["compose","","x","","-"],500,500)
     assert layer.width==before.width && layer.x==before.x && layer.y==before.y
-    edit_layer(mut layer,["compose","","size","32.5",""],500,500)
-    edit_layer(mut layer,["compose","","move","12.4","900"],500,500)
+    edit_layer(mut layer,["compose","","width","","","32.5"],500,500)
+    edit_layer(mut layer,["compose","","x","12.4","900"],500,500)
     assert layer.width==33 && layer.x==12 && layer.y==500-layer.height
 }
 
@@ -782,13 +804,13 @@ priv fn edit_layer(mut layer:Layer,args:Vec<str>,w:u64,h:u64) {
                 _ => (),
             }
         },
-        "move" => {
+        "x" | "y" => {
             let x=settled_pixel(args[3],layer.x,w)
             let y=settled_pixel(args[4],layer.y,h)
             place(mut layer,w,h,x,y)
         },
-        "size" => {
-            let width=settled_pixel(args[3],layer.width,w)
+        "width" if args.len()==6 => {
+            let width=settled_pixel(args[5],layer.width,w)
             if width!=layer.width {resize(mut layer,w,h,width)}
         },
         "center" => { layer.x = (w-layer.width)/2 },
@@ -843,7 +865,7 @@ priv fn composition_form() -> str {
             <legend class="sr-only">Selected layer</legend>
             <div class="strip">
               <button type="button" value="previous" aria-label="Previous layer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
-              <div class="layers" role="group" aria-label="Layers"></div>
+              <div class="layers" data-keys="layers" role="group" aria-label="Layers"></div>
               <button type="button" value="next" aria-label="Next layer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
             </div>
             <div class="typography">
@@ -854,7 +876,7 @@ priv fn composition_form() -> str {
               <label>Alignment<select name="align"><option>left</option><option>center</option><option>right</option></select></label>
               <label>Uppercase<input type="checkbox" name="uppercase"></label>
             </div>
-            <div class="coordinates"><label>Left<input name="x" type="number" min="0"></label>
+            <div class="coordinates" data-keys="number"><label>Left<input name="x" type="number" min="0"></label>
             <label>Top<input name="y" type="number" min="0"></label>
             <label>Width<input name="width" type="number" min="1"></label></div>
             <div class="tools arrange"><button type="button" value="center">Center horizontally</button>
@@ -864,7 +886,7 @@ priv fn composition_form() -> str {
         </div>
         <div class="artboard">
           <div class="stage">
-            <div class="workspace" tabindex="0" role="group" aria-label="Meme canvas" aria-describedby="move-help">
+            <div class="workspace" data-keys="canvas" tabindex="0" role="group" aria-label="Meme canvas" aria-describedby="move-help">
               <canvas></canvas><div class="outline" hidden><span title="Drag horizontally to resize"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 8-4 4 4 4m6-8 4 4-4 4"/></svg></span></div>
             </div>
             <div class="loupe" hidden aria-hidden="true">Layer detail<canvas></canvas></div>
@@ -891,7 +913,7 @@ priv fn composition_form() -> str {
           </div>
           <div id="contribute"><label><input type="checkbox" name="contribute"><span>Save this image as a template <strong>(public)</strong></span></label>
             <p>If saved as a template, the original is public. Captions and added images are excluded.</p>
-            <label hidden>Template name (required)<input name="templateName" maxlength="120"></label></div>
+            <label hidden>Template name (required)<input name="templateName" data-hint="Enter a name for your public template." maxlength="120"></label></div>
           <p id="review-status" role="status" tabindex="-1"></p>
           <div class="tools"><button type="button" value="back">Back to composition</button><button value="publish">Publish meme</button>
           <button value="skip" hidden aria-label="View meme without retrying the template">View meme</button>
@@ -909,4 +931,20 @@ test "creator reports both failures once and looks up receipts on retry" {
     let retry:Pending=std.json.decode(publication_event(["publication","settled",std.json.encode(second.state),""]))?
     assert retry.errors=="Meme: Invalid title\nTemplate unconfirmed. We’ll check on retry."
     assert retry.state.errors=="" && retry.transfers[0].steps[0].label=="Checking…"
+}
+
+
+test "review escapes upload errors and only unlocks a definitive first rejection" {
+    let state=std.json.encode(new_publication(true))
+    let rejected:Pending=std.json.decode(publication_event(["publication","failed",state.clone(),"publish:uncommitted",""]))?
+    assert rejected.unlock && rejected.status==rejected.message
+    let accepted:Pending=std.json.decode(publication_event(["publication","publish",state,""]))?
+    let failed:Pending=std.json.decode(publication_event(["publication","failed",std.json.encode(accepted.state),"template:400","<bad>"]))?
+    let retry:Pending=std.json.decode(publication_event(["publication","settled",std.json.encode(failed.state),""]))?
+    assert retry.status=="Template: &lt;bad&gt;<strong>Meme accepted.</strong>"
+    assert retry.mode=="skippable" && !retry.controls.is_empty()
+    for change in retry.controls {
+        if change.target=="back" {assert change.disabled ?? false}
+        if change.target=="skip" {assert !(change.hidden ?? true)}
+    }
 }

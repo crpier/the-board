@@ -1,3 +1,4 @@
+import { applyControls } from "./controls.mjs";
 import { confirmAction } from "./interactions.mjs";
 
 let loadedFont;
@@ -115,9 +116,12 @@ export function setupCanvas(board, browser) {
   let pending;
   let loadedTemplate;
   let templateRequest;
-  const publish = details.querySelector('[value="publish"]');
-  const skip = details.querySelector('[value="skip"]');
-  const discard = details.querySelector('[value="discard"]');
+
+  const review = Object.fromEntries(
+    Array.from(details.elements, (node) => [node.name || node.value, node]),
+  );
+
+  const { publish } = review;
   const message = details.querySelector('[role="status"]');
   const offer = details.querySelector("#contribute");
   const workspace = form.querySelector(".workspace");
@@ -208,6 +212,7 @@ export function setupCanvas(board, browser) {
 
     if (studio.locked) stopDrag();
 
+    applyControls(review, studio.controls);
     panel.disabled = studio.locked;
     form.dataset.work = studio.work;
     form.setAttribute("aria-busy", String(studio.locked));
@@ -394,15 +399,10 @@ export function setupCanvas(board, browser) {
     original = post = pending = loadedTemplate = null;
     publication = null;
     details.disabled = false;
-    skip.hidden = true;
-    discard.hidden = true;
-    publish.textContent = "Publish meme";
     clearHint();
     field("templateName").required = false;
     field("templateName").parentElement.hidden = true;
 
-    for (const input of details.querySelectorAll("input,select,textarea,[value=back]"))
-      input.disabled = false;
     const preview = details.querySelector("img");
 
     if (preview.src) URL.revokeObjectURL(preview.src);
@@ -443,8 +443,7 @@ export function setupCanvas(board, browser) {
     } catch (error) {
       if (request === studio.ticket && form.isConnected) throw error;
     } finally {
-      if (transition("cancel", request) === "cancel")
-        focus(field(effect === "insert" ? "insert" : "base"));
+      if (transition("cancel", request) === "cancel") focus(field(effect));
     }
   }
 
@@ -485,13 +484,13 @@ export function setupCanvas(board, browser) {
     }
 
     if (
-      base &&
+      studio.warning &&
       !(await confirmAction(
         browser,
         "Replace the composition",
         "local",
         undefined,
-        `All layers and publish details will be lost. This can’t be undone. New image: ${image.width}×${image.height}.`,
+        `${studio.warning} New image: ${image.width}×${image.height}.`,
       ))
     )
       return image.close();
@@ -523,14 +522,13 @@ export function setupCanvas(board, browser) {
     );
   }
 
-  async function command(action) {
+  async function command(action, layer) {
     if (details.disabled) return;
     const effect = transition(action);
 
     feedback();
 
     if (effect === "edit") {
-      publish.textContent = "Publish meme";
       clearHint();
 
       if (getComputedStyle(workspace.parentElement).position === "sticky") {
@@ -542,7 +540,7 @@ export function setupCanvas(board, browser) {
       return focus(panel.querySelector('[value="details"]'));
     }
 
-    if (effect === "layer") return update(action);
+    if (effect === "layer") return update(action, layer);
 
     if (effect === "local" || effect === "discard-local") {
       const { ticket } = studio;
@@ -635,15 +633,7 @@ export function setupCanvas(board, browser) {
   form.onclick = (event) => {
     const button = event.target.closest('button[type="button"]');
 
-    if (button?.hasAttribute("data-layer")) {
-      feedback();
-
-      return update("select", button.dataset.layer);
-    }
-
-    if (button === previous || button === next) return update(button.value);
-
-    if (button) command(button.value).catch(studioError);
+    if (button) command(button.value, button.dataset.layer).catch(studioError);
   };
 
   function clearHint() {
@@ -654,7 +644,7 @@ export function setupCanvas(board, browser) {
 
   field("templateName").oninvalid = (event) => {
     event.preventDefault();
-    message.textContent = "Enter a name for your public template.";
+    message.textContent = event.target.dataset.hint;
     event.target.setAttribute("aria-invalid", "true");
     event.target.setAttribute("aria-describedby", "review-status");
     focus(event.target);
@@ -663,11 +653,7 @@ export function setupCanvas(board, browser) {
   form.onchange = (event) => {
     const input = event.target;
 
-    if (input === layerSelect) {
-      feedback();
-
-      return update("select", input.value);
-    }
+    if (input === layerSelect) return command("select", input.value).catch(studioError);
 
     if (input.name === "contribute") {
       clearHint();
@@ -692,24 +678,31 @@ export function setupCanvas(board, browser) {
   form.addEventListener("focusout", ({ target: input }) => {
     if (input.type !== "number" || input.disabled) return;
 
-    if (input.name === "width") update("size", input.value);
-
-    if (input.name === "x" || input.name === "y")
-      update("move", field("x").value, field("y").value);
+    update(input.name, field("x").value, field("y").value, field("width").value);
   });
 
   form.onkeydown = (event) => {
-    if (chooser.contains(event.target) && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
-      event.preventDefault();
-      update(event.key === "ArrowLeft" ? "previous" : "next");
-    }
+    const scope = event.target.closest("[data-keys]")?.dataset.keys;
 
-    if (event.key === "Enter" && !event.isComposing && event.target.type === "number") {
-      event.preventDefault();
-      const input = event.target;
-      input.blur();
-      focus(input);
-    }
+    if (!scope || studio.locked || event.isComposing) return;
+
+    const action = board(
+      "creator-key",
+      event.key,
+      String(Boolean(dragging)),
+      String(state.layers.length),
+      scope,
+      String(event.altKey || event.metaKey || event.ctrlKey),
+    );
+
+    if (action === "ignore") return;
+    event.preventDefault();
+
+    if (action === "cancel") stopDrag(true);
+    else if (action === "commit") {
+      event.target.blur();
+      focus(event.target);
+    } else update(action, event.key, event.shiftKey);
   };
 
   form.oninput = (event) => {
@@ -726,24 +719,6 @@ export function setupCanvas(board, browser) {
       field("scale").value,
       chooser.children[state.selected].dataset.name,
     );
-  };
-
-  workspace.onkeydown = (event) => {
-    if (studio.locked || event.isComposing || event.altKey || event.metaKey || event.ctrlKey)
-      return;
-
-    const action = board(
-      "creator-key",
-      event.key,
-      String(Boolean(dragging)),
-      String(state.layers.length),
-    );
-
-    if (action === "ignore") return;
-    event.preventDefault();
-
-    if (action === "cancel") stopDrag(true);
-    else update(action, event.key, event.shiftKey);
   };
 
   workspace.onpointerdown = (event) => {
@@ -979,20 +954,14 @@ export function setupCanvas(board, browser) {
 
           if (recovery.unlock) {
             pending = null;
-            // Only a definitive rejection can reopen editing. Keep the
-            // snapshot and submission key in review for an immediate retry.
-            message.textContent = recovery.message;
-            publish.textContent = recovery.label;
-            focus(message);
-
-            return;
+            break;
           }
         }
       }
 
-      const next = advance("settled");
+      const next = publication.unlock ? publication : advance("settled");
 
-      if (!next.transfers.length) {
+      if (next.mode === "accepted") {
         if (loadedTemplate) {
           if (pending.entry?.key === globalThis.navigation?.currentEntry?.key)
             templateIntent("accepted", loadedTemplate);
@@ -1002,21 +971,9 @@ export function setupCanvas(board, browser) {
         return post;
       }
 
-      message.textContent = next.errors;
-
-      if (next.message) {
-        const receipt = document.createElement("strong");
-        receipt.textContent = next.message;
-        message.append(receipt);
-      }
-
-      skip.hidden = !next.skip;
-      discard.hidden = !next.discard;
-      publish.textContent = next.label;
+      applyControls(review, next.controls);
+      message.innerHTML = next.status;
       focus(message);
-
-      for (const input of details.querySelectorAll("input,select,textarea,[value=back]"))
-        input.disabled = true;
     } finally {
       details.disabled = false;
 
