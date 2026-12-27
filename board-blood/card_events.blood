@@ -253,7 +253,7 @@ priv struct CardSnapshot {
 @derive(std.Json)
 priv struct CardMount {
     priv initial:CardUpdate,
-    priv image:bool,
+    priv image:Option<PictureMode>,
     priv back:bool,
     priv joined:str,
     priv exclude:str,
@@ -288,7 +288,7 @@ priv fn card_mount(raw:str) -> str {
     for key in [InputField.key,.repeat,.isComposing,.defaultPrevented] {fields.push(key)}
     let keyboard=InputBinding {fields,control:"button,a,input,video,audio"}
     std.json.encode(CardMount {
-        modifiers,keyboard,initial, image:detail && exclude!="" && page.kind!="video",back,
+        modifiers,keyboard,initial, image:picture_status(detail && exclude!="",page.kind),back,
         joined:"Joined ${page.joined}",exclude,random,
         restore:restore_controls(),
         bindings:browse_bindings(!page.batch.cards.is_empty(),page.random),playback:playback_bindings(),menu:menu_bindings(),
@@ -300,7 +300,7 @@ priv fn card_mount(raw:str) -> str {
 test "mount initializes the stream and detail history before the first event" {
     let raw=r#"{"route":"meme","post":"second","kind":"image","joined":"","history":{"expected":"entry","key":"entry","path":"/meme/first","current":"second"},"y":2.5,"batch":{"now":1,"cards":[{"kind":"image","created":"0","menu":false}],"more":false}}"#
     let mount:CardMount=std.json.decode(card_mount(raw))?
-    assert mount.back && mount.image && mount.random=="/random?exclude=second"
+    assert mount.back && mount.image is .Some(.Still) && mount.random=="/random?exclude=second"
     assert mount.initial.state.last_y==2.5 && mount.initial.effects[1] is .Count {text:"1"}
     let request:Vec<str> = ["card-event",r#"{"Arrow":{"direction":"previous"}}"#,std.json.encode(mount.initial.state),"2.5"]
     let plan:CardUpdate=std.json.decode(card_event(request))?

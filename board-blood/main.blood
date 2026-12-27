@@ -185,7 +185,7 @@ pub fn browser(input:[u8]) -> str {
         "media-feedback" => media_feedback(args),
         "copy-step" => copy_step(args),
         "copy-focus" if args.len()==5 => std.json.encode(copy_focus(args[1],args[2]=="true",args[3]=="true",args[4])),
-        "gif-step" => gif_step(args),
+        "picture-step" => picture_step(args),
         "visit-plan" => visit_plan(args[1]),
         "motion-plan" => motion_plan(args),
         "presentation" => std.json.encode(presentation()),

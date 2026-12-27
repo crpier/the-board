@@ -149,39 +149,56 @@ export async function copyMedia(board, card, signal) {
 }
 
 function installGif(board, button, signal) {
-  const img = button.querySelector("img");
-  const canvas = button.querySelector("canvas");
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  installPicture(board, button, signal, "Playback");
+}
 
-  function update({ type }) {
-    const state = {
-      event: type,
-      initialized: Boolean(button.dataset.initialized),
-      complete: img.complete,
-      ready: Boolean(img.naturalWidth),
-      reduced: reduced.matches,
-      stopped: !canvas.hidden,
-      alt: img.alt,
+function installPicture(board, root, signal, mode) {
+  const image = root.querySelector("img");
+  const canvas = root.querySelector("canvas");
+  const status = root.querySelector(".media-status");
+  const retry = status?.querySelector("button");
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+
+  const nodes = {
+    image,
+    canvas,
+    status,
+    retry,
+    motion,
+    toggle: root,
+    label: status?.querySelector("span"),
+  };
+
+  const apply = bindCommands({
+    Controls: ({ changes }) => applyControls(nodes, changes),
+    Capture: ({ source, target }) => capture(nodes[source], nodes[target]),
+    Initialize: ({ value }) => (root.dataset.initialized = value),
+    Reload: ({ target }) => nodes[target].setAttribute("src", nodes[target].src),
+    Fade: ({ frames, options }) => image.animate(frames, options),
+  });
+
+  function update(event) {
+    const sample = {
+      event,
+      mode,
+      complete: image.complete,
+      width: image.naturalWidth,
+      reduced: motion.matches,
+      initialized: Boolean(root.dataset.initialized),
+      hidden: status?.hidden,
+      retryHidden: retry?.hidden,
+      stopped: !canvas?.hidden,
+      alt: image.alt,
     };
 
-    const { wait, initialize, control } = board.plan("gif-step", JSON.stringify(state));
+    const plan = board.plan("picture-step", JSON.stringify(sample));
 
-    if (wait) img.addEventListener("load", update, { once: true, signal });
+    if (plan.bindings.length) listen(nodes, plan.bindings, update, signal);
 
-    if (initialize) button.dataset.initialized = "true";
-
-    if (!control) return;
-
-    if (control.capture) capture(img, canvas);
-    canvas.hidden = !control.capture;
-    img.ariaHidden = String(control.capture);
-    button.title = control.title;
-    button.ariaLabel = control.label;
+    for (const effect of plan.effects) apply(effect);
   }
 
-  button.onclick = update;
-  reduced.addEventListener("change", update, { signal });
-  update({ type: "mount" });
+  update("Mount");
 }
 
 export function browse(app, board, route, routeBusy) {
@@ -248,39 +265,7 @@ export function browse(app, board, route, routeBusy) {
     expanded.ontoggle = () => preference("indexed-context-expanded", expanded.open);
   }
 
-  if (mount.image) {
-    const media = cards[0].querySelector("img");
-    const feedback = cards[0].querySelector(".media-status");
-    const retry = feedback.querySelector("button");
-
-    const nodes = { status: feedback, label: feedback.querySelector("span"), retry };
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-
-    function update({ type }) {
-      const picture = {
-        event: type,
-        kind: first.kind,
-        complete: media.complete,
-        width: media.naturalWidth,
-        hidden: feedback.hidden,
-        retryHidden: retry.hidden,
-        reduced: reduced.matches,
-      };
-
-      const plan = board.plan("media-feedback", JSON.stringify({ Picture: picture }));
-
-      applyControls(nodes, plan.controls);
-
-      if (plan.reload) media.setAttribute("src", media.src);
-
-      if (plan.fade) media.animate(plan.fade.frames, plan.fade.options);
-    }
-
-    media.addEventListener("load", update, { signal });
-    media.addEventListener("error", update, { signal });
-    retry.onclick = () => update({ type: "retry" });
-    update({ type: "observe" });
-  }
+  if (mount.image) installPicture(board, cards[0], signal, mount.image);
 
   let blockedClick;
 
