@@ -161,7 +161,7 @@ function accepted(board, reply) {
   return JSON.parse(result);
 }
 
-function draft(board, owner, publish, signal, status, receipt) {
+function draft(board, owner, publish, signal, status, receipt, limits) {
   const form = document.querySelector("#draft");
   const manual = form.closest("details");
   const fieldset = form.querySelector("fieldset");
@@ -198,41 +198,32 @@ function draft(board, owner, publish, signal, status, receipt) {
 
   function commitTokens() {
     const raw = tagText();
-    const result = board("chips", raw);
 
-    if (result === "invalid") return;
+    if (raw.length > limits.chipUnits) return;
+    const focused = tags === document.activeElement;
+    const html = board.plan("chips", raw, tokens.childElementCount - 1, focused);
 
-    const previous = new Set(
-      [...tokens.querySelectorAll("button")].map((chip) => chip.textContent),
-    );
-
-    clearTokens();
+    if (html === null) return;
     committed = raw;
     tags.value = "";
+    tags.insertAdjacentHTML("beforebegin", html);
 
-    for (const value of JSON.parse(result)) {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.textContent = `#${value} ×`;
-
-      if (!previous.has(chip.textContent) && tags === document.activeElement) chip.dataset.new = "";
-      chip.ariaLabel = `Remove tag ${value}`;
-      chip.onclick = () => {
-        committed = board("chips", committed, value);
-        const neighbor = chip.nextElementSibling;
-        chip.remove();
-
-        if (neighbor !== tags) settle(neighbor);
-        fieldIssue(tags);
-        reveal(tags);
-        void persist();
-      };
-
-      tokens.insertBefore(chip, tags);
-    }
-
-    if (tags === document.activeElement) reveal(tags);
+    if (focused) reveal(tags);
   }
+
+  tokens.onclick = (event) => {
+    const chip = event.target.closest("button");
+
+    if (!chip) return;
+    committed = board.plan("chips", committed, [...tokens.children].indexOf(chip));
+    const neighbor = chip.nextElementSibling;
+    chip.remove();
+
+    if (neighbor !== tags) settle(neighbor);
+    fieldIssue(tags);
+    reveal(tags);
+    void persist();
+  };
 
   tags.onkeydown = (event) => {
     if (event.key === "Enter" && !event.isComposing) {
@@ -268,15 +259,27 @@ function draft(board, owner, publish, signal, status, receipt) {
 
   signal.addEventListener("abort", clearPreview, { once: true });
 
-  function preview() {
+  function preview(selected) {
+    const plan = board.plan("draft-preview", selected?.type ?? "", selected?.size ?? "");
+
+    if (plan.error) {
+      input.value = "";
+      fieldIssue(input, plan.error);
+
+      return false;
+    }
+
     clearPreview();
+    file = selected;
     output.textContent = file?.name || "";
-    const plan = board.plan("draft-preview", file?.type ?? "");
     form.querySelector(".file-button span").textContent = plan.label;
 
-    if (!plan.html || signal.aborted) return;
-    output.parentElement.insertAdjacentHTML("beforebegin", plan.html);
-    output.parentElement.previousElementSibling.src = URL.createObjectURL(file);
+    if (plan.html && !signal.aborted) {
+      output.parentElement.insertAdjacentHTML("beforebegin", plan.html);
+      output.parentElement.previousElementSibling.src = URL.createObjectURL(file);
+    }
+
+    return true;
   }
 
   let pending = Promise.resolve();
@@ -321,7 +324,7 @@ function draft(board, owner, publish, signal, status, receipt) {
       const saved = await readDraft(board, owner);
 
       if (signal.aborted) return;
-      file = savedFile = saved.file;
+      savedFile = saved.file;
 
       if (saved.open) {
         manual.dataset.restored = "";
@@ -335,7 +338,7 @@ function draft(board, owner, publish, signal, status, receipt) {
       clearTokens();
       commitTokens();
       visibility.value = saved.metadata.visibility;
-      preview();
+      preview(savedFile);
       saveHint.textContent = saved.hint;
       delete message.dataset.phase;
       message.textContent = "";
@@ -389,31 +392,14 @@ function draft(board, owner, publish, signal, status, receipt) {
   form.oninput = (event) => {
     if ([input, title, tags].includes(event.target)) fieldIssue(event.target);
 
-    if (event.target === input) {
-      const selected = input.files[0];
-
-      if (!selected) return;
-      const check = board("file-check", selected.type, String(selected.size));
-
-      if (check !== "ok") {
-        input.value = "";
-        fieldIssue(input, check);
-
-        return;
-      }
-
-      file = selected;
-      preview();
-    }
-
+    if (event.target === input && (!input.files[0] || !preview(input.files[0]))) return;
     void persist();
   };
 
   async function clear() {
     for (const control of [input, title, tags]) fieldIssue(control);
     form.reset();
-    file = null;
-    preview();
+    preview(null);
     await persist();
   }
 
@@ -756,12 +742,16 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
   function add(file, id, name = file.name) {
     const card = document.createElement("article");
-    card.innerHTML = board(
+
+    const { html, state } = board.plan(
       "queue-item",
       name,
       file?.type ?? "",
-      file ? String(file.size) : "unavailable",
+      file?.size ?? "unavailable",
+      crypto.randomUUID(),
     );
+
+    card.innerHTML = html;
     card.ariaLabel = name;
     card.setAttribute("aria-live", "polite");
     const media = card.querySelector("img,video");
@@ -769,6 +759,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
     const row = {
       file,
+      state,
       id,
       card,
       select,
@@ -778,7 +769,6 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       submission: id || crypto.randomUUID(),
     };
 
-    advance(row, "add", String(Boolean(media)));
     entries.add(row);
 
     if (media) media.src = URL.createObjectURL(file);
@@ -786,8 +776,6 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     if (select) select.onchange = refresh;
 
     if (row.title) {
-      row.error.id = `title-error-${crypto.randomUUID()}`;
-      row.title.setAttribute("aria-describedby", row.error.id);
       row.title.oninput = () => {
         row.error.hidden = true;
         row.title.ariaInvalid = null;
@@ -933,7 +921,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     };
 
     addFiles(initial);
-    writing = draft(board, `${scope}:${viewer}`, publish, signal, status, receipt);
+    writing = draft(board, `${scope}:${viewer}`, publish, signal, status, receipt, limits);
   }
 
   let generation = 0;

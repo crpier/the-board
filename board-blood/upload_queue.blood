@@ -108,6 +108,6 @@ test "transfer feedback distinguishes a draft from a batch awaiting confirmation
     args[1]="50"
     let progress:TransferView=std.json.decode(transfer_view(args))?
     assert progress.label=="Uploading 50%" && progress.summary==""
-    assert draft_preview("video/webm").contains("playsinline")
+    assert draft_preview(["draft-preview","video/webm","1"]).contains("playsinline")
     assert preview_media("image/png","<name>").contains("&lt;name&gt;")
 }

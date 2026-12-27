@@ -102,7 +102,7 @@ pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
         "batch" => batch(args),
         "batch-limits" => batch_limits(),
         "transfer-view" => transfer_view(args),
-        "draft-preview" => draft_preview(args[1]),
+        "draft-preview" => draft_preview(args),
         "confirm-event" => confirmation_event(args),
         "confirmation" => confirmation(args),
         _=>"",

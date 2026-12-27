@@ -2,11 +2,12 @@ namespace board_blood
 
 priv const title_bytes:u64=300
 priv const batch_rows:u64=128
+priv const chip_units:u64=4096
 
 // Each UTF-16 code unit contributes at least one UTF-8 byte. One extra
 // unit is enough to detect overflow without copying unbounded input.
 priv fn batch_limits() -> str {
-    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1},\"pollMs\":3000,\"timeoutMs\":10000,\"parallel\":4}"
+    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1},\"chipUnits\":$chip_units,\"pollMs\":3000,\"timeoutMs\":10000,\"parallel\":4}"
 }
 
 @derive(std.Json)
@@ -115,9 +116,7 @@ test "remove treats a stationary second tap as one gesture, not a second file" {
 priv fn queue_event(args:Vec<str>) -> str {
     if args.len()==4 && args[1]=="remove-gesture" {return removal_gesture(args[2],args[3])}
     if args.len()!=6 {return "invalid"}
-    let row:QueueRow=if args[1]=="add" {
-        QueueRow {valid:args[4]=="true",audience:"",failedTitle:"",accepted:false,cleaning:false,effect:""}
-    } else {std.json.decode(args[2]) ?? return "invalid"}
+    let row:QueueRow=std.json.decode(args[2]) ?? return "invalid"
     row.effect="ignore"
     if args[1]=="absent" && !row.cleaning {
         // Another tab finished cleanup while this review was detached.
@@ -152,8 +151,8 @@ priv fn queue_event(args:Vec<str>) -> str {
 }
 
 test "cleanup failure keeps accepted files out of publication and restores unsubmitted removals" {
-    let args: Vec<str> = std.json.decode(r#"["queue-event","add","","phone","true",""]"#)?
-    for event in ["add","remove","blocked","accepted","blocked","failed","cleanup","cleaned"] {
+    let args: Vec<str> = ["queue-event","",std.json.encode(queue_row(true)),"phone","",""]
+    for event in ["remove","blocked","accepted","blocked","failed","cleanup","cleaned"] {
         args[1]=event.clone()
         args[2]=queue_event(args)
         let row:QueueRow=std.json.decode(args[2])?
@@ -166,9 +165,7 @@ test "cleanup failure keeps accepted files out of publication and restores unsub
 }
 
 test "external cleanup preserves accepted links and drops unpublished previews" {
-    let args: Vec<str> = ["queue-event","add","","phone","true",""]
-    args[2]=queue_event(args)
-    args[1]="absent"
+    let args: Vec<str> = ["queue-event","absent",std.json.encode(queue_row(true)),"phone","",""]
     let removed:QueueRow=std.json.decode(queue_event(args))?
     assert removed.effect=="release"
     for event in ["accepted","blocked","absent"] {
@@ -382,7 +379,7 @@ test "ambiguous handoff URLs never open a manual queue or choose a receipt" {
 }
 
 test "batch skips invalid files and keeps separate settings in pick order" {
-    let row=QueueRow {valid:true,audience:"",failedTitle:"",accepted:false,cleaning:false,effect:""}
+    let row=queue_row(true)
     let valid=std.json.encode(row)
     row.valid=false
     let args: Vec<str> = ["batch","","","false","3","hidden","same","one",valid.clone(),
@@ -496,14 +493,24 @@ priv fn preview_media(mime:str,name:str) -> str {
     else {"<img alt=\"${escape(name)}\">"}
 }
 
-priv fn draft_preview(mime:str) -> str {
-    if mime=="" {return r#"{"label":"Choose draft file","html":""}"#}
-    let html=std.json.encode(preview_media(mime,""))
+priv fn draft_preview(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    if args[2]=="" {return r#"{"label":"Choose draft file","html":""}"#}
+    let error=file_error(args[1],args[2])
+    if error!="ok" {return "{\"error\":${std.json.encode(error)}}"}
+    let html=std.json.encode(preview_media(args[1],""))
     "{\"label\":\"Replace file\",\"html\":$html}"
 }
 
+priv fn queue_row(valid:bool) -> QueueRow {
+    QueueRow {valid,audience:"",failedTitle:"",accepted:false,cleaning:false,effect:""}
+}
+
+@derive(std.Json)
+priv struct QueueItem { priv html:str, priv state:QueueRow }
+
 priv fn queue_item(args: Vec<str>) -> str {
-    if args.len() != 4 { return "Missing file." }
+    if args.len() != 5 { return "Missing file." }
     let name = escape(args[1])
     let error = file_error(args[2],args[3])
     let html = "<h3 tabindex=\"-1\"><bdi>$name</bdi></h3>"
@@ -515,10 +522,11 @@ priv fn queue_item(args: Vec<str>) -> str {
     }
     else {
         html.push(preview_media(args[2],args[1]))
-        html.push("<label>Title<input name=\"title\" placeholder=\"Optional\"><span class=\"title-hint\"><span data-title-error role=\"alert\" hidden></span></span></label><label>Audience<select><option value=\"public\">Public</option><option value=\"hidden\">Signed-in only</option></select></label>")
+        let id="title-error-${escape(args[4])}"
+        html.push("<label>Title<input aria-describedby=\"$id\" name=\"title\" placeholder=\"Optional\"><span class=\"title-hint\"><span id=\"$id\" data-title-error role=\"alert\" hidden></span></span></label><label>Audience<select><option value=\"public\">Public</option><option value=\"hidden\">Signed-in only</option></select></label>")
     }
     html.push("<button type=\"button\">Remove</button><p role=\"status\" tabindex=\"-1\"></p><button type=\"button\" data-retry hidden>Retry file</button>")
-    html
+    std.json.encode(QueueItem {html,state:queue_row(error=="ok")})
 }
 
 priv fn canonical_tags(text: str) -> str {
@@ -563,17 +571,49 @@ test "quoted CSV values and upload size thresholds" {
     assert file_error("video/mp4","104857600") == "ok"
 }
 
-// Keep the editable CSV (including unfinished quotes) separate from the
-// normalized chips. Only an explicit chip removal rewrites the input.
+// A commit only appends to the exact draft CSV, so the existing chips are
+// a stable prefix. Only an explicit deletion rewrites the committed text.
 priv fn tag_chips(args:Vec<str>) -> str {
-    let values:Vec<str> = std.json.decode(canonical_tags(args[1])) ?? return "invalid"
-    if args.len()==2 {return std.json.encode(values)}
-    let keep:Vec<str> = []
-    for value in values {if value!=args[2] {keep.push(value.clone())}}
-    csv_tags(keep)
+    if args.len()<3 {return "null"}
+    let values:Vec<str> = std.json.decode(canonical_tags(args[1])) ?? return "null"
+    let index=std.num.parse_u64(args[2]) ?? return "null"
+    if args.len()==3 {
+        let keep:Vec<str> = []
+        for i in 0..values.len() {if i!=index {keep.push(values[i].clone())}}
+        return std.json.encode(csv_tags(keep))
+    }
+    let fresh=if args[3]=="true" {" data-new"} else {""}
+    let html=""
+    for i in index..values.len() {
+        let value=escape(values[i])
+        html.push("<button type=\"button\"$fresh aria-label=\"Remove tag $value\">#$value ×</button>")
+    }
+    // Dense pastes can expand beyond the bridge buffer. Leave them editable.
+    let result=std.json.encode(html)
+    if result.len()>8192+8*args[1].len() {return "null"}
+    result
 }
 
-test "draft chips remove one normalized tag and preserve quoted commas" {
-    assert tag_chips(["chips","cat, CAT, \"a,b\"","cat"])=="\"a,b\""
-    assert tag_chips(["chips","\"open"])=="invalid"
+test "draft chips append only new escaped tags and delete by normalized position" {
+    let html:str=std.json.decode(tag_chips(["chips","cat, CAT, \"a,b\", <tag>&","1","true"]))?
+    assert !html.contains("cat") && html.contains("data-new") && html.contains("Remove tag a,b")
+    assert html.contains("&lt;tag&gt;&amp;") && !html.contains("<tag>")
+    assert tag_chips(["chips","cat, CAT, \"a,b\"","0"])==std.json.encode("\"a,b\"")
+    assert tag_chips(["chips","cat","0"])==std.json.encode("")
+    assert tag_chips(["chips","cat, CAT","1","true"])==std.json.encode("")
+    assert tag_chips(["chips","\"open","0","false"])=="null"
+    let dense=""
+    for i in 0..300 {dense.push("$i,")}
+    assert tag_chips(["chips",dense,"0","true"])=="null"
+}
+
+test "queue markup, eligibility and detailed previews agree on file validation" {
+    let item:QueueItem=std.json.decode(queue_item(["queue-item","<file>","image/png","1","sample"]))?
+    assert item.state.valid && item.html.contains("&lt;file&gt;")
+    assert item.html.contains("aria-describedby=\"title-error-sample\"")
+    assert item.html.contains("id=\"title-error-sample\"")
+    let missing:QueueItem=std.json.decode(queue_item(["queue-item","file","","unavailable","sample"]))?
+    assert !missing.state.valid && !missing.html.contains("<input")
+    assert draft_preview(["draft-preview","","1"]).contains("Unsupported media format.")
+    assert draft_preview(["draft-preview","",""]).contains("Choose draft file")
 }
