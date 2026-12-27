@@ -86,10 +86,14 @@ export async function crop(board, article, mutate, visit, upload) {
     animations.push(nodes[node].animate(frames, timing));
   }
 
-  // Mark the current viewport separately from the selected area.
+  // Keep the last measured view across changes to the workspace size (e.g.
+  // folding coordinates on a phone). Never anchor to an in-flight transform.
+  let mapped;
+
   function updateMap() {
-    if (map.hidden || editor.hidden) return;
-    Object.assign(nodes.marker.style, viewPlan("map", surface.getBoundingClientRect(), clipBox()));
+    if (map.hidden || editor.hidden || surface.getAnimations().length) return;
+    mapped = { picture: measure("surface"), view: clipBox() };
+    Object.assign(nodes.marker.style, viewPlan("map", mapped.picture, mapped.view));
   }
 
   function layout() {
@@ -161,7 +165,21 @@ export async function crop(board, article, mutate, visit, upload) {
     lifetime.signal,
   );
 
-  const observer = new ResizeObserver(layout);
+  const observer = new ResizeObserver(() => {
+    if (editor.hidden) return;
+    const previous = mapped;
+    layout();
+
+    if (map.hidden || !previous) return;
+    const { picture, view } = previous;
+    const current = clipBox();
+
+    if (view.width === current.width && view.height === current.height) return;
+    settle();
+    viewport.scrollBy(viewPlan("reflow", picture, view, measure("surface"), current));
+    updateMap();
+  });
+
   observer.observe(viewport);
   dialog.onclose = () => {
     clearTimeout(pendingFocus);
@@ -315,6 +333,7 @@ export async function crop(board, article, mutate, visit, upload) {
         viewport.scrollBy(
           viewPlan("reveal", (handle ? target : overlay).getBoundingClientRect(), clipBox()),
         );
+        updateMap();
       },
       PanStart({ id }) {
         viewport.focus({ preventScroll: true });
