@@ -65,18 +65,6 @@ priv fn focus_order(return_link:bool) -> str {
     std.json.encode(selectors)
 }
 
-@derive(std.Json)
-priv struct DiscoveryStep {
-    priv action:str,
-    priv delay:u64=160,
-    priv label:str="Loading next meme…",
-    priv controls:str=r#".arrows button,.post-actions [value="continue"],.post-actions [value="back"]"#,
-}
-
-priv fn discovery_step(args:Vec<str>) -> str {
-    std.json.encode(DiscoveryStep {action:discovery_start(args)})
-}
-
 test "pending queue headings escape visible text and focus returns only to a declared opener" {
     let pending:VisitPlan=std.json.decode(visit_plan(["visit-plan","<queue>","true","false","false","true"]))?
     assert pending.heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")

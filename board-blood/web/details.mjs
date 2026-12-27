@@ -1,6 +1,5 @@
 import { guardEditor, restoreAction } from "./editor-session.mjs";
 import { labelCard } from "./interactions.mjs";
-import { attachTags } from "./navigation.mjs";
 
 export async function details(board, article, mutate, visit, checkViewer) {
   const id = article.dataset.post;
@@ -72,7 +71,6 @@ export async function details(board, article, mutate, visit, checkViewer) {
     }
 
     article.querySelector(".gif")?.setAttribute("aria-label", media.getAttribute("aria-label"));
-    attachTags(links, board);
     article.querySelector(":scope > .tags").replaceWith(links);
 
     return rows[0];

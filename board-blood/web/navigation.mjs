@@ -1,54 +1,39 @@
+import { getJson, readScope } from "../platform/effects.mjs";
 import { cardAt, cardBounds, rememberSize } from "./motion.mjs";
 import { browser } from "./runtime.mjs";
 
 const nav = globalThis.navigation;
-const path = (url) => url.pathname + url.search;
+const endpoints = { next: "/api/next", random: "/api/random", search: "/api/search" };
 
-function context(board, raw, level = "root") {
-  if (level === "root" && !board.plan("return-path", raw)) return;
-  const url = URL.parse(raw, location.origin);
+// Snapshot the current address and at most profile → post → discovery.
+// Blood checks every raw reference, including ambiguous aliases, before use.
+function addresses() {
+  const chain = [];
+  let url = new URL(location.href);
 
-  if (!url || url.origin !== location.origin) return;
-  const hop = board.plan("return-hop", url.pathname, level, ...[...url.searchParams].flat());
+  while (url?.origin === location.origin && chain.length < 4) {
+    const { pathname: path, search, searchParams } = url;
+    chain.push({ path, search, params: [...searchParams] });
+    const parent = searchParams.get("returnTo") ?? searchParams.get("from");
 
-  if (!hop || (hop.parent && !context(board, hop.parent, hop.level))) return;
-
-  if (hop.clear) url.search = "";
-
-  return { url, label: hop.label };
-}
-
-function parent(board) {
-  const params = new URL(location.href).searchParams;
-  const candidates = [...params.getAll("returnTo"), ...params.getAll("from")];
-
-  if (candidates.length === 1) return context(board, candidates[0]);
-}
-
-export function attachTags(app, board) {
-  for (const a of app.querySelectorAll("a[data-tag]")) {
-    a.href = `/search?${new URLSearchParams({ q: board("tag-query", a.dataset.tag) })}`;
+    if (!parent) break;
+    url = URL.parse(parent, location.origin);
   }
+
+  return JSON.stringify(chain);
 }
 
 export function attachNavigation(app, board) {
-  const current = new URL(location.href);
-  const origin = parent(board);
+  const reports = [...app.querySelectorAll("[data-login-report]")];
+  const ids = reports.map((link) => link.dataset.loginReport);
+  const links = board.plan("visit-links", addresses(), ...ids);
   const back = app.querySelector("#return");
 
-  for (const link of app.querySelectorAll("[data-login-report]")) {
-    const target = new URL(current);
-    target.searchParams.set("report", link.dataset.loginReport);
-    const destination = path(target);
+  for (const [i, href] of links.reports.entries()) if (href) reports[i].href = href;
 
-    if (board("login-destination", destination) === destination) {
-      link.href = `/login?${new URLSearchParams({ return: destination })}`;
-    }
-  }
-
-  if (back && origin) {
-    back.href = origin.url.href;
-    back.textContent = origin.label;
+  if (back && links.back.href) {
+    back.href = links.back.href;
+    back.textContent = links.back.label;
 
     const entry = nav
       ?.entries()
@@ -63,143 +48,102 @@ export function attachNavigation(app, board) {
       };
   }
 
-  attachTags(app, board);
-
-  const source = context(board, path(current)) ?? context(board, current.pathname);
-
-  if (!source) return;
+  if (!links.source) return;
 
   for (const a of app.querySelectorAll('main a[href^="/meme/"],main a[href^="/profile/"]')) {
     if (a === back) continue;
     // Appended links can still belong to an inert template document.
-    const target = new URL(a.getAttribute("href"), current);
-    target.searchParams.set("returnTo", path(source.url));
-    a.setAttribute("href", path(target));
+    const target = new URL(a.getAttribute("href"), location.href);
+    target.searchParams.set("returnTo", links.source);
+    a.setAttribute("href", target.pathname + target.search);
   }
 }
 
 export function searchOrigin(board) {
-  const origin = parent(board)?.url;
-
-  const params = new URL(location.href).searchParams;
-
-  return board.plan(
-    "transcript-origin",
-    origin?.pathname ?? "",
-    origin?.searchParams.get("q") ?? "",
-    params.has("from"),
-    ...params.getAll("focus"),
-  );
+  return board.plan("transcript-origin", addresses());
 }
 
-function destination(plan, current) {
-  const url = new URL(plan.path, current);
-
-  if (plan.origin) url.searchParams.set("returnTo", plan.origin);
-
-  return url;
-}
-
-export async function afterDeletion(board, id, random, signal) {
-  const current = new URL(location.href);
-  const origin = parent(board)?.url;
-  const args = ["replacement", random, id, origin ? path(origin) : ""];
-  const plan = board.plan(...args);
-
-  if (plan.path) return destination(plan, current);
-
-  // Removal already committed: a failed read must still leave the deleted post.
-  const row = await discover(board, id, true, signal).catch(() => null);
-
-  return destination(board.plan(...args, row?.id ?? ""), current);
-}
-
-let pending;
+const pending = readScope();
 let upcoming;
 let movement;
 
 export const discovering = () => Boolean(movement);
 
 export function cancelStep() {
-  pending?.abort();
+  pending.abort();
   upcoming = null;
   movement?.();
 }
 
-async function discover(board, id, random, signal, origin = random ? null : parent(board)?.url) {
-  const { endpoint, params, timeout } = board.plan(
-    "continuation",
-    origin?.pathname || "",
-    random,
-    origin?.searchParams.get("q") || "",
-    origin?.searchParams.get("type") || "",
-    id,
-  );
+function planStep(board, input) {
+  return board.plan("discovery-step", JSON.stringify(input), addresses());
+}
 
-  const response = await fetch(`/api/${endpoint}?${new URLSearchParams(params)}`, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
-  });
+async function discover(request, signal) {
+  const { rows } = await getJson(endpoints, request, signal);
 
-  if (!response.ok) throw Error(String(response.status));
-  const { rows } = await response.json();
+  return rows[0] ?? {};
+}
 
-  return rows[0];
+function follow(board, ticket, row, current) {
+  const dialog = Boolean(document.querySelector("dialog[open]"));
+
+  return board.plan("follow", JSON.stringify(ticket), row?.id ?? "", !row, current, dialog);
+}
+
+export async function afterDeletion(board, id, random, signal) {
+  const { request, ticket } = planStep(board, { id, random, removed: true });
+  const row = request && (await discover(request, signal).catch(() => null));
+
+  return follow(board, ticket, row, !signal.aborted).path;
 }
 
 // Keep one candidate in this document. The destination still makes a
 // fresh authorized request, including after a viewer or visibility change.
-export function warmNext(board, id, random) {
+export async function warmNext(board, id, random) {
   cancelStep();
-  pending = new AbortController();
-  const { signal } = pending;
-  const result = discover(board, id, random, signal);
-  upcoming = { id, random, result };
-  result
-    .then((row) => {
-      if (!row || signal.aborted) return;
-      const plan = board("preload", id, row.id ?? "", row.kind ?? "", row.revision ?? "");
+  const signal = pending.start();
+  const { ticket, request } = planStep(board, { id, random });
+  const result = discover(request, signal);
+  upcoming = { ticket, result };
 
-      if (plan === "skip") return;
-      const { video, source } = JSON.parse(plan);
-      const media = video ? document.createElement("video") : new Image();
+  try {
+    const row = await result;
 
-      if (video) media.preload = "metadata";
-      else media.onload = () => rememberSize(media);
-      signal.addEventListener(
-        "abort",
-        () => {
-          media.removeAttribute("src");
+    if (signal.aborted) return;
+    const plan = board("preload", id, row.id ?? "", row.kind ?? "", row.revision ?? "");
 
-          if (video) media.load();
-        },
-        { once: true },
-      );
-      media.src = source;
-    })
-    .catch(() => {
-      if (!signal.aborted) upcoming = null;
-    });
+    if (plan === "skip") return;
+    const { video, source } = JSON.parse(plan);
+    const media = video ? document.createElement("video") : new Image();
+
+    if (video) media.preload = "metadata";
+    else media.onload = () => rememberSize(media);
+    signal.addEventListener(
+      "abort",
+      () => {
+        media.removeAttribute("src");
+
+        if (video) media.load();
+      },
+      { once: true },
+    );
+    media.src = source;
+  } catch {
+    if (!signal.aborted) upcoming = null;
+  }
 }
 
 export async function nextPost(board, id, random) {
-  const step = board.plan(
-    "discovery-step",
-    discovering(),
-    id,
-    random,
-    upcoming?.id ?? "",
-    upcoming?.random,
-  );
+  const step = planStep(board, { id, random, busy: discovering(), upcoming: upcoming?.ticket });
 
-  const { action, controls: selector, label, delay } = step;
-
-  if (action === "ignore") return;
-
+  if (!step) return;
+  const { ticket, request, controls: selector, label, delay } = step;
   const controls = [...document.querySelectorAll(selector)].filter((button) => !button.disabled);
   const status = document.querySelector("#status");
 
   const timer = setTimeout(() => {
-    if (movement === release) status.textContent = label;
+    status.textContent = label;
   }, delay);
 
   function release() {
@@ -212,58 +156,31 @@ export async function nextPost(board, id, random) {
     if (status.textContent === label) status.replaceChildren();
   }
 
-  if (action === "read") {
-    cancelStep();
-    pending = new AbortController();
-  }
-
+  if (request) cancelStep();
   movement = release;
 
   for (const button of controls) button.disabled = true;
 
   try {
-    await follow(board, id, random, pending.signal);
+    const href = location.href;
+    const signal = request ? pending.start() : pending.signal;
+    const result = request ? discover(request, signal) : upcoming.result;
+    const row = await result.catch(() => null);
+    const plan = follow(board, ticket, row, !signal.aborted && location.href === href);
+
+    if (plan.error) {
+      upcoming = null;
+      throw Error(plan.error);
+    }
+
+    if (!plan.path) return;
+
+    if (!nav || !plan.step) return location.assign(plan.path);
+    const state = { previousPost: nav.currentEntry.key };
+    await nav.navigate(plan.path, { state, info: "detail-step" }).committed;
   } finally {
     release();
   }
-}
-
-async function follow(board, id, random, signal) {
-  const current = new URL(location.href);
-  const origin = parent(board)?.url;
-  const source = context(board, path(current)) ?? context(board, current.pathname);
-  let row;
-  let outcome = "ok";
-
-  try {
-    row = await (upcoming?.result ?? discover(board, id, random, signal, origin));
-  } catch {
-    outcome = "failed";
-  }
-
-  const plan = board.plan(
-    "follow",
-    id,
-    row?.id ?? "",
-    random,
-    source ? path(source.url) : "",
-    origin ? path(origin) : "",
-    outcome,
-    !signal.aborted && location.href === current.href,
-    Boolean(document.querySelector("dialog[open]")),
-  );
-
-  if (plan.error) {
-    upcoming = null;
-    throw Error(plan.error);
-  }
-
-  if (!plan.path) return;
-  const target = destination(plan, current);
-
-  if (!nav || !plan.step) return location.assign(target);
-  const state = { previousPost: nav.currentEntry.key };
-  await nav.navigate(target.href, { state, info: "detail-step" }).committed;
 }
 
 const placesKey = "the-board:places";

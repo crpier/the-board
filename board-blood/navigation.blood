@@ -238,24 +238,6 @@ priv fn random_mode(key:str,value:str) -> bool {
     (key=="mode" && value=="random") || (key=="random" && value=="1")
 }
 
-// Only the selected search result carries transcript focus into playback.
-// The original preview's `from` links predate this parameter.
-priv fn transcript_origin(args:Vec<str>) -> str {
-    let focused=args.len()==5 && args[4]=="transcript"
-    let legacy=args.len()==4 && args[3]=="true"
-    if (focused || legacy) && args[1]=="/search" {return std.json.encode(args[2])}
-    std.json.encode("")
-}
-
-test "transcript focus cannot leak to subsequent posts or repeated parameters" {
-    let args:Vec<str> = ["transcript-origin","/search","meeting","false"]
-    assert transcript_origin(args)==std.json.encode("")
-    args.push("transcript")
-    assert transcript_origin(args)==std.json.encode("meeting")
-    args.push("transcript")
-    assert transcript_origin(args)==std.json.encode("")
-}
-
 priv fn random_destination(id:str) -> str {
     if id=="" || !valid_submission(id) {return "/"}
     "/meme/$id?mode=random"
@@ -326,90 +308,6 @@ priv fn continuation(origin: str, random: bool, q:str, kind:str) -> str {
         if q.trim()=="" && (kind=="image" || kind=="gif" || kind=="video") {return "search"}
     }
     "next"
-}
-
-@derive(std.Json)
-priv struct DiscoveryRequest {
-    priv endpoint: str,
-    priv params: Vec<Vec<str>>,
-    priv timeout: u64,
-}
-
-priv fn discovery_request(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let endpoint=continuation(args[1],args[2]=="true",args[3],args[4])
-    let params: Vec<Vec<str>> = []
-    params.push(["id",args[5].clone()])
-    if endpoint=="search" {
-        params.push(["q",args[3].clone()])
-        if args[4]!="" {params.push(["type",args[4].clone()])}
-        params.push(["cursor",args[5].clone()])
-    }
-    std.json.encode(DiscoveryRequest {endpoint,params,timeout:10000})
-}
-
-@derive(std.Json)
-priv struct Destination { priv path: str, priv origin: str, priv error: str, priv step:bool }
-
-// A Random click on an ordinary detail must not consume the Latest candidate.
-priv fn discovery_start(args:Vec<str>) -> str {
-    if args.len()!=6 || args[1]=="true" {return "ignore"}
-    if args[2]!="" && args[2]==args[4] && args[3]==args[5] {"reuse"} else {"read"}
-}
-
-test "discovery reuses only the current post and mode while unlocked" {
-    let args:Vec<str> = ["discovery-start","false","first","true","first","false"]
-    assert discovery_start(args)=="read"
-    args[5]="true"
-    assert discovery_start(args)=="reuse"
-    args[1]="true"
-    assert discovery_start(args)=="ignore"
-    args[1]="false"
-    args[2]="second"
-    assert discovery_start(args)=="read"
-}
-
-priv fn follow_post(args:Vec<str>) -> str {
-    if args.len()!=9 {return "invalid"}
-    let result=Destination {path:"",origin:"",error:"",step:false}
-    let candidate=args[2]
-    if args[7]!="true" || args[8]=="true" {return std.json.encode(result)}
-    if args[6]!="ok" || !valid_submission(candidate) {
-        result.error="Couldn’t load the next meme."
-    } else if candidate=="" || candidate==args[1] {
-        result.error="No next meme."
-    } else {
-        let random=args[3]=="true"
-        result.step=args[1]!="" && valid_submission(args[1])
-        result.path=if random {random_destination(candidate)} else {"/meme/$candidate"}
-        // Starting Random from a profile should return to that profile,
-        // even if the profile itself was opened from a different post.
-        if random && args[4]!="" && !args[4].starts_with("/meme/") {result.origin=args[4].clone()}
-        else {result.origin=args[5].clone()}
-    }
-    std.json.encode(result)
-}
-
-test "discovery preserves format, distinguishes failures and ignores stale responses" {
-    let args: Vec<str> = std.json.decode(r#"["continuation","/search","false","","gif","first"]"#)?
-    let request:DiscoveryRequest=std.json.decode(discovery_request(args))?
-    assert request.endpoint=="search" && request.params[3][1]=="first"
-    let move_args: Vec<str> = std.json.decode(r#"["follow","first","second","true","/profile/u?returnTo=/meme/a","/meme/a","ok","true","false"]"#)?
-    let selected:Destination=std.json.decode(follow_post(move_args))?
-    assert selected.path=="/meme/second?mode=random" && selected.origin==move_args[4]
-    move_args[2]="first"
-    let repeated:Destination=std.json.decode(follow_post(move_args))?
-    assert repeated.path=="" && repeated.error=="No next meme."
-    move_args[6]="failed"
-    let failed:Destination=std.json.decode(follow_post(move_args))?
-    assert failed.error=="Couldn’t load the next meme."
-    move_args[7]="false"
-    let stale:Destination=std.json.decode(follow_post(move_args))?
-    assert stale.path=="" && stale.error==""
-    move_args[7]="true"
-    move_args[8]="true"
-    let editing:Destination=std.json.decode(follow_post(move_args))?
-    assert editing.path=="" && editing.error==""
 }
 
 test "page routes are closed and legacy filters survive navigation" {
@@ -492,37 +390,6 @@ priv fn completion(args:Vec<str>) -> str {
     std.json.encode(Completion {effect,message:if retry {""} else {message},undo,reflow,notice,duration:8000})
 }
 
-// Keep a Random session only when the replacement is a different post.
-// The browser already checked the complete parent chain before passing it.
-priv fn replacement(args:Vec<str>) -> str {
-    if args.len()!=4 && args.len()!=5 {return "null"}
-    let target=Destination {path:if args[3]=="" {"/"} else {args[3].clone()},origin:"",error:"",step:false}
-    if args[1]=="true" {
-        if args.len()==4 {target.path=""}
-        else if args[4]!="" && args[4]!=args[2] && valid_submission(args[4]) {
-            target.path=random_destination(args[4])
-            target.origin=args[3].clone()
-        }
-    }
-    std.json.encode(target)
-}
-
-test "random deletion preserves the origin but never reopens a removed post" {
-    let args:Vec<str> = ["replacement","true","first","/search?q=tree"]
-    let pending:Destination=std.json.decode(replacement(args))?
-    assert pending.path==""
-    args.push("second")
-    let next:Destination=std.json.decode(replacement(args))?
-    assert next.path=="/meme/second?mode=random" && next.origin==args[3]
-    args[4]="first"
-    let back:Destination=std.json.decode(replacement(args))?
-    assert back.path==args[3] && back.origin==""
-    args[4]=""
-    assert replacement(args)==std.json.encode(back)
-    let latest:Destination=std.json.decode(replacement(["replacement","false","first",""]))?
-    assert latest.path=="/"
-}
-
 test "owner deletion offers undo and moderator removal is final" {
     let args: Vec<str> = std.json.decode(r#"["complete","delete","meme","post",""]"#)?
     args[4]=r#"{"id":"post","processing":false}"#
@@ -574,72 +441,13 @@ priv fn return_path(raw:str) -> bool {
     true
 }
 
-// URL decoding belongs to the browser. Each hop narrows the allowed
-// parent routes: profile -> post -> discovery, never a cycle.
-@derive(std.Json)
-priv struct ReturnHop { priv label: str, priv parent: str, priv level: str, priv clear: bool }
-
-priv fn return_hop(args:Vec<str>) -> str {
-    if args.len()<3 || args.len()%2==0 {return "null"}
-    let path=args[1]
-    let label=return_label(path)
-    if label=="invalid" {return "null"}
-    let profile=path.starts_with("/profile/")
-    let post=path.starts_with("/meme/")
-    if (profile && args[2]!="root") || (post && args[2]=="discovery") {return "null"}
-    let keys: Vec<str> = []
-    let result=label.clone()
-    let parent=""
-    let search=false
-    let i:u64=3
-    while i<args.len() {
-        let key=match args[i] {"from"=>"returnTo","random"=>"mode",_=>args[i].clone()}
-        for seen in keys {if seen==key {return "null"}}
-        keys.push(key.clone())
-        let value=args[i+1]
-        let ok=match key {
-            "returnTo"=>{parent=value.clone();(profile || post) && return_path(value)},
-            "q"=>{search=value.trim()!="" || search;path=="/search" && value.len()<=1024},
-            "type"=>{search=true;(path=="/search" || path=="/") && (value=="image" || value=="gif" || value=="video")},
-            "sort"=>(profile || path=="/") && value=="top",
-            "mode"=>post && random_mode(args[i],value),
-            "focus"=>post && value=="transcript",
-            "tab"=>{
-                result=match value {
-                    "safety"=>"Back to safety flags","duplicates"=>"Back to duplicate suggestions",
-                    "indexing" | "failures"=>"Back to indexing failures",_=>return "null",
-                }
-                path=="/admin"
-            },
-            _=>false,
-        }
-        if !ok {return "null"}
-        i+=2
-    }
-    if path=="/search" && !search {return "null"}
-    std.json.encode(ReturnHop {label:result,parent,level:if profile {"profile"} else {"discovery"},clear:path=="/"})
-}
-
-test "return hops reject cycles, duplicate aliases and unrelated state" {
-    let args: Vec<str> = std.json.decode(r#"["return-hop","/meme/a","profile","returnTo","/"]"#)?
-    let hop:ReturnHop=std.json.decode(return_hop(args))?
-    assert hop.label=="Back to post" && hop.parent=="/" && hop.level=="discovery"
-    assert !return_path("//other/meme/a")
-    args[2]="discovery"
-    assert return_hop(args)=="null"
-    args[2]="root"
-    args.push("from")
-    args.push("/")
-    assert return_hop(args)=="null"
-    assert return_label("/profile/a/b")=="invalid"
-}
-
 priv fn tag_links(text: str) -> str {
     let values: Vec<str> = std.json.decode(canonical_tags(text)) ?? []
     let html = "<p class=\"tags\">"
     for tag in values {
         let value = escape(tag)
-        html.push("<a data-tag=\"$value\" href=\"/search\">$value</a> ")
+        let href=with_query("/search","q","tag:${search_literal(tag)}")
+        html.push("<a data-tag=\"$value\" href=\"${escape(href)}\">$value</a> ")
     }
     html.push("</p>")
     html
