@@ -2,40 +2,25 @@ namespace board_blood
 
 // A report replaces only the form that submitted it. Keep unrelated
 // moderation actions and don't remount an article that may be playing.
-@derive(Copy,std.Json)
-priv struct ReceiptSite {
-    priv post:bool,
-    priv focused:bool,
-    priv remaining:bool,
-}
-
 @derive(std.Json)
 priv struct ReceiptPatch {
-    priv before:str,
-    priv remove:Vec<str>,
+    priv selector:str,
+    priv before:str="",
+    priv remove:Vec<str> = [],
     priv focus:str,
 }
 
-priv fn report_patch(site:ReceiptSite) -> ReceiptPatch {
-    let patch = ReceiptPatch {before:"",remove:[],focus:""}
-    if site.post {
-        patch.before = ".overflow"
-        if !site.remaining {patch.remove = [".commands", ".overflow"]}
-        if site.focused {
-            patch.focus = if site.remaining {".overflow"} else {".report-receipt"}
-        }
-    } else {
-        if !site.remaining {patch.remove = [".template-trigger", ".template-menu"]}
-        if site.focused {
-            patch.focus = if site.remaining {".template-trigger"} else {":scope > a"}
-        }
-    }
-    patch
-}
-
-priv fn receipt_patch(raw:str) -> str {
-    let site:ReceiptSite = std.json.decode(raw) ?? return "invalid"
-    std.json.encode(report_patch(site))
+// First match after removal, so that the reporting form's own submitter
+// never counts as a surviving menu action. A repeated card can have a
+// different menu without requiring another round trip to the application.
+priv fn report_patches() -> Vec<ReceiptPatch> {
+    let remaining=r#":has(.commands :is(button,a),.template-menu [value="discard"])"#
+    [
+        ReceiptPatch {selector:"[data-post]$remaining",before:".overflow",focus:".overflow"},
+        ReceiptPatch {selector:"[data-post]",before:".overflow",remove:[".commands",".overflow"],focus:".report-receipt"},
+        ReceiptPatch {selector:remaining.clone(),focus:".template-trigger"},
+        ReceiptPatch {selector:"*",remove:[".template-trigger",".template-menu"],focus:":scope > a"},
+    ]
 }
 
 priv fn report_notice(message:str) -> str {
@@ -71,17 +56,10 @@ priv fn undo_notice(message:str) -> str {
 }
 
 test "report receipt leaves a useful focus target for every menu shape" {
-    let site = ReceiptSite {post:true,focused:true,remaining:false}
-    let ordinary = report_patch(site)
-    assert ordinary.focus == ".report-receipt" && ordinary.remove.contains(".overflow")
-    site.remaining = true
-    let moderator = report_patch(site)
-    assert moderator.focus == ".overflow" && moderator.remove.len() == 0
-    site.post = false
-    assert report_patch(site).focus == ".template-trigger"
-    site.remaining = false
-    let template = report_patch(site)
-    assert template.focus == ":scope > a" && template.remove.contains(".template-menu")
-    site.focused = false
-    assert report_patch(site).focus == ""
+    let patches=report_patches()
+    assert patches[0].focus==".overflow" && patches[0].remove.is_empty()
+    assert patches[1].focus==".report-receipt" && patches[1].remove.contains(".overflow")
+    assert patches[2].focus==".template-trigger" && patches[2].remove.is_empty()
+    assert patches[3].focus==":scope > a" && patches[3].remove.contains(".template-menu")
+    assert patches[3].selector=="*"
 }

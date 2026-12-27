@@ -1,6 +1,6 @@
 import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
 import { bindCommands, delay, postForm, readScope } from "../platform/effects.mjs";
-import { beginAccountWrite, prepareSettings, reviewLanding, showSettings } from "./account.mjs";
+import { beginAccountWrite, prepareSettings, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
 import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
@@ -921,36 +921,38 @@ function offerUndo({ notice, duration, undo }, id) {
   send({ Offer: { duration, confirmation } });
 }
 
+// Every continuation observes the live tab, never the state before an await.
+function submitPlan(operation, snapshot) {
+  return board.plan(operation, JSON.stringify({ state, ...snapshot }));
+}
+
 async function mutate(action, id, fields) {
   const source = location.href;
-  const owner = state.account;
+  const ticket = board.plan("begin-write", action, id, state.account);
   let { signal } = journey;
   let settle;
 
-  const feedback = bindCommands({
+  const execute = bindCommands({
     Announce: ({ message, duration }) => announce(message, duration),
     Undo: (offer) => offerUndo(offer, id),
-  });
-
-  const execute = bindCommands({
     Reject({ message }, error) {
       throw message ? Error(message) : error;
     },
-    Finish({ notice }) {
-      settle?.();
-
-      if (notice) feedback(notice);
+    Settle: () => settle?.(),
+    Remember({ pages }) {
+      position = rememberPosition(board, app, pages);
+      beginRestore();
     },
-    Reported({ cards, remaining, notice }) {
+    Measure() {
+      settle = reflow(app);
+    },
+    Reported({ cards, form, patches, notice }) {
       for (const card of app.querySelectorAll(cards)) {
-        const form = card.querySelector("[data-report]");
-        const focused = Boolean(form?.contains(document.activeElement));
-        form?.closest(":popover-open")?.hidePopover();
-        form?.remove();
-
-        const post = card.hasAttribute("data-post");
-        const site = { post, focused, remaining: Boolean(card.querySelector(remaining)) };
-        const patch = board.plan("receipt-patch", JSON.stringify(site));
+        const report = card.querySelector(form);
+        const focused = report?.contains(document.activeElement);
+        report?.closest(":popover-open")?.hidePopover();
+        report?.remove();
+        const patch = patches.find(({ selector }) => card.matches(selector));
         const before = patch.before && card.querySelector(patch.before);
 
         if (before) before.insertAdjacentHTML("beforebegin", notice);
@@ -958,7 +960,7 @@ async function mutate(action, id, fields) {
 
         for (const selector of patch.remove) card.querySelector(selector)?.remove();
 
-        if (patch.focus) focusTarget(card.querySelector(patch.focus));
+        if (focused) focusTarget(card.querySelector(patch.focus));
       }
     },
     Open({ path }) {
@@ -986,30 +988,21 @@ async function mutate(action, id, fields) {
 
       return send("Mounted");
     },
-    async Refresh({ pages, measure }) {
-      if (pages) {
-        position = rememberPosition(board, app, pages);
-        beginRestore();
-      }
-
-      if (measure) settle = reflow(app);
-      await load();
-
-      return send("Mounted");
-    },
+    Refresh: () => load().then(() => send("Mounted")),
   });
 
   function send(event, error) {
     const sameUrl = location.href === source;
-    const snapshot = { action, id, owner, state, event, aborted: signal.aborted, sameUrl };
-    const command = board.plan("complete", JSON.stringify(snapshot));
+    const { aborted } = signal;
+    const commands = submitPlan("complete", { ticket, event, aborted, sameUrl });
+    let result;
 
-    if (command) return execute(command, error);
+    for (const command of commands) result = execute(command, error);
+
+    return result;
   }
 
-  const deadline = Number(board("editor-deadline", "write"));
-
-  return confirmed(write(action, id, fields), deadline).then(
+  return confirmed(write(action, id, fields), ticket.deadline).then(
     (result) => {
       const reply = JSON.stringify(result);
       const { route, random, stream } = page;
@@ -1045,46 +1038,41 @@ app.addEventListener("submit", (event) => {
 async function submit(event) {
   const { target: form, submitter: button } = event;
 
-  const command = board.plan(
-    "form",
-    JSON.stringify({
-      native: form.hasAttribute("action"),
-      action: button?.value ?? "",
-      form: form.id,
-      visit: state.visit,
-      generation: state.generation,
-      route,
-      discovery,
-      busy: button?.ariaBusy === "true",
-    }),
-  );
+  const intent = {
+    native: form.hasAttribute("action"),
+    action: button?.value ?? "",
+    form: form.id,
+    id: button?.dataset.id ?? "",
+    visit: state.visit,
+    route,
+    discovery,
+    busy: button?.ariaBusy === "true",
+  };
+
+  const command = board.plan("form", JSON.stringify(intent));
 
   if (command === "native") return;
   event.preventDefault();
-
-  if (command === "ignore") return;
-
-  if (command === "back") return history.back();
-
-  if (command === "focusSearch") return app.querySelector("nav input[type=search]").focus();
-
-  if (command === "continuePost")
-    return nextPost(board, button.dataset.id, page.random).catch((error) => {
-      if (error.name !== "AbortError") showError(error);
-    });
 
   return runSubmit(command, event);
 }
 
 const runSubmit = bindCommands({
-  async edit({ editor }, { submitter: button }) {
+  ignore() {},
+  back: () => history.back(),
+  focusSearch: ({ target }) => app.querySelector(target).focus(),
+  continuePost: ({ id }) =>
+    nextPost(board, id, page.random).catch((error) => {
+      if (error.name !== "AbortError") showError(error);
+    }),
+  async edit({ editor, article: selector, blocker }, { submitter: button }) {
     cancelStep();
     transient?.remove();
     app.dispatchEvent(new Event("editing"));
     const module = await (editor === "crop" ? import("./crop.mjs") : import("./details.mjs"));
-    const article = button.closest("article");
+    const article = button.closest(selector);
 
-    if (!article?.isConnected || document.querySelector("dialog[open]")) return;
+    if (!article?.isConnected || document.querySelector(blocker)) return;
 
     const services = {
       crop: (id, fields, signal) => write("crop-upload", id, fields, { signal }),
@@ -1099,86 +1087,78 @@ const runSubmit = bindCommands({
 
     return module[editor](board, article, mutate, journey.signal, services[editor]);
   },
-  share({ lease }, event) {
-    const { signal } = clipboard;
-    const article = event.submitter.closest("article");
-
-    const copy = async () => ({ copied: await copyMedia(board, article, signal) });
-
-    return commitForm(event, copy, lease, signal);
-  },
-  cursor({ parameter }, { submitter: button }) {
-    url.searchParams.set(parameter, button.dataset.id);
+  cursor({ parameter, value }) {
+    url.searchParams.set(parameter, value);
     location.assign(url);
   },
-  append({ lease }, event) {
-    const append = async () => ({
-      appended: await appendPage(event.submitter.dataset.id, reading.signal, browsing),
-    });
-
-    return commitForm(event, append, lease);
-  },
-  create({ action }, event) {
-    return commitForm(event, () => publish(event.target, action));
-  },
-  async write({ action, visit, group }, event) {
+  commit: ({ job }, event) => commitForm(job, event),
+  async confirm({ job, visit, group, report, post, heading }, event) {
     const { target: form, submitter: button } = event;
-
-    const commit = () =>
-      commitForm(event, () => mutate(action, button.dataset.id || "", new FormData(form)));
-
+    const commit = () => commitForm(job, event);
     const label = form.dataset.confirm ?? button.textContent;
 
     const title =
-      form.querySelector(".review-report strong")?.textContent ??
-      button.closest("article[data-post]")?.querySelector("h1,h2,h3")?.textContent;
+      form.querySelector(report)?.textContent ??
+      button.closest(post)?.querySelector(heading)?.textContent;
 
     const comparison = button.closest(group);
     const index = comparison ? [...app.querySelectorAll(group)].indexOf(comparison) : -1;
-    const confirmed = await confirmAction(board, label, action, commit, title);
+    const confirmed = await confirmAction(board, label, job.Write.action, commit, title);
 
     if (index < 0) return;
     const vacant = document.activeElement === document.body;
-    const exit = { visit, current: state.visit, confirmed, vacant };
-    const focus = board.plan("submit-focus", JSON.stringify(exit));
+    const rows = app.querySelectorAll(group);
+
+    const count = rows.length;
+    const focus = submitPlan("submit-focus", { visit, confirmed, vacant, index, count });
 
     if (!focus) return;
-    const { target } = reviewLanding(focus.mode, app.querySelectorAll(group), index);
+    const target = rows[focus.index]?.querySelector(focus.target);
     (target ?? app.querySelector(focus.fallback))?.focus();
   },
 });
 
-async function commitForm({ target: form, submitter: button }, commit, lease, signal) {
+async function commitForm(job, { target: form, submitter: button }) {
   const output = form.querySelector("[data-write-error]");
-  lease ??= board.plan(
-    "submit-lease",
-    JSON.stringify({
-      visit: state.visit,
-      connected: button.isConnected,
-      disabled: button.disabled,
-      unavailable: button.ariaDisabled === "true",
-      busy: button.ariaBusy === "true",
-      account: form.hasAttribute("data-account-action"),
-      output: Boolean(output),
-      label: button.textContent,
-      sending: button.dataset.sending ?? "",
-      retry: button.dataset.retry ?? "",
-    }),
-  );
 
-  if (!lease || (lease.scope && dispatch(lease.scope.start) === "ignore")) return;
-  const finish = lease.scope && beginAccountWrite(button);
+  const trigger = {
+    connected: button.isConnected,
+    disabled: button.disabled,
+    unavailable: button.ariaDisabled === "true",
+    busy: button.ariaBusy === "true",
+    account: form.hasAttribute("data-account-action"),
+    output: Boolean(output),
+    label: button.textContent,
+    sending: button.dataset.sending ?? "",
+    retry: button.dataset.retry ?? "",
+  };
+
+  const lease = submitPlan("submit-lease", { job, trigger });
+
+  if (!lease) return;
+  state = lease.state;
+  const finish = lease.account ? beginAccountWrite(button) : undefined;
   const nodes = { button, output, status };
+  const { signal } = clipboard;
+
+  const commit = bindCommands({
+    Copy: async ({ article }) => ({
+      copied: await copyMedia(board, button.closest(article), signal),
+    }),
+    Append: async ({ after }) => ({ appended: await appendPage(after, reading.signal, browsing) }),
+    Create: ({ action }) => publish(form, action, lease.publication),
+    Write: ({ action }) => mutate(action, button.dataset.id || "", new FormData(form)),
+  });
+
   button.setAttribute(lease.attribute, "true");
   applyControls(nodes, lease.controls);
   let result, failure;
 
   try {
-    result = await commit();
+    result = await commit(job);
   } catch (error) {
     failure = error;
   } finally {
-    if (lease.scope) dispatch(lease.scope.end);
     button.removeAttribute(lease.attribute);
   }
 
@@ -1189,10 +1169,11 @@ async function commitForm({ target: form, submitter: button }, commit, lease, si
     inline: Boolean(output && form.isConnected),
     visible: output?.hidden === false,
     failed: Boolean(failure),
-    aborted: signal?.aborted,
+    aborted: signal.aborted,
   };
 
-  const plan = board.plan("submit-result", JSON.stringify(observation));
+  const plan = submitPlan("submit-result", { result: observation });
+  state = plan.state;
   applyControls(nodes, plan.controls);
 
   if (plan.announcement) announce(plan.announcement);
@@ -1203,25 +1184,17 @@ async function commitForm({ target: form, submitter: button }, commit, lease, si
   if (plan.propagate) throw failure;
 }
 
-async function publish(form, action) {
+async function publish(form, action, publication) {
   const editor = creator;
-  const { generation, visit, account: owner } = state;
 
   const post = await editor.submit(action, (step, fields, signal) =>
-    write(step, "", fields, { owner, signal }),
+    write(step, "", fields, { owner: publication.owner, signal }),
   );
 
   if (!post) return;
-
-  const destination = board.plan(
-    "creator-destination",
-    JSON.stringify({
-      retained: editor === creator,
-      connected: form.isConnected,
-      current: generation === state.generation && visit === state.visit,
-      post,
-    }),
-  );
+  const retained = editor === creator;
+  const connected = form.isConnected;
+  const destination = submitPlan("creator-destination", { retained, connected, publication, post });
 
   if (destination === "ignore") return;
 
@@ -1238,11 +1211,12 @@ async function publish(form, action) {
 
   try {
     if (destination.navigate) {
-      const { width, height } = form.querySelector(".workspace > canvas");
+      const { path, id, owner, canvas } = destination.navigate;
+      const { width, height } = form.querySelector(canvas);
       // Leave the inert review intact until navigation replaces it.
       editor.suspend();
-      history.pushState({}, "", destination.navigate.path);
-      await navigate([], 1, { owner, id: destination.navigate.id, aspect: `${width} / ${height}` });
+      history.pushState({}, "", path);
+      await navigate([], 1, { owner, id, aspect: `${width} / ${height}` });
     }
   } finally {
     editor.dispose();

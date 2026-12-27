@@ -13,7 +13,7 @@ priv fn mutation(args: Vec<str>) -> str {
     let plan = blood_web.PostForm {
         endpoint: action.clone(), fields,
         decode: if queued || action == "crop-upload" { .text } else { .json },
-        timeout: if queued { std.num.parse_u64(editor_deadline("publish")) ?? return "" } else { 0 },
+        timeout: if queued { editor_timeout("publish") } else { 0 },
     }
     std.json.encode(plan)
 }
@@ -63,7 +63,7 @@ test "transfer and editor endpoints are never ordinary write buttons" {
     for action in form_writes() {
         assert paths.get(action)? == "/api/$action"
         intent.action = action.clone()
-        assert form_action(std.json.encode(intent)) is .write { .. }
+        assert form_action(std.json.encode(intent)) is .confirm { .. }
     }
     for action in ["publish","crop-upload","restore","undo","../logout","constructor"] {
         intent.action = action.clone()
@@ -75,7 +75,6 @@ test "transfer and editor endpoints are never ordinary write buttons" {
 // while a modal is open. Paging instead belongs to the triggering read.
 @derive(std.Json)
 priv struct SubmitButton {
-    priv visit: u64,
     priv connected: bool,
     priv disabled: bool,
     priv unavailable: bool,
@@ -90,56 +89,59 @@ priv struct SubmitButton {
 @derive(Copy, std.Json)
 priv enum SubmitNode { button, output, status }
 
+// A continuation carries only what its own operation may release. A copy
+// cannot unlock a write; a late page completion cannot unlock a newer read.
 @derive(std.Json)
 priv enum SubmitRecovery {
-    Page,
+    Page { visit: u64, generation: u64 },
     CopyMedia,
-    Write,
-    Sending { original: str, retry: str },
+    Write { visit: u64, sending: Option<SendingLabel> },
 }
 
 @derive(std.Json)
-priv struct SubmitScope {
-    priv start: TabEvent,
-    priv end: TabEvent,
-}
+priv struct SendingLabel { priv original: str, priv retry: str }
 
 @derive(std.Json)
 priv struct SubmitLease {
-    priv scope: Option<SubmitScope> = .None,
+    priv state: Application,
     priv attribute: str,
     priv controls: Vec<blood_web.Control<SubmitNode>> = [],
     priv recovery: SubmitRecovery,
+    priv publication: Option<CreatorOrigin> = .None,
+    priv account: bool = true,
 }
 
-priv fn page_lease(visit: u64, generation: u64) -> SubmitLease {
-    SubmitLease {
-        scope: .Some(SubmitScope { start: .pageStart, end: .PageEnd { visit, generation } }),
-        attribute: "disabled", recovery: .Page,
+priv fn start_submission(state: Application, job: SubmitJob, button: SubmitButton) -> Option<SubmitLease> {
+    let visit = state.visit
+    let generation = state.generation
+    match job {
+        .Append { .. } => {
+            let next = transition(state.clone(), .pageStart)
+            if next.effect == "ignore" { return .None }
+            return .Some(SubmitLease {
+                state: next.state.clone(), attribute: "disabled", recovery: .Page { visit, generation },
+            })
+        },
+        .Copy { .. } => return .Some(SubmitLease {
+            state: state.clone(), attribute: "aria-busy", recovery: .CopyMedia, account: false,
+            controls: [blood_web.Control { target: .status, text: .Some("") }],
+        }),
+        .Create { .. } | .Write { .. } => (),
     }
-}
-
-// Clipboard writes need a busy trigger but never block tab navigation.
-priv fn clipboard_lease() -> SubmitLease {
-    SubmitLease {
-        attribute: "aria-busy", recovery: .CopyMedia,
-        controls: [blood_web.Control { target: .status, text: .Some("") }],
-    }
-}
-
-priv fn acquire_submit(button: SubmitButton) -> Option<SubmitLease> {
-    if !button.connected || button.disabled || button.unavailable || button.busy {
-        return .None
-    }
+    if !button.connected || button.disabled || button.unavailable || button.busy { return .None }
     let lease = SubmitLease {
-        scope: .Some(SubmitScope { start: .write, end: .Written { visit: button.visit } }),
-        recovery: .Write,
+        state: transition(state.clone(), .write).state.clone(),
+        recovery: .Write { visit, sending: .None },
         // Native disabling would steal focus from an account action.
         attribute: if button.account { "aria-disabled" } else { "disabled" },
     }
+    if job is .Create { .. } {
+        lease.publication = .Some(CreatorOrigin { visit, generation, owner: state.account.clone() })
+    }
     if !button.sending.is_empty() {
         lease.attribute = "aria-busy"
-        lease.recovery = .Sending { original: button.label.clone(), retry: button.retry.clone() }
+        let label = SendingLabel { original: button.label.clone(), retry: button.retry.clone() }
+        lease.recovery = .Write { visit, sending: .Some(label) }
         lease.controls.push(blood_web.Control { target: .button, text: .Some(button.sending.clone()) })
         if button.output {
             lease.controls.push(blood_web.Control { target: .output, hidden: .Some(true) })
@@ -148,9 +150,16 @@ priv fn acquire_submit(button: SubmitButton) -> Option<SubmitLease> {
     .Some(lease)
 }
 
+@derive(std.Json)
+priv struct SubmitStart {
+    priv state: Application,
+    priv job: SubmitJob,
+    priv trigger: SubmitButton,
+}
+
 priv fn submit_lease(raw: str) -> str {
-    let button: SubmitButton = std.json.decode(raw) ?? return "null"
-    std.json.encode(acquire_submit(button))
+    let start: SubmitStart = std.json.decode(raw) ?? return "null"
+    std.json.encode(start_submission(start.state, start.job, start.trigger))
 }
 
 @derive(std.Json)
@@ -167,21 +176,23 @@ priv struct SubmitResult {
 
 @derive(std.Json)
 priv struct SubmitFeedback {
+    priv state: Application,
     priv controls: Vec<blood_web.Control<SubmitNode>> = [],
     priv error: Option<SubmitNode> = .None,
     priv propagate: bool = false,
     priv announcement: str = "",
 }
 
-priv fn submit_feedback(result: SubmitResult) -> SubmitFeedback {
-    let plan = SubmitFeedback {}
+priv fn submit_feedback(result: SubmitResult, state: Application) -> SubmitFeedback {
+    let plan = SubmitFeedback { state: state.clone() }
     match result.recovery {
         .CopyMedia => {
             if result.connected && !result.aborted {
                 plan.announcement = if result.failed { "Couldn’t copy" } else { result.copied.clone() }
             }
         },
-        .Page => {
+        .Page { visit, generation } => {
+            plan.state = transition(state.clone(), .PageEnd { visit, generation }).state.clone()
             if result.failed && result.connected {
                 plan.controls.push(blood_web.Control { target: .button, text: .Some("Retry loading posts") })
                 plan.error = .Some(.status)
@@ -189,7 +200,8 @@ priv fn submit_feedback(result: SubmitResult) -> SubmitFeedback {
                 plan.controls.push(blood_web.Control { target: .status, text: .Some("") })
             }
         },
-        .Sending { .. } | .Write => {
+        .Write { visit, sending } => {
+            plan.state = transition(state.clone(), .Written { visit }).state.clone()
             if result.failed {
                 // Preserve the original exception for the modal or visit owner.
                 if result.inline {
@@ -197,95 +209,114 @@ priv fn submit_feedback(result: SubmitResult) -> SubmitFeedback {
                     plan.error = .Some(.output)
                 } else { plan.propagate = true }
             }
-            if result.recovery is .Sending { original, retry } {
+            if sending is .Some(label) {
                 // A receipt can expose a write error without rejecting the promise.
                 let failed = result.visible || (result.inline && result.failed)
-                let label = if failed && !retry.is_empty() { retry.clone() } else { original.clone() }
-                plan.controls.push(blood_web.Control { target: .button, text: .Some(label) })
+                let text = if failed && !label.retry.is_empty() { label.retry.clone() } else { label.original.clone() }
+                plan.controls.push(blood_web.Control { target: .button, text: .Some(text) })
             }
         },
     }
     plan
 }
 
+@derive(std.Json)
+priv struct SubmitEnd {
+    priv state: Application,
+    priv result: SubmitResult,
+}
+
 priv fn submit_result(raw: str) -> str {
-    let result: SubmitResult = std.json.decode(raw) ?? return "invalid"
-    std.json.encode(submit_feedback(result))
+    let end: SubmitEnd = std.json.decode(raw) ?? return "invalid"
+    std.json.encode(submit_feedback(end.result, end.state))
+}
+
+priv fn submit_trigger() -> SubmitButton {
+    SubmitButton {
+        connected: true, disabled: false, unavailable: false, busy: false,
+        account: false, output: true, label: "Send", sending: "", retry: "Retry",
+    }
 }
 
 test "write leases guard the live trigger and release the visit that acquired them" {
-    let button = SubmitButton {
-        visit: 3, connected: true, disabled: false, unavailable: false, busy: false,
-        account: false, output: true, label: "Send", sending: "", retry: "Retry",
-    }
-    let lease: SubmitLease = std.json.decode(submit_lease(std.json.encode(button)))?
+    let button = submit_trigger()
+    let state = initial_application()
+    state.visit = 3
+    let job = SubmitJob.Write { action: "flag" }
+    let .Some(lease) = start_submission(state, job, button) else { assert false; return }
     assert lease.attribute == "disabled" && lease.controls.is_empty()
-    assert lease.scope is .Some(SubmitScope { start: .write, end: .Written { visit: 3 } })
+    assert lease.state.busy && lease.state.writes == 1
+    let result = SubmitResult { recovery: lease.recovery.clone() }
+    assert !submit_feedback(result, lease.state).state.busy
+    let next = transition(lease.state.clone(), .navigate)
+    let other = transition(next.state.clone(), .write)
+    assert submit_feedback(result, other.state).state.writes == 1
     button.account = true
-    assert acquire_submit(button) is .Some(SubmitLease { attribute: "aria-disabled", .. })
+    assert start_submission(state, job, button) is .Some(SubmitLease { attribute: "aria-disabled", .. })
     button.sending = "Sending…"
-    let sending: SubmitLease = std.json.decode(submit_lease(std.json.encode(button)))?
+    let .Some(sending) = start_submission(state, job, button) else { assert false; return }
     assert sending.attribute == "aria-busy"
     assert sending.controls[0].target is .button && sending.controls[0].text == .Some("Sending…")
     assert sending.controls[1].target is .output && sending.controls[1].hidden == .Some(true)
     button.busy = true
-    assert acquire_submit(button) is .None
+    assert start_submission(state, job, button) is .None
     button.busy = false
     button.unavailable = true
-    assert acquire_submit(button) is .None
+    assert start_submission(state, job, button) is .None
     button.unavailable = false
     button.disabled = true
-    assert acquire_submit(button) is .None
+    assert start_submission(state, job, button) is .None
     button.disabled = false
     button.connected = false
-    assert acquire_submit(button) is .None
+    assert start_submission(state, job, button) is .None
 }
 
 test "write recovery distinguishes dismissal, inline rejection, visible receipt and lost form" {
-    let result = SubmitResult { recovery: .Sending { original: "Send", retry: "Retry" }, inline: true }
-    assert submit_feedback(result).controls[0].text == .Some("Send")
+    let result = SubmitResult { recovery: .Write {visit: 0, sending: .Some(SendingLabel {original: "Send", retry: "Retry"})}, inline: true }
+    assert submit_feedback(result, initial_application()).controls[0].text == .Some("Send")
     result.visible = true
-    assert submit_feedback(result).controls[0].text == .Some("Retry")
+    assert submit_feedback(result, initial_application()).controls[0].text == .Some("Retry")
     result.visible = false
     result.failed = true
-    let plan: SubmitFeedback = std.json.decode(submit_result(std.json.encode(result)))?
+    let plan: SubmitFeedback = submit_feedback(result, initial_application())
     assert plan.error is .Some(.output) && !plan.propagate
     assert plan.controls[0].hidden == .Some(false) && plan.controls[1].text == .Some("Retry")
-    result.recovery = .Sending { original: "Send", retry: "" }
-    assert submit_feedback(result).controls[1].text == .Some("Send")
+    result.recovery = .Write {visit: 0, sending: .Some(SendingLabel {original: "Send", retry: ""})}
+    assert submit_feedback(result, initial_application()).controls[1].text == .Some("Send")
     result.inline = false
-    assert submit_feedback(result).propagate
-    result.recovery = .Write
-    assert submit_feedback(result).propagate
+    assert submit_feedback(result, initial_application()).propagate
+    result.recovery = .Write {visit: 0, sending: .None}
+    assert submit_feedback(result, initial_application()).propagate
 }
 
 test "page recovery keeps a superseded read silent and retries only from a live button" {
-    let intent = FormIntent { action: "next", route: "feed", discovery: true, visit: 5, generation: 7 }
-    let .append { lease } = form_action(std.json.encode(intent)) else { assert false; return }
-    assert lease.scope is .Some(SubmitScope { start: .pageStart, end: .PageEnd { visit: 5, generation: 7 } })
+    let job = SubmitJob.Append { after: "cursor" }
+    let .Some(lease) = start_submission(initial_application(), job, submit_trigger()) else { assert false; return }
+    assert lease.state.paging && start_submission(lease.state, job, submit_trigger()).is_none()
     let result = SubmitResult { recovery: lease.recovery.clone() }
-    assert submit_feedback(result).controls.is_empty()
+    assert submit_feedback(result, initial_application()).controls.is_empty()
     result.appended = true
-    assert submit_feedback(result).controls[0].text == .Some("")
+    assert submit_feedback(result, initial_application()).controls[0].text == .Some("")
     result.appended = false
     result.failed = true
-    let retry = submit_feedback(result)
+    let retry = submit_feedback(result, initial_application())
     assert retry.controls[0].text == .Some("Retry loading posts") && retry.error is .Some(.status)
     result.connected = false
-    let detached = submit_feedback(result)
+    let detached = submit_feedback(result, initial_application())
     assert detached.error.is_none() && detached.controls.is_empty() && !detached.propagate
 }
 
 test "clipboard recovery never locks navigation or announces after cancellation or removal" {
-    let .share { lease } = form_action(r#"{"action":"share","route":"feed"}"#) else { assert false; return }
-    assert lease.scope.is_none() && lease.attribute == "aria-busy"
+    let job = SubmitJob.Copy { article: "article" }
+    let .Some(lease) = start_submission(initial_application(), job, submit_trigger()) else { assert false; return }
+    assert !lease.state.busy && !lease.account && lease.attribute == "aria-busy"
     let result = SubmitResult { recovery: lease.recovery.clone(), copied: "Link copied" }
-    assert submit_feedback(result).announcement == "Link copied"
+    assert submit_feedback(result, initial_application()).announcement == "Link copied"
     result.failed = true
-    assert submit_feedback(result).announcement == "Couldn’t copy"
+    assert submit_feedback(result, initial_application()).announcement == "Couldn’t copy"
     result.aborted = true
-    assert submit_feedback(result).announcement.is_empty()
+    assert submit_feedback(result, initial_application()).announcement.is_empty()
     result.aborted = false
     result.connected = false
-    assert submit_feedback(result).announcement.is_empty()
+    assert submit_feedback(result, initial_application()).announcement.is_empty()
 }

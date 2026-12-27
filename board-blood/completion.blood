@@ -11,10 +11,23 @@ priv enum WriteEvent {
 }
 
 @derive(std.Json)
-priv struct WriteSnapshot {
-    priv action:str,
+priv struct WriteTicket {
+    priv outcome:WriteOutcome,
     priv id:str,
     priv owner:str,
+    priv deadline:u64,
+}
+
+priv fn begin_write(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    std.json.encode(WriteTicket {
+        outcome:write_outcome(args[1]), id:args[2].clone(), owner:args[3].clone(), deadline:editor_timeout("write"),
+    })
+}
+
+@derive(std.Json)
+priv struct WriteSnapshot {
+    priv ticket:WriteTicket,
     priv state:Application,
     priv aborted:bool,
     priv sameUrl:bool,
@@ -26,24 +39,23 @@ priv enum Reversal { undo, restore }
 
 @derive(std.Json)
 priv enum CompletionCommand {
-    Finish {notice:Option<WriteNotice>}
+    Settle
+    Remember {pages:u64}
+    Measure
     Reject {message:Option<str>}
     Logout {path:str}
-    Reported {cards:str, remaining:str, notice:str}
+    Reported {cards:str, form:str, patches:Vec<ReceiptPatch>, notice:str}
     Open {path:str}
     Discover {ticket:DepartureTicket, request:blood_web.GetJson}
     Replace {path:str}
-    Refresh {pages:Option<u64>, measure:bool}
-}
-
-@derive(std.Json)
-priv enum WriteNotice {
+    Refresh
     Undo {undo:Reversal, notice:str, duration:u64}
     Announce {message:str, duration:u64}
 }
 
 // Translate the wire endpoint once. Distinct outcomes share a refresh, but
 // never infer reversibility from the message or from the current user's role.
+@derive(std.Json)
 priv enum WriteOutcome {
     Logout
     Report
@@ -90,7 +102,7 @@ priv fn write_confirmed(outcome:WriteOutcome,id:str,reply:str) -> bool {
 
 priv const announcement_ms:u64 = 4200
 
-priv fn write_notice(outcome:WriteOutcome) -> Option<WriteNotice> {
+priv fn write_notice(outcome:WriteOutcome) -> Option<CompletionCommand> {
     let message=match outcome {
         .Deleted=>"Post deleted.", .Removed=>"Post removed.", .Undone=>"Post restored.",
         .Discarded=>"Template deleted.", .Restored=>"Template restored.", .Cropped=>"Crop saved",
@@ -113,122 +125,133 @@ priv fn departure(id:str,random:bool,addresses:str) -> CompletionCommand {
     .Discover {ticket,request:candidate_request(.Random,id)}
 }
 
-priv fn completion_command(s:WriteSnapshot) -> Option<CompletionCommand> {
-    let outcome=write_outcome(s.action)
+// Synchronous preparation precedes the single terminal effect. The terminal
+// effect may resume this write after an asynchronous browser boundary.
+priv fn completion_commands(s:WriteSnapshot) -> Vec<CompletionCommand> {
+    let outcome=s.ticket.outcome
+    let id=s.ticket.id
     let uncertain=CompletionCommand.Reject {message:.Some("Change not confirmed. Check the page before trying again.")}
     let motion=outcome is .Deleted || outcome is .Removed || outcome is .Undone
     match s.event {
         .Failed {name}=>{
-            if name=="TimeoutError" || name=="SyntaxError" {return .Some(uncertain)}
-            return .Some(.Reject {message:.None})
+            if name=="TimeoutError" || name=="SyntaxError" {return [uncertain]}
+            return [.Reject {message:.None}]
         },
         .Candidate {ticket,candidate}=>{
-            if s.aborted || !s.sameUrl || ticket.id!=s.id {return .None}
-            return .Some(.Replace {path:departure_path(ticket,candidate)})
+            if s.aborted || !s.sameUrl || ticket.id!=id {return []}
+            return [.Replace {path:departure_path(ticket,candidate)}]
         },
         .Mounted=>{
             // Here the signal belongs to the destination, not the deleted URL.
-            if s.aborted {return .None}
-            if !s.state.loaded || s.state.account!=s.owner {return .Some(.Finish {notice:.None})}
+            if s.aborted {return []}
+            if !s.state.loaded || s.state.account!=s.ticket.owner {return [.Settle]}
         },
         .Receipt {reply,addresses,route,random,stream}=>{
-            if !write_confirmed(outcome,s.id,reply) {return .Some(uncertain)}
-            if s.aborted || !s.sameUrl {return .None}
+            if !write_confirmed(outcome,id,reply) {return [uncertain]}
+            if s.aborted || !s.sameUrl {return []}
             match outcome {
-                .Logout=>return .Some(.Logout {path:"/"}),
+                .Logout=>return [.Logout {path:"/"}],
                 .Report=>{
-                    if s.id=="" || !valid_submission(s.id) {return .Some(uncertain)}
-                    return .Some(.Reported {
-                        cards:"article[data-post=\"${s.id}\"],article[data-template=\"${s.id}\"]",
-                        remaining:r#".commands :is(button,a),.template-menu [value="discard"]"#,
+                    if id=="" || !valid_submission(id) {return [uncertain]}
+                    return [.Reported {
+                        form:"[data-report]", patches:report_patches(),
+                        cards:"article[data-post=\"${id}\"],article[data-template=\"${id}\"]",
                         notice:report_notice("Report submitted"),
-                    })
+                    }]
                 },
-                .Retry if route!="progress" && s.id!="" && valid_submission(s.id)=>return .Some(.Open {path:"/progress/${s.id}"}),
-                .Deleted | .Removed if route=="meme"=>return .Some(departure(s.id,random,addresses)),
+                .Retry if route!="progress" && id!="" && valid_submission(id)=>return [.Open {path:"/progress/${id}"}],
+                .Deleted | .Removed if route=="meme"=>return [departure(id,random,addresses)],
                 .Undone if route=="create" || route=="upload" || route=="settings"=>(),
                 .Restored if route!="create" && route!="reports"=>(),
                 _=>{
-                    let pages:Option<u64> = if stream && s.state.pages>1 {.Some(s.state.pages)} else {.None}
-                    return .Some(.Refresh {pages,measure:motion})
+                    let effects:Vec<CompletionCommand> = []
+                    if stream && s.state.pages>1 {effects.push(.Remember {pages:s.state.pages})}
+                    if motion {effects.push(.Measure)}
+                    effects.push(.Refresh)
+                    return effects
                 },
             }
         },
     }
-    .Some(.Finish {notice:write_notice(outcome)})
+    let effects:Vec<CompletionCommand> = [.Settle]
+    if write_notice(outcome) is .Some(notice) {effects.push(notice.clone())}
+    effects
 }
 
 priv fn completion(raw:str) -> str {
     let snapshot:WriteSnapshot=std.json.decode(raw) ?? return "invalid"
-    std.json.encode(completion_command(snapshot))
+    std.json.encode(completion_commands(snapshot))
 }
 
 priv fn acknowledged_write(action:str,route:str,random:bool) -> WriteSnapshot {
     let state=initial_application()
     state.account="owner"
     state.loaded=true
-    WriteSnapshot {action:action.clone(),id:"post",owner:"owner",state,aborted:false,sameUrl:true,
+    WriteSnapshot {ticket:WriteTicket {outcome:write_outcome(action),id:"post",owner:"owner",deadline:30000},state,aborted:false,sameUrl:true,
         event:.Receipt {reply:r#"{"id":"post","processing":false}"#,addresses:"[]",route:route.clone(),random,stream:route=="feed"}}
 }
 
 test "write receipts distinguish replay, processing, rejection and uncertain transport" {
     let s=acknowledged_write("delete","meme",false)
-    s.id="different"
-    assert completion_command(s) is .Some(.Reject {..})
+    s.ticket.id="different"
+    assert completion_commands(s)[0] is .Reject {..}
     s.event=.Failed {name:"SyntaxError"}
-    assert completion_command(s) is .Some(.Reject {message:.Some(_)})
+    assert completion_commands(s)[0] is .Reject {message:.Some(_)}
     s.event=.Failed {name:"TimeoutError"}
-    assert completion_command(s) is .Some(.Reject {message:.Some(_)})
+    assert completion_commands(s)[0] is .Reject {message:.Some(_)}
     s.event=.Failed {name:"Error"}
-    assert completion_command(s) is .Some(.Reject {message:.None})
+    assert completion_commands(s)[0] is .Reject {message:.None}
     assert write_confirmed(.Logout,"","{}") && !write_confirmed(.Deleted,"","{}")
     let replay=r#"{"id":"post"}"#
     assert write_confirmed(.Cropped,"post",replay) && !write_confirmed(.Removed,"post",replay)
     let processing=r#"{"id":"post","processing":true}"#
     assert !write_confirmed(.Deleted,"post",processing)
-    s.action="retry-optimization"
-    s.id="post"
+    s.ticket.outcome=.Retry
+    s.ticket.id="post"
     s.event=.Receipt {reply:processing,route:"meme",addresses:"[]",random:false,stream:false}
-    assert completion(std.json.encode(s))==r#"{"Open":{"path":"/progress/post"}}"#
+    assert completion(std.json.encode(s))==r#"[{"Open":{"path":"/progress/post"}}]"#
 }
 
 test "write completion binds deletion to its source but undo to the authorized destination" {
     let s=acknowledged_write("delete","meme",false)
-    assert completion_command(s) is .Some(.Replace {path:"/"})
+    assert completion_commands(s)[0] is .Replace {path:"/"}
     s=acknowledged_write("delete","meme",true)
-    let .Some(.Discover {ticket,request})=completion_command(s) else {assert false;return}
-    assert ticket.id==s.id && request.endpoint=="random"
-    s.event=.Candidate {ticket,candidate:"next"}
-    assert completion_command(s) is .Some(.Replace {path:"/meme/next?mode=random"})
+    let .Discover {ticket,request}=completion_commands(s)[0] else {assert false;return}
+    assert ticket.id==s.ticket.id && request.endpoint=="random"
+    s.event=.Candidate {ticket:ticket.clone(),candidate:"next"}
+    assert completion_commands(s)[0] is .Replace {path:"/meme/next?mode=random"}
     s.sameUrl=false
-    assert completion_command(s).is_none()
+    assert completion_commands(s).is_empty()
     s.event=.Mounted
-    let .Some(.Finish {notice:.Some(.Undo {undo,notice,duration})})=completion_command(s) else {assert false;return}
+    let .Undo {undo,notice,duration}=completion_commands(s)[1] else {assert false;return}
     assert undo is .undo && notice.contains("Undo") && duration==8000
-    s.action="remove"
-    assert completion_command(s) is .Some(.Finish {notice:.Some(.Announce {message:"Post removed.",duration:4200})})
-    s.action="delete"
+    s.ticket.outcome=.Removed
+    assert completion_commands(s)[1] is .Announce {message:"Post removed.",duration:4200}
+    s.ticket.outcome=.Deleted
     s.state.account="other"
-    assert completion_command(s) is .Some(.Finish {notice:.None})
+    assert completion_commands(s).len()==1 && completion_commands(s)[0] is .Settle
     s.state.account="owner"
     s.state.loaded=false
-    assert completion_command(s) is .Some(.Finish {notice:.None})
+    assert completion_commands(s).len()==1 && completion_commands(s)[0] is .Settle
     s.aborted=true
-    assert completion_command(s).is_none()
+    assert completion_commands(s).is_empty()
 }
 
 test "write completion preserves paged feeds and does not remount editors to restore a post" {
     let s=acknowledged_write("undo","feed",false)
     s.state.pages=3
-    assert completion_command(s) is .Some(.Refresh {pages:.Some(3),measure:true})
+    let commands=completion_commands(s)
+    assert std.json.encode(commands)==r#"[{"Remember":{"pages":3}},"Measure","Refresh"]"#
+    assert commands.len()==3 && commands[0] is .Remember {pages:3}
+    assert commands[1] is .Measure && commands[2] is .Refresh
     s.aborted=true
-    assert completion_command(s).is_none()
+    assert completion_commands(s).is_empty()
     for route in ["create","upload","settings"] {
-        assert completion_command(acknowledged_write("undo",route,false)) is .Some(.Finish {notice:.Some(.Announce {..})})
+        assert completion_commands(acknowledged_write("undo",route,false))[1] is .Announce {..}
     }
     let report=acknowledged_write("flag","create",false)
-    let .Some(.Reported {cards,notice,..})=completion_command(report) else {assert false;return}
+    let .Reported {cards,notice,..}=completion_commands(report)[0] else {assert false;return}
     assert cards.contains(r#"data-template="post""#) && notice.contains("Report submitted")
-    assert completion_command(acknowledged_write("restore","create",false)) is .Some(.Refresh {pages:.None,measure:false})
-    assert completion_command(acknowledged_write("restore","feed",false)) is .Some(.Finish {..})
+    assert completion_commands(acknowledged_write("restore","create",false))[0] is .Refresh
+    assert completion_commands(acknowledged_write("restore","feed",false))[0] is .Settle
 }
