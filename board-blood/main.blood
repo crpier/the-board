@@ -196,6 +196,7 @@ pub fn browser(input:[u8]) -> str {
         "navigation" => navigation_mode(args[1]),
         "history-entry" => history_entry(args[1]),
         "open-entry" => open_entry(args[1]),
+        "start-page" => start_page(args),
         "page-result" => page_result(args),
         "drop" => drop_policy(args[1]),
         _ => "",

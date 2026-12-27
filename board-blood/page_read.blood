@@ -12,6 +12,52 @@ priv struct ReadTicket {
     priv route:str,
 }
 
+@derive(Copy,std.Json)
+priv enum EditorAsset { creator, uploads }
+
+// A suspended composition may be reused only until a different viewer is
+// observed. If the read revokes the composition, mount must acquire the
+// creator even though the speculative download was skipped.
+priv fn editor_asset(route:str,composing:bool) -> Option<EditorAsset> {
+    match route {
+        "create" if !composing => .Some(.creator),
+        "upload" => .Some(.uploads),
+        _ => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct ReadStart {
+    priv state:Application,
+    priv ticket:ReadTicket,
+    priv asset:Option<EditorAsset>,
+    priv path:str,
+    priv effect:str,
+    priv window:u64=21,
+}
+
+priv fn start_page(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let previous:Application=std.json.decode(args[1]) ?? return "invalid"
+    let next=transition(move previous,.read)
+    let state=next.state.clone()
+    let route=args[2]
+    let ticket=ReadTicket {visit:state.visit,generation:state.generation,pages:state.pages,
+        background:args[3]=="true",route:route.clone()}
+    let asset=editor_asset(route,args[4]=="true")
+    std.json.encode(ReadStart {state:move state,ticket,asset,path:"/api/$route",effect:next.effect.clone()})
+}
+
+test "a speculative editor download does not authorize composition reuse" {
+    let args:Vec<str>=["start-page",std.json.encode(initial_application()),"create","false","true"]
+    let start:ReadStart=std.json.decode(start_page(args))?
+    assert start.asset is .None && start.ticket.generation==1 && start.path=="/api/create"
+    let fresh=plan_mount(MountSnapshot {route:"create",id:"",viewer:"new"})
+    assert fresh.asset is .Some(.creator) && fresh.editor is .create
+    assert editor_asset("upload",true) is .Some(.uploads)
+    assert editor_asset("feed",false) is .None
+}
+
 @derive(std.Json)
 priv enum PageResult {
     Response {status:u64}

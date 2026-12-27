@@ -391,25 +391,28 @@ function activity() {
 
 async function load(initial = [], background = false, published) {
   const signal = reading.start();
-  const effect = dispatch("read");
-  const { visit, generation, pages } = state;
-  const ticket = JSON.stringify({ visit, generation, pages, background, route });
+  const start = board.plan(
+    "start-page",
+    JSON.stringify(state),
+    route,
+    background,
+    Boolean(composition),
+  );
+  state = start.state;
+  const { visit, generation } = start.ticket;
+  const ticket = JSON.stringify(start.ticket);
   const search = new URLSearchParams({ id, q, cursor: page.cursor });
-
-  const assets =
-    page.adapter && !(page.adapter === "creator" && composition)
-      ? editorAssets(page.adapter, signal)
-      : null;
+  const assets = start.asset && editorAssets(start.asset, signal);
 
   // Redirects, cancellation and errors can skip the editor await entirely.
   assets?.catch(() => {});
   let response, payload;
   const refreshed = [];
-  const ids = (rows) => rows.slice(0, 21).map((row) => row.id ?? "");
+  const ids = (rows) => rows.slice(0, start.window).map((row) => row.id ?? "");
 
   const handlers = {
     async request() {
-      response = await fetch(`/api/${route}?${search}`, { signal: readSignal(signal) });
+      response = await fetch(`${start.path}?${search}`, { signal: readSignal(signal) });
 
       return { Response: { status: response.status } };
     },
@@ -477,7 +480,7 @@ async function load(initial = [], background = false, published) {
   }
 
   try {
-    await runEffects({ effect }, handlers, advance, signal);
+    await runEffects({ effect: start.effect }, handlers, advance, signal);
   } catch (error) {
     if (signal.aborted) return;
     const effect = dispatch({ ReadError: { generation, background, visit } });
@@ -566,21 +569,6 @@ async function mountPage({
     beginRestore();
   }
 
-  // Resolve both assets before marking this visit loaded. A failed
-  // download then uses the same retry path as a failed page read.
-  let host;
-
-  if (assets) {
-    const { host: adapter, module } = await assets;
-
-    if (signal.aborted || version !== state.generation) return;
-    creatorModule = module;
-    await adapter.prepareFont?.(readSignal(signal));
-
-    if (signal.aborted || version !== state.generation) return;
-    host = adapter;
-  }
-
   const mount = board.plan(
     "page-mount",
     JSON.stringify({
@@ -594,6 +582,21 @@ async function mountPage({
       reports: page.reports,
     }),
   );
+
+  // Resolve both assets before marking this visit loaded. A failed
+  // download then uses the same retry path as a failed page read.
+  let host;
+
+  if (mount.asset) {
+    const { host: adapter, module } = await (assets ?? editorAssets(mount.asset, signal));
+
+    if (signal.aborted || version !== state.generation) return;
+    creatorModule = module;
+    await adapter.prepareFont?.(readSignal(signal));
+
+    if (signal.aborted || version !== state.generation) return;
+    host = adapter;
+  }
 
   const settings =
     mount.editor === "settings"

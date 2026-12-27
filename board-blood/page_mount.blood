@@ -32,6 +32,7 @@ priv struct ReportIntent {
 
 @derive(std.Json)
 priv struct MountPlan {
+    priv asset:Option<EditorAsset>,
     priv editor:PageEditor = .none,
     priv redirect:str = "",
     priv aspect:Option<str> = .None,
@@ -55,7 +56,7 @@ priv fn report_intent(s:MountSnapshot) -> Option<ReportIntent> {
 }
 
 priv fn plan_mount(s:MountSnapshot) -> MountPlan {
-    let plan = MountPlan {report:report_intent(s)}
+    let plan = MountPlan {report:report_intent(s),asset:editor_asset(s.route,s.composing)}
     match s.route {
         "settings" => {plan.editor = .settings},
         "create" => {plan.editor = if s.composing {.resume} else {.create}},

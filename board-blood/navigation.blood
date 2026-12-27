@@ -88,7 +88,6 @@ priv struct Page {
     priv read_ms: u64,
     priv restoration: Restoration,
     priv refresh_ms: u64,
-    priv adapter: str,
     priv loading: str,
     priv shared: Option<str>,
     priv clear: Vec<str>,
@@ -177,7 +176,6 @@ priv fn page(args:Vec<str>) -> str {
     let stream=route=="feed" || route=="profile" || route=="search" || route=="alternates" ||
         route=="failures" || route=="duplicates" || route=="safety" || route=="reports" || route=="users"
     let refresh=stream || route=="meme"
-    let adapter=match route {"create"=>"creator","upload"=>"uploads",_=>""}
     let shared:Option<str> = if route=="meme" {.Some(id.clone())} else {.None}
     let loading=if route=="meme" {visit_shell(true,false,false)} else {""}
     let clear:Vec<str> = if route=="feed" {query.obsolete.clone()} else {[]}
@@ -185,7 +183,7 @@ priv fn page(args:Vec<str>) -> str {
         .Some(upload_selection(query.single,query.group))
     } else {.None}
     std.json.encode(Page {
-        route,id,q,shared,stream,random,refresh,adapter,loading,clear,
+        route,id,q,shared,stream,random,refresh,loading,clear,
         cursor:query.cursor ?? "", selection, reports:query.reports.clone(),
         read_ms:15000,restoration:restoration(),refresh_ms:15000,
     })
