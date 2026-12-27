@@ -233,36 +233,47 @@ test "random aliases require a single mode and previous follows only a recorded 
     assert !previous_post(history)
 }
 
-priv fn continuation(origin: str, random: bool, q:str, kind:str) -> str {
-    if random { return "random" }
-    if origin=="/search" {
-        if only_format(parse_search(q))!="" {return "search"}
-        if q.trim()=="" && (kind=="image" || kind=="gif" || kind=="video") {return "search"}
+priv enum Continuation { Latest, Random, Search {q:str,kind:str} }
+
+priv fn continuation(origin:Option<ReturnRoute>, random:bool, q:str, kind:str) -> Continuation {
+    if random {return .Random}
+    if origin is .Some(.Search) {
+        let legacy=q.trim()=="" && (kind=="image" || kind=="gif" || kind=="video")
+        if legacy || only_format(parse_search(q))!="" {return .Search {q:q.clone(),kind:kind.clone()}}
     }
-    "next"
+    .Latest
 }
 
 test "page routes are closed and legacy filters survive navigation" {
     let args:Vec<str> = ["page","/search",r#"[["q","summer"],["q","ignore"],["type","gif"]]"#]
     let state: Page = std.json.decode(page(args))?
     assert state.q=="summer type:gif" && state.stream && drop_route(state.route)
-    assert continuation("/profile/example",false,"","")=="next"
-    assert continuation("/search",true,"","")=="random"
-    assert continuation("/search",false,"type:video","")=="search"
-    assert continuation("/search",false,"type:video hello","")=="next"
-    assert continuation("/search",false,"","gif")=="search"
+    assert continuation(.Some(.Profile),false,"","") is .Latest
+    assert continuation(.Some(.Search),true,"","") is .Random
+    assert continuation(.Some(.Search),false,"type:video","") is .Search {..}
+    assert continuation(.Some(.Search),false,"type:video hello","") is .Latest
+    assert continuation(.Some(.Search),false,"","gif") is .Search {..}
 }
 
-priv fn return_label(path: str) -> str {
-    if path == "/" { return "Back to latest memes" }
-    if path == "/search" { return "Back to results" }
-    if path == "/admin" { return "Back to review" }
+@derive(Copy,std.Eq)
+priv enum ReturnRoute { Feed, Search, Review, Profile, Post, Alternates }
+
+priv fn return_route(path:str) -> Option<ReturnRoute> {
+    if path=="/" {return .Some(.Feed)}
+    if path=="/search" {return .Some(.Search)}
+    if path=="/admin" {return .Some(.Review)}
     let segments=path.split("/")
-    if segments.len()!=3 || segments[0]!="" || segments[2]=="" || !valid_submission(segments[2]) {return "invalid"}
-    if segments[1]=="profile" { return "Back to profile" }
-    if segments[1]=="meme" { return "Back to post" }
-    if segments[1]=="alternates" { return "Back to other posts" }
-    "invalid"
+    if segments.len()!=3 || segments[0]!="" || segments[2]=="" || !valid_submission(segments[2]) {return .None}
+    match segments[1] {
+        "profile"=>.Some(.Profile), "meme"=>.Some(.Post), "alternates"=>.Some(.Alternates), _=>.None,
+    }
+}
+
+priv fn return_label(route:ReturnRoute) -> str {
+    match route {
+        .Feed=>"Back to latest memes", .Search=>"Back to results", .Review=>"Back to review",
+        .Profile=>"Back to profile", .Post=>"Back to post", .Alternates=>"Back to other posts",
+    }
 }
 
 priv fn return_path(raw:str) -> bool {

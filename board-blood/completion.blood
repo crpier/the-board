@@ -6,7 +6,7 @@ namespace board_blood
 priv enum WriteEvent {
     Receipt {reply:str, addresses:str, route:str, random:bool, stream:bool}
     Failed {name:str}
-    Candidate {ticket:StepTicket, candidate:str}
+    Candidate {ticket:DepartureTicket, candidate:str}
     Mounted
 }
 
@@ -31,7 +31,7 @@ priv enum CompletionCommand {
     Logout {path:str}
     Reported {cards:str, remaining:str, notice:str}
     Open {path:str}
-    Discover {ticket:StepTicket, request:blood_web.GetJson}
+    Discover {ticket:DepartureTicket, request:blood_web.GetJson}
     Replace {path:str}
     Refresh {pages:Option<u64>, measure:bool}
 }
@@ -107,10 +107,10 @@ priv fn write_notice(outcome:WriteOutcome) -> Option<WriteNotice> {
 
 priv fn departure(id:str,random:bool,addresses:str) -> CompletionCommand {
     let chain:Vec<VisitAddress> = std.json.decode(addresses) ?? []
-    let input=StepInput {id:id.clone(),random,removed:true}
-    let .Some(step)=plan_step(input,visit_trail(chain)) else {return .Replace {path:"/"}}
-    if step.request is .Some(request) {return .Discover {ticket:step.ticket,request}}
-    .Replace {path:finish_step(step.ticket,"",true,true,false).path}
+    let origin=parent_href(visit_trail(chain))
+    let ticket=DepartureTicket {id:id.clone(),origin}
+    if !random {return .Replace {path:departure_path(ticket,"")}}
+    .Discover {ticket,request:candidate_request(.Random,id)}
 }
 
 priv fn completion_command(s:WriteSnapshot) -> Option<CompletionCommand> {
@@ -123,8 +123,8 @@ priv fn completion_command(s:WriteSnapshot) -> Option<CompletionCommand> {
             return .Some(.Reject {message:.None})
         },
         .Candidate {ticket,candidate}=>{
-            if s.aborted || !s.sameUrl || !ticket.removed || ticket.id!=s.id {return .None}
-            return .Some(.Replace {path:finish_step(ticket,candidate,false,true,false).path})
+            if s.aborted || !s.sameUrl || ticket.id!=s.id {return .None}
+            return .Some(.Replace {path:departure_path(ticket,candidate)})
         },
         .Mounted=>{
             // Here the signal belongs to the destination, not the deleted URL.
@@ -197,7 +197,7 @@ test "write completion binds deletion to its source but undo to the authorized d
     assert completion_command(s) is .Some(.Replace {path:"/"})
     s=acknowledged_write("delete","meme",true)
     let .Some(.Discover {ticket,request})=completion_command(s) else {assert false;return}
-    assert ticket.removed && request.endpoint=="random"
+    assert ticket.id==s.id && request.endpoint=="random"
     s.event=.Candidate {ticket,candidate:"next"}
     assert completion_command(s) is .Some(.Replace {path:"/meme/next?mode=random"})
     s.sameUrl=false

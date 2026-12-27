@@ -9,11 +9,10 @@ priv struct VisitAddress {
     priv params: Vec<Vec<str>> = [],
 }
 
-@derive(std.Json)
 priv struct ReturnLink {
-    priv href: str="",
-    priv label: str="",
-    priv path: str="",
+    priv route: ReturnRoute,
+    priv href: str,
+    priv label: str,
     priv q: str="",
     priv kind: str="",
 }
@@ -26,14 +25,13 @@ priv enum ReturnLevel { Root, Profile, Discovery }
 priv fn return_link(chain:Vec<VisitAddress>, index:u64, level:ReturnLevel) -> Option<ReturnLink> {
     let .Some(url)=chain.get_view(index) else {return .None}
     let path=url.path
-    let label=return_label(path)
-    if label=="invalid" || (index==0 && !return_path("$path${url.search}")) {return .None}
-    let profile=path.starts_with("/profile/")
-    let post=path.starts_with("/meme/")
-    if profile && !(level is .Root) {return .None}
-    if post && level is .Discovery {return .None}
+    let .Some(route)=return_route(path) else {return .None}
+    if index==0 && !return_path("$path${url.search}") {return .None}
+    if route==.Profile && !(level is .Root) {return .None}
+    if route==.Post && level is .Discovery {return .None}
     // Feed filters are transient. Never round-trip them through a detail.
-    let link=ReturnLink {path:path.clone(),label,href:if path=="/" {"/"} else {"$path${url.search}"}}
+    let href=if route==.Feed {"/"} else {"$path${url.search}"}
+    let link=ReturnLink {route,label:return_label(route),href}
     let seen:Set<str> = Set.new()
     for field in url.params {
         if field.len()!=2 {return .None}
@@ -42,46 +40,46 @@ priv fn return_link(chain:Vec<VisitAddress>, index:u64, level:ReturnLevel) -> Op
         let value=field[1]
         let ok=match key {
             "returnTo"=>{
-                let next:ReturnLevel=if profile {.Profile} else {.Discovery}
-                (profile || post) && return_path(value) && return_link(chain,index+1,next).is_some()
+                let next:ReturnLevel=match route {
+                    .Profile=>.Profile, .Post=>.Discovery, _=>return .None,
+                }
+                return_path(value) && return_link(chain,index+1,next).is_some()
             },
-            "q"=>{link.q=value.clone();path=="/search" && value.len()<=1024},
+            "q"=>{link.q=value.clone();route==.Search && value.len()<=1024},
             "type"=>{
                 link.kind=value.clone()
-                (path=="/search" || path=="/") && (value=="image" || value=="gif" || value=="video")
+                (route==.Search || route==.Feed) && (value=="image" || value=="gif" || value=="video")
             },
-            "sort"=>(profile || path=="/") && value=="top",
-            "mode"=>post && random_mode(field[0],value),
-            "focus"=>post && value=="transcript",
+            "sort"=>(route==.Profile || route==.Feed) && value=="top",
+            "mode"=>route==.Post && random_mode(field[0],value),
+            "focus"=>route==.Post && value=="transcript",
             "tab"=>{
                 link.label=match value {
                     "safety"=>"Back to safety flags","duplicates"=>"Back to duplicate suggestions",
                     "indexing" | "failures"=>"Back to indexing failures",_=>return .None,
                 }
-                path=="/admin"
+                route==.Review
             },
             _=>false,
         }
         if !ok {return .None}
     }
-    if path=="/search" && link.q.trim()=="" && link.kind=="" {return .None}
+    if route==.Search && link.q.trim()=="" && link.kind=="" {return .None}
     .Some(link)
 }
 
 priv struct VisitTrail {
-    priv source: str="",
-    priv parent: ReturnLink=ReturnLink {},
+    priv source: Option<ReturnLink> = .None,
+    priv parent: Option<ReturnLink> = .None,
     priv transcript: str="",
 }
 
 priv fn visit_trail(chain:Vec<VisitAddress>) -> VisitTrail {
     let .Some(current)=chain.get_view(0) else {return VisitTrail {}}
-    let result=VisitTrail {}
-    if return_link(chain,0,.Root) is .Some(source) {
-        result.source=source.href.clone()
-    } else if return_link([VisitAddress {path:current.path.clone()}],0,.Root) is .Some(bare) {
+    let result=VisitTrail {source:return_link(chain,0,.Root)}
+    if result.source.is_none() {
         // A report intent or other transient state must not leak into links.
-        result.source=bare.href.clone()
+        result.source=return_link([VisitAddress {path:current.path.clone()}],0,.Root)
     }
     let candidate:Option<str> = .None
     let legacy=false
@@ -98,13 +96,13 @@ priv fn visit_trail(chain:Vec<VisitAddress>) -> VisitTrail {
     let .Some(raw)=candidate else {return result}
     if !return_path(raw) {return result}
     let .Some(parent)=return_link(chain,1,.Root) else {return result}
-    result.parent=parent.clone()
     // Only the selected search result carries focus into playback. The
     // original preview's `from` links predate the explicit focus parameter.
     let focused=focus.len()==1 && focus[0]=="transcript"
-    if parent.path=="/search" && (focused || (legacy && focus.is_empty())) {
+    if parent.route==.Search && (focused || (legacy && focus.is_empty())) {
         result.transcript=parent.q.clone()
     }
+    result.parent=.Some(parent)
     result
 }
 
@@ -114,40 +112,87 @@ priv fn with_query(path:str,key:str,value:str) -> str {
     href
 }
 
-// Replace the report intent without dropping unrelated search terms. The
-// OAuth return target has its own, stricter route and length constraints.
-priv fn report_login(current:VisitAddress, id:str) -> str {
-    let target=current.path.clone()
+// Equivalent to URLSearchParams.set: replace the first occurrence in place,
+// remove duplicates and preserve every unrelated field in order.
+priv fn visit_query(url:VisitAddress,key:str,value:str,limit:u64) -> Option<str> {
+    let target=url.path.clone()
     let replaced=false
-    for field in current.params {
-        if field.len()!=2 {return ""}
-        if field[0]=="report" && replaced {continue}
-        target.push(if target==current.path {"?"} else {"&"})
-        if field[0]=="report" {
-            std.url.push_query(mut target,"report",id)
+    for field in url.params {
+        if field.len()!=2 {return .None}
+        if field[0]==key && replaced {continue}
+        target.push(if target==url.path {"?"} else {"&"})
+        if field[0]==key {
+            std.url.push_query(mut target,key,value)
             replaced=true
         } else {std.url.push_query(mut target,field[0],field[1])}
-        if target.len()>=1500 {return ""}
+        if target.len()>=limit {return .None}
     }
-    if !replaced {target=with_query(target,"report",id)}
-    if login_destination(target)!=target {return ""}
-    with_query("/login","return",target)
+    if !replaced {target=with_query(target,key,value)}
+    .Some(target)
+}
+
+priv fn report_login(current:VisitAddress,id:str) -> Option<str> {
+    let .Some(target)=visit_query(current,"report",id,1500) else {return .None}
+    if login_destination(target)!=target {return .None}
+    .Some(with_query("/login","return",target))
+}
+
+// Card hrefs are generated root-relative paths, including inside inert
+// templates where the DOM cannot resolve a link against the live document.
+priv fn card_destination(raw:str,source:Option<ReturnLink>) -> Option<str> {
+    let .Some(origin)=source else {return .None}
+    let end=raw.find("#") ?? raw.len()
+    let href=raw[0..end]
+    let split=href.find("?") ?? end
+    let path=href[0..split]
+    match return_route(path) {
+        .Some(.Post) | .Some(.Profile)=>(),
+        _=>return .None,
+    }
+    if split==end {return .Some(with_query(path,"returnTo",origin.href))}
+    let url=VisitAddress {path:path.clone()}
+    let at=split+1
+    while at<end {
+        let param=std.url.next_param(href,mut at) catch {
+            NotFound {}=>break, std.Malformed {}=>return .None,
+        }
+        url.params.push([param.key,param.value])
+    }
+    visit_query(url,"returnTo",origin.href,std.u64.MAX)
 }
 
 @derive(std.Json)
+priv struct VisitAnchor {
+    priv href:str,
+    priv report:Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct BackLink {priv href:str,priv label:str}
+
+@derive(std.Json)
 priv struct VisitLinks {
-    priv back: ReturnLink,
-    priv source: str,
-    priv reports: Vec<str>,
+    priv back: Option<BackLink> = .None,
+    priv targets: Vec<Option<str>> = [],
 }
 
 priv fn visit_links(args:Vec<str>) -> str {
+    if args.len()!=3 {return "null"}
     let chain:Vec<VisitAddress> = std.json.decode(args[1]) ?? return "null"
-    if chain.is_empty() {return "null"}
+    let anchors:Vec<VisitAnchor> = std.json.decode(args[2]) ?? return "null"
+    let .Some(current)=chain.get_view(0) else {return "null"}
     let trail=visit_trail(chain)
-    let reports:Vec<str> = []
-    for i in 2..args.len() {reports.push(report_login(chain[0],args[i]))}
-    std.json.encode(VisitLinks {back:trail.parent,source:trail.source,reports})
+    let links=VisitLinks {}
+    if trail.parent is .Some(parent) {
+        links.back=.Some(BackLink {href:parent.href,label:parent.label})
+    }
+    for anchor in anchors {
+        links.targets.push(match anchor.report {
+            .Some(id)=>report_login(current,id),
+            .None=>card_destination(anchor.href,trail.source),
+        })
+    }
+    std.json.encode(links)
 }
 
 priv fn transcript_origin(raw:str) -> str {
@@ -162,13 +207,16 @@ test "nested return links narrow, reject aliases and fall back to a clean source
         VisitAddress {path:"/"},
     ]
     let trail=visit_trail(chain)
-    assert trail.source.contains("returnTo=") && trail.parent.label=="Back to post"
+    let .Some(source)=trail.source else {assert false;return}
+    let .Some(parent)=trail.parent else {assert false;return}
+    assert source.href.contains("returnTo=") && parent.label=="Back to post"
     chain[2].path="/meme/b"
-    assert visit_trail(chain).source=="/profile/u"
+    let .Some(clean)=visit_trail(chain).source else {assert false;return}
+    assert clean.href=="/profile/u"
     chain[2].path="/"
     chain[0].params.push(["from","/"])
-    assert visit_trail(chain).parent.href==""
-    assert !return_path("//other/meme/a") && return_label("/profile/a/b")=="invalid"
+    assert visit_trail(chain).parent.is_none()
+    assert !return_path("//other/meme/a") && return_route("/profile/a/b").is_none()
 }
 
 test "transcript focus cannot leak to subsequent posts or repeated parameters" {
@@ -185,22 +233,36 @@ test "transcript focus cannot leak to subsequent posts or repeated parameters" {
 
 test "login report links replace duplicate intent and preserve form encoding" {
     let page=VisitAddress {path:"/search",params:[["q","a + b"],["report","1"],["report","2"]]}
-    assert report_login(page,"p")=="/login?return=%2Fsearch%3Fq%3Da%2B%252B%2Bb%26report%3Dp"
+    assert report_login(page,"p")==.Some("/login?return=%2Fsearch%3Fq%3Da%2B%252B%2Bb%26report%3Dp")
     page.path="/admin"
-    assert report_login(page,"p")==""
+    assert report_login(page,"p").is_none()
 }
 
 test "return links reject unsafe raw parents even when the browser could normalize them" {
     let chain:Vec<VisitAddress> = [VisitAddress {path:"/meme/a",params:[["returnTo","//other/search?q=x"]]},
         VisitAddress {path:"/search",search:"?q=x",params:[["q","x"]]}]
-    assert visit_trail(chain).parent.href==""
+    assert visit_trail(chain).parent.is_none()
     chain[0].params=[["returnTo","/search?q=x"]]
-    assert visit_trail(chain).parent.href=="/search?q=x"
+    let .Some(parent)=visit_trail(chain).parent else {assert false;return}
+    assert parent.href=="/search?q=x"
     chain[1].params.push(["q","second"])
-    assert visit_trail(chain).parent.href==""
+    assert visit_trail(chain).parent.is_none()
 }
 
 test "tag links work without hydration and quote search operators literally" {
     let html=tag_links("quiet day")
     assert html.contains("href=\"/search?q=tag%3A%22quiet+day%22\"")
+}
+
+test "visit binding patches only post and profile links, replacing stale repeated origins" {
+    let chain:Vec<VisitAddress> = [VisitAddress {path:"/search",search:"?q=quiet+day",params:[["q","quiet day"]]}]
+    let anchors:Vec<VisitAnchor> = [VisitAnchor {href:"/meme/a?returnTo=old&focus=transcript&returnTo=other"},
+        VisitAnchor {href:"/profile/u"}, VisitAnchor {href:"/admin"}, VisitAnchor {href:"//other/meme/a"},
+        VisitAnchor {href:"/login",report:.Some("a")}]
+    let links:VisitLinks=std.json.decode(visit_links(["visit-links",std.json.encode(chain),std.json.encode(anchors)]))?
+    assert links.back.is_none()
+    assert links.targets[0]==.Some("/meme/a?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday&focus=transcript")
+    assert links.targets[1]==.Some("/profile/u?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday")
+    assert links.targets[2].is_none() && links.targets[3].is_none()
+    assert links.targets[4]==.Some("/login?return=%2Fsearch%3Fq%3Dquiet%2Bday%26report%3Da")
 }

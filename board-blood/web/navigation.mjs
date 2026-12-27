@@ -1,4 +1,4 @@
-import { getJson, readScope } from "../platform/effects.mjs";
+import { bindCommands, getJson, readScope } from "../platform/effects.mjs";
 import { cardAt, cardBounds, rememberSize } from "./motion.mjs";
 import { browser } from "./runtime.mjs";
 
@@ -24,21 +24,25 @@ export function addresses() {
 }
 
 export function attachNavigation(app, board) {
-  const reports = [...app.querySelectorAll("[data-login-report]")];
-  const ids = reports.map((link) => link.dataset.loginReport);
-  const links = board.plan("visit-links", addresses(), ...ids);
+  const anchors = [...app.querySelectorAll('main a[href^="/"]:not(#return),[data-login-report]')];
+
+  const snapshot = anchors.map((a) => ({
+    href: a.getAttribute("href"),
+    report: a.dataset.loginReport,
+  }));
+
+  const links = board.plan("visit-links", addresses(), JSON.stringify(snapshot));
   const back = app.querySelector("#return");
 
-  for (const [i, href] of links.reports.entries()) if (href) reports[i].href = href;
+  for (const [i, href] of links.targets.entries()) if (href) anchors[i].setAttribute("href", href);
 
-  if (back && links.back.href) {
+  if (back && links.back) {
     back.href = links.back.href;
     back.textContent = links.back.label;
 
     const entry = nav
       ?.entries()
-      .slice(0, nav.currentEntry.index)
-      .findLast((item) => item.url === back.href);
+      .findLast((item) => item.index < nav.currentEntry.index && item.url === back.href);
 
     if (entry)
       back.onclick = (event) => {
@@ -46,16 +50,6 @@ export function attachNavigation(app, board) {
         event.preventDefault();
         nav.traverseTo(entry.key).finished.catch(() => location.assign(back.href));
       };
-  }
-
-  if (!links.source) return;
-
-  for (const a of app.querySelectorAll('main a[href^="/meme/"],main a[href^="/profile/"]')) {
-    if (a === back) continue;
-    // Appended links can still belong to an inert template document.
-    const target = new URL(a.getAttribute("href"), location.href);
-    target.searchParams.set("returnTo", links.source);
-    a.setAttribute("href", target.pathname + target.search);
   }
 }
 
@@ -75,69 +69,75 @@ export function cancelStep() {
   movement?.();
 }
 
-function planStep(board, input) {
-  return board.plan("discovery-step", JSON.stringify(input), addresses());
-}
-
 export async function discover(request, signal) {
   const { rows } = await getJson(endpoints, request, signal);
 
   return rows[0] ?? {};
 }
 
-function follow(board, ticket, row, current) {
-  const dialog = Boolean(document.querySelector("dialog[open]"));
-
-  return board.plan("follow", JSON.stringify(ticket), row?.id ?? "", !row, current, dialog);
-}
-
-// Keep one candidate in this document. The destination still makes a
-// fresh authorized request, including after a viewer or visibility change.
-export async function warmNext(board, id, random) {
-  cancelStep();
-  const signal = pending.start();
-  const { ticket, request } = planStep(board, { id, random });
-  const result = discover(request, signal);
-  upcoming = { ticket, result };
-
-  try {
-    const row = await result;
-
-    if (signal.aborted) return;
-    const plan = board("preload", id, row.id ?? "", row.kind ?? "", row.revision ?? "");
-
-    if (plan === "skip") return;
-    const { video, source } = JSON.parse(plan);
-    const media = video ? document.createElement("video") : new Image();
-
-    if (video) media.preload = "metadata";
-    else media.onload = () => rememberSize(media);
-    signal.addEventListener(
-      "abort",
-      () => {
-        media.removeAttribute("src");
-
-        if (video) media.load();
-      },
-      { once: true },
-    );
-    media.src = source;
-  } catch {
-    if (!signal.aborted) upcoming = null;
-  }
-}
-
-export async function nextPost(board, id, random) {
-  const step = planStep(board, { id, random, busy: discovering(), upcoming: upcoming?.ticket });
+// A warm read can be shared with a click while still in flight. Never
+// reuse the row for rendering; the destination authorizes its own read.
+function readStep(board, id, random, intent) {
+  const step = board.plan("discovery-step", JSON.stringify({ id, random, intent }), addresses());
 
   if (!step) return;
-  const { ticket, request, controls: selector, label, delay } = step;
-  const controls = [...document.querySelectorAll(selector)].filter((button) => !button.disabled);
+
+  if (!step.request) return { ...upcoming, ...step };
+  cancelStep();
+  const signal = pending.start();
+
+  const result = discover(step.request, signal).then(
+    ({ id = "", kind, revision }) => ({ id, kind, revision }),
+    () => null,
+  );
+
+  return { ...step, signal, result };
+}
+
+export async function warmNext(board, id, random) {
+  upcoming = readStep(board, id, random, "Warm");
+  const { signal, result } = upcoming;
+  const row = await result;
+
+  if (signal.aborted) return;
+
+  if (!row) upcoming = null;
+  const preview = board.plan("step-preview", id, JSON.stringify(row));
+
+  if (!preview) return;
+  const media = preview.video ? document.createElement("video") : new Image();
+
+  if (preview.video) media.preload = "metadata";
+  else media.onload = () => rememberSize(media);
+  signal.onabort = () => {
+    media.removeAttribute("src");
+    media.load?.();
+  };
+
+  media.src = preview.source;
+}
+
+const follow = bindCommands({
+  Reject({ message }) {
+    upcoming = null;
+    throw Error(message);
+  },
+  Assign: ({ path }) => location.assign(path),
+  Navigate: ({ path, state, info }) => nav.navigate(path, { state, info }).committed,
+});
+
+export async function nextPost(board, id, random) {
+  const Advance = { busy: discovering(), upcoming: upcoming?.ticket ?? null };
+  const step = readStep(board, id, random, { Advance });
+
+  if (!step) return;
+  const { ticket, signal, result, lock } = step;
+  const controls = document.querySelectorAll(lock.controls);
   const status = document.querySelector("#status");
 
   const timer = setTimeout(() => {
-    status.textContent = label;
-  }, delay);
+    status.textContent = lock.label;
+  }, lock.delay);
 
   function release() {
     if (movement !== release) return;
@@ -146,31 +146,28 @@ export async function nextPost(board, id, random) {
 
     for (const button of controls) button.disabled = false;
 
-    if (status.textContent === label) status.replaceChildren();
+    if (status.textContent === lock.label) status.replaceChildren();
   }
 
-  if (request) cancelStep();
   movement = release;
 
   for (const button of controls) button.disabled = true;
 
   try {
     const href = location.href;
-    const signal = request ? pending.start() : pending.signal;
-    const result = request ? discover(request, signal) : upcoming.result;
-    const row = await result.catch(() => null);
-    const plan = follow(board, ticket, row, !signal.aborted && location.href === href);
+    const row = await result;
 
-    if (plan.error) {
-      upcoming = null;
-      throw Error(plan.error);
-    }
+    const reply = {
+      ticket,
+      candidate: row?.id ?? null,
+      current: !signal.aborted && location.href === href,
+      dialog: Boolean(document.querySelector("dialog[open]")),
+      entry: nav?.currentEntry.key,
+    };
 
-    if (!plan.path) return;
+    const command = board.plan("follow", JSON.stringify(reply));
 
-    if (!nav || !plan.step) return location.assign(plan.path);
-    const state = { previousPost: nav.currentEntry.key };
-    await nav.navigate(plan.path, { state, info: "detail-step" }).committed;
+    if (command) await follow(command);
   } finally {
     release();
   }
