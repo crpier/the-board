@@ -295,16 +295,12 @@ function draft(board, owner, publish, signal, status, receipt) {
     );
 
     fieldset.disabled = state.locked;
-    reload.hidden = !state.failed || state.retry;
+    reload.hidden = !state.reload;
     cleanup.hidden = !state.retry;
     reload.disabled = cleanup.disabled = state.busy;
 
-    if (state.message && state.effect !== "choose") {
-      saveHint.textContent = state.writes
-        ? "Saving locally…"
-        : state.effect === "saved"
-          ? "File saved locally"
-          : "";
+    if (state.announce) {
+      saveHint.textContent = state.hint;
       message.dataset.phase = state.effect;
 
       if (message.textContent !== state.message) message.textContent = state.message;
@@ -333,25 +329,20 @@ function draft(board, owner, publish, signal, status, receipt) {
       if (signal.aborted) return;
       file = savedFile = saved.file;
 
-      if (
-        file ||
-        saved.metadata?.title ||
-        saved.metadata?.tagsText ||
-        saved.metadata?.visibility === "hidden"
-      ) {
+      if (saved.open) {
         manual.dataset.restored = "";
         manual.open = true;
       }
 
       revision = saved.revision;
       input.value = "";
-      title.value = saved.metadata?.title || "";
-      tags.value = saved.metadata?.tagsText || "";
+      title.value = saved.metadata.title;
+      tags.value = saved.metadata.tagsText;
       clearTokens();
       commitTokens();
-      visibility.value = saved.metadata?.visibility || "public";
+      visibility.value = saved.metadata.visibility;
       preview();
-      saveHint.textContent = file ? "Restored from this device" : "";
+      saveHint.textContent = saved.hint;
       delete message.dataset.phase;
       message.textContent = "";
       advance("restore");
@@ -583,9 +574,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     const transfers = [],
       adjustable = [];
 
-    let ready = 0,
-      hidden = 0,
-      summary;
+    let totals, view;
 
     for (let offset = 0; offset < Math.max(1, rows.length); offset += limits.rows) {
       const chunk = rows.slice(offset, offset + limits.rows);
@@ -594,21 +583,19 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
         board(
           "batch",
           retry,
-          String(offset),
-          String(ready),
-          String(hidden),
+          JSON.stringify(totals) ?? "",
+          String(handoff),
+          String(items.childElementCount),
           ...chunk.flatMap((row) => [
             row.select?.value ?? "",
-            row.failedTitle ?? row.title?.value.slice(0, limits.titleUnits).toWellFormed() ?? "",
+            row.title?.value.slice(0, limits.titleUnits).toWellFormed() ?? "",
             row.submission,
-            row.state.audience,
-            String(row.state.valid),
-            String(row.state.cleaning),
+            JSON.stringify(row.state),
           ]),
         ),
       );
 
-      ({ ready, hidden, summary } = part);
+      ({ totals, view } = part);
       transfers.push(...part.transfers);
       adjustable.push(...part.adjustable);
 
@@ -619,26 +606,21 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       }
     }
 
-    return { transfers, adjustable, summary };
+    return { transfers, adjustable, view };
   }
 
   function refresh() {
     if (sending) return;
-    const rows = [...entries];
-    const { transfers, adjustable, summary } = plan(rows);
+    const { view } = plan([...entries]);
 
-    for (const button of bulk.querySelectorAll("button")) {
-      button.ariaPressed = String(
-        adjustable.length > 0 &&
-          adjustable.every((index) => rows[index].select.value === button.value),
-      );
-    }
+    for (const button of bulk.querySelectorAll("button"))
+      button.ariaPressed = String(view.pressed === button.value);
 
-    bulk.querySelector("legend span").hidden = !!bulk.querySelector('[aria-pressed="true"]');
-    jump.hidden = entries.size < 3;
+    bulk.querySelector("legend span").hidden = !!view.pressed;
+    jump.hidden = !view.jump;
 
-    if (!jump.hidden && fileList.length !== items.childElementCount + 1) {
-      const prompt = new Option(`Choose from ${items.childElementCount} files`);
+    if (view.jump && fileList.length !== items.childElementCount + 1) {
+      const prompt = new Option(view.prompt);
       prompt.disabled = true;
       fileList.replaceChildren(
         prompt,
@@ -650,45 +632,15 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       fileList.selectedIndex = 0;
     }
 
-    const text = entries.size
-      ? rows.every((row) => row.state.accepted)
-        ? "Local cleanup pending"
-        : summary
-      : handoff && !items.childElementCount
-        ? "No pending files in this share. Go back to manual upload."
-        : "";
-
-    // Keep each count with its label when a narrow summary wraps.
-    if (count.textContent !== text) {
-      if (text !== summary || !text) count.textContent = text;
-      else {
-        const parts = document.createDocumentFragment();
-
-        const phrases = text.split(/ · |\n/);
-
-        for (const [index, phrase] of phrases.entries()) {
-          const unit = document.createElement("span");
-          unit.textContent = phrase;
-          const attention = index === phrases.length - 1 && transfers.length < entries.size;
-
-          if (attention) unit.className = "attention";
-
-          if (index) parts.append(attention ? "\n" : " · ");
-          parts.append(unit);
-        }
-
-        count.replaceChildren(parts);
-      }
-    }
-
-    submit.hidden = !transfers.length;
-    submit.textContent = entries.size > 1 ? `Publish ${transfers.length}` : "Publish";
-    bulk.hidden = !adjustable.length || rows.length < 2;
+    if (count.textContent !== view.text) count.innerHTML = view.html;
+    submit.hidden = !view.submit;
+    submit.textContent = view.publish;
+    bulk.hidden = !view.bulk;
   }
 
-  function advance(row, event, value = "") {
+  function advance(row, event, value = "", title = "") {
     row.state = JSON.parse(
-      board("queue-event", event, JSON.stringify(row.state) ?? "", row.id ?? "", value),
+      board("queue-event", event, JSON.stringify(row.state) ?? "", row.id ?? "", value, title),
     );
 
     return row.state.effect;
@@ -913,8 +865,8 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     try {
       const rows = [...entries];
 
-      const { transfers } = plan(rows, retry);
-      queue.dataset.sending = transfers.length > 1 ? "batch" : "single";
+      const { transfers, view } = plan(rows, retry);
+      queue.dataset.sending = view.sending;
 
       for (const [position, { index, ...metadata }] of transfers.entries()) {
         if (signal.aborted) break;
@@ -935,7 +887,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
         try {
           if (row.id) {
-            const pending = await stillPending(row.id, mode, receiptId);
+            const pending = await stillPending(board, row.id, mode, receiptId);
 
             if (signal.aborted) break;
 
@@ -962,8 +914,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
             }),
           );
         } catch (error) {
-          row.failedTitle = metadata.title;
-          again.hidden = advance(row, "failed", metadata.visibility) !== "retry";
+          again.hidden = advance(row, "failed", metadata.visibility, metadata.title) !== "retry";
           showTransferError(note, error.message);
           continue;
         }
@@ -1060,8 +1011,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
         board,
         mode,
         receiptId,
-        rows.map((row) => row.id ?? ""),
-        new Set(rows.flatMap((row) => (row.state.accepted ? [row.id] : []))),
+        rows.map((row) => ({ id: row.id ?? "", accepted: row.state.accepted })),
       );
     } catch {
       if (!stale()) {
@@ -1073,10 +1023,10 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     }
 
     if (stale()) return;
-    const { plan, received, cleanup } = snapshot;
+    const { plan, received } = snapshot;
 
-    if (cleanup.length) {
-      const results = await Promise.allSettled(cleanup.map(forgetShare));
+    if (plan.cleanup.length) {
+      const results = await Promise.allSettled(plan.cleanup.map(forgetShare));
 
       if (stale()) return;
       cleanupError.hidden = results.every((result) => result.status === "fulfilled");

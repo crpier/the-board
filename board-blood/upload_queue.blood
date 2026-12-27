@@ -1,0 +1,82 @@
+namespace board_blood
+
+// Carry only counters between bounded Wasm calls. A blocked title still
+// participates in bulk choices; an accepted receipt does not.
+@derive(Copy,std.Json)
+priv struct QueueTotals {
+    priv rows:u64,
+    priv ready:u64,
+    priv hidden:u64,
+    priv accepted:u64,
+    priv adjustable:u64,
+    priv privateChoices:u64,
+}
+
+@derive(std.Json)
+priv struct QueueView {
+    priv text:str,
+    priv html:str,
+    priv pressed:str,
+    priv bulk:bool,
+    priv jump:bool,
+    priv prompt:str,
+    priv publish:str,
+    priv submit:bool,
+    priv sending:str,
+}
+
+// Keep each count with its label when a narrow summary wraps. Only computed
+// counts and fixed labels may enter this markup, never filenames or titles.
+priv fn queue_phrase(mut view:QueueView,label:str,attention:bool) {
+    if view.text!="" {
+        let separator=if attention {"\n"} else {" · "}
+        view.text.push(separator)
+        view.html.push(separator)
+    }
+    view.text.push(label)
+    let style=if attention {" class=\"attention\""} else {""}
+    view.html.push("<span$style>$label</span>")
+}
+
+priv fn queue_view(total:QueueTotals,handoff:bool,cards:u64) -> QueueView {
+    let ready=total.ready
+    let blocked=total.rows-ready
+    let view=QueueView {
+        text:"",html:"",pressed:"",
+        bulk:total.adjustable>0 && total.rows>=2,
+        jump:total.rows>=3,
+        prompt:"Choose from $cards files",
+        publish:if total.rows>1 {"Publish $ready"} else {"Publish"},
+        submit:ready>0,
+        sending:if ready>1 {"batch"} else {"single"},
+    }
+    if total.adjustable>0 {
+        if total.privateChoices==total.adjustable {view.pressed="hidden"}
+        else if total.privateChoices==0 {view.pressed="public"}
+    }
+    if total.rows==0 || total.rows==total.accepted {
+        if total.rows>0 {view.text="Local cleanup pending"}
+        else if handoff && cards==0 {view.text="No pending files in this share. Go back to manual upload."}
+        view.html=view.text.clone()
+        return view
+    }
+    if ready>0 {queue_phrase(mut view,"$ready ready",false)}
+    if ready>total.hidden {queue_phrase(mut view,"${ready-total.hidden} public",false)}
+    if total.hidden>0 {queue_phrase(mut view,"${total.hidden} signed-in only",false)}
+    if blocked>0 {
+        let label=if blocked==1 {"1 file needs attention"} else {"$blocked files need attention"}
+        queue_phrase(mut view,label,true)
+    }
+    view
+}
+
+test "empty handoffs distinguish no files from visible receipts" {
+    let total=QueueTotals {rows:0,ready:0,hidden:0,accepted:0,adjustable:0,privateChoices:0}
+    assert queue_view(total,true,0).text.starts_with("No pending files")
+    assert queue_view(total,true,1).text==""
+    assert queue_view(total,false,0).text==""
+    total.rows=1
+    total.accepted=1
+    let cleanup=queue_view(total,true,1)
+    assert cleanup.text=="Local cleanup pending" && !cleanup.submit && !cleanup.bulk
+}

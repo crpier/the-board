@@ -116,56 +116,43 @@ export function markAccepted(id) {
   }
 }
 
-function inReceipt(entry, mode, receiptId) {
-  if (mode === "shared") return entry.batchId === receiptId;
-
-  return mode === "share" && !entry.batchId && entry.id === receiptId;
-}
-
 // Check each phone row immediately before sending, not just at review time.
-export async function stillPending(id, mode, receiptId) {
+export async function stillPending(board, id, mode, receiptId) {
   const entry = await transaction(false, "readonly", (records, blobs, done) => {
     const request = records.get(id);
     request.onsuccess = () => done(request.result);
   });
 
-  return entry && inReceipt(entry, mode, receiptId) && !marked(id);
+  return (
+    entry &&
+    board("pending-share", mode, receiptId, entry.id, entry.batchId ?? "", String(marked(id))) ===
+      "pending"
+  );
 }
 
 // Read the selected blobs before the metadata transaction completes.
 // Another tab can remove a group, but cannot change it between these reads.
-export function pendingShares(board, mode, receiptId, active, liveReceipts) {
+export function pendingShares(board, mode, receiptId, active) {
   return transaction(false, "readonly", (records, blobs, done, abort) => {
     const request = records.getAll();
     request.onsuccess = () => {
       const rows = request.result;
 
-      const inspect = (list) =>
-        board("inbox", mode, receiptId, snapshot(list), JSON.stringify(active));
-
-      // Validate membership before filtering: never mask ambiguous positions.
-      let decision = inspect(rows);
-
-      if (!decision.startsWith("{")) return abort(decision);
-      const cleanup = [];
-
-      const shares = rows.filter((entry) => {
-        if (mode !== "manual" && !inReceipt(entry, mode, receiptId)) return true;
-
-        if (liveReceipts.has(entry.id) || !marked(entry.id)) return true;
-        cleanup.push(entry.id);
-
-        return false;
-      });
-
-      if (cleanup.length) decision = inspect(shares);
+      const decision = board(
+        "inbox",
+        mode,
+        receiptId,
+        snapshot(rows),
+        JSON.stringify(active),
+        JSON.stringify(rows.filter((row) => marked(row.id)).map((row) => row.id)),
+      );
 
       if (!decision.startsWith("{")) return abort(decision);
       const plan = JSON.parse(decision);
       const received = [];
 
       for (const index of plan.load) {
-        const entry = shares[index];
+        const entry = rows[index];
         const body = blobs.get(entry.id);
         body.onsuccess = () => {
           const blob = body.result instanceof Blob ? body.result : null;
@@ -185,7 +172,7 @@ export function pendingShares(board, mode, receiptId, active, liveReceipts) {
         };
       }
 
-      done({ plan, received, cleanup });
+      done({ plan, received });
     };
   });
 }
@@ -211,8 +198,6 @@ export async function readDraft(board, owner) {
     body.onsuccess = () => done([meta.result, body.result]);
   });
 
-  if (record === undefined && blob === undefined) return { revision: null, file: null };
-
   const check = board(
     "draft-snapshot",
     JSON.stringify(record) ?? "",
@@ -221,10 +206,10 @@ export async function readDraft(board, owner) {
     blob === undefined ? "" : blob instanceof Blob ? String(blob.size) : "invalid",
   );
 
-  if (check !== "ok") throw Error(check);
-  const file = record.file ? new File([blob], record.file.name, record.file) : null;
+  if (!check.startsWith("{")) throw Error(check);
+  const file = record?.file ? new File([blob], record.file.name, record.file) : null;
 
-  return { metadata: record.metadata, revision: record.revision, file };
+  return { ...JSON.parse(check), file };
 }
 
 export function writeDraft(board, owner, revision, metadata, file, previousFile) {

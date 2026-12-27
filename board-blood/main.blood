@@ -81,6 +81,7 @@ pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
         "stored-blob" => stored_blob(args),
         "share-policy" => share_policy(args),
         "share-failure" => share_failure(args[1]),
+        "pending-share" => pending_share(args),
         "inbox" => inbox(args),
         "chips" => tag_chips(args),
         "draft-publish" => draft_publish(args),

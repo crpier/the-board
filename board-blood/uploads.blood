@@ -64,6 +64,7 @@ test "quick uploads and detailed publication share a lock but only manual picks 
 priv struct QueueRow {
     priv valid: bool,
     priv audience: str,
+    priv failedTitle: str,
     priv accepted: bool,
     priv cleaning: bool,
     priv effect: str,
@@ -111,9 +112,9 @@ test "remove treats a stationary second tap as one gesture, not a second file" {
 
 priv fn queue_event(args:Vec<str>) -> str {
     if args.len()==4 && args[1]=="remove-gesture" {return removal_gesture(args[2],args[3])}
-    if args.len()!=5 {return "invalid"}
+    if args.len()!=6 {return "invalid"}
     let row:QueueRow=if args[1]=="add" {
-        QueueRow {valid:args[4]=="true",audience:"",accepted:false,cleaning:false,effect:""}
+        QueueRow {valid:args[4]=="true",audience:"",failedTitle:"",accepted:false,cleaning:false,effect:""}
     } else {std.json.decode(args[2]) ?? return "invalid"}
     row.effect="ignore"
     if args[1]=="absent" && !row.cleaning {
@@ -126,10 +127,12 @@ priv fn queue_event(args:Vec<str>) -> str {
                 else if row.accepted {"share-error"} else {"restore"}
         }
     } else if args[1]=="failed" && row.valid && !row.accepted {
+        // Freeze both fields for idempotent retry, including an empty title.
         row.audience=args[4].clone()
+        row.failedTitle=args[5].clone()
         row.effect="retry"
     } else if args[1]=="remove" || args[1]=="accepted" && row.valid || args[1]=="cleanup" && row.accepted {
-        if args[1]=="accepted" {row.accepted=true;row.valid=false;row.audience=""}
+        if args[1]=="accepted" {row.accepted=true;row.valid=false;row.audience="";row.failedTitle=""}
         row.cleaning=args[3]!=""
         row.effect=if row.cleaning {"forget"} else if row.accepted {"receipt"} else {"release"}
     }
@@ -137,7 +140,7 @@ priv fn queue_event(args:Vec<str>) -> str {
 }
 
 test "cleanup failure keeps accepted files out of publication and restores unsubmitted removals" {
-    let args: Vec<str> = std.json.decode(r#"["queue-event","add","","phone","true"]"#)?
+    let args: Vec<str> = std.json.decode(r#"["queue-event","add","","phone","true",""]"#)?
     for event in ["add","remove","blocked","accepted","blocked","failed","cleanup","cleaned"] {
         args[1]=event.clone()
         args[2]=queue_event(args)
@@ -151,7 +154,7 @@ test "cleanup failure keeps accepted files out of publication and restores unsub
 }
 
 test "external cleanup preserves accepted links and drops unpublished previews" {
-    let args: Vec<str> = ["queue-event","add","","phone","true"]
+    let args: Vec<str> = ["queue-event","add","","phone","true",""]
     args[2]=queue_event(args)
     args[1]="absent"
     let removed:QueueRow=std.json.decode(queue_event(args))?
@@ -174,10 +177,9 @@ priv struct Transfer {
 @derive(std.Json)
 priv struct Batch {
     priv transfers: Vec<Transfer>,
-    priv summary: str,
+    priv view: QueueView,
     priv adjustable: Vec<u64>,
-    priv ready: u64,
-    priv hidden: u64,
+    priv totals: QueueTotals,
     priv errors: Vec<u64>,
     priv hints: Vec<str>,
 }
@@ -231,46 +233,51 @@ test "title hints respect UTF-16 clipping and complete UTF-8 characters" {
 // accepted and unsupported files never re-enter the retry list.
 priv fn batch(args: Vec<str>) -> str {
     let transfers: Vec<Transfer> = []
-    if args.len()<5 || args.len()>5+batch_rows*6 || (args.len()-5)%6!=0 {return "invalid"}
-    let offset=std.num.parse_u64(args[2]) ?? return "invalid"
-    let ready=std.num.parse_u64(args[3]) ?? return "invalid"
-    let hidden=std.num.parse_u64(args[4]) ?? return "invalid"
-    if hidden>ready || ready>offset || offset>std.u64.MAX-args.len() {return "invalid"}
+    if args.len()<5 || args.len()>5+batch_rows*4 || (args.len()-5)%4!=0 {return "invalid"}
+    let cards=std.num.parse_u64(args[4]) ?? return "invalid"
+    let total:QueueTotals=if args[2]=="" {
+        QueueTotals {rows:0,ready:0,hidden:0,accepted:0,adjustable:0,privateChoices:0}
+    } else {std.json.decode(args[2]) ?? return "invalid"}
+    if total.hidden>total.ready || total.ready>total.rows || total.accepted>total.rows-total.ready ||
+        total.adjustable>total.rows || total.privateChoices>total.adjustable ||
+        total.rows>std.u64.MAX-batch_rows {return "invalid"}
     let errors: Vec<u64> = []
     let hints: Vec<str> = []
     let adjustable: Vec<u64> = []
     let i:u64=5
-    while i+5<args.len() {
-        let index=offset+(i-5)/6
-        let previous=args[i+3]
-        if args[i+4]!="true" || args[i+5]!="false" {i+=6;continue}
+    while i<args.len() {
+        let index=total.rows
+        total.rows+=1
+        let row:QueueRow=std.json.decode(args[i+3]) ?? return "invalid"
+        let choice=args[i]
+        let title=if row.audience=="" {args[i+1].clone()} else {row.failedTitle.clone()}
+        let submission=args[i+2]
+        i+=4
+        if row.accepted {total.accepted+=1;continue}
+        if !row.valid || row.cleaning {continue}
         // A title correction must not silently bypass a batch audience choice.
-        if previous=="" && args[1]=="" {adjustable.push(index)}
-        if args[i+1].len()>title_bytes {
+        let fresh=row.audience=="" && args[1]==""
+        if fresh {
+            adjustable.push(index)
+            total.adjustable+=1
+            if choice=="hidden" {total.privateChoices+=1}
+        }
+        if title.len()>title_bytes {
             errors.push(index)
-            hints.push(title_hint(args[i+1]))
-            i+=6
+            hints.push(title_hint(title))
             continue
         }
-        if (args[1]=="" && previous=="") || (args[1]==args[i+2] && previous!="") {
-            let audience=if previous=="" {args[i].clone()} else {previous.clone()}
+        if fresh || (args[1]==submission && row.audience!="") {
+            let audience=if fresh {choice.clone()} else {row.audience.clone()}
             if audience=="hidden" || audience=="public" {
-                ready+=1
-                if audience=="hidden" {hidden+=1}
-                transfers.push(Transfer {index,title:args[i+1].clone(),visibility:audience,submission:args[i+2].clone()})
+                total.ready+=1
+                if audience=="hidden" {total.hidden+=1}
+                transfers.push(Transfer {index,title,visibility:audience,submission:submission.clone()})
             }
         }
-        i+=6
     }
-    let blocked=offset+(args.len()-5)/6-ready
-    let summary=if ready==0 {""} else {"$ready ready"}
-    if ready>hidden {summary.push(" · ${ready-hidden} public")}
-    if hidden>0 {summary.push(" · $hidden signed-in only")}
-    if blocked>0 {
-        if ready>0 {summary.push("\n")}
-        summary.push(if blocked==1 {"1 file needs attention"} else {"$blocked files need attention"})
-    }
-    std.json.encode(Batch {transfers,summary,adjustable,ready,hidden,errors,hints})
+    let view=queue_view(total,args[3]=="true",cards)
+    std.json.encode(Batch {transfers,view,adjustable,totals:total,errors,hints})
 }
 
 @derive(std.Json)
@@ -363,26 +370,33 @@ test "ambiguous handoff URLs never open a manual queue or choose a receipt" {
 }
 
 test "batch skips invalid files and keeps separate settings in pick order" {
-    let args: Vec<str> = std.json.decode(r#"["batch","","0","0","0","hidden","same","one","","true","false","","","","","false","false","public","same","two","","true","false"]"#)?
+    let row=QueueRow {valid:true,audience:"",failedTitle:"",accepted:false,cleaning:false,effect:""}
+    let valid=std.json.encode(row)
+    row.valid=false
+    let args: Vec<str> = ["batch","","","false","3","hidden","same","one",valid.clone(),
+        "","","",std.json.encode(row),"public","same","two",valid]
     let result:Batch=std.json.decode(batch(args))?
     assert result.transfers.len()==2 && result.transfers[1].index==2
     assert result.transfers[0].visibility=="hidden" && result.transfers[1].submission=="two"
-    assert result.summary=="2 ready · 1 public · 1 signed-in only\n1 file needs attention"
-    args[8]="hidden"
+    assert result.view.text=="2 ready · 1 public · 1 signed-in only\n1 file needs attention"
+    assert result.view.pressed=="" && result.view.jump && result.view.bulk
+    assert result.view.html.contains("class=\"attention\"")
+    let failure:Vec<str> = ["queue-event","failed",args[8].clone(),"","hidden","original"]
+    args[8]=queue_event(failure)
     args[5]="public"
     let fresh:Batch=std.json.decode(batch(args))?
     assert fresh.transfers.len()==1 && fresh.adjustable[0]==2
+    assert fresh.view.pressed=="public" && fresh.view.publish=="Publish 1"
     args[1]="one"
     let retry:Batch=std.json.decode(batch(args))?
     assert retry.transfers.len()==1 && retry.transfers[0].visibility=="hidden" && retry.adjustable.is_empty()
+    assert retry.transfers[0].title=="original"
     args[1]=""
-    args[2]="128"
-    args[3]="127"
-    args[4]="1"
+    args[2]=std.json.encode(QueueTotals {rows:128,ready:127,hidden:1,accepted:0,adjustable:127,privateChoices:1})
     let more:Batch=std.json.decode(batch(args))?
-    assert more.transfers[0].index==130 && more.summary=="128 ready · 127 public · 1 signed-in only\n3 files need attention"
-    args[18]=""
-    for i in 0..76 {args[18].push("🌲")}
+    assert more.transfers[0].index==130 && more.view.text=="128 ready · 127 public · 1 signed-in only\n3 files need attention"
+    args[14]=""
+    for i in 0..76 {args[14].push("🌲")}
     let blocked:Batch=std.json.decode(batch(args))?
     assert blocked.transfers.is_empty() && blocked.errors[0]==130
     assert blocked.hints[0]=="Remove the last character."

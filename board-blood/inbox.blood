@@ -74,7 +74,7 @@ test "share storage checks counts before addition and requires matching blob met
     rows[0].batchId="group"
     rows[1].batchId="group"
     rows[1].id="b"
-    let selection: Vec<str> = std.json.decode(r#"["inbox","shared","group","","[]"]"#)?
+    let selection: Vec<str> = std.json.decode(r#"["inbox","shared","group","","[]","[]"]"#)?
     selection[3]=std.json.encode(rows)
     assert inbox(selection)==unreadable_share
     rows[1].order=5
@@ -133,7 +133,7 @@ test "receipt membership respects saved order across tree splits and interleaved
     }
     rows.push(ShareEntry {id:"other",batchId:"second",order:0,name:"other.png",
         type:"image/png",size:1,receivedAt:1})
-    let args: Vec<str> = ["inbox","shared","group",std.json.encode(rows),r#"["id127","gone"]"#]
+    let args: Vec<str> = ["inbox","shared","group",std.json.encode(rows),r#"[{"id":"id127","accepted":false},{"id":"gone","accepted":false}]"#,"[]"]
     let result:Inbox=std.json.decode(inbox(args))?
     assert result.load.len()==127 && result.load[0]==126 && result.load[126]==0
     assert result.remove.len()==1 && result.remove[0]==1
@@ -175,33 +175,68 @@ priv fn compare_receipts(a:ReceiptOrder,b:ReceiptOrder) -> std.Ordering {
 
 @derive(std.Json)
 priv struct Inbox {
+    priv cleanup: Vec<str>,
     priv pending: str,
     priv load: Vec<u64>,
     priv remove: Vec<u64>,
     priv empty: bool,
 }
 
+// Both the review and preflight requests start with mode and receipt ID.
+priv fn receipt_member(args:Vec<str>,id:str,batch:str) -> bool {
+    let mode=args[1]
+    let receipt=args[2]
+    if mode=="shared" {return batch!="" && batch==receipt}
+    mode=="share" && batch=="" && id==receipt
+}
+
+// Recheck the live IndexedDB key and acceptance marker before every POST.
+priv fn pending_share(args:Vec<str>) -> str {
+    if args.len()==6 && args[5]=="false" && receipt_member(args,args[3],args[4]) {
+        return "pending"
+    }
+    "absent"
+}
+
+@derive(std.Json)
+priv struct ActiveShare { priv id:str, priv accepted:bool }
+
 // Keep blobs and DOM references in the host. Indices refer to the immutable
 // snapshots used for this call, so two files with the same name stay distinct.
 priv fn inbox(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
+    if args.len()!=6 {return "invalid"}
     let rows: Vec<ShareEntry> = std.json.decode(args[3]) ?? return unreadable_share
     pending_bytes(rows) ?? return unreadable_share
-    let active: Vec<str> = std.json.decode(args[4]) ?? return "invalid"
-    let result=Inbox {pending:"",load:[],remove:[],empty:true}
+    let active: Vec<ActiveShare> = std.json.decode(args[4]) ?? return "invalid"
+    let marked: Vec<str> = std.json.decode(args[5]) ?? return "invalid"
+    let result=Inbox {pending:"",load:[],remove:[],empty:true,cleanup:[]}
     let selected: std.BTreeSet<str> = std.BTreeSet.new()
     let present: std.BTreeSet<str> = std.BTreeSet.new()
-    let manual=args[1]=="manual"
-    if !manual {
-        for id in active {present.insert(id.clone())}
+    let live: std.BTreeSet<str> = std.BTreeSet.new()
+    let accepted: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in move marked {accepted.insert(move id)}
+    for item in active {
+        present.insert(item.id.clone())
+        if item.accepted {live.insert(item.id.clone())}
     }
+    let manual=args[1]=="manual"
+    let positions: std.BTreeSet<u64> = std.BTreeSet.new()
     let order: Vec<ReceiptOrder> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() {
+        let row=rows[i]
+        if !manual {
+            if !receipt_member(args,row.id,row.batchId) {continue}
+            // Cleanup must never hide an ambiguous position in this handoff.
+            if !positions.insert(row.order) {return unreadable_share}
+        }
+        if accepted.contains(row.id) && !live.contains(row.id) {
+            result.cleanup.push(row.id.clone())
+            continue
+        }
         let time=if manual {rows[i].receivedAt} else {0}
         order.push(ReceiptOrder {time,position:rows[i].order,index:i})
     }
     order.sort_by(compare_receipts)
-    let previous:u64=0
     for entry in order {
         let i=entry.index
         let row=rows[i]
@@ -213,19 +248,12 @@ priv fn inbox(args:Vec<str>) -> str {
             }
             continue
         }
-        if args[1]=="shared" && group && row.batchId==args[2] ||
-            args[1]=="share" && !group && row.id==args[2] {
-            // In a handoff all times are zero, so equal positions are adjacent
-            // among the selected entries, even with other batches interleaved.
-            if !result.empty && previous==row.order {return unreadable_share}
-            previous=row.order
-            result.empty=false
-            if selected.insert(row.id.clone()) && !present.contains(row.id) {result.load.push(i)}
-        }
+        result.empty=false
+        if selected.insert(row.id.clone()) && !present.contains(row.id) {result.load.push(i)}
     }
     if !manual {
         for i in 0..active.len() {
-            if !selected.contains(active[i]) {result.remove.push(i)}
+            if !selected.contains(active[i].id) {result.remove.push(i)}
         }
     }
     std.json.encode(result)
@@ -238,33 +266,56 @@ priv struct DraftRecord { priv revision: str, priv metadata: DraftMetadata }
 @derive(std.Json)
 priv struct DraftFile { priv name: str, priv type: str, priv size: u64, priv lastModified: i64 }
 
-// A damaged audience must never silently become public on restore.
+@derive(std.Json)
+priv struct RestoredDraft {
+    priv revision:str,
+    priv metadata:DraftMetadata,
+    priv open:bool,
+    priv hint:str,
+}
+
+// A damaged audience must never silently become public on restore. Only a
+// completely absent pair of records can default to an empty public draft.
 priv fn draft_snapshot(args:Vec<str>) -> str {
     let invalid="Saved draft metadata is unreadable. Nothing was overwritten."
     let missing="Saved file unavailable or damaged. Keep your original."
     if args.len()!=5 {return invalid}
+    if args[1]=="" && args[4]=="" {
+        let metadata=DraftMetadata {title:"",tagsText:"",visibility:"public"}
+        return std.json.encode(RestoredDraft {revision:"",metadata,open:false,hint:""})
+    }
     let row:DraftRecord=std.json.decode(args[1]) ?? return invalid
     if row.revision=="" || (row.metadata.visibility!="hidden" && row.metadata.visibility!="public") {return invalid}
-    if args[2]=="null" {return if args[4]=="" {"ok"} else {missing}}
-    let file:DraftFile=std.json.decode(args[2]) ?? return invalid
-    if file.type!=args[3] || "${file.size}"!=args[4] {return missing}
-    file_error(file.type,args[4])
+    let attached=args[2]!="null"
+    if attached {
+        let file:DraftFile=std.json.decode(args[2]) ?? return invalid
+        if file.type!=args[3] || "${file.size}"!=args[4] {return missing}
+        let check=file_error(file.type,args[4])
+        if check!="ok" {return check}
+    } else if args[4]!="" {return missing}
+    let open=attached || row.metadata.title!="" || row.metadata.tagsText!="" || row.metadata.visibility=="hidden"
+    let hint=if attached {"Restored from this device"} else {""}
+    std.json.encode(RestoredDraft {revision:row.revision,metadata:row.metadata,open,hint})
 }
 
 test "draft restore validates audience, file metadata and stored bytes together" {
     let args: Vec<str> = std.json.decode(r#"["draft-snapshot","","null","",""]"#)?
+    let empty:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    assert !empty.open && empty.metadata.visibility=="public"
     args[1]=r#"{"revision":"r","metadata":{"title":"","tagsText":"","visibility":"unknown"}}"#
-    assert draft_snapshot(args)!="ok"
+    assert !draft_snapshot(args).starts_with("{")
     args[1]=r#"{"revision":"r","metadata":{"title":"","tagsText":"","visibility":"hidden"}}"#
-    assert draft_snapshot(args)=="ok"
+    let hidden:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    assert hidden.open && hidden.hint==""
     args[2]=r#"{"name":"a.png","type":"image/png","size":100,"lastModified":123}"#
     args[3]="image/jpeg"
     args[4]="100"
-    assert draft_snapshot(args)!="ok"
+    assert !draft_snapshot(args).starts_with("{")
     args[3]="image/png"
-    assert draft_snapshot(args)=="ok"
+    let saved:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    assert saved.open && saved.hint!=""
     args[4]="99"
-    assert draft_snapshot(args)!="ok"
+    assert !draft_snapshot(args).starts_with("{")
 }
 
 priv fn draft_guard(expected:str,current:str,writing:bool) -> str {
@@ -377,7 +428,7 @@ test "draft receipts pair escaped filenames with the confirmed audience" {
 }
 
 test "a handoff cannot pull in a different batch or a standalone receipt with the same key" {
-    let args: Vec<str> = std.json.decode(r#"["inbox","shared","x","[]","[\"a\",\"gone\"]"]"#)?
+    let args: Vec<str> = ["inbox","shared","x","[]",r#"[{"id":"a","accepted":false},{"id":"gone","accepted":false}]"#,"[]"]
     args[3]=r#"[{"id":"a","batchId":"x","name":"<one>","receivedAt":1,"order":0,"type":"image/png","size":1},{"id":"x","batchId":"","name":"two","receivedAt":2,"order":0,"type":"image/png","size":1},{"id":"b","batchId":"x","name":"three","receivedAt":1,"order":1,"type":"image/png","size":1}]"#
     let group:Inbox=std.json.decode(inbox(args))?
     assert group.load.len()==1 && group.load[0]==2
@@ -422,4 +473,34 @@ test "receipt updates require a matching owner, post and terminal processing sta
         args[3]=value.clone()
         assert upload_progress(args)==""
     }
+}
+
+test "recovery skips accepted rows without reindexing blobs or clearing live receipts" {
+    let rows: Vec<ShareEntry> = []
+    for i in 0..4 {
+        rows.push(ShareEntry {id:"id$i",batchId:"group",order:i,name:"$i.png",
+            type:"image/png",size:1,receivedAt:1})
+    }
+    rows[3].batchId=""
+    let args:Vec<str> = ["inbox","shared","group",std.json.encode(rows),
+        r#"[{"id":"id1","accepted":true}]"#, r#"["id0","id1","id3"]"#]
+    let handoff:Inbox=std.json.decode(inbox(args))?
+    assert handoff.cleanup.len()==1 && handoff.cleanup[0]=="id0"
+    assert handoff.load.len()==1 && handoff.load[0]==2 && handoff.remove.is_empty()
+    args[1]="manual"
+    let manual:Inbox=std.json.decode(inbox(args))?
+    assert manual.cleanup.len()==2 && manual.pending.contains("1.png") && !manual.pending.contains("3.png")
+    rows[0].order=2
+    args[1]="shared"
+    args[3]=std.json.encode(rows)
+    assert inbox(args)==unreadable_share
+    let check:Vec<str> = ["pending-share","share","id3","id3","","false"]
+    assert pending_share(check)=="pending"
+    check[4]="group"
+    assert pending_share(check)=="absent"
+    check[1]="shared"
+    check[2]="group"
+    assert pending_share(check)=="pending"
+    check[5]="true"
+    assert pending_share(check)=="absent"
 }
