@@ -22,28 +22,21 @@ async function save(request) {
     );
 
     const form = await new Response(stream, { headers: { "Content-Type": mime } }).formData();
-    const files = form.getAll(policy.field);
+    const reply = await receive(form.getAll(policy.field), board);
 
-    if (!files.every((file) => file instanceof File)) throw Error(policy.invalid);
-
-    const destination = await receive(files, board);
-
-    return new Response(null, {
-      status: 303,
-      headers: { Location: destination, "Cache-Control": "no-store" },
-    });
+    return new Response(reply.body, reply);
   } catch (error) {
+    if (board) {
+      const reply = board.plan("share-rejected", error.message);
+
+      return new Response(reply.body, reply);
+    }
+
     return new Response(
-      board
-        ? board("share-failure", error.message)
-        : "Share receiver unavailable. Open The Board and share again. No files were published.",
+      "Share receiver unavailable. Open The Board and share again. No files were published.",
       {
         status: 400,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-        },
+        headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
       },
     );
   }

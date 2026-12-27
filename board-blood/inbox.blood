@@ -82,7 +82,7 @@ test "share storage checks pending bytes and rejects ambiguous batch positions" 
     rows[1].receivedAt=2
     selection[3]=std.json.encode(rows)
     let valid:Inbox=std.json.decode(inbox(selection))?
-    assert valid.load.len()==2 && valid.load[0]==0
+    assert valid.commands.len()==2 && valid.commands[0] is .ReadFile {key:"a",index:0}
     rows[0].size=262144001
     assert (pending_bytes(rows) ?? 0)==0
 }
@@ -91,8 +91,7 @@ priv fn share_error(files:Vec<SharedFile>,pending:u64) -> Option<str> {
     if files.is_empty() {return .Some("Choose at least one file.")}
     let bytes:u64=0
     for file in files {
-        let error=file_error(file.type,"${file.size}")
-        if error!="ok" {return .Some(error)}
+        if upload_file_issue(file.type,file.size) is .Some(error) {return .Some(error)}
         bytes+=file.size
         if bytes>share_limit {return .Some("Share at most 100 MB at once.")}
     }
@@ -103,29 +102,37 @@ priv fn share_error(files:Vec<SharedFile>,pending:u64) -> Option<str> {
 priv fn share_receipt(args:Vec<str>) -> str {
     let invalid="Only files can be shared."
     if args.len()!=5 {return invalid}
-    let stored: Vec<ShareEntry> = std.json.decode(args[1]) ?? return unreadable_share
-    let pending=pending_bytes(stored) ?? return unreadable_share
     let files: Vec<SharedFile> = std.json.decode(args[4]) ?? return invalid
     let now=std.num.parse_u64(args[3]) ?? return invalid
-    let batch=if files.len()>1 {args[2].clone()} else {""}
-    if files.len()>1 && (batch=="" || !valid_submission(batch)) {return invalid}
+    let stored: Vec<ShareEntry> = std.json.decode(args[1]) ?? return unreadable_share
+    match plan_share(move stored,args[2],files,now) {
+        .Ok(receipt) => std.json.encode(receipt),
+        .Err(reason) => reason,
+    }
+}
+
+priv fn plan_share(move stored:Vec<ShareEntry>,group:str,files:Vec<SharedFile>,now:u64) -> Result<ShareReceipt,str> {
+    let invalid="Only files can be shared."
+    let pending=pending_bytes(stored) ?? return .Err(unreadable_share)
+    let batch=if files.len()>1 {group.clone()} else {""}
+    if files.len()>1 && (batch=="" || !valid_submission(batch)) {return .Err(invalid)}
     let entries: Vec<ShareEntry> = []
     // Freestanding Wasm has no system entropy for seeded hash tables.
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
     for row in move stored {
-        if batch!="" && row.batchId==batch {return "This share ID is already in use. Try sharing again."}
+        if batch!="" && row.batchId==batch {return .Err("This share ID is already in use. Try sharing again.")}
         seen.insert(row.id)
     }
     for file in files {
-        if file.id=="" || !valid_submission(file.id) || !seen.insert(file.id.clone()) {return invalid}
+        if file.id=="" || !valid_submission(file.id) || !seen.insert(file.id.clone()) {return .Err(invalid)}
         let name=if file.name=="" {"Shared media"} else {file.name.clone()}
         let order=entries.len()
         entries.push(ShareEntry {id:file.id.clone(),batchId:batch.clone(),order,name,
             type:file.type.clone(),size:file.size,receivedAt:now})
     }
-    if share_error(files,pending) is .Some(error) {return error}
+    if share_error(files,pending) is .Some(error) {return .Err(error)}
     let destination=if batch=="" {"/upload?share=${entries[0].id}"} else {"/upload?shared=$batch"}
-    std.json.encode(ShareReceipt {entries,destination})
+    .Ok(ShareReceipt {entries,destination})
 }
 
 test "receipt membership respects saved order across tree splits and interleaved batches" {
@@ -138,7 +145,8 @@ test "receipt membership respects saved order across tree splits and interleaved
         type:"image/png",size:1,receivedAt:1})
     let args: Vec<str> = ["inbox","shared","group",std.json.encode(rows),r#"[{"id":"id127","accepted":false},{"id":"gone","accepted":false}]"#,"[]"]
     let result:Inbox=std.json.decode(inbox(args))?
-    assert result.load.len()==127 && result.load[0]==126 && result.load[126]==0
+    assert result.commands.len()==127 && result.commands[0] is .ReadFile {key:"id126",index:126}
+    assert result.commands[126] is .ReadFile {key:"id0",index:0}
     assert result.remove.len()==1 && result.remove[0]==1
     rows[0].order=0
     args[3]=std.json.encode(rows)
@@ -180,7 +188,7 @@ priv fn compare_receipts(a:ReceiptOrder,b:ReceiptOrder) -> std.Ordering {
 priv struct Inbox {
     priv cleanup: Vec<str>,
     priv pending: str,
-    priv load: Vec<u64>,
+    priv commands: Vec<LocalCommand> = [],
     priv remove: Vec<u64>,
     priv empty: bool,
 }
@@ -229,11 +237,15 @@ priv struct ActiveShare { priv id:str, priv accepted:bool }
 // snapshots used for this call, so two files with the same name stay distinct.
 priv fn inbox(args:Vec<str>) -> str {
     if args.len()!=6 {return "invalid"}
-    let rows: Vec<ShareEntry> = std.json.decode(args[3]) ?? return unreadable_share
-    pending_bytes(rows) ?? return unreadable_share
     let active: Vec<ActiveShare> = std.json.decode(args[4]) ?? return "invalid"
+    let rows: Vec<ShareEntry> = std.json.decode(args[3]) ?? return unreadable_share
     let marked: Vec<str> = std.json.decode(args[5]) ?? return "invalid"
-    let result=Inbox {pending:"",load:[],remove:[],empty:true,cleanup:[]}
+    review_inbox(receipt(args[1],args[2]),rows,active,move marked)
+}
+
+priv fn review_inbox(target:Receipt,rows:Vec<ShareEntry>,active:Vec<ActiveShare>,move marked:Vec<str>) -> str {
+    pending_bytes(rows) ?? return unreadable_share
+    let result=Inbox {pending:"",remove:[],empty:true,cleanup:[]}
     let selected: std.BTreeSet<str> = std.BTreeSet.new()
     let present: std.BTreeSet<str> = std.BTreeSet.new()
     let live: std.BTreeSet<str> = std.BTreeSet.new()
@@ -243,7 +255,6 @@ priv fn inbox(args:Vec<str>) -> str {
         present.insert(item.id.clone())
         if item.accepted {live.insert(item.id.clone())}
     }
-    let target=receipt(args[1],args[2])
     let manual=target is .Manual
     let positions: std.BTreeSet<u64> = std.BTreeSet.new()
     let order: Vec<ReceiptOrder> = Vec.with_capacity(rows.len())
@@ -278,7 +289,9 @@ priv fn inbox(args:Vec<str>) -> str {
             continue
         }
         result.empty=false
-        if selected.insert(row.id.clone()) && !present.contains(row.id) {result.load.push(i)}
+        if selected.insert(row.id.clone()) && !present.contains(row.id) {
+            result.commands.push(.ReadFile {key:row.id.clone(),index:i})
+        }
     }
     if manual {
         result.pending=upload_html(pending)
@@ -389,7 +402,7 @@ test "a handoff cannot pull in a different batch or a standalone receipt with th
     let args: Vec<str> = ["inbox","shared","x","[]",r#"[{"id":"a","accepted":false},{"id":"gone","accepted":false}]"#,"[]"]
     args[3]=r#"[{"id":"a","batchId":"x","name":"<one>","receivedAt":1,"order":0,"type":"image/png","size":1},{"id":"x","batchId":"","name":"two","receivedAt":2,"order":0,"type":"image/png","size":1},{"id":"b","batchId":"x","name":"three","receivedAt":1,"order":1,"type":"image/png","size":1}]"#
     let group:Inbox=std.json.decode(inbox(args))?
-    assert group.load.len()==1 && group.load[0]==2
+    assert group.commands.len()==1 && group.commands[0] is .ReadFile {key:"b",index:2}
     assert group.remove.len()==1 && group.remove[0]==1
     args[1]="manual"
     let list:Inbox=std.json.decode(inbox(args))?
@@ -398,7 +411,7 @@ test "a handoff cannot pull in a different batch or a standalone receipt with th
     args[1]="shared"
     args[2]=""
     let missing:Inbox=std.json.decode(inbox(args))?
-    assert missing.empty && missing.load.is_empty()
+    assert missing.empty && missing.commands.is_empty()
 }
 
 
@@ -516,7 +529,7 @@ test "recovery skips accepted rows without reindexing blobs or clearing live rec
         r#"[{"id":"id1","accepted":true}]"#, r#"["id0","id1","id3"]"#]
     let handoff:Inbox=std.json.decode(inbox(args))?
     assert handoff.cleanup.len()==1 && handoff.cleanup[0]=="id0"
-    assert handoff.load.len()==1 && handoff.load[0]==2 && handoff.remove.is_empty()
+    assert handoff.commands.len()==1 && handoff.commands[0] is .ReadFile {key:"id2",index:2} && handoff.remove.is_empty()
     args[1]="manual"
     let manual:Inbox=std.json.decode(inbox(args))?
     assert manual.cleanup.len()==2 && manual.pending.contains("1.png") && !manual.pending.contains("3.png")

@@ -1,8 +1,9 @@
-// Match the existing origin's object stores. All related writes commit together.
-const inbox = { database: "the-board-share-inbox-v1", name: "entries", keyPath: "id" };
-const drafts = { database: "the-board-upload-drafts-v1", name: "drafts" };
+import { bindCommands } from "../platform/effects.mjs";
 
-async function transaction({ database, name, keyPath }, mode, run) {
+async function transaction(board, operation, payload, files = []) {
+  const intent = snapshot(operation);
+  const { database, name, keyPath, mode, commands } = storagePlan(board, "local-open", intent);
+
   const db = await new Promise((resolve, reject) => {
     let blocked = false;
     const request = indexedDB.open(database, 1);
@@ -28,27 +29,57 @@ async function transaction({ database, name, keyPath }, mode, run) {
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction([name, "files"], mode);
-      let result;
-      let reason;
-      tx.oncomplete = () => resolve(result);
+      const records = tx.objectStore(name);
+      const blobs = tx.objectStore("files");
+      const bodies = [];
+      let record, plan, reason;
+      tx.oncomplete = () => resolve({ record, plan, bodies });
       tx.onabort = () => reject(reason || tx.error || Error("Local storage failed."));
 
-      // Plan synchronously inside the request's active transaction. A thrown
-      // put/add (even after another write was queued) must roll back both stores.
-      function execute(action) {
+      const issue = bindCommands({
+        Get: ({ key }) => {
+          record = records.get(key);
+        },
+        Scan: ({ markers }) =>
+          read(records.getAll(), (rows) => ({
+            rows,
+            now: Date.now(),
+            markers: markers ? rows.filter(({ id }) => marked(id)).map(({ id }) => id) : [],
+          })),
+        Revision: ({ key }) => read(records.get(key), (row) => row?.revision ?? null),
+        ReadFile: ({ key, index }) => bodies.push({ index, request: blobs.get(key) }),
+        Insert({ entry, index }) {
+          records.add(entry);
+          blobs.add(files[index], entry.id);
+        },
+        Put: ({ key, record }) => records.put(record, key),
+        PutFile: ({ key, index }) => blobs.put(files[index], key),
+        Delete: ({ key }) => records.delete(key),
+        DeleteFile: ({ key }) => blobs.delete(key),
+      });
+
+      function read(request, facts) {
+        record = request;
+        request.onsuccess = () => execute(facts);
+      }
+
+      // Resume synchronously while IndexedDB still permits requests. Even a
+      // synchronous File clone failure must abort earlier metadata writes.
+      function execute(facts) {
         try {
-          result = action();
+          if (facts) {
+            const value = snapshot(facts(record.result));
+            plan = storagePlan(board, "local-resume", intent, snapshot(payload), value);
+          }
+
+          for (const command of plan?.commands ?? commands) issue(command);
         } catch (error) {
           reason = error;
           tx.abort();
         }
       }
 
-      function read(request, apply) {
-        request.onsuccess = () => execute(() => apply(request.result));
-      }
-
-      execute(() => run(tx.objectStore(name), tx.objectStore("files"), read));
+      execute();
     });
   } finally {
     db.close();
@@ -67,32 +98,16 @@ export function storagePlan(board, ...args) {
   return JSON.parse(raw);
 }
 
-export function receive(files, board) {
-  const metadata = files.map((file) => ({
-    id: crypto.randomUUID(),
-    name: file.name,
-    ...blobInfo(file),
-  }));
+export async function receive(files, board) {
+  const batch = crypto.randomUUID();
 
-  return transaction(inbox, "readwrite", (records, blobs, read) => {
-    read(records.getAll(), (rows) => {
-      const plan = storagePlan(
-        board,
-        "receive",
-        snapshot(rows),
-        crypto.randomUUID(),
-        Date.now(),
-        snapshot(metadata),
-      );
+  const metadata = files.map((file) =>
+    file instanceof File ? { id: crypto.randomUUID(), name: file.name, ...blobInfo(file) } : null,
+  );
 
-      for (const [index, entry] of plan.entries.entries()) {
-        records.add(entry);
-        blobs.add(files[index], entry.id);
-      }
+  const { plan } = await transaction(board, "Receive", { batch, files: metadata }, files);
 
-      return plan.destination;
-    });
-  });
+  return plan.response;
 }
 
 // Bridge server acceptance and local deletion across accounts, reloads and
@@ -120,9 +135,9 @@ export function markAccepted(id) {
 
 // Check each phone row immediately before sending, not just at review time.
 export async function stillPending(board, id, mode, receiptId) {
-  const entry = await transaction(inbox, "readonly", (records) => records.get(id));
+  const { record } = await transaction(board, { Verify: { id } });
 
-  return board.plan("pending-share", mode, receiptId, snapshot(entry.result), marked(id));
+  return board.plan("pending-share", mode, receiptId, snapshot(record.result), marked(id));
 }
 
 function blobInfo(value) {
@@ -132,30 +147,13 @@ function blobInfo(value) {
 // Queue reads before the metadata transaction completes. The returned
 // requests belong to this exact snapshot even after another tab deletes it.
 export async function pendingShares(board, mode, receiptId, active) {
-  const { plan, entries, bodies } = await transaction(inbox, "readonly", (records, blobs, read) => {
-    read(records.getAll(), (rows) => {
-      const markers = rows.filter(({ id }) => marked(id)).map(({ id }) => id);
-
-      const plan = storagePlan(
-        board,
-        "inbox",
-        mode,
-        receiptId,
-        snapshot(rows),
-        snapshot(active),
-        snapshot(markers),
-      );
-
-      const entries = plan.load.map((index) => rows[index]);
-
-      return { plan, entries, bodies: entries.map(({ id }) => blobs.get(id)) };
-    });
-  });
+  const { plan, record, bodies } = await transaction(board, "Review", { mode, receiptId, active });
+  const entries = bodies.map(({ index }) => record.result[index]);
 
   const facts = entries.map(({ type, size }, index) => ({
     type,
     size,
-    blob: blobInfo(bodies[index].result),
+    blob: blobInfo(bodies[index].request.result),
   }));
 
   const available = board.plan("stored-blobs", snapshot(facts));
@@ -163,61 +161,44 @@ export async function pendingShares(board, mode, receiptId, active) {
   const received = entries.map(({ id, name, type }, index) => ({
     id,
     name,
-    file: available[index] ? new File([bodies[index].result], name, { type }) : null,
+    file: available[index] ? new File([bodies[index].request.result], name, { type }) : null,
   }));
 
   return { plan, received };
 }
 
-export async function forgetShare(id) {
-  await transaction(inbox, "readwrite", (records, blobs) => {
-    records.delete(id);
-    blobs.delete(id);
-  });
+export async function forgetShare(board, id) {
+  await transaction(board, { Forget: { id } });
   accepted.delete(id);
 
   durable((store) => store.removeItem(prefix + id));
 }
 
 export async function readDraft(board, owner) {
-  const [meta, body] = await transaction(drafts, "readonly", (records, blobs) => [
-    records.get(owner),
-    blobs.get(owner),
-  ]);
-
-  const blob = body.result;
+  const { record, bodies } = await transaction(board, { Restore: { owner } });
+  const blob = bodies[0].request.result;
   const info = blob === undefined ? null : (blobInfo(blob) ?? {});
-  const saved = storagePlan(board, "draft-snapshot", snapshot(meta.result), snapshot(info));
+  const saved = storagePlan(board, "draft-snapshot", snapshot(record.result), snapshot(info));
 
   if (saved.file) saved.file = new File([blob], saved.file.name, saved.file);
 
   return saved;
 }
 
-export function writeDraft(board, owner, revision, metadata, file, previousFile) {
+export async function writeDraft(board, owner, revision, metadata, file, previousFile) {
   const info = file
     ? { ...blobInfo(file), name: file.name, lastModified: file.lastModified }
     : null;
 
-  return transaction(drafts, "readwrite", (records, blobs, read) => {
-    read(records.get(owner), (current) => {
-      const edit = {
-        expected: revision,
-        current: current?.revision,
-        revision: crypto.randomUUID(),
-        metadata,
-        file: info,
-        unchanged: file === previousFile,
-      };
+  const edit = {
+    expected: revision,
+    revision: crypto.randomUUID(),
+    metadata,
+    file: info,
+    unchanged: file === previousFile,
+  };
 
-      const { action, record } = storagePlan(board, "draft-write", snapshot(edit));
-      records.put(record, owner);
+  const { plan } = await transaction(board, { Save: { owner } }, edit, [file]);
 
-      if (action === "delete") blobs.delete(owner);
-
-      if (action === "put") blobs.put(file, owner);
-
-      return record.revision;
-    });
-  });
+  return plan.revision;
 }

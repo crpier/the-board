@@ -106,10 +106,12 @@ pub fn upload(input:[u8]) -> str {
     if args.len()<2 {return ""}
     match args[0] {
         "receive" | "share-policy" | "share-failure" => receiver_operation(args),
+        "local-resume" => local_resume(args),
+        "share-rejected" => std.json.encode(share_rejected(args[1])),
+        "local-open" => local_open(args[1]),
         "stored-blobs" => stored_blobs(args[1]),
         "pending-share" => pending_share(args),
         "inbox" => inbox(args),
-        "draft-write" => draft_write(args[1]),
         "draft-snapshot" => draft_snapshot(args),
         "upload-receipt" => upload_receipt(args),
         "receipt-poll" => receipt_poll(args[1]),

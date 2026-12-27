@@ -390,38 +390,39 @@ priv fn draft_snapshot(args:Vec<str>) -> str {
 @derive(std.Json)
 priv struct DraftEdit {
     priv expected:Option<str>,
-    priv current:Option<str>,
     priv revision:str,
     priv metadata:DraftMetadata,
     priv file:Option<DraftFile>,
     priv unchanged:bool,
 }
 
-@derive(Copy,std.Json)
-priv enum BlobWrite { keep, put, delete }
 @derive(std.Json)
-priv struct DraftCommit { priv record:DraftRecord, priv action:BlobWrite }
+priv struct DraftCommit { priv revision:str, priv commands:Vec<LocalCommand> }
 
 // IndexedDB owns File identity. Match the saved revision before choosing
 // whether this commit needs to touch the potentially large blob.
-priv fn draft_write(raw:str) -> str {
+priv fn draft_write(owner:str,raw:str,snapshot:str) -> str {
     let invalid="Invalid draft."
     let edit:DraftEdit=std.json.decode(raw) ?? return invalid
     let expected=edit.expected ?? ""
-    if expected!=(edit.current ?? "") {return "Draft changed in another window. Reload to use the saved version."}
+    let current:Option<str> = std.json.decode(snapshot) ?? return invalid
+    if expected!=(current ?? "") {return "Draft changed in another window. Reload to use the saved version."}
     if edit.revision=="" || !valid_submission(edit.revision) {return invalid}
-    let action:BlobWrite=match edit.file {
+    let body:Option<LocalCommand> = match edit.file {
         .None => {
             std.json.Cursor.new(raw).field("file") ?? return invalid
-            BlobWrite.delete
+            .Some(.DeleteFile {key:owner.clone()})
         },
         .Some(info) => {
             if upload_file_issue(info.type,info.size) is .Some(error) {return error}
-            if edit.unchanged && expected!="" {.keep} else {.put}
+            if !edit.unchanged || expected=="" {.Some(.PutFile {key:owner.clone(),index:0})} else {.None}
         },
     }
-    let record=DraftRecord {revision:edit.revision,metadata:edit.metadata,file:edit.file}
-    std.json.encode(DraftCommit {record,action})
+    let record=DraftRecord {revision:edit.revision.clone(),metadata:edit.metadata,file:edit.file}
+    let commands:Vec<LocalCommand> = []
+    commands.push(.Put {key:owner.clone(),record})
+    if body is .Some(command) {commands.push(command)}
+    std.json.encode(DraftCommit {revision:edit.revision,commands})
 }
 
 test "draft restore validates audience, file metadata and stored bytes together" {
@@ -449,25 +450,23 @@ test "draft restore validates audience, file metadata and stored bytes together"
 
 test "metadata edits keep the blob, discard retains a revision and stale writes fail" {
     let metadata=DraftMetadata {title:"Test",tagsText:"",visibility:.hidden}
-    let edit=DraftEdit {expected:.Some("a"),current:.Some("a"),revision:"b",metadata,file:.None,unchanged:true}
+    let edit=DraftEdit {expected:.Some("a"),revision:"b",metadata,file:.None,unchanged:true}
     let raw=std.json.encode(edit)
-    assert draft_write(raw.replace(r#","file":null"#,""))=="Invalid draft."
-    let discard:DraftCommit=std.json.decode(draft_write(raw))?
-    assert discard.action is .delete && discard.record.revision=="b" && discard.record.file.is_none()
-    assert std.json.encode(discard.record).contains(r#""file":null"#)
+    assert draft_write("owner",raw.replace(r#","file":null"#,""),r#""a""#)=="Invalid draft."
+    let discard:DraftCommit=std.json.decode(draft_write("owner",raw,r#""a""#))?
+    assert discard.revision=="b" && discard.commands[1] is .DeleteFile {key:"owner"}
+    assert std.json.encode(discard.commands[0]).contains(r#""file":null"#)
     edit.file=.Some(DraftFile {name:"a.png",type:"image/png",size:100,lastModified:123})
-    let kept:DraftCommit=std.json.decode(draft_write(std.json.encode(edit)))?
-    assert kept.action is .keep
+    let kept:DraftCommit=std.json.decode(draft_write("owner",std.json.encode(edit),r#""a""#))?
+    assert kept.commands.len()==1
     edit.unchanged=false
-    let replaced:DraftCommit=std.json.decode(draft_write(std.json.encode(edit)))?
-    assert replaced.action is .put
-    edit.current=.Some("newer")
-    assert draft_write(std.json.encode(edit)).starts_with("Draft changed")
-    edit.current=.None
+    let replaced:DraftCommit=std.json.decode(draft_write("owner",std.json.encode(edit),r#""a""#))?
+    assert replaced.commands[1] is .PutFile {key:"owner",index:0}
+    assert draft_write("owner",std.json.encode(edit),r#""newer""#).starts_with("Draft changed")
     edit.expected=.None
     edit.unchanged=true
-    let initial:DraftCommit=std.json.decode(draft_write(std.json.encode(edit)))?
-    assert initial.action is .put
+    let initial:DraftCommit=std.json.decode(draft_write("owner",std.json.encode(edit),"null"))?
+    assert initial.commands[1] is .PutFile {key:"owner",index:0}
 }
 
 // Keep raw CSV independent from the normalized chip labels. Even incomplete

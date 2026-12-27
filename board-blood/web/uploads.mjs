@@ -594,7 +594,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     return perform(event, step, {
       verify: () => stillPending(board, id, mode, receiptId),
       publish: ({ state }) => post(publish, row.file, state.stage.Publishing.fields, update),
-      forget: () => forgetShare(id),
+      forget: () => forgetShare(board, id),
     });
   }
 
@@ -807,7 +807,9 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
         return snapshot.plan.cleanup.length;
       },
       async clean() {
-        const results = await Promise.allSettled(snapshot.plan.cleanup.map(forgetShare));
+        const results = await Promise.allSettled(
+          snapshot.plan.cleanup.map((id) => forgetShare(board, id)),
+        );
 
         return results.some((result) => result.status === "rejected");
       },
