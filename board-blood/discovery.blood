@@ -32,6 +32,7 @@ priv struct StepLock {
 priv struct DiscoveryStep {
     priv ticket: StepTicket,
     priv request: Option<blood_web.GetJson>,
+    priv retain: bool=false,
     priv lock: Option<StepLock>,
 }
 
@@ -74,7 +75,7 @@ priv fn plan_step(input:StepInput,trail:VisitTrail) -> Option<DiscoveryStep> {
         if source.route!=.Post {origin=.Some(source.href.clone())}
     }
     let ticket=StepTicket {id:input.id.clone(),random:input.random,origin}
-    if lock.is_some() && input.upcoming is .Some(warm) {
+    if input.intent is .Advance && input.upcoming is .Some(warm) {
         // Never consume a Latest read for Random, or reuse a preview from
         // a different search after a history change.
         if input.id!="" && ticket==warm {
@@ -86,7 +87,7 @@ priv fn plan_step(input:StepInput,trail:VisitTrail) -> Option<DiscoveryStep> {
         .None=>if ticket.random {.Random} else {.Latest},
     }
     let request=candidate_request(mode,input.id)
-    .Some(DiscoveryStep {ticket,request:.Some(request),lock})
+    .Some(DiscoveryStep {ticket,request:.Some(request),retain:input.intent is .Warm,lock})
 }
 
 priv fn discovery_step(args:Vec<str>) -> str {
@@ -168,7 +169,7 @@ priv fn finish_step(reply:StepReply,raw:str) -> Option<StepCommand> {
 @derive(std.Json)
 priv struct StepCandidate {priv id:str=""}
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct StepPreview {priv kind:PostMedia, priv revision:u64}
 
 priv fn follow_post(args:Vec<str>) -> str {
@@ -198,7 +199,7 @@ test "discovery reuses only the current post, mode and origin while unlocked" {
     let trail=VisitTrail {parent:.Some(parent.clone())}
     let .Some(warm)=plan_step(input,trail) else {assert false;return}
     let .Some(request)=warm.request else {assert false;return}
-    assert warm.lock.is_none() && request.endpoint=="search" && request.query.get("cursor")? == "first"
+    assert warm.retain && warm.lock.is_none() && request.endpoint=="search" && request.query.get("cursor")? == "first"
     input.intent=.Advance
     input.upcoming=.Some(warm.ticket.clone())
     let .Some(reused)=plan_step(input,trail) else {assert false;return}
@@ -206,7 +207,7 @@ test "discovery reuses only the current post, mode and origin while unlocked" {
     parent.href="/search?type=image"
     parent.kind="image"
     let .Some(changed)=plan_step(input,VisitTrail {parent:.Some(parent)}) else {assert false;return}
-    assert changed.request.is_some()
+    assert changed.request.is_some() && !changed.retain
     input.random=true
     let .Some(random)=plan_step(input,trail) else {assert false;return}
     assert random.request is .Some(blood_web.GetJson {endpoint:"random",..})

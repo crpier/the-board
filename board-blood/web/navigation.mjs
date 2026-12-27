@@ -100,18 +100,16 @@ function hold(lock) {
   const controls = document.querySelectorAll(lock.controls);
   const status = document.querySelector(lock.status);
 
-  const timer = setTimeout(() => {
-    status.textContent = lock.label;
-  }, lock.delay);
+  const note = document.createTextNode(lock.label);
+  const timer = setTimeout(() => status.replaceChildren(note), lock.delay);
 
   function release() {
     if (movement !== release) return;
     movement = null;
     clearTimeout(timer);
+    note.remove();
 
     for (const button of controls) button.disabled = false;
-
-    if (status.textContent === lock.label) status.replaceChildren();
   }
 
   for (const button of controls) button.disabled = true;
@@ -136,7 +134,7 @@ async function step(board, id, random, intent) {
       () => null,
     );
 
-    if (!lock) upcoming = { ticket, result };
+    if (plan.retain) upcoming = { ticket, result };
   }
 
   const { signal } = pending;
@@ -171,15 +169,11 @@ const placesKey = "the-board:places";
 
 function places() {
   try {
-    const stored = sessionStorage.getItem(placesKey);
-
     // Don't let a corrupt cache exhaust the bridge's input budget.
-    if (stored && stored.length <= 100_000) return stored;
+    return sessionStorage.getItem(placesKey)?.slice(0, 100_000) ?? "[]";
   } catch {
-    // Storage may be blocked.
+    return "[]";
   }
-
-  return "[]";
 }
 
 export function savedPosition(board) {
