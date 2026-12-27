@@ -449,7 +449,8 @@ The product should let guests browse public content immediately, let authenticat
   non-text control; overview navigation starts from that control's containing
   card rather than restarting at the first card. Session letter navigation is
   captured before focused controls can stop propagation, without firing twice.
-  The same mapping works while a card title is focused;
+  From a focused card title, including after stepping through search results,
+  `/` and `G` then `S` both refocus Search without changing the query.
   `G` then `H`, `S`, or `R` goes home, opens Search, or opens a random meme; and
   `?` opens the shortcut reference. Desktop also has a 44px keyboard-icon button
   matching the hamburger geometry, with mint hover feedback and an accessible

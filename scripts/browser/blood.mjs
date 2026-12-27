@@ -266,6 +266,16 @@ try {
     await editor.press("Enter");
     await cold.waitForURL("**/search?*");
     await cold.locator(".search-heading").waitFor();
+    await cold.locator("article").first().waitFor();
+    await cold.keyboard.press("j");
+    await cold.keyboard.press("j");
+    await cold.locator("article a:focus").waitFor();
+    const resultScroll = await cold.evaluate(() => scrollY);
+    await cold.keyboard.press("/");
+    assert.ok(await editor.evaluate((input) => input === document.activeElement));
+    assert.equal(await editor.inputValue(), "example");
+    assert.equal(await cold.evaluate(() => scrollY), resultScroll);
+    await editor.blur();
     await cold.evaluate(() => scrollTo(0, 180));
     assert.equal(await cold.evaluate(() => scrollY), 180);
     await cold.evaluate(async () => {

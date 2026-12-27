@@ -990,8 +990,8 @@ priv fn shortcut(e:KeyEvent) -> Shortcut {
     let key=std.text.ascii_lower_str(e.key)
     if e.discovering {return if key=="e" && !e.shiftKey {.Action(.Edit)} else {.Ignore}}
     if e.control {
-        if key=="?" || key=="/" {return .Ignore}
-        if !e.title && (key=="g" || e.now<e.until) {return .Ignore}
+        if key=="?" {return .Ignore}
+        if !e.title && (key=="/" || key=="g" || e.now<e.until) {return .Ignore}
     }
     if key=="?" {return .Help}
     if !e.shiftKey && key=="/" {return .Search}
@@ -1013,6 +1013,13 @@ priv fn shortcut(e:KeyEvent) -> Shortcut {
         "m"=>.Action(.Mute),
         _=>.Ignore,
     }
+}
+
+test "slash reopens search from a stepped title but not other controls" {
+    let e=KeyEvent {key:"/",now:100,dialog:false,busy:false,discovering:false,control:true,title:true}
+    assert shortcut(e)==.Search
+    e.title=false
+    assert shortcut(e)==.Ignore
 }
 
 test "arrows stay native, incomplete chords cannot delete and discovery permits only editing" {
