@@ -53,32 +53,10 @@ priv fn application(args:Vec<str>) -> str {
                     else if args[5]!="true" && !state.loaded {"retry"}
                     else {"report"}
             },
-            "response" | "background-response"=>{
-                effect=match args[4] {
-                    "401"=>"signin","404"=>"missing",
-                    "400"=>if args[5]=="search" {"invalid-search"} else {"error"},
-                    "200"=>"render",_=>"error",
-                }
-                // A delete, edit or page append may have started since the
-                // refresh began. Keep the mounted state until that work ends.
-                // Still read identity on success and honor session revocation.
-                if event=="background-response" && effect!="signin" && effect!="render" &&
-                    refresh_mode(state,args[5])!="content" {effect="ignore"}
-                if effect=="signin" || effect=="missing" {
-                    state.loaded=false
-                    state.pages=1
-                }
-                // A missing page says nothing about who owns retained files.
-                // Keep their owner until a fresh viewer read can compare it.
-                if effect=="signin" {
-                    state.account=""
-                    state.role=0
-                }
-            },
-            "viewer" | "render"=>{
+            "render"=>{
                 state.account=args[4].clone()
                 state.role=std.num.parse_u64(args[5]) ?? return "invalid"
-                state.loaded=event=="render"
+                state.loaded=true
                 state.pages=1
             },
             "append"=>{state.pages+=1},

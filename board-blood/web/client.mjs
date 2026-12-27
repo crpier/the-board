@@ -401,7 +401,7 @@ async function load(initial = [], background = false, published) {
   const signal = reading.start();
   const effect = dispatch("read");
   const { visit, generation, pages } = state;
-  const ticket = `${visit}:${generation}:${pages}`;
+  const ticket = JSON.stringify({ visit, generation, pages, background, route });
   const search = new URLSearchParams({ id, q, cursor });
 
   const assets =
@@ -411,13 +411,28 @@ async function load(initial = [], background = false, published) {
 
   // Redirects, cancellation and errors can skip the editor await entirely.
   assets?.catch(() => {});
-  let response, payload, session;
+  let response, payload;
   const refreshed = [];
+  const ids = (rows) => rows.slice(0, 21).map((row) => row.id ?? "");
 
   const handlers = {
-    request: () => fetch(`/api/${route}?${search}`, { signal: readSignal(signal) }),
-    render: () => response.json(),
-    more: (step) => fetchPage(step.cursor, signal),
+    async request() {
+      response = await fetch(`/api/${route}?${search}`, { signal: readSignal(signal) });
+
+      return { Response: { status: response.status } };
+    },
+    async render() {
+      payload = await response.json();
+      const { viewer, admin, rows } = payload;
+
+      return { Content: { viewer, admin, ids: ids(rows) } };
+    },
+    async more(step) {
+      const rows = await fetchPage(step.cursor, signal);
+      refreshed.push(rows);
+
+      return { Appended: { depth: refreshed.length + 1, ids: ids(rows) } };
+    },
     mount: () =>
       mountPage({
         initial,
@@ -431,58 +446,42 @@ async function load(initial = [], background = false, published) {
       }),
     missing: recoveryPage,
     signin: recoveryPage,
-    "invalid-search": () => response.json(),
+    "invalid-search": async () => {
+      const { viewer, admin, error } = await response.json();
+
+      return { Correction: { viewer, admin, reason: error } };
+    },
     correction: ({ reason }) => recoveryPage({ effect: "invalid-search", reason }),
+    remount() {
+      document.querySelector("#crop")?.close();
+      void navigate().catch(showError);
+    },
     error() {
       throw Error("Page unavailable.");
     },
   };
 
-  function advance(step, outcome, result) {
+  function advance(_step, outcome, result) {
     if (outcome === "error") throw result;
 
-    switch (step.effect) {
-      case "request": {
-        response = result;
+    if (!result) return { effect: "" };
 
-        const next = background
-          ? dispatch("background-response", response.status, activity(), visit)
-          : dispatch("response", response.status, route, visit);
-
-        return { effect: next === "ignore" ? "" : next };
-      }
-
-      case "invalid-search":
-        reconcile(result.viewer, result.admin, "mount");
-        dispatch("viewer", result.viewer, result.admin, visit);
-
-        return { effect: "correction", reason: result.error };
-      case "render":
-        payload = result;
-        session = reconcile(payload.viewer, payload.admin, background ? "secondary" : "mount");
-
-        if (session === "reset") initial = [];
-
-        if (!background) return { effect: "mount" };
-        break;
-      case "more":
-        refreshed.push(result);
-        break;
-      default:
-        return { effect: "" };
-    }
-
-    const rows = refreshed.at(-1) ?? payload.rows;
-
-    return board.plan(
-      "page-series",
+    const next = board.plan(
+      "page-result",
       JSON.stringify(state),
       ticket,
-      session,
-      refreshed.length + 1,
-      activity(),
-      ...rows.map((row) => row.id),
+      JSON.stringify(result),
+      background ? activity() : "",
     );
+
+    state = next.state;
+
+    if (next.reset) {
+      clearEditors();
+      initial = [];
+    }
+
+    return next;
   }
 
   try {

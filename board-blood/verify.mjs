@@ -262,10 +262,28 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   const idle = JSON.stringify(activity);
   const editing = JSON.stringify({ ...activity, interacting: true });
 
-  assert.equal(send("background-response", "404", idle), "ignore");
+  function receive(status, activity, background = true) {
+    const { visit, generation, pages } = state;
+
+    const result = JSON.parse(
+      browser(
+        "page-result",
+        JSON.stringify(state),
+        JSON.stringify({ visit, generation, pages, route: "profile", background }),
+        JSON.stringify({ Response: { status } }),
+        activity,
+      ),
+    );
+
+    state = result.state;
+
+    return result.effect;
+  }
+
+  assert.equal(receive(404, idle), "");
   assert.equal(state.loaded, true);
   send("written");
-  assert.equal(send("background-response", "404", editing), "ignore");
+  assert.equal(receive(404, editing), "");
   assert.equal(state.loaded, true);
   assert.equal(send("refresh", editing), "identity");
   assert.equal(send("viewer-response", "1", editing), "ignore");
@@ -276,13 +294,13 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   send("refreshed", "", "", 0);
   assert.equal(send("refresh", idle), "wait");
   send("refreshed");
-  assert.equal(send("response", "404", "profile"), "missing");
+  assert.equal(receive(404, "", false), "missing");
   assert.equal(state.account, "viewer");
   assert.equal(
     browser("session", state.account, String(state.role), "other", "0", "mount"),
     "reset",
   );
-  assert.equal(send("background-response", "401", editing), "signin");
+  assert.equal(receive(401, editing), "signin");
   assert.equal(state.account, "");
   assert.equal(state.loaded, false);
 });

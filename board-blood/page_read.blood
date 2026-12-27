@@ -1,0 +1,144 @@
+namespace board_blood
+
+// A read is scoped to a visit, not to the lifetime of a particular fetch.
+// A background read must also reproduce the mounted depth before it can
+// replace anything. Rows, headers and editor assets remain in the host.
+@derive(std.Json)
+priv struct ReadTicket {
+    priv visit:u64,
+    priv generation:u64,
+    priv pages:u64,
+    priv background:bool,
+    priv route:str,
+}
+
+@derive(std.Json)
+priv enum PageResult {
+    Response {status:u64}
+    Content {viewer:str, admin:u64, ids:Vec<str>}
+    Correction {viewer:str, admin:u64, reason:str}
+    Appended {depth:u64, ids:Vec<str>}
+}
+
+@derive(std.Json)
+priv struct PageCommand {
+    priv state:Application,
+    priv effect:str = "",
+    priv cursor:str = "",
+    priv reason:str = "",
+    priv reset:bool = false,
+}
+
+priv fn receive_page(state:Application,ticket:ReadTicket,result:PageResult,activity:str) -> PageCommand {
+    let next = PageCommand {state:state.clone()}
+    if state.visit != ticket.visit || state.generation != ticket.generation {return next}
+    match result {
+        .Response {status} => {
+            next.effect = match status {
+                401 => "signin",
+                404 => "missing",
+                400 if ticket.route == "search" && !ticket.background => "invalid-search",
+                200 => "render",
+                _ => "error",
+            }
+            // Even while editing, check a successful refresh for a viewer
+            // change. Authentication failures always revoke mounted controls.
+            if ticket.background && status != 401 && status != 200 && refresh_mode(state,activity) != "content" {
+                next.effect = ""
+                return next
+            }
+            if status == 401 || status == 404 {
+                next.state.loaded = false
+                next.state.pages = 1
+            }
+            if status == 401 {
+                next.state.account = ""
+                next.state.role = 0
+            }
+        },
+        .Correction {viewer,admin,reason} => {
+            next.reset = state.account != "" && viewer != state.account
+            next.state.account = viewer.clone()
+            next.state.role = admin
+            next.state.loaded = false
+            next.state.pages = 1
+            next.effect = "correction"
+            next.reason = reason.clone()
+        },
+        .Content {viewer,admin,ids} => {
+            let source = if ticket.background {"secondary"} else {"mount"}
+            let session = session_transition(["session",state.account.clone(),"${state.role}",viewer.clone(),"$admin",source])
+            next.reset = session == "reset"
+            if !ticket.background {next.effect = "mount"}
+            else if session != "keep" {next.effect = "remount"}
+            else {replay_page(mut next,ticket,1,ids,activity)}
+        },
+        .Appended {depth,ids} => {
+            if ticket.background && depth > 1 {replay_page(mut next,ticket,depth,ids,activity)}
+        },
+    }
+    next
+}
+
+priv fn replay_page(mut next:PageCommand,ticket:ReadTicket,depth:u64,ids:Vec<str>,activity:str) {
+    if next.state.pages != ticket.pages || refresh_mode(next.state,activity) != "content" {return}
+    // The twenty-first row proves there's another page; it must not be
+    // consumed as the cursor or the first post on that page would be lost.
+    if depth < ticket.pages && ids.len() > 20 {
+        next.effect = "more"
+        next.cursor = ids[19].clone()
+    } else {next.effect = "mount"}
+}
+
+priv fn page_result(args:Vec<str>) -> str {
+    if args.len() != 5 {return "invalid"}
+    let state:Application = std.json.decode(args[1]) ?? return "invalid"
+    let ticket:ReadTicket = std.json.decode(args[2]) ?? return "invalid"
+    let result:PageResult = std.json.decode(args[3]) ?? return "invalid"
+    std.json.encode(receive_page(state,ticket,result,args[4]))
+}
+
+test "refresh checks identity before deciding whether to replace an active page" {
+    let state = initial_application()
+    state.loaded = true
+    state.account = "viewer"
+    let ticket = ReadTicket {visit:0,generation:0,pages:1,background:true,route:"feed"}
+    let content = PageResult.Content {viewer:"other",admin:0,ids:[]}
+    let changed = receive_page(state,ticket,content,"")
+    assert changed.reset && changed.effect == "remount"
+    let role = receive_page(state,ticket,.Content {viewer:"viewer",admin:1,ids:[]},"")
+    assert !role.reset && role.effect == "remount"
+    ticket.background = false
+    let foreground = receive_page(state,ticket,content,"")
+    assert foreground.reset && foreground.effect == "mount"
+    ticket.visit = 1
+    let stale = receive_page(state,ticket,.Response {status:401},"")
+    assert stale.effect == "" && stale.state.account == "viewer"
+}
+
+test "a refresh uses the twentieth row and stops when the mounted page changes" {
+    let state = initial_application()
+    state.loaded = true
+    state.pages = 2
+    let activity = Activity {visible:true,refresh:true,retained:false,transferring:false,
+        navigating:false,interacting:false,playing:false,typing:false}
+    let ticket = ReadTicket {visit:0,generation:0,pages:2,background:true,route:"feed"}
+    let ids:Vec<str> = []
+    for i in 1..=20 {ids.push("p$i")}
+    let short = receive_page(state,ticket,.Content {viewer:"",admin:0,ids:ids.clone()},std.json.encode(activity))
+    assert short.effect == "mount"
+    ids.push("lookahead")
+    let first = PageResult.Content {viewer:"",admin:0,ids:ids.clone()}
+    let more = receive_page(state,ticket,first,std.json.encode(activity))
+    assert more.effect == "more" && more.cursor == "p20"
+    let tail = PageResult.Appended {depth:2,ids}
+    assert receive_page(state,ticket,tail,std.json.encode(activity)).effect == "mount"
+    state.pages = 3
+    assert receive_page(state,ticket,tail,std.json.encode(activity)).effect == ""
+    state.pages = 2
+    activity.typing = true
+    assert receive_page(state,ticket,tail,std.json.encode(activity)).effect == ""
+    activity.typing = false
+    state.generation = 1
+    assert receive_page(state,ticket,first,std.json.encode(activity)).effect == ""
+}
