@@ -1,60 +1,12 @@
 namespace board_blood
 
 @derive(std.Json)
-priv struct FileName { priv name: str }
-@derive(std.Json)
-priv struct UploadedFile { priv file: FileName }
-@derive(std.Json)
-priv struct FileStatus { priv name: str, priv state: str }
-@derive(std.Json)
-priv struct UploadedStatus { priv file: FileStatus }
-@derive(std.Json)
-priv struct FileUri { priv uri: str }
-@derive(std.Json)
-priv struct UploadedUri { priv file: FileUri }
-
-@derive(std.Json)
-priv struct FileData { priv mimeType:str, priv fileUri:str }
-@derive(std.Json)
-priv struct FilePart { priv fileData:FileData }
-
-priv enum FileProgress { failed, pending, ready(FilePart) }
-
-// A status response may not name a different file, even at a valid origin.
-priv fn file_progress(raw:str,flow:FileFlow) -> FileProgress {
-    let status:FileStatus=if flow.phase is .upload {
-        let upload:UploadedStatus=std.json.decode(raw) ?? return .failed
-        upload.file
-    } else {std.json.decode(raw) ?? return .failed}
-    if status.name!=flow.name {return .failed}
-    if status.state=="PROCESSING" && flow.polls<20 {return .pending}
-    if status.state!="ACTIVE" {return .failed}
-    let file:FileUri=if flow.phase is .upload {
-        let upload:UploadedUri=std.json.decode(raw) ?? return .failed
-        upload.file
-    } else {std.json.decode(raw) ?? return .failed}
-    if file.uri!="https://generativelanguage.googleapis.com/v1beta/${flow.name}" &&
-        file.uri!="https://model.invalid/v1beta/${flow.name}" {return .failed}
-    return .ready(FilePart {fileData:FileData {mimeType:flow.mime.clone(),fileUri:file.uri}})
-}
-
-test "file progress stays bound to the uploaded resource and stops after twenty reads" {
-    let flow=FileFlow {phase:.poll,mime:"video/mp4",name:"files/test",polls:19}
-    let pending=r#"{"state":"PROCESSING","name":"files/test"}"#
-    assert file_progress(pending,flow) is .pending
-    flow.polls=20
-    assert file_progress(pending,flow) is .failed
-    let ready=r#"{"state":"ACTIVE","name":"files/test","uri":"https://model.invalid/v1beta/files/test"}"#
-    assert file_progress(ready,flow) is .ready(_)
-    assert file_progress(ready.replace("v1beta/files/test","v1beta/files/other"),flow) is .failed
-    flow.phase=.upload
-    assert file_progress("{\"file\":$ready}",flow) is .ready(_)
-    flow.name="files/other"
-    assert file_progress("{\"file\":$ready}",flow) is .failed
+priv struct JobLease {
+    priv id:str, priv revision:u64, priv kind:str, priv lease:str,
 }
 
 @derive(std.Json)
-priv struct ModelFields { priv model:str, priv provider:str="Google" }
+priv struct IndexCommit { priv job:JobLease, priv model:str }
 @derive(std.Json)
 priv struct ModelSettings { priv responseMimeType:str="application/json" }
 @derive(std.Json)
@@ -63,8 +15,7 @@ priv struct ModelBody { priv contents:Vec<ModelContent>, priv generationConfig:M
 priv struct Inference {
     priv call:ServiceCall,
     priv body:ModelBody,
-    priv values:ModelFields,
-    priv success:blood_web.D1Template,
+    priv commit:IndexCommit,
 }
 
 // Media parts stay in the host: a single inline video can exceed the
@@ -73,9 +24,10 @@ priv fn inference_request(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
     let model=args[1]
     if model=="" || !valid_submission(model.replace(".","-")) {return "invalid"}
+    let job:JobLease=std.json.decode(args[2]) ?? return "invalid"
     let count=std.num.parse_u64(args[4]) ?? return "invalid"
-    if count==0 || count>6 || (args[2]!="gif" && count!=1) {return "invalid"}
-    let text=ModelText {text:index_prompt(args[2],args[3])}
+    if count==0 || count>6 || (job.kind!="gif" && count!=1) {return "invalid"}
+    let text=ModelText {text:index_prompt(job.kind,args[3])}
     let headers:Map<str,str> = Map.new()
     headers.insert("Content-Type","application/json")
     std.json.encode(Inference {
@@ -84,12 +36,13 @@ priv fn inference_request(args:Vec<str>) -> str {
             request:ServiceRequest {method:"POST",headers},limit:524288,timeout:105000,
         },
         body:ModelBody {contents:[ModelContent {parts:[text]}],generationConfig:ModelSettings {}},
-        values:ModelFields {model:model.clone()},success:job_statement("index-success"),
+        commit:IndexCommit {job,model:model.clone()},
     })
 }
 
 test "model requests bound sampled frames and preserve quoted vocabulary" {
-    let args: Vec<str> = std.json.decode(r#"["inference","sample.1","gif","[\"blue\"]","6"]"#)?
+    let job=JobLease {id:"post",revision:2,kind:"gif",lease:"claimed"}
+    let args:Vec<str> = ["inference","sample.1",std.json.encode(job),r#"["blue"]"#,"6"]
     assert inference_request(args).contains(r#"[\"blue\"]"#)
     args[4]="7"
     assert inference_request(args)=="invalid"
@@ -115,9 +68,25 @@ priv fn job_sql(action: str) -> str {
         "vocabulary"=>"SELECT json_group_array(name) AS vocabulary FROM (SELECT name FROM registry WHERE length(name)<=80 ORDER BY name LIMIT 1000)",
         "missing-samples"=>"SELECT id,revision,media_key,kind,mime FROM memes WHERE status='ready' AND fingerprint IS NULL AND id>:cursor ORDER BY id LIMIT 16",
         "attach-sample"=>"UPDATE memes SET fingerprint=:fingerprint WHERE id=:id AND media_key=:media_key AND revision=:revision AND fingerprint IS NULL AND status='ready'",
-        "comparison" => "SELECT m.id,m.kind,m.revision,m.fingerprint,c.cursor FROM comparisons c JOIN memes m ON m.id=c.post WHERE m.status='ready' ORDER BY c.rowid LIMIT 1",
-        "samples" => "SELECT id,kind,revision,fingerprint FROM memes WHERE status='ready' AND fingerprint IS NOT NULL AND id>:cursor AND id<>:id AND (kind='image')=(:kind='image') ORDER BY id LIMIT 64",
-        "similar" => "INSERT OR IGNORE INTO similar SELECT min(m.id,d.id),max(m.id,d.id) FROM memes m JOIN memes d ON d.id=:peer WHERE m.id=:id AND m.revision=:revision AND d.revision=:other AND m.fingerprint=:fingerprint AND d.fingerprint=:sample",
+        // A single snapshot supplies both sides of the comparison. Keep the
+        // 64-row bound inside the ordered subquery, before JSON aggregation.
+        "comparison" => r#"WITH subject AS (
+            SELECT m.id,m.kind,m.revision,m.fingerprint,c.cursor FROM comparisons c
+            JOIN memes m ON m.id=c.post WHERE m.status='ready' ORDER BY c.rowid LIMIT 1
+        ) SELECT s.*,(SELECT json_group_array(json_object(
+            'id',id,'kind',kind,'revision',revision,'fingerprint',fingerprint
+        )) FROM (
+            SELECT id,kind,revision,fingerprint FROM memes
+            WHERE status='ready' AND fingerprint IS NOT NULL AND id>s.cursor
+              AND id<>s.id AND (kind='image')=(s.kind='image') ORDER BY id LIMIT 64
+        )) AS peers FROM subject s"#,
+        // Recheck each pair against the same revisions and samples at write
+        // time, without a separate database round trip per matching peer.
+        "similar" => r#"INSERT OR IGNORE INTO similar
+            SELECT min(m.id,d.id),max(m.id,d.id) FROM memes m JOIN json_each(:matches) p
+            JOIN memes d ON d.id=p.value->>'peer'
+            WHERE m.id=:id AND m.revision=:revision AND m.fingerprint=:fingerprint
+              AND d.revision=p.value->>'other' AND d.fingerprint=p.value->>'sample'"#,
         "compared" => "DELETE FROM comparisons WHERE post=:id AND cursor=:cursor AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND fingerprint=:fingerprint)",
         "advance" => "UPDATE comparisons SET cursor=:last WHERE post=:id AND cursor=:cursor AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND fingerprint=:fingerprint)",
         "reuse-index" => "UPDATE memes AS m SET (description,ocr,transcript,ai_tags,ai_values,corrected_at,safety,provider,model,indexed,lease,retry_at)=(SELECT description,ocr,transcript,ai_tags,ai_values,corrected_at,safety,provider,model,1,NULL,0 FROM memes d WHERE d.digest=m.digest AND d.indexed=1 AND d.status='ready' ORDER BY d.created,d.id LIMIT 1) WHERE m.id IN (SELECT p.id FROM memes p WHERE p.status='ready' AND p.indexed=0 AND (p.lease IS NULL OR p.retry_at<=:now) AND EXISTS(SELECT 1 FROM memes d WHERE d.digest=p.digest AND d.indexed=1 AND d.status='ready') LIMIT 32)",
@@ -129,14 +98,14 @@ priv fn job_sql(action: str) -> str {
         "lease-optimization" => r#"UPDATE memes SET lease=:lease,retry_at=:now+300000
             WHERE id=(SELECT id FROM memes WHERE status='processing' AND retry_at<=:now ORDER BY created,id LIMIT 1)
             AND (SELECT count(*) FROM memes WHERE status='processing' AND lease IS NOT NULL AND retry_at>:now)<3
-            RETURNING id,revision,media_key,mime,kind"#,
+            RETURNING id,revision,media_key,mime,kind,lease"#,
         "optimized" => "UPDATE memes SET media_key=:key,mime=:mime,fingerprint=:fingerprint,status='ready',lease=NULL,retry_at=0 WHERE id=:id AND lease=:lease AND revision=:revision AND status='processing'",
         "optimization-failed" => "UPDATE memes SET status='failed',lease=NULL,retry_at=0 WHERE id=:id AND lease=:lease AND revision=:revision AND status='processing'",
         "retry-optimization" => "UPDATE memes SET status='processing' WHERE id=:id AND author=:viewer AND status='failed'",
         "progress" => "SELECT id,status FROM memes WHERE id=:id AND author=:viewer AND status<>'deleted'",
         "lease-index" | "lease-direct-index" => {
             let eligible=if action=="lease-direct-index" {" AND m.kind<>'gif'"} else {""}
-            "UPDATE memes SET lease=:lease,retry_at=:now+300000,attempts=attempts+1 WHERE id=(SELECT m.id FROM memes m WHERE m.status='ready'$eligible AND m.indexed=0 AND m.attempts<3 AND m.retry_at<=:now AND NOT EXISTS(SELECT 1 FROM memes d WHERE d.digest=m.digest AND d.status='ready' AND (d.indexed=1 OR (d.lease IS NOT NULL AND d.retry_at>:now))) ORDER BY m.created,m.id LIMIT 1) RETURNING id,revision,media_key,kind,attempts"
+            "UPDATE memes SET lease=:lease,retry_at=:now+300000,attempts=attempts+1 WHERE id=(SELECT m.id FROM memes m WHERE m.status='ready'$eligible AND m.indexed=0 AND m.attempts<3 AND m.retry_at<=:now AND NOT EXISTS(SELECT 1 FROM memes d WHERE d.digest=m.digest AND d.status='ready' AND (d.indexed=1 OR (d.lease IS NOT NULL AND d.retry_at>:now))) ORDER BY m.created,m.id LIMIT 1) RETURNING id,revision,media_key,kind,attempts,lease"
         },
         "index-success" => "UPDATE memes SET indexed=1,lease=NULL,description=:description,ocr=:ocr,transcript=:transcript,ai_tags=:tags,ai_values=:tag_values,corrected_at=NULL,safety=:safety,provider=:provider,model=:model WHERE $active",
         "index-failure" => "UPDATE memes SET lease=NULL,retry_at=CASE WHEN attempts>=3 THEN 0 ELSE :now+attempts*30000 END WHERE $active",
@@ -164,7 +133,18 @@ priv struct IndexResult {
 }
 
 @derive(std.Json)
+priv struct IndexWrite {
+    priv statement:blood_web.D1Template,
+    priv values:IndexFields,
+}
+
+@derive(std.Json)
 priv struct IndexFields {
+    priv id:str,
+    priv revision:u64,
+    priv lease:str,
+    priv provider:str="Google",
+    priv model:str,
     priv description: str,
     priv ocr: str,
     priv transcript: str,
@@ -182,7 +162,9 @@ priv struct ModelCandidate { priv content: ModelContent }
 @derive(std.Json)
 priv struct ModelResponse { priv candidates: Vec<ModelCandidate> }
 
-priv fn index_fields(raw: str,kind:str) -> str {
+priv fn index_complete(state:str,raw:str) -> str {
+    let commit:IndexCommit=std.json.decode(state) ?? return "invalid"
+    let kind=commit.job.kind
     let response:ModelResponse=std.json.decode(raw) ?? return "invalid"
     if response.candidates.is_empty() {return "invalid"}
     let parts=response.candidates[0].content.parts
@@ -194,17 +176,24 @@ priv fn index_fields(raw: str,kind:str) -> str {
     if row.tags.len()>32 || row.description.len()>4096 || row.ocr.len()>12000 || row.transcript.len()>24000 { return "invalid" }
     let tags = csv_tags(row.tags)
     if tags.len()>1000 { return "invalid" }
-    std.json.encode(IndexFields {
+    let values=IndexFields {
+        id:commit.job.id,revision:commit.job.revision,lease:commit.job.lease,model:commit.model,
         description:row.description.clone(), ocr:row.ocr.clone(), transcript:row.transcript.clone(),
         tag_values:canonical_tags(tags),tags, safety: if row.offensive { "offensive" } else { "safe" }
-    })
+    }
+    std.json.encode(IndexWrite {statement:job_statement("index-success"),values})
 }
 
 test "index completion binds the canonical tags without a second statement dispatch" {
     let answer=IndexResult {description:"scene",ocr:"",transcript:"",tags:["blue, green","quote"],offensive:false}
     let content=ModelContent {parts:[ModelText {text:std.json.encode(answer)}]}
     let raw=std.json.encode(ModelResponse {candidates:[ModelCandidate {content}]})
-    let fields:IndexFields=std.json.decode(index_fields(raw,"image"))?
+    let job=JobLease {id:"post",revision:2,kind:"image",lease:"claimed"}
+    let state=std.json.encode(IndexCommit {job,model:"sample"})
+    let write:IndexWrite=std.json.decode(index_complete(state,raw))?
+    let fields=write.values
+    assert fields.id=="post" && fields.lease=="claimed" && fields.revision==2
+    assert fields.model=="sample" && fields.provider=="Google"
     let expected:StatementPlan=std.json.decode(statement_plan("index-success","",fields.tags))?
     assert fields.tag_values==expected.tag_values && fields.tag_values.contains("blue, green")
     assert expected.slots.contains("lease") && expected.slots.contains("revision")

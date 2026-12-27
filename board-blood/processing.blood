@@ -100,25 +100,43 @@ priv struct DeliveryMetadata { priv contentType:str }
 priv struct DeliveryRange { priv offset:u64=0, priv length:u64=12 }
 
 @derive(std.Json)
-priv enum DeliveryStep {
-    retire { statement:blood_web.D1Template },
-    store { httpMetadata:DeliveryMetadata },
-    verify { range:DeliveryRange },
-    decode { request:ServiceCall },
-    optimized { statement:blood_web.D1Template },
+priv struct DeliveryKey { priv key:str }
+@derive(std.Json)
+priv struct StoreOptions { priv httpMetadata:DeliveryMetadata }
+@derive(Copy,std.Json)
+priv struct ProbeOptions { priv range:DeliveryRange }
+
+// A fresh key is retired before streaming the body. The second stage only
+// produces a write for the original lease once the stored bytes check out.
+@derive(std.Json)
+priv struct DeliveryReceipt {
+    priv job:JobLease, priv key:str, priv mime:str, priv size:u64,
+    priv fingerprint:Option<str>,
 }
 
 @derive(std.Json)
-priv struct DeliveryPlan {
-    priv key:str,
-    priv mime:str,
-    priv size:u64,
-    priv fingerprint:Option<str>,
-    priv steps:Vec<DeliveryStep>,
+priv enum DeliveryStep {
+    run { statement:blood_web.D1Template, values:DeliveryKey },
+    store { key:str, options:StoreOptions },
+    verify { state:DeliveryReceipt, options:ProbeOptions },
+}
+
+@derive(std.Json)
+priv struct DeliveryFields {
+    priv id:str, priv revision:u64, priv lease:str, priv key:str,
+    priv mime:str, priv fingerprint:Option<str>,
+}
+
+@derive(std.Json)
+priv struct DeliveryWrite {
+    priv statement:blood_web.D1Template,
+    priv values:DeliveryFields,
+    priv sample:Option<SampleRead>,
 }
 
 priv fn delivery_plan(args:Vec<str>) -> str {
     if args.len()!=7 || args[1]!="true" || args[5]=="" || !valid_submission(args[5]) {return "invalid"}
+    let job:JobLease=std.json.decode(args[2]) ?? return "invalid"
     let mime=std.text.ascii_lower_str(args[3].split(";")[0].trim())
     let kind=match mime {
         "image/png" | "image/jpeg" | "image/webp"=>"image",
@@ -127,52 +145,61 @@ priv fn delivery_plan(args:Vec<str>) -> str {
         _=>return "invalid",
     }
     let size=std.num.parse_u64(args[4]) ?? return "invalid"
-    if kind!=args[2] || size<12 || file_error(mime,args[4])!="ok" {return "invalid"}
+    if kind!=job.kind || size<12 || file_error(mime,args[4])!="ok" {return "invalid"}
+    let key="memes/${args[5]}"
+    let options=StoreOptions {httpMetadata:DeliveryMetadata {contentType:mime.clone()}}
+    let state=DeliveryReceipt {job,key:key.clone(),mime,size,fingerprint:valid_sample(args[6],kind)}
     let steps:Vec<DeliveryStep> = [
-        .retire(job_statement("retire")),
-        .store(DeliveryMetadata {contentType:mime.clone()}),
-        .verify(DeliveryRange {}),
+        .run {statement:job_statement("retire"),values:DeliveryKey {key:key.clone()}},
+        .store {key,options},
+        .verify {state,options:ProbeOptions {range:DeliveryRange {}}},
     ]
-    // Only motion gets a second decode when optional metadata is missing.
-    let fingerprint:Option<str> = if normalize_sample(args[6],kind)!="invalid" {
-        .Some(args[6].clone())
-    } else {
-        if kind!="image" {steps.push(.decode(processor(.fingerprint,mime)))}
-        .None
-    }
-    steps.push(.optimized(job_statement("optimized")))
-    std.json.encode(DeliveryPlan {
-        key:"memes/${args[5]}",mime,size,fingerprint,steps,
-    })
+    std.json.encode(steps)
 }
 
 priv fn delivery_check(args:Vec<str>) -> str {
-    if args.len()!=6 || args[3]!=args[4] || classify(args[2],args[5])!=args[1] {return "reject"}
-    "verified"
+    if args.len()!=4 {return "invalid"}
+    let state:DeliveryReceipt=std.json.decode(args[1]) ?? return "invalid"
+    if args[2]!="${state.size}" || classify(state.mime,args[3])!=state.job.kind {return "invalid"}
+    // Only motion gets a second decode when optional metadata is missing.
+    let sample:Option<SampleRead> = if state.fingerprint.is_none() && state.job.kind!="image" {
+        .Some(sample_read(state.key,state.job.kind,.Some(state.mime.clone())))
+    } else {.None}
+    let values=DeliveryFields {
+        id:state.job.id,revision:state.job.revision,lease:state.job.lease,key:state.key,
+        mime:state.mime,fingerprint:state.fingerprint,
+    }
+    std.json.encode(DeliveryWrite {statement:job_statement("optimized"),values,sample})
 }
 
 test "delivery validates kind before storage and stored bytes before attachment" {
-    let request: Vec<str> = std.json.decode(r#"["delivery","true","video","Video/MP4; extra=test","123","sample","broken"]"#)?
-    let plan:DeliveryPlan=std.json.decode(delivery_plan(request))?
-    assert plan.key=="memes/sample" && plan.mime=="video/mp4"
-    assert plan.fingerprint.is_none() && plan.steps.len()==5
-    assert plan.steps[0] is .retire(_) && plan.steps[1] is .store(_)
-    let .verify(range)=plan.steps[2] else {assert false;return}
-    assert range.offset==0 && range.length==12
-    assert plan.steps[3] is .decode(_) && plan.steps[4] is .optimized(_)
-    request[2]="image"
+    let job=JobLease {id:"post",revision:2,kind:"video",lease:"claimed"}
+    let request:Vec<str> = ["delivery","true",std.json.encode(job),"Video/MP4; extra=test","123","sample","broken"]
+    let steps:Vec<DeliveryStep> = std.json.decode(delivery_plan(request))?
+    let .run {values,..}=steps[0] else {assert false;return}
+    let .store {key,..}=steps[1] else {assert false;return}
+    let .verify {state,options}=steps[2] else {assert false;return}
+    assert values.key==key && key==state.key && state.mime=="video/mp4"
+    assert options.range.offset==0 && options.range.length==12
+    let stored:Vec<str> = ["check",std.json.encode(state),"123","000000186674797069736f6d"]
+    let write:DeliveryWrite=std.json.decode(delivery_check(stored))?
+    assert write.sample.is_some() && write.values.lease=="claimed" && write.values.revision==2
+    stored[2]="122"
+    assert delivery_check(stored)=="invalid"
+    stored[2]="123"
+    stored[3]="89504e470d0a1a0a0000000d"
+    assert delivery_check(stored)=="invalid"
+    job.kind="image"
+    request[2]=std.json.encode(job)
     assert delivery_plan(request)=="invalid"
     request[3]="image/png"
-    let still:DeliveryPlan=std.json.decode(delivery_plan(request))?
-    assert still.fingerprint.is_none() && still.steps.len()==4 && still.steps[3] is .optimized(_)
+    let still:Vec<DeliveryStep> = std.json.decode(delivery_plan(request))?
+    let .verify {state:image,..}=still[2] else {assert false;return}
+    stored[1]=std.json.encode(image)
+    let ready:DeliveryWrite=std.json.decode(delivery_check(stored))?
+    assert ready.sample.is_none() && ready.values.fingerprint.is_none()
     request[6]=r#"{"algorithm":"phash-dct63-v1","durationMs":null,"hashes":[null]}"#
-    let inline:DeliveryPlan=std.json.decode(delivery_plan(request))?
-    assert (inline.fingerprint ?? "")==request[6]
-    let stored: Vec<str> = std.json.decode(r#"["check","video","video/mp4","123","123","000000186674797069736f6d"]"#)?
-    assert delivery_check(stored)=="verified"
-    stored[4]="122"
-    assert delivery_check(stored)=="reject"
-    stored[4]="123"
-    stored[5]="89504e470d0a1a0a0000000d"
-    assert delivery_check(stored)=="reject"
+    let inline:Vec<DeliveryStep> = std.json.decode(delivery_plan(request))?
+    let .verify {state:sampled,..}=inline[2] else {assert false;return}
+    assert (sampled.fingerprint ?? "")==request[6]
 }

@@ -1,35 +1,21 @@
 namespace board_blood
 
-// A Files session never crosses the bridge: the Worker keeps the secret
-// query string and the stream until the origin and upload path are approved.
-@derive(Copy,std.Json)
-priv enum FilePhase { start, upload, poll }
-
-@derive(std.Json)
-priv struct FileFlow {
-    priv phase:FilePhase,
-    priv mime:str,
-    priv name:str="",
-    priv polls:u64=0,
-}
-
-@derive(std.Json)
-priv struct FileCall {
-    priv flow:FileFlow,
-    priv endpoint:str,
-    priv request:ServiceRequest,
-    priv limit:u64=65536,
-    priv timeout:u64=135000,
-    priv delay:u64=0,
-}
-
+// Keep the signed query and R2 stream in the host. The only possible Files
+// continuation after an upload is a read of that same validated resource.
 priv const upload_endpoint:str="https://model.invalid/upload/v1beta/files"
+
+@derive(std.Json)
+priv struct RemoteFile { priv name:str, priv mime:str, priv polls:u64=0 }
+@derive(std.Json)
+priv struct FileData { priv mimeType:str, priv fileUri:str }
+@derive(std.Json)
+priv struct FilePart { priv fileData:FileData }
 
 @derive(std.Json)
 priv enum IndexInput {
     frames { request:ServiceCall },
-    inline { mimeType:str },
-    files { start:FileCall },
+    inline { part:SamplePart },
+    files { start:ServiceCall, mime:str },
 }
 
 priv fn index_input(args:Vec<str>) -> str {
@@ -42,7 +28,10 @@ priv fn index_source(args:Vec<str>) -> Option<IndexInput> {
     let mime=if args[3]=="" {"application/octet-stream"} else {args[3].clone()}
     if args[1]=="gif" {return .Some(IndexInput.frames {request:processor(.frames,mime)})}
     let bytes=std.num.parse_u64(args[2]) ?? return .None
-    if bytes<=12582912 {return .Some(IndexInput.inline {mimeType:mime})}
+    if bytes<=12582912 {
+        let part=SamplePart {inlineData:SampleData {mimeType:mime,data:""}}
+        return .Some(IndexInput.inline {part})
+    }
     if file_error(mime,args[2])!="ok" {return .None}
     let headers:Map<str,str> = Map.new()
     headers.insert("X-Goog-Upload-Protocol","resumable")
@@ -50,72 +39,127 @@ priv fn index_source(args:Vec<str>) -> Option<IndexInput> {
     headers.insert("X-Goog-Upload-Header-Content-Length",args[2].clone())
     headers.insert("X-Goog-Upload-Header-Content-Type",mime.clone())
     headers.insert("Content-Type","application/json")
-    let flow=FileFlow {phase:.start,mime}
     let request=ServiceRequest {method:"POST",headers,body:.Some(r#"{"file":{"display_name":"Board indexing"}}"#)}
-    return .Some(IndexInput.files {start:FileCall {flow,endpoint:upload_endpoint,request,limit:0}})
+    let start=ServiceCall {endpoint:upload_endpoint,request,timeout:135000}
+    return .Some(IndexInput.files {start,mime})
 }
 
-priv fn send_file(move flow:FileFlow,args:Vec<str>) -> str {
-    if args.len()!=5 || args[2]!="true" || args[4]!="/upload/v1beta/files" {return "invalid"}
-    if args[3]!="https://generativelanguage.googleapis.com" && args[3]!="https://model.invalid" {return "invalid"}
-    flow.phase=.upload
-    let headers:Map<str,str> = Map.new()
-    headers.insert("X-Goog-Upload-Offset","0")
-    headers.insert("X-Goog-Upload-Command","upload, finalize")
-    headers.insert("Content-Type",flow.mime.clone())
-    let request=ServiceRequest {method:"POST",headers}
-    std.json.encode(FileCall {flow,endpoint:upload_endpoint,request})
-}
-
-// Register cleanup even for a malformed or failed processing response as
-// long as the initial upload named a safe resource. Polls cannot retarget it.
-priv fn file_event(args:Vec<str>) -> str {
-    if args.len()<3 {return "invalid"}
-    let flow:FileFlow=std.json.decode(args[1]) ?? return "invalid"
-    let raw=args[2]
-    match flow.phase {
-        .start=>return send_file(move flow,args),
-        .upload=>{
-            let upload:UploadedFile=std.json.decode(raw) ?? return "invalid"
-            let parts=upload.file.name.split("/")
-            if parts.len()!=2 || parts[0]!="files" || parts[1]=="" || !valid_submission(parts[1]) {return "invalid"}
-            flow.name=upload.file.name
-        },
-        .poll=>(),
-    }
-    let endpoint="https://model.invalid/v1beta/${flow.name}"
-    let cleanup=ServiceCall {
-        endpoint:endpoint.clone(),request:ServiceRequest {method:"DELETE",headers:Map.new()},timeout:10000,
-    }
-    let result:FileResult=match file_progress(raw,flow) {
-        .failed=>.failed(cleanup),
-        .ready(part)=>.ready {cleanup,parts:[part]},
-        .pending=>{
-            flow.phase=.poll
-            flow.polls+=1
-            let request=ServiceRequest {method:"GET",headers:Map.new()}
-            FileResult.poll {cleanup,next:FileCall {flow,endpoint,request,delay:2000}}
-        },
-    }
-    std.json.encode(result)
-}
-
+@derive(std.Json)
+priv enum FileState { upload { mime:str }, poll { file:RemoteFile } }
+@derive(std.Json)
+priv struct FileRead { priv state:FileState, priv call:ServiceCall, priv delay:u64=0 }
 @derive(std.Json)
 priv enum FileResult {
     failed { cleanup:ServiceCall },
     ready { cleanup:ServiceCall, parts:Vec<FilePart> },
-    poll { cleanup:ServiceCall, next:FileCall },
+    poll { cleanup:ServiceCall, next:FileRead },
+}
+
+priv fn file_request(method:str,endpoint:str,move headers:Map<str,str>) -> ServiceCall {
+    ServiceCall {
+        endpoint:endpoint.clone(),request:ServiceRequest {method:method.clone(),headers},
+        timeout:135000,limit:65536,
+    }
+}
+
+priv fn send_file(args:Vec<str>) -> str {
+    if args.len()!=5 || args[2]!="true" || args[4]!="/upload/v1beta/files" {return "invalid"}
+    if args[3]!="https://generativelanguage.googleapis.com" && args[3]!="https://model.invalid" {return "invalid"}
+    let headers:Map<str,str> = Map.new()
+    headers.insert("X-Goog-Upload-Offset","0")
+    headers.insert("X-Goog-Upload-Command","upload, finalize")
+    headers.insert("Content-Type",args[1].clone())
+    let call=file_request("POST",upload_endpoint,move headers)
+    std.json.encode(FileRead {state:.upload(args[1].clone()),call})
+}
+
+@derive(Copy,std.Json)
+priv struct UploadReply<T> { priv file:T }
+@derive(std.Json)
+priv struct FileName { priv name:str }
+@derive(std.Json)
+priv struct FileStatus { priv name:str, priv state:str }
+@derive(std.Json)
+priv struct FileUri { priv uri:str }
+
+// The upload response wraps its resource, while a poll returns it directly.
+// Decode complete documents rather than accepting a valid prefix.
+priv fn file_reply<T:std.Json>(raw:str,state:FileState) -> T fails {std.json.Bad} {
+    if state is .upload(_) {
+        let reply:UploadReply<T> = std.json.decode(raw)?
+        return reply.file
+    }
+    std.json.decode(raw)?
+}
+
+// Read the upload name independently of state and URI: even malformed
+// processing metadata must not prevent cleanup of a known safe resource.
+priv fn file_event(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let state:FileState=std.json.decode(args[1]) ?? return "invalid"
+    let raw=args[2]
+    let file=match state {
+        .upload(mime)=>{
+            let upload:UploadReply<FileName> = std.json.decode(raw) ?? return "invalid"
+            let name=upload.file.name
+            let parts=name.split("/")
+            if parts.len()!=2 || parts[0]!="files" || parts[1]=="" || !valid_submission(parts[1]) {return "invalid"}
+            RemoteFile {name:name.clone(),mime:mime.clone()}
+        },
+        .poll(file)=>file.clone(),
+    }
+    std.json.encode(file_progress(raw,state,move file))
+}
+
+priv fn file_progress(raw:str,state:FileState,move file:RemoteFile) -> FileResult {
+    let endpoint="https://model.invalid/v1beta/${file.name}"
+    let cleanup=ServiceCall {
+        endpoint:endpoint.clone(),request:ServiceRequest {method:"DELETE",headers:Map.new()},timeout:10000,
+    }
+    let status:FileStatus=file_reply(raw,state) ?? return .failed(cleanup)
+    if status.name!=file.name {return .failed(cleanup)}
+    if status.state=="PROCESSING" && file.polls<20 {
+        file.polls+=1
+        let call=file_request("GET",endpoint,Map.new())
+        let next=FileRead {state:.poll(file),call,delay:2000}
+        return .poll {cleanup,next}
+    }
+    if status.state!="ACTIVE" {return .failed(cleanup)}
+    let active:FileUri=file_reply(raw,state) ?? return .failed(cleanup)
+    if active.uri!=endpoint && active.uri!="https://generativelanguage.googleapis.com/v1beta/${file.name}" {return .failed(cleanup)}
+    let part=FilePart {fileData:FileData {mimeType:file.mime,fileUri:active.uri}}
+    return .ready {cleanup,parts:[part]}
 }
 
 test "files stay bound to the first safe name even when processing fails" {
     let input:IndexInput=std.json.decode(index_input(["index-input","video","20000000","video/mp4"]))?
-    let .files(start)=input else {assert false;return}
-    let session=std.json.encode(start.flow)
-    assert file_event(["file-event",session.clone(),"true","https://other.invalid","/upload/v1beta/files"])=="invalid"
-    let upload:FileCall=std.json.decode(file_event(["file-event",session,"true","https://model.invalid","/upload/v1beta/files"]))?
-    let broken=file_event(["file-event",std.json.encode(upload.flow),r#"{"file":{"name":"files/original"}}"#])
+    let .files {mime,..}=input else {assert false;return}
+    assert send_file(["send-file",mime.clone(),"true","https://other.invalid","/upload/v1beta/files"])=="invalid"
+    let upload:FileRead=std.json.decode(send_file(["send-file",mime.clone(),"true","https://model.invalid","/upload/v1beta/files"]))?
+    let session=std.json.encode(upload.state)
+    let truncated=r#"{"file":{"name":"files/original","state":"PROCESSING"}"#
+    assert file_event(["file-event",session.clone(),truncated])=="invalid"
+    let broken=file_event(["file-event",session.clone(),r#"{"file":{"name":"files/original"}}"#])
     assert broken.contains("DELETE") && broken.contains("files/original") && broken.contains("failed")
-    assert file_event(["file-event",std.json.encode(upload.flow),r#"{"file":{"name":"files/../other"}}"#])=="invalid"
+    assert file_event(["file-event",session.clone(),r#"{"file":{"name":"files/../other"}}"#])=="invalid"
+    let pending=r#"{"file":{"name":"files/original","state":"PROCESSING"}}"#
+    let result:FileResult=std.json.decode(file_event(["file-event",session,pending]))?
+    let .poll {cleanup,next}=result else {assert false;return}
+    assert next.call.endpoint==cleanup.endpoint && next.delay==2000 && next.call.request.method=="GET"
+    let rebound=r#"{"name":"files/other","state":"PROCESSING"}"#
+    let refused:FileResult=std.json.decode(file_event(["file-event",std.json.encode(next.state),rebound]))?
+    let .failed(remove)=refused else {assert false;return}
+    assert remove.endpoint==cleanup.endpoint
+}
+
+test "the twentieth poll may finish but cannot schedule another read" {
+    let state:FileState = .poll(RemoteFile {mime:"video/mp4",name:"files/test",polls:20})
+    let session=std.json.encode(state)
+    let pending=r#"{"state":"PROCESSING","name":"files/test"}"#
+    assert file_event(["file-event",session.clone(),pending]).contains("failed")
+    let ready=r#"{"state":"ACTIVE","name":"files/test","uri":"https://model.invalid/v1beta/files/test"}"#
+    assert file_event(["file-event",session.clone(),ready.clone()]).contains("ready")
+    assert file_event(["file-event",session,ready.replace("v1beta/files/test","v1beta/files/other")]).contains("failed")
 }
 
 test "GIF sampling precedes inline and streaming size rules" {
