@@ -872,6 +872,7 @@ priv fn queue_item(args: Vec<str>) -> str {
     v.article { v =>
         v.aria_label(args[1])
         v.aria("live","polite")
+        v.tabindex("-1")
         v.h3 { v =>
             v.tabindex("-1")
             v.el("bdi") { v => v.text(args[1]) }
@@ -997,7 +998,7 @@ test "draft chips append only new escaped tags and delete by normalized position
 test "queue markup, eligibility and detailed previews agree on file validation" {
     let item:QueueItem=std.json.decode(queue_item(["queue-item","<file>","image/png","1","sample",""]))?
     assert item.state.stage is .Editable && item.html.contains("&lt;file&gt;")
-    assert item.html.starts_with(r#"<article aria-label="&lt;file&gt;" aria-live="polite">"#) && item.html.ends_with("</article>")
+    assert item.html.starts_with(r#"<article aria-label="&lt;file&gt;" aria-live="polite" tabindex="-1">"#) && item.html.ends_with("</article>")
     assert item.html.contains("aria-describedby=\"title-error-sample\"")
     assert item.html.contains("id=\"title-error-sample\"")
     assert preview_media("image/png","a'&\".jpg")==r#"<img alt="a'&amp;&quot;.jpg">"#

@@ -316,7 +316,7 @@ priv enum QueueCommand {
     Refresh,
     FocusTitle,
     Unlock,
-    Reveal {source:str,failed:str,receipt:str},
+    Reveal {selectors:Vec<str>},
 }
 
 @derive(std.Json)
@@ -354,7 +354,7 @@ priv fn QueueUpdate.merge_snapshot(mut plan:QueueUpdate,failed:bool) {
 }
 
 // Move focus off the submit button before taking its native disabled lock.
-// A retry uses its own live region and must not steal focus on completion.
+// A retry tracks its live card, which survives the editor-to-receipt swap.
 priv fn QueueUpdate.start(mut plan:QueueUpdate,phase:QueuePhase,focus:QueueFocus) {
     plan.state.phase=phase.clone()
     plan.state.tracking=focus.inside
@@ -367,7 +367,8 @@ priv fn QueueUpdate.finish(mut plan:QueueUpdate,restore:bool) {
     plan.commands=[.Unlock,.Refresh]
     if restore && plan.state.tracking {
         let failed=r#"[data-phase="error"] a, [data-retry]:not([hidden]), [data-cleanup]"#
-        plan.commands.push(.Reveal {source:"$failed, a",failed,receipt:"a"})
+        // Search only the frozen transfers, prioritizing issues over receipts.
+        plan.commands.push(.Reveal {selectors:[failed,".upload-receipt a"]})
     }
     plan.state.tracking=false
 }
@@ -457,7 +458,9 @@ test "phone reads fail closed and wait for cleanup without unlocking a running r
     input.event=.Finish {restore:true}
     let finished=queue_update(input)
     assert !finished.warn && finished.commands[0] is .Unlock
-    assert finished.commands[1] is .Refresh && finished.commands[2] is .Reveal
+    assert finished.commands[1] is .Refresh
+    let .Reveal {selectors}=finished.commands[2] else {assert false;return}
+    assert selectors[0].contains("[data-retry]") && selectors[1]==".upload-receipt a"
 }
 
 test "manual picks warn while idle and keep the draft lock across inbox reads" {

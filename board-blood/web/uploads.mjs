@@ -487,12 +487,14 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
       for (const control of controls) control.disabled = false;
     },
-    Reveal({ source, failed, receipt }, context) {
-      reveal(
-        context.source?.querySelector(source) ||
-          items.querySelector(failed) ||
-          items.querySelector(receipt),
-      );
+    Reveal({ selectors }, { cards }) {
+      for (const selector of selectors) {
+        for (const card of cards) {
+          const target = card.querySelector(selector);
+
+          if (target?.isConnected) return reveal(target);
+        }
+      }
     },
     Remember({ hit }) {
       previous = hit;
@@ -614,11 +616,11 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   async function send(event, title) {
     const source = document.activeElement.closest("#items article");
     const focus = { card: Boolean(source), inside: queue.contains(document.activeElement) };
-    const context = { focus, source, title };
+    const context = { focus, title, cards: [] };
     const { lock } = status(event, context);
 
     if (!lock) return;
-    const progress = source?.querySelector("[role=status]") || count;
+    const progress = source || count;
     context.controls = main.querySelectorAll(lock);
 
     for (const control of context.controls) control.disabled = true;
@@ -635,7 +637,9 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
         const { note } = row.editor;
         const update = transfer(board, note, count, position, transfers.length);
 
-        if (progress === note) note.focus({ preventScroll: true });
+        context.cards.push(row.card);
+
+        if (progress === row.card) progress.focus({ preventScroll: true });
         await runRow(row, { Send: { fields } }, update);
       }
     } finally {
