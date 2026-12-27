@@ -88,9 +88,7 @@ export function setupCanvas(module, browser) {
 
   const values = (names) => Object.fromEntries(names.map((name) => [name, value(name)]));
 
-  const outline = form.querySelector(".outline");
   const panel = form.querySelector("#composition");
-  const selected = form.querySelector("#selected");
   const details = form.querySelector("#publish-details");
   const images = new Map();
   const metrics = [];
@@ -115,28 +113,17 @@ export function setupCanvas(module, browser) {
   const { publish, templateName, contribute } = review;
   const message = details.querySelector('[role="status"]');
   const offer = details.querySelector("#contribute");
-  const workspace = form.querySelector(".workspace");
-  const detail = form.querySelector(".loupe canvas");
-  const chooser = selected.querySelector(".layers");
-  const layerPicker = panel.querySelector(".layer-picker");
-  const layerSelect = layerPicker.querySelector("select");
   const pickerNotice = form.querySelector(".studio-notice");
   const layerNotice = form.querySelector(".layer-notice");
-  const scaleLabel = selected.querySelector(".scale span");
-  const dimensions = form.querySelector(".readout span");
 
-  const inspectorNodes = {
-    selected,
-    outline,
-    dimensions,
-    picker: layerPicker,
-    count: layerPicker.firstElementChild,
-    previous: selected.querySelector('[value="previous"]'),
-    next: selected.querySelector('[value="next"]'),
-    typography: selected.querySelector(".typography"),
-  };
+  const inspectorNodes = Object.fromEntries(
+    bindings.inspector.map(({ target, selector }) => [target, form.querySelector(selector)]),
+  );
 
-  const addCaption = panel.querySelector('[value="caption"]');
+  const { workspace, chooser, outline, layerSelect, scaleLabel, dimensions, addCaption, loupe } =
+    inspectorNodes;
+
+  const detail = loupe.querySelector("canvas");
   const stage = workspace.parentElement;
   const sticky = () => getComputedStyle(stage).position === "sticky";
   const layout = (event) => board("creator-layout", JSON.stringify(event));
@@ -238,7 +225,7 @@ export function setupCanvas(module, browser) {
       matchMedia("(pointer: coarse)").matches,
     );
 
-    outline.querySelector("span").hidden = !view.handle;
+    inspectorNodes.handle.hidden = !view.handle;
 
     return view;
   }
@@ -261,11 +248,9 @@ export function setupCanvas(module, browser) {
   // Sample the flattened artwork, never the selection chrome. Keep this
   // secondary view out of pointer routing, focus order and the export path.
   function magnify(plan) {
-    detail.parentElement.hidden = !plan;
-
     if (!plan) return;
-    detail.parentElement.classList.toggle("horizontal", plan.horizontal);
-    detail.parentElement.classList.toggle("small", plan.small);
+    loupe.classList.toggle("horizontal", plan.horizontal);
+    loupe.classList.toggle("small", plan.small);
     detail.width = plan.width;
     detail.height = plan.height;
     detail.getContext("2d").drawImage(canvas, ...plan.source, 0, 0, detail.width, detail.height);
@@ -307,10 +292,9 @@ export function setupCanvas(module, browser) {
     layerSelect.options[index].text = label.option;
   }
 
-  function update(edit, index = "") {
+  function update(...edit) {
     stopDrag();
-    const action = typeof edit === "string" ? edit : JSON.stringify(edit);
-    const result = board("compose", JSON.stringify(state), action, index);
+    const result = board("compose", JSON.stringify(state), ...edit);
 
     if (!result.startsWith("{")) throw Error(result);
     applyChange(JSON.parse(result));
@@ -339,14 +323,13 @@ export function setupCanvas(module, browser) {
       }
     }
 
-    if (!state.layers.length) return focus(addCaption);
+    if (change.focusAdd) return focus(addCaption);
 
     if (change.scale) scaleLabel.textContent = field("scale").ariaValueText = change.scale;
 
-    if (change.label) labelLayer(change.label);
+    change.options.forEach(labelLayer);
 
     if (!inspector) return;
-    change.options.forEach(labelLayer);
     layerSelect.selectedIndex = state.selected;
     layerSelect.ariaLabel = inspector.picker;
     const active = chooser.children[state.selected];
@@ -392,24 +375,33 @@ export function setupCanvas(module, browser) {
     form.reset();
   }
 
-  function templateIntent(action, accepted) {
+  function launch(event) {
     const url = new URL(location.href);
     const ids = url.searchParams.getAll("template");
+    const current = pending?.entry?.key === globalThis.navigation?.currentEntry?.key;
 
-    const effect = board(
-      "template-intent",
-      action,
-      ids[0] ?? "",
-      accepted ?? String(Boolean(pending)),
-      ids.length,
-    );
+    const request = {
+      event,
+      id: ids[0] ?? "",
+      count: ids.length,
+      loaded: loadedTemplate ?? "",
+      ticket: studio.ticket,
+      current,
+      frozen: Boolean(pending),
+    };
 
-    if (effect === "clear") {
+    const plan = board.plan("creator-launch", JSON.stringify(request));
+
+    if (plan.deferReceipt) acceptedTemplates.set(pending.entry, plan.deferReceipt);
+
+    if (plan.clear) {
       url.searchParams.delete("template");
       history.replaceState(history.state, "", url);
     }
 
-    return effect;
+    if (plan.error) studioError(Error(plan.error));
+
+    return plan.path;
   }
 
   function exportFile() {
@@ -455,7 +447,7 @@ export function setupCanvas(module, browser) {
         JSON.stringify(studio),
         source,
         JSON.stringify(stage),
-        path && templateIntent("load"),
+        path && launch("Check"),
       );
 
     const advance = (_, outcome, value) =>
@@ -510,12 +502,12 @@ export function setupCanvas(module, browser) {
 
       if (next.discard && transition("confirmed", ticket) === "clear") {
         reset();
-        templateIntent("clear");
+        launch("Clear");
         focus(field("base"));
       } else if (next.insert) {
         key = crypto.randomUUID();
         images.set(key, image);
-        update({ Insert: { image: key, ...size() } });
+        update(JSON.stringify({ Insert: { image: key, ...size() } }));
         image = null;
         transition("finish", ticket);
         focus(chooser.children[state.selected]);
@@ -523,7 +515,7 @@ export function setupCanvas(module, browser) {
         reset();
         transition("finish", ticket);
 
-        if (next.local) templateIntent("clear");
+        if (next.local) launch("Clear");
         base = image;
         image = null;
         loadedTemplate = path;
@@ -619,7 +611,7 @@ export function setupCanvas(module, browser) {
   form.addEventListener("focusout", ({ target: input }) => {
     if (input.type !== "number" || input.disabled) return;
 
-    update({ Geometry: { field: input.name, ...values(bindings.geometry) } });
+    update(JSON.stringify({ Geometry: { field: input.name, ...values(bindings.geometry) } }));
   });
 
   form.onkeydown = (event) => {
@@ -636,7 +628,7 @@ export function setupCanvas(module, browser) {
     else if (action === "Commit") {
       event.target.blur();
       focus(event.target);
-    } else update(action.Edit.edit);
+    } else update(JSON.stringify(action.Edit.edit));
   };
 
   form.oninput = (event) => {
@@ -644,7 +636,7 @@ export function setupCanvas(module, browser) {
 
     if (!event.target.closest(".typography")) return;
     const name = chooser.children[state.selected].dataset.name;
-    update({ Style: { ...values(bindings.typography), name } });
+    update(JSON.stringify({ Style: { ...values(bindings.typography), name } }));
   };
 
   const pointer = bindCommands({
@@ -703,6 +695,7 @@ export function setupCanvas(module, browser) {
     const modal = Boolean(document.querySelector("dialog:modal"));
     const excluded = Boolean(event.target.closest?.(bindings.pasteExclusions));
     const types = sources.map((item) => (item.kind === "string" ? "" : item.type));
+
     const candidates = board.plan(
       "creator-paste",
       JSON.stringify({ pick: studio.pick, modal, excluded, types }),
@@ -711,9 +704,11 @@ export function setupCanvas(module, browser) {
     for (const index of candidates) {
       const item = sources[index];
       const file = item.getAsFile ? item.getAsFile() : item;
+
       if (!file) continue;
       event.preventDefault();
-      return command("paste", undefined, file).catch(studioError);
+      command("paste", undefined, file).catch(studioError);
+      break;
     }
   }
 
@@ -734,13 +729,12 @@ export function setupCanvas(module, browser) {
 
       if (navigation.currentEntry !== entry || !form.isConnected) return;
       acceptedTemplates.delete(entry);
-      templateIntent("accepted", accepted);
     }
 
-    const path = templateIntent("load");
+    const path = launch({ Visit: { accepted: accepted ?? "" } });
 
-    if (path === "keep" || path === loadedTemplate) return;
-    const request = studio.ticket;
+    if (!path) return;
+    const ticket = studio.ticket;
     const read = templates.start();
     const timeout = AbortSignal.timeout(bindings.templateTimeout);
 
@@ -752,11 +746,11 @@ export function setupCanvas(module, browser) {
       if (!response.ok) throw Error(bindings.unavailable);
       const file = await response.blob();
 
-      if (request === studio.ticket && form.isConnected && templateIntent("load") === path)
+      if (!read.aborted && form.isConnected && launch({ Read: { ticket, path } }))
         await command("base", undefined, file, path);
-    } catch (error) {
-      if (!signal.aborted && !read.aborted && form.isConnected && templateIntent("load") === path)
-        studioError(error.name === "TimeoutError" ? Error(bindings.timeout) : error);
+    } catch ({ name, message }) {
+      if (!signal.aborted && !read.aborted && form.isConnected)
+        launch({ Failed: { path, name, message } });
     }
   }
 
@@ -770,34 +764,35 @@ export function setupCanvas(module, browser) {
 
     if (effect === "accepted") return publication.state.post;
 
-    if (effect === "prepare") {
-      const fields = values(bindings.review);
-      const draft = { ...fields, submission, size: snapshot.size, local: Boolean(original) };
-      const request = board("creator-request", JSON.stringify(draft));
+    const draft = pending
+      ? ""
+      : JSON.stringify({
+          ...values(bindings.review),
+          submission,
+          size: snapshot.size,
+          local: Boolean(original),
+        });
 
-      if (!request.startsWith("{")) {
-        message.textContent = request;
-        focus(message);
+    const request = board("publication", effect, JSON.stringify(publication?.state), draft, "");
 
-        return;
-      }
+    if (!request.startsWith("{")) {
+      message.textContent = request;
 
-      const plan = JSON.parse(request);
-      const files = { snapshot, original };
-      pending = { entry: globalThis.navigation?.currentEntry };
+      return focus(message);
+    }
 
-      for (const { operation, fields, file, filename } of plan.forms) {
-        const body = new FormData();
+    publication = JSON.parse(request);
+    pending ??= { entry: globalThis.navigation?.currentEntry };
+    const files = { snapshot, original };
 
-        for (const [key, value] of fields) body.set(key, value);
+    for (const { operation, fields, file, filename } of publication.forms) {
+      const body = new FormData();
 
-        if (file) body.set("file", files[file], filename);
-        pending[operation] = body;
-      }
+      for (const [key, value] of fields) body.set(key, value);
 
-      publication = plan.publication;
-    } else
-      publication = board.plan("publication", effect, JSON.stringify(publication.state), "", "");
+      if (file) body.set("file", files[file], filename);
+      pending[operation] = body;
+    }
 
     details.disabled = true;
     message.textContent = "";
@@ -835,11 +830,7 @@ export function setupCanvas(module, browser) {
       if (next.mode === "editable") pending = null;
 
       if (next.mode === "accepted") {
-        if (loadedTemplate) {
-          if (pending.entry?.key === globalThis.navigation?.currentEntry?.key)
-            templateIntent("accepted", loadedTemplate);
-          else acceptedTemplates.set(pending.entry, loadedTemplate);
-        }
+        launch("Published");
 
         return publication.state.post;
       }

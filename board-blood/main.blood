@@ -68,6 +68,7 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
         "creator-request" => creator_request(args[1]),
         "studio" => studio_event(args),
         "template-intent" => template_intent(args),
+        "creator-launch" => creator_launch(args[1]),
         "creator-image" => creator_image(args),
         "creator-key" => studio_key(args),
         "creator-paste" => studio_paste(args[1]),

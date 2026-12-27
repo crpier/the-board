@@ -130,8 +130,8 @@ priv fn layer_label(index:u64,selected:u64,layer:Layer,move name:str) -> LayerLa
 test "layer preview updates without renaming or rebuilding during styling" {
     let state=Composition {width:500,height:500,selected:0,layers:[caption(500,500,"bottom")]}
     let change:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.Style {caption:"  hey ",fill:"white",stroke:"black",align:"left",uppercase:true,scale:"85",name:"1. Center caption"}))?
-    assert change.options.is_empty() && change.scale=="85%"
-    let .Some(label)=change.label else {assert false;return}
+    assert change.options.len()==1 && change.scale=="85%"
+    let label=change.options[0]
     assert label.preview=="1. hey" && label.option=="Layer 1. Center caption: hey"
 }
 

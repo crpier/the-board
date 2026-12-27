@@ -7,29 +7,9 @@ priv enum ReviewNode { panel, details, base, publish, skip, discard, title, tags
 // consumes that request; adding a layer does not change the base.
 priv fn template_intent(args:Vec<str>) -> str {
     if args.len()!=5 {return "keep"}
-    if args[1]=="accepted" {
-        return if args[4]=="1" && args[3]=="/base/${args[2]}" {"clear"} else {"keep"}
-    }
-    if args[3]=="true" {return "keep"}
-    if args[1]=="clear" {return if args[4]=="0" {"keep"} else {"clear"}}
-    if args[4]!="1" || args[1]!="load" {return "keep"}
-    let id=args[2]
-    if id=="" || !valid_submission(id) {return "keep"}
-    "/base/$id"
-}
-
-test "ambiguous or frozen template requests leave the composition alone" {
-    let args: Vec<str> = std.json.decode(r#"["template-intent","load","base","false","1"]"#)?
-    assert template_intent(args)=="/base/base"
-    assert template_intent(["template-intent","accepted","base","/base/base","1"])=="clear"
-    assert template_intent(["template-intent","accepted","new","/base/base","1"])=="keep"
-    args[3]="true"
-    assert template_intent(args)=="keep"
-    args[3]="false"
-    args[4]="2"
-    assert template_intent(args)=="keep"
-    args[1]="clear"
-    assert template_intent(args)=="clear"
+    if args[1]!="load" {return "keep"}
+    let path=template_path(args[2],std.num.parse_u64(args[4]) ?? 0,args[3]=="true")
+    if path=="" {"keep"} else {path}
 }
 
 @derive(std.Json)
@@ -50,12 +30,6 @@ priv struct CreatorForm {
     priv fields: Vec<Vec<str>>,
     priv file: str,
     priv filename: str,
-}
-
-@derive(std.Json)
-priv struct CreatorSubmission {
-    priv forms: Vec<CreatorForm>,
-    priv publication: Pending,
 }
 
 priv fn creator_request(raw:str) -> str {
@@ -83,7 +57,9 @@ priv fn creator_request(raw:str) -> str {
             ["name",template],["submission",meme.submission],["creator","1"],
         ]})
     }
-    std.json.encode(CreatorSubmission {forms,publication:publication_plan(Publication {requested})})
+    let plan=publication_plan(Publication {requested})
+    plan.forms=move forms
+    std.json.encode(plan)
 }
 
 priv fn creator_image(args:Vec<str>) -> str {
@@ -100,17 +76,26 @@ priv fn creator_image(args:Vec<str>) -> str {
 
 test "a library base cannot be republished as a template" {
     let raw=r#"{"title":"  New ","tags":"red,red","visibility":"hidden","submission":"test","size":128,"local":false,"contribute":true,"templateName":"Base"}"#
-    let result:CreatorSubmission=std.json.decode(creator_request(raw))?
-    assert result.forms.len()==2 && !result.publication.state.requested
+    let result:Pending=std.json.decode(creator_request(raw))?
+    assert result.forms.len()==2 && !result.state.requested
     assert result.forms[1].fields[0][1]=="New" && result.forms[1].fields[1][1]=="red"
-    let local:CreatorSubmission=std.json.decode(creator_request(raw.replace("false","true")))?
-    assert local.forms.len()==3 && local.publication.state.requested
+    let local:Pending=std.json.decode(creator_request(raw.replace("false","true")))?
+    assert local.forms.len()==3 && local.state.requested
     assert local.forms[2].fields[0][1]=="Base" && local.forms[1].fields[2][1]=="hidden"
     assert local.forms[2].fields[1][1]==local.forms[0].fields[0][1]
 }
 
 // Each submission has two independent receipts. Only the current operation
 // and phase cross the host boundary; the original forms stay in the browser.
+@derive(Copy,std.Json)
+priv enum PublicationPhase { Upload, Confirm, Lookup, Settled }
+
+@derive(Copy,std.Json)
+priv enum PublicationTarget { Meme, Template }
+
+@derive(Copy,std.Json)
+priv enum ReviewMode { editable, pending, skippable, accepted }
+
 @derive(std.Json)
 priv struct Publication {
     priv requested: bool,
@@ -118,15 +103,16 @@ priv struct Publication {
     priv saved: bool = false,
     priv attempted: bool = false,
     priv errors: str = "",
-    priv operation: str = "publish",
-    priv phase: str = "upload",
+    priv target: PublicationTarget = .Meme,
+    priv phase: PublicationPhase = .Upload,
 }
 
 @derive(std.Json)
 priv struct Pending {
     priv state: Publication,
     priv effect: str = "",
-    priv mode: str = "pending",
+    priv mode: ReviewMode = .pending,
+    priv forms: Vec<CreatorForm> = [],
     priv action: str = "",
     priv form: str = "",
     priv label: str = "",
@@ -137,16 +123,19 @@ priv struct Pending {
 }
 
 priv fn publication_action(p:Publication) -> str {
-    if p.phase=="upload" {p.operation.clone()} else if p.operation=="publish" {"resume-meme"} else {"resume-template"}
+    match p.target {
+        .Meme => if p.phase is .Upload {"publish"} else {"resume-meme"},
+        .Template => if p.phase is .Upload {"template"} else {"resume-template"},
+    }
 }
 
 priv fn publication_plan(move p:Publication) -> Pending {
-    let upload=p.phase=="upload"
-    let lookup=p.phase=="lookup"
+    let upload=p.phase is .Upload
+    let lookup=p.phase is .Lookup
     let action=publication_action(p)
     let message=if lookup {"Checking whether your upload was saved…"}
-        else if p.operation=="publish" {"Sending the finished image…"} else {"Saving your template…"}
-    Pending {effect:"transfer",action,form:if upload {p.operation.clone()} else {"receipt"},
+        else if p.target is .Meme {"Sending the finished image…"} else {"Saving your template…"}
+    Pending {effect:"transfer",form:if upload {action.clone()} else {"receipt"},action,
         label:if lookup {"Checking…"} else {"Publishing…"},message,timeout:if upload {300000} else {30000},state:p}
 }
 
@@ -166,7 +155,7 @@ priv fn review_controls(label:str,skip:bool,discard:bool) -> Vec<blood_web.Contr
 }
 
 priv fn publication_failure(p:Publication,code:str,detail:str) -> str {
-    let meme=p.operation=="publish"
+    let meme=p.target is .Meme
     if code=="TimeoutError" {return "Confirmation timed out. Retry to check the receipt."}
     if code.starts_with("5") || code=="TypeError" {
         return if meme {"Post unconfirmed. We’ll check on retry."} else {"Template unconfirmed. We’ll check on retry."}
@@ -176,45 +165,45 @@ priv fn publication_failure(p:Publication,code:str,detail:str) -> str {
 
 priv fn settle_publication(move p:Publication) -> Pending {
     p.attempted=true
-    p.phase=""
-    p.operation=""
+    p.phase=.Settled
     let post=p.post.is_some()
-    if post && (!p.requested || p.saved) {return Pending {mode:"accepted",state:p}}
+    if post && (!p.requested || p.saved) {return Pending {mode:.accepted,state:p}}
     // Retry clears this attempt's errors, never its confirmed receipts.
     let status=escape(p.errors)
     p.errors=""
     if post {status.push("<strong>Meme accepted.</strong>")}
     else if p.saved {status.push("<strong>Template saved.</strong>")}
     let label=if post {"Retry template"} else if p.saved {"Retry meme"} else {"Publish meme"}
-    Pending {mode:if post {"skippable"} else {"pending"},controls:review_controls(label,post,true),status,state:p}
+    Pending {mode:if post {.skippable} else {.pending},controls:review_controls(label,post,true),status,state:p}
 }
 
 priv fn publication_event(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
+    if args[1]=="prepare" {return creator_request(args[3])}
     let p:Publication=std.json.decode(args[2]) ?? return "invalid"
     if args[1]=="retry" {
-        if !p.attempted || p.phase!="" || p.post.is_some() && (!p.requested || p.saved) {return "invalid"}
-        p.operation=if p.post.is_some() {"template"} else {"publish"}
-        p.phase="lookup"
+        if !p.attempted || !(p.phase is .Settled) || p.post.is_some() && (!p.requested || p.saved) {return "invalid"}
+        p.target=if p.post.is_some() {.Template} else {.Meme}
+        p.phase=.Lookup
         return std.json.encode(publication_plan(move p))
     }
-    if p.phase=="" {return "invalid"}
+    if p.phase is .Settled {return "invalid"}
     let detail=""
     if args[1]=="ok" {
-        let lookup=p.phase=="lookup"
+        let lookup=p.phase is .Lookup
         let reply=upload_reply(["upload-reply",publication_action(p),"$lookup",args[3].clone()])
         if reply=="continue" {
-            p.phase=if p.phase=="lookup" {"upload"} else {"confirm"}
+            p.phase=if lookup {.Upload} else {.Confirm}
             return std.json.encode(publication_plan(move p))
         }
         if reply.starts_with("{") {
-            if p.operation=="publish" {p.post=.Some(std.json.decode(reply) ?? return "invalid")}
+            if p.target is .Meme {p.post=.Some(std.json.decode(reply) ?? return "invalid")}
             else {p.saved=true}
         } else {detail=publication_failure(p,"",reply)}
     } else if args[1]=="error" {
         // A later rejection cannot rule out acceptance of an earlier request.
-        if !p.attempted && p.operation=="publish" && args[3]=="uncommitted" {
-            return std.json.encode(Pending {mode:"editable",controls:review_controls("Retry publish",false,false),
+        if !p.attempted && p.target is .Meme && args[3]=="uncommitted" {
+            return std.json.encode(Pending {mode:.editable,controls:review_controls("Retry publish",false,false),
                 status:"Image upload failed. Your composition is still editable.",state:p})
         }
         detail=publication_failure(p,args[3],args[4])
@@ -224,9 +213,9 @@ priv fn publication_event(args:Vec<str>) -> str {
         p.errors.push(detail)
     }
     // An uncertain meme does not prevent an independent template attempt.
-    if p.operation=="publish" && p.requested && !p.saved {
-        p.operation="template"
-        p.phase=if p.attempted {"lookup"} else {"upload"}
+    if p.target is .Meme && p.requested && !p.saved {
+        p.target=.Template
+        p.phase=if p.attempted {.Lookup} else {.Upload}
         return std.json.encode(publication_plan(move p))
     }
     std.json.encode(settle_publication(move p))
@@ -244,7 +233,7 @@ test "creator verifies staged uploads and retains the meme through template retr
     let template=publication_result(confirm,"ok",r#"{"id":"post","processing":true}"#,"")?
     assert template.action=="template" && template.form=="template"
     let partial=publication_result(template,"error","400","<bad>")?
-    assert partial.effect=="" && partial.mode=="skippable"
+    assert partial.effect=="" && partial.mode is .skippable
     assert partial.status=="Template: &lt;bad&gt;<strong>Meme accepted.</strong>"
     assert !partial.controls.is_empty()
     for change in partial.controls {
@@ -259,7 +248,7 @@ test "creator verifies staged uploads and retains the meme through template retr
     let check=publication_result(resend,"ok",r#"{"staged":true}"#,"")?
     assert check.action=="resume-template" && check.label=="Publishing…"
     let accepted=publication_result(check,"ok",r#"{"id":"base","processing":false}"#,"")?
-    assert accepted.effect=="" && accepted.mode=="accepted" && accepted.controls.is_empty()
+    assert accepted.effect=="" && accepted.mode is .accepted && accepted.controls.is_empty()
     assert std.json.encode(accepted.state.post)==r#"{"id":"post","processing":true}"#
 }
 
@@ -274,24 +263,24 @@ test "creator reports both failures once and looks up only missing receipts" {
     let base=publication_result(meme,"error","TimeoutError","")?
     assert base.action=="resume-template"
     let partial=publication_result(base,"ok",r#"{"id":"base","processing":false}"#,"")?
-    assert partial.mode=="pending" && partial.status=="Confirmation timed out. Retry to check the receipt.<strong>Template saved.</strong>"
+    assert partial.mode is .pending && partial.status=="Confirmation timed out. Retry to check the receipt.<strong>Template saved.</strong>"
     let lookup=publication_result(partial,"retry","","")?
     assert lookup.action=="resume-meme"
     let done=publication_result(lookup,"ok",r#"{"id":"post","processing":false}"#,"")?
-    assert done.mode=="accepted" && done.effect==""
+    assert done.mode is .accepted && done.effect==""
 }
 
 test "only a definitive first rejection reopens editing and stops the template" {
     let start=publication_plan(Publication {requested:true})
     let rejected=publication_result(start,"error","uncommitted","")?
-    assert rejected.effect=="" && rejected.mode=="editable" && rejected.status.contains("still editable")
+    assert rejected.effect=="" && rejected.mode is .editable && rejected.status.contains("still editable")
     let confirm=publication_result(publication_plan(Publication {requested:false}),"ok",r#"{"staged":true}"#,"")?
     let missing=publication_result(confirm,"ok",r#"{"missing":true}"#,"")?
     assert missing.effect=="" && missing.status=="Meme: Upload unavailable. Retry to upload again."
     let lookup=publication_result(missing,"retry","","")?
     let resend=publication_result(lookup,"ok",r#"{"missing":true}"#,"")?
     let uncertain=publication_result(resend,"error","uncommitted","Rejected")?
-    assert uncertain.mode=="pending" && uncertain.status=="Meme: Rejected"
+    assert uncertain.mode is .pending && uncertain.status=="Meme: Rejected"
 }
 
 // Coordinates and type size are stored in original pixels. Browser zoom only
@@ -613,7 +602,7 @@ priv struct CompositionUpdate {
     priv state: Composition,
     priv options: Vec<LayerLabel>,
     priv strip: Option<LayerStrip>,
-    priv label: Option<LayerLabel>,
+    priv focusAdd: bool,
     priv scale: str,
     priv inspector: Option<LayerInspector>,
     priv release: str,
@@ -623,14 +612,13 @@ priv struct CompositionUpdate {
 // layers share a bitmap until the last reference is removed.
 priv fn layer_update(move state:Composition,edit:LayerEdit,move removed:str) -> CompositionUpdate {
     let options: Vec<LayerLabel> = []
-    let label:Option<LayerLabel> = .None
     let index=state.selected
     let n=state.layers.len()
     let release=move removed
     match edit {
         .Transform {..}=>(),
         .Style {name,..}=>{
-            if index<n {label=.Some(layer_label(index,index,state.layers[index],name.clone()))}
+            if index<n {options.push(layer_label(index,index,state.layers[index],name.clone()))}
         },
         _=>{
             let images=Set.new<str>()
@@ -645,15 +633,15 @@ priv fn layer_update(move state:Composition,edit:LayerEdit,move removed:str) -> 
             }
         },
     }
-    let inspector:Option<LayerInspector> = if index<n && !options.is_empty() {
+    let inspector:Option<LayerInspector> = if index<n && !options.is_empty() && !(edit is .Style {..}) {
         .Some(layer_inspector(state.layers[index],index,n,edit))
     } else {.None}
-    let scale=if index<n && (edit is .Style {..} || !options.is_empty()) {"${state.layers[index].scale}%"} else {""}
+    let scale=if index<n && !options.is_empty() {"${state.layers[index].scale}%"} else {""}
     let strip:Option<LayerStrip> = match edit {
         .pair | .caption | .Insert {..} | .remove | .duplicate=>.Some(layer_strip(state)),
         _=>.None,
     }
-    CompositionUpdate {state,options,strip,label,scale,inspector,release}
+    CompositionUpdate {state,options,strip,focusAdd:n==0,scale,inspector,release}
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {

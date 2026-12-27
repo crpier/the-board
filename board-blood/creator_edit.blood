@@ -19,10 +19,10 @@ priv enum Coordinate { x, y, width }
 
 priv fn compose(args:Vec<str>) -> str {
     if args.len()<3 {return "Invalid composition."}
-    let edit:LayerEdit=if args[2]=="select" && args.len()>3 {
-        .Select {index:std.num.parse_u64(args[3]) ?? return "Invalid layer."}
-    } else if args[2].starts_with("{") {
+    let edit:LayerEdit=if args.len()==3 {
         std.json.decode(args[2]) ?? return "Invalid edit."
+    } else if args[2]=="select" {
+        .Select {index:std.num.parse_u64(args[3]) ?? return "Invalid layer."}
     } else {std.json.decode(std.json.encode(args[2])) ?? return "Invalid command."}
     apply_edit(args[1],edit)
 }

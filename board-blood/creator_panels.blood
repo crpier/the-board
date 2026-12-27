@@ -1,7 +1,7 @@
 namespace board_blood
 
 @derive(Copy,std.Json)
-priv enum InspectorNode { previous, next, typography, selected, outline, picker, count, dimensions }
+priv enum InspectorNode { previous, next, typography, selected, outline, picker, count, dimensions, loupe, chooser, scaleLabel, layerSelect, addCaption, workspace, handle }
 
 // Values are field-specific: editing a caption must not rewrite its own
 // textarea (which would disturb selection and IME composition).
@@ -42,6 +42,7 @@ priv fn canvas_controls(view:CanvasView) -> Vec<blood_web.Control<InspectorNode>
     let changes:Vec<blood_web.Control<InspectorNode>> = [
         blood_web.Control {target:.outline,hidden:.Some(hidden)},
         blood_web.Control {target:.selected,hidden:.Some(hidden)},
+        blood_web.Control {target:.loupe,hidden:.Some(view.detail.is_none())},
         blood_web.Control {target:.picker,hidden:.Some(!view.picker)},
         blood_web.Control {target:.dimensions,text:.Some(view.dimensions.clone())},
     ]
@@ -85,8 +86,37 @@ priv fn creator_layout(raw:str) -> str {
 @derive(Copy,std.Json)
 priv enum EditorField { caption, fill, stroke, align, uppercase, scale, x, y, width, title, tags, visibility, contribute, templateName }
 
+// Keep the control targets and the mount that resolves them in one place.
+// Selectors are static; no composition or clipboard data enters them.
+@derive(std.Json)
+priv struct InspectorBinding {
+    priv target:InspectorNode,
+    priv selector:str,
+}
+
+priv fn inspector_bindings() -> Vec<InspectorBinding> {
+    [
+        InspectorBinding {target:.selected,selector:"#selected"},
+        InspectorBinding {target:.previous,selector:"#selected [value=previous]"},
+        InspectorBinding {target:.next,selector:"#selected [value=next]"},
+        InspectorBinding {target:.typography,selector:"#selected .typography"},
+        InspectorBinding {target:.scaleLabel,selector:"#selected .scale span"},
+        InspectorBinding {target:.chooser,selector:"#selected .layers"},
+        InspectorBinding {target:.outline,selector:".outline"},
+        InspectorBinding {target:.handle,selector:".outline span"},
+        InspectorBinding {target:.workspace,selector:".workspace"},
+        InspectorBinding {target:.loupe,selector:".loupe"},
+        InspectorBinding {target:.picker,selector:".layer-picker"},
+        InspectorBinding {target:.count,selector:".layer-picker strong"},
+        InspectorBinding {target:.layerSelect,selector:".layer-picker select"},
+        InspectorBinding {target:.dimensions,selector:".readout span"},
+        InspectorBinding {target:.addCaption,selector:"#composition button[value=caption]"},
+    ]
+}
+
 @derive(std.Json)
 priv struct CreatorBindings {
+    priv inspector:Vec<InspectorBinding>,
     priv pointer: Vec<str>,
     priv keyboard: Vec<str>,
     priv gestures: Vec<PointerEventKind>,
@@ -96,13 +126,13 @@ priv struct CreatorBindings {
     priv pasteExclusions: str,
     priv templateTimeout: u64,
     priv unavailable: str,
-    priv timeout: str,
     priv notice: u64,
     priv error: u64,
 }
 
 priv fn creator_bindings() -> str {
     std.json.encode(CreatorBindings {
+        inspector:inspector_bindings(),
         pointer:["type","pointerId","clientX","clientY","isPrimary","button"],
         keyboard:["key","shiftKey","ctrlKey","altKey","metaKey","isComposing"],
         gestures:[.pointerdown,.pointermove,.pointerup,.pointercancel,.lostpointercapture],
@@ -110,7 +140,7 @@ priv fn creator_bindings() -> str {
         geometry:[.x,.y,.width],review:[.title,.tags,.visibility,.contribute,.templateName],
         pasteExclusions:"input:not([type=file]),textarea,[contenteditable]:not([contenteditable=false]),[role=textbox],dialog,[role=dialog],[role=alertdialog]",
         templateTimeout:std.num.parse_u64(editor_deadline("template")) ?? 0,
-        unavailable:"Template unavailable.",timeout:"Template timed out. Choose it again to retry.",
+        unavailable:"Template unavailable.",
         notice:3200,error:8500,
     })
 }
@@ -206,7 +236,7 @@ test "inspector follows layer selection but does not disturb typing or dragging"
     let drag:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.1,dy:0.2}))?
     assert drag.inspector.is_none() && drag.strip.is_none()
     let style:CompositionUpdate=std.json.decode(apply_edit(raw,.Style {caption:"x",fill:"white",stroke:"black",align:"left",uppercase:true,scale:"100",name:"1. Top caption"}))?
-    assert style.inspector.is_none() && style.label.is_some()
+    assert style.inspector.is_none() && style.options.len()==1
     let step:CompositionUpdate=std.json.decode(compose(["compose",raw,"next","",""]))?
     let .Some(next)=step.inspector else {assert false;return}
     assert !next.focus && next.refocus && step.options[1].pressed
