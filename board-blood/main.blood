@@ -197,6 +197,7 @@ pub fn browser(input:[u8]) -> str {
             let control:VideoControl=match args[1] {"retry"=>.retry,"screen"=>.screen,_=>.play}
             std.json.encode(control_label(control,args[2]=="true"))
         } else {"invalid"},
+        "parent-address" => parent_address(args),
         "visit-links" => visit_links(args),
         "transcript-origin" => transcript_origin(args[1]),
         "page" => page(args),

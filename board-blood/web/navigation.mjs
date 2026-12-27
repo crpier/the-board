@@ -5,16 +5,15 @@ import { browser } from "./runtime.mjs";
 const nav = globalThis.navigation;
 const endpoints = { next: "/api/next", random: "/api/random", search: "/api/search" };
 
-// Snapshot the current address and at most profile → post → discovery.
-// Blood checks every raw reference, including ambiguous aliases, before use.
 export function addresses() {
   const chain = [];
   let url = new URL(location.href);
 
-  while (url?.origin === location.origin && chain.length < 4) {
-    const { pathname: path, search, searchParams } = url;
-    chain.push({ path, search, params: [...searchParams] });
-    const parent = searchParams.get("returnTo") ?? searchParams.get("from");
+  while (url?.origin === location.origin) {
+    const params = [...url.searchParams];
+    chain.push({ path: url.pathname, search: url.search, params });
+    const parent =
+      params.length && browser.plan("parent-address", JSON.stringify(params), chain.length);
 
     if (!parent) break;
     url = URL.parse(parent, location.origin);
@@ -34,12 +33,10 @@ export function attachNavigation(app, board) {
   const links = board.plan("visit-links", addresses(), JSON.stringify(snapshot));
   const back = app.querySelector("#return");
 
-  for (const [i, href] of links.targets.entries()) if (href) anchors[i].setAttribute("href", href);
+  for (const { index, href } of links.targets) anchors[index].setAttribute("href", href);
 
   if (back && links.back) {
-    back.href = links.back.href;
-    back.textContent = links.back.label;
-
+    Object.assign(back, links.back);
     const entry = nav
       ?.entries()
       .findLast((item) => item.index < nav.currentEntry.index && item.url === back.href);

@@ -9,6 +9,57 @@ priv struct VisitAddress {
     priv params: Vec<Vec<str>> = [],
 }
 
+// Aliases occupy the same slot. A duplicated return hop is ambiguous even
+// when the two strings happen to identify the same destination.
+@derive(Copy,std.Eq,std.Hash)
+priv enum VisitField { Parent, Query, Format, Sort, Mode, Focus, ReviewTab }
+
+priv fn visit_field(key:str) -> Option<VisitField> {
+    match key {
+        "from" | "returnTo"=>.Some(.Parent),
+        "q"=>.Some(.Query),
+        "type"=>.Some(.Format),
+        "sort"=>.Some(.Sort),
+        "mode" | "random"=>.Some(.Mode),
+        "focus"=>.Some(.Focus),
+        "tab"=>.Some(.ReviewTab),
+        _=>.None,
+    }
+}
+
+priv struct ParentReference {priv raw:str, priv transcript:bool}
+
+priv fn parent_reference(params:Vec<Vec<str>>) -> Option<ParentReference> {
+    let candidate:Option<str> = .None
+    let legacy=false
+    let focus:Option<bool> = .None
+    for field in params {
+        if field.len()!=2 {return .None}
+        match visit_field(field[0]) {
+            .Some(.Focus)=>focus=.Some(focus.is_none() && field[1]=="transcript"),
+            .Some(.Parent)=>{
+                if candidate.is_some() || !return_path(field[1]) {return .None}
+                candidate=.Some(field[1].clone())
+                legacy=field[0]=="from"
+            },
+            _=>(),
+        }
+    }
+    let .Some(raw)=candidate else {return .None}
+    .Some(ParentReference {raw,transcript:focus ?? legacy})
+}
+
+// Ask the native URL parser to resolve only checked, unambiguous hops.
+// A detail can return through profile → detail → discovery, no further.
+priv fn parent_address(args:Vec<str>) -> str {
+    if args.len()!=3 {return "null"}
+    let depth=std.num.parse_u64(args[2]) ?? return "null"
+    if depth>=4 {return "null"}
+    let params:Vec<Vec<str>> = std.json.decode(args[1]) ?? return "null"
+    let .Some(parent)=parent_reference(params) else {return "null"}
+    std.json.encode(parent.raw)
+}
+
 priv struct ReturnLink {
     priv route: ReturnRoute,
     priv href: str,
@@ -32,35 +83,34 @@ priv fn return_link(chain:Vec<VisitAddress>, index:u64, level:ReturnLevel) -> Op
     // Feed filters are transient. Never round-trip them through a detail.
     let href=if route==.Feed {"/"} else {"$path${url.search}"}
     let link=ReturnLink {route,label:return_label(route),href}
-    let seen:Set<str> = Set.new()
+    let seen:Set<VisitField> = Set.new()
     for field in url.params {
         if field.len()!=2 {return .None}
-        let key=match field[0] {"from"=>"returnTo","random"=>"mode",_=>field[0].clone()}
-        if !seen.insert(key.clone()) {return .None}
+        let .Some(key)=visit_field(field[0]) else {return .None}
+        if !seen.insert(key) {return .None}
         let value=field[1]
         let ok=match key {
-            "returnTo"=>{
+            .Parent=>{
                 let next:ReturnLevel=match route {
                     .Profile=>.Profile, .Post=>.Discovery, _=>return .None,
                 }
                 return_path(value) && return_link(chain,index+1,next).is_some()
             },
-            "q"=>{link.q=value.clone();route==.Search && value.len()<=1024},
-            "type"=>{
+            .Query=>{link.q=value.clone();route==.Search && value.len()<=1024},
+            .Format=>{
                 link.kind=value.clone()
                 (route==.Search || route==.Feed) && (value=="image" || value=="gif" || value=="video")
             },
-            "sort"=>(route==.Profile || route==.Feed) && value=="top",
-            "mode"=>route==.Post && random_mode(field[0],value),
-            "focus"=>route==.Post && value=="transcript",
-            "tab"=>{
+            .Sort=>(route==.Profile || route==.Feed) && value=="top",
+            .Mode=>route==.Post && random_mode(field[0],value),
+            .Focus=>route==.Post && value=="transcript",
+            .ReviewTab=>{
                 link.label=match value {
                     "safety"=>"Back to safety flags","duplicates"=>"Back to duplicate suggestions",
                     "indexing" | "failures"=>"Back to indexing failures",_=>return .None,
                 }
                 route==.Review
             },
-            _=>false,
         }
         if !ok {return .None}
     }
@@ -81,25 +131,9 @@ priv fn visit_trail(chain:Vec<VisitAddress>) -> VisitTrail {
         // A report intent or other transient state must not leak into links.
         result.source=return_link([VisitAddress {path:current.path.clone()}],0,.Root)
     }
-    let candidate:Option<str> = .None
-    let legacy=false
-    let focus:Vec<str> = []
-    for field in current.params {
-        if field.len()!=2 {return result}
-        if field[0]=="focus" {focus.push(field[1].clone())}
-        if field[0]=="from" || field[0]=="returnTo" {
-            if candidate.is_some() {return result}
-            candidate=.Some(field[1].clone())
-            legacy=field[0]=="from"
-        }
-    }
-    let .Some(raw)=candidate else {return result}
-    if !return_path(raw) {return result}
+    let .Some(reference)=parent_reference(current.params) else {return result}
     let .Some(parent)=return_link(chain,1,.Root) else {return result}
-    // Only the selected search result carries focus into playback. The
-    // original preview's `from` links predate the explicit focus parameter.
-    let focused=focus.len()==1 && focus[0]=="transcript"
-    if parent.route==.Search && (focused || (legacy && focus.is_empty())) {
+    if parent.route==.Search && reference.transcript {
         result.transcript=parent.q.clone()
     }
     result.parent=.Some(parent)
@@ -168,12 +202,15 @@ priv struct VisitAnchor {
 }
 
 @derive(std.Json)
-priv struct BackLink {priv href:str,priv label:str}
+priv struct BackLink {priv href:str,priv textContent:str}
+
+@derive(std.Json,std.Eq)
+priv struct VisitPatch {priv index:u64,priv href:str}
 
 @derive(std.Json)
 priv struct VisitLinks {
     priv back: Option<BackLink> = .None,
-    priv targets: Vec<Option<str>> = [],
+    priv targets: Vec<VisitPatch> = [],
 }
 
 priv fn visit_links(args:Vec<str>) -> str {
@@ -184,13 +221,15 @@ priv fn visit_links(args:Vec<str>) -> str {
     let trail=visit_trail(chain)
     let links=VisitLinks {}
     if trail.parent is .Some(parent) {
-        links.back=.Some(BackLink {href:parent.href,label:parent.label})
+        links.back=.Some(BackLink {href:parent.href,textContent:parent.label})
     }
-    for anchor in anchors {
-        links.targets.push(match anchor.report {
+    for index in 0..anchors.len() {
+        let anchor=anchors[index]
+        let target=match anchor.report {
             .Some(id)=>report_login(current,id),
             .None=>card_destination(anchor.href,trail.source),
-        })
+        }
+        if target is .Some(href) {links.targets.push(VisitPatch {index,href})}
     }
     std.json.encode(links)
 }
@@ -261,8 +300,20 @@ test "visit binding patches only post and profile links, replacing stale repeate
         VisitAnchor {href:"/login",report:.Some("a")}]
     let links:VisitLinks=std.json.decode(visit_links(["visit-links",std.json.encode(chain),std.json.encode(anchors)]))?
     assert links.back.is_none()
-    assert links.targets[0]==.Some("/meme/a?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday&focus=transcript")
-    assert links.targets[1]==.Some("/profile/u?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday")
-    assert links.targets[2].is_none() && links.targets[3].is_none()
-    assert links.targets[4]==.Some("/login?return=%2Fsearch%3Fq%3Dquiet%2Bday%26report%3Da")
+    assert links.targets[0]==VisitPatch {index:0,href:"/meme/a?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday&focus=transcript"}
+    assert links.targets[1]==VisitPatch {index:1,href:"/profile/u?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday"}
+    assert links.targets.len()==3
+    assert links.targets[2]==VisitPatch {index:4,href:"/login?return=%2Fsearch%3Fq%3Dquiet%2Bday%26report%3Da"}
+}
+
+test "return bindings request at most three unambiguous same-origin ancestors" {
+    let args:Vec<str> = ["parent-address",r#"[["from","/meme/p"]]"#,"3"]
+    assert parent_address(args)==std.json.encode("/meme/p")
+    args[2]="4"
+    assert parent_address(args)=="null"
+    args[2]="1"
+    for params in [r#"[["from","/"],["returnTo","/"]]"#,r#"[["returnTo","//other/path"]]"#] {
+        args[1]=params.clone()
+        assert parent_address(args)=="null"
+    }
 }
