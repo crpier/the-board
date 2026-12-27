@@ -1,29 +1,64 @@
 namespace board_blood
 
+// Use only the freshly created target schema. Enumerate columns in schema
+// order and keys in constraint order (not necessarily the same ordering).
+@derive(std.Json)
+priv struct TransferSchema { priv columns:str, priv keys:str }
+
+@derive(std.Json)
+priv struct TableTransfer {
+    priv table:str,
+    priv columns:str,
+    priv select:str,
+    priv compare:str,
+}
+
+priv fn table_transfer(table:str,raw:str) -> str {
+    let schema:TransferSchema=std.json.decode(raw) ?? return "invalid"
+    let names=schema.columns.split(",")
+    for name in names {
+        if name=="" || !valid_submission(name) || name.contains("-") {return "invalid"}
+    }
+    for key in schema.keys.split(",") {
+        if !names.contains(key) {return "invalid"}
+    }
+    std.json.encode(TableTransfer {table:table.clone(),columns:schema.columns.clone(),
+        select:"SELECT ${schema.columns} FROM $table",compare:"SELECT * FROM $table ORDER BY ${schema.keys}"})
+}
+
 // Parents before children; seed the registry before the post insert trigger.
 // Never export source tables, sessions or transient jobs.
 priv fn transfer_plan(args:Vec<str>) -> str {
     let tables:Vec<str> = ["users","registry","memes","templates","reports","comparisons","similar","retired"]
     if args[1]=="tables" {return std.json.encode(tables)}
+    if args[1]=="schema" && args.len()==2 {
+        return "SELECT group_concat(name ORDER BY cid) AS columns,
+            group_concat(name ORDER BY pk) FILTER (WHERE pk>0) AS keys FROM pragma_table_info(?)"
+    }
     if args[1]=="checks" {
         let checks:Vec<Vec<str>> = []
         checks.push(["PRAGMA foreign_key_check","Orphaned content"])
         checks.push(["SELECT 1 FROM users WHERE google_sub IS NULL OR trim(google_sub)='' LIMIT 1","Reconcile unmapped Google identities first"])
         return std.json.encode(checks)
     }
-    if args.len()<3 || !tables.contains(args[2]) {return "invalid"}
-    let table=args[2]
-    if args[1]=="keys" {return "SELECT name FROM pragma_table_info('$table') WHERE pk>0 ORDER BY pk"}
-    if args[1]=="schema" {return "SELECT * FROM $table"}
-    if args.len()<4 {return "invalid"}
-    // Column names come from the clean target schema, never the source.
-    let columns=args[3]
+    if args.len()<4 || !tables.contains(args[2]) {return "invalid"}
     match args[1] {
-        "compare"=>"SELECT * FROM $table ORDER BY $columns",
-        "select"=>"SELECT $columns FROM $table",
-        "insert" if args.len()==5 => transfer_insert(table,columns,args[4]) ?? "Unsupported D1 value",
+        "project"=>table_transfer(args[2],args[3]),
+        "insert" if args.len()==5 => transfer_insert(args[2],args[3],args[4]) ?? "Unsupported D1 value",
         _=>"invalid",
     }
+}
+
+test "transfer projection requires a complete runtime key and a public table" {
+    let args:Vec<str> = ["d1","project","similar",r#"{"columns":"second,first","keys":"first,second"}"#]
+    let plan:TableTransfer=std.json.decode(transfer_plan(args))?
+    assert plan.compare=="SELECT * FROM similar ORDER BY first,second"
+    assert plan.select=="SELECT second,first FROM similar"
+    args[2]="sessions"
+    assert transfer_plan(args)=="invalid"
+    args[2]="similar"
+    args[3]=r#"{"columns":"first","keys":"first,second"}"#
+    assert transfer_plan(args)=="invalid"
 }
 
 // Preserve numeric tokens exactly. Hex text protects quotes, comments and

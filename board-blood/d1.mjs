@@ -12,17 +12,21 @@ const offline = bridge(
 );
 
 const plan = (...args) => offline("d1", ...args);
-const tables = JSON.parse(plan("tables"));
+
+function projection(target) {
+  const schema = target.prepare(plan("schema"));
+
+  return JSON.parse(plan("tables")).map((table) =>
+    offline.plan("d1", "project", table, JSON.stringify(schema.get(table))),
+  );
+}
 
 // An equal row count is not enough: an audience or owner change is data loss.
 // Compare in primary key order without logging rows or collecting them in JS.
 export function compareRuntime(source, target) {
   const counts = {};
 
-  for (const table of tables) {
-    const keys = target.prepare(plan("keys", table)).all();
-
-    const query = plan("compare", table, keys.map(({ name }) => name).join(","));
+  for (const { table, compare: query } of projection(target)) {
     const incoming = target.prepare(query).iterate();
     let count = 0;
 
@@ -55,14 +59,8 @@ export function exportD1(db, destination) {
     try {
       writeFileSync(fd, schema + "\n");
 
-      for (const table of tables) {
-        const columns = target
-          .prepare(plan("schema", table))
-          .columns()
-          .map((column) => column.name)
-          .join(",");
-
-        const rows = db.prepare(plan("select", table, columns));
+      for (const { table, columns, select } of projection(target)) {
+        const rows = db.prepare(select);
         rows.setReturnArrays(true);
 
         for (const row of rows.iterate()) {
