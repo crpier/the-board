@@ -8,7 +8,7 @@ the web app, including its Android share target.
 
 Install Node 26, pnpm 12, Blood 0.0.25, Clang and `wasm-ld` 23. Set
 `BLOOD_WASM_LD` to the linker path if necessary. The first build of the
-[settings form](board-settings/README.md) also needs a configured GitHub CLI
+[browser islands](board-islands/README.md) also needs a configured GitHub CLI
 (`gh`), GNU tar and `sha256sum` to fetch and verify Anomaly's framework.
 From the repository root:
 

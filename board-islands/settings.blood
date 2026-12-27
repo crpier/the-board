@@ -1,9 +1,9 @@
-namespace board_settings
+namespace board_islands
 
 // Keep the input uncontrolled. Only the original value comes from the server;
 // the live value, selection and IME composition belong to the browser.
 @derive(std.Json)
-priv struct State {
+priv struct Settings {
     priv name:str,
     priv units:u64,
     priv changed:bool=false,
@@ -19,14 +19,14 @@ priv struct Field {
     priv clipped:bool,
 }
 
-priv fn update(mut s:State, field:Field, rejected:bool) {
+priv fn update(mut s:Settings, field:Field, rejected:bool) {
     s.units=field.units
     s.changed=field.changed
     s.invalid=!field.valid && (rejected || s.invalid)
     s.preview=field.changed && field.valid && field.clipped
 }
 
-priv fn draw(s:State, mut v:web.View<u32>) {
+priv fn draw_settings(s:Settings, mut v:web.View<u32>) {
     v.form { v =>
         v.class("account-settings")
         v.attr("data-account-action", "")
@@ -85,7 +85,7 @@ priv fn draw(s:State, mut v:web.View<u32>) {
 }
 
 test "invalid feedback persists until correction without exposing a clipped invalid value" {
-    let state=State {name:"Example",units:7}
+    let state=Settings {name:"Example",units:7}
     let field=Field {changed:true,valid:false,clipped:true,units:1}
     update(mut state,field,false)
     assert !state.invalid && !state.preview

@@ -9,7 +9,7 @@ build board_browser.dispatch dist/board.wasm
 build board_canvas.dispatch dist/creator.wasm
 build board_server.dispatch server/worker.wasm
 build board_offline.dispatch offline/convert.wasm
-sh ../board-settings/build.sh
+sh ../board-islands/build.sh
 node --input-type=module <<'JS'
 import {readFileSync, writeFileSync} from "node:fs";
 import {bridge} from "./web/bridge.mjs";

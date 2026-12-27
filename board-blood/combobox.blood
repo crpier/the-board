@@ -1,43 +1,5 @@
 namespace board_blood
 
-// Leave room for the native clear affordance beside the caret and at least
-// one visible option when the soft keyboard shrinks the visual viewport.
-@derive(std.Json)
-priv struct SuggestionList {
-    priv html:str,
-    priv space:str="max(46px, var(--available, 100vh) - 32px)",
-    priv inset:u64=16,
-}
-
-// Keep the full completion accessible even when only the active token is
-// shown. Never read a completion back out of HTML: select by option index.
-priv fn suggestion_list(raw:str) -> str {
-    let rows:Vec<CompletionText> = std.json.decode(raw) ?? []
-    let html=""
-    for i in 0..rows.len() {
-        let row=rows[i]
-        let value=escape("${row.before}${row.after}")
-        let label=escape(row.label)
-        let title=if row.hint=="" {" title=\"$label\""} else {""}
-        let hint=if row.hint=="" {""} else {"<small>${escape(row.hint)}</small>"}
-        html.push("<div id=\"suggestion-$i\" role=\"option\" aria-selected=\"false\" aria-label=\"$value\"$title><span>$label</span>$hint</div>")
-    }
-    std.json.encode(SuggestionList {html})
-}
-
-test "option titles, hints and complete query labels are escaped independently" {
-    let rows:Vec<CompletionText> = [
-        CompletionText {before:"<tag",after:"&\"",label:"<tag",hint:"",more:false},
-        CompletionText {before:"type:",after:"",label:"type:",hint:"<format>",more:true},
-    ]
-    let list:SuggestionList=std.json.decode(suggestion_list(std.json.encode(rows)))?
-    let html=list.html
-    assert html.contains("aria-label=\"&lt;tag&amp;&quot;\" title=\"&lt;tag\"")
-    assert html.contains("<span>type:</span><small>&lt;format&gt;</small>")
-    let empty:SuggestionList=std.json.decode(suggestion_list("[]"))?
-    assert empty.html==""
-}
-
 // A non-collapsed selection invalidates the remembered caret, but selecting
 // an invalid search must leave its correction message visible.
 priv fn caret_action(args:Vec<str>) -> str {
@@ -83,6 +45,7 @@ priv struct SuggestionEffects {
     priv next:SuggestionStep=SuggestionStep {},
     priv lookup:Option<Lookup> = .None,
     priv options:Vec<CompletionText> = [],
+    priv inset:u64=16,
 }
 
 priv fn suggestion_effects(args:Vec<str>) -> SuggestionEffects {

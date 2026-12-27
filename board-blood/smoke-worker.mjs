@@ -104,7 +104,7 @@ async function check(origin) {
   }
 
   for (const [file, type] of [
-    ["settings.wasm", /application\/wasm/],
+    ["islands.wasm", /application\/wasm/],
     ["blood-dom.mjs", /javascript/],
     ["blood-web-license.txt", /text\/plain/],
   ]) {
@@ -113,7 +113,7 @@ async function check(origin) {
     const bytes = Buffer.from(await asset.arrayBuffer());
     assert.deepEqual(bytes, readFileSync(new URL(`dist/${file}`, import.meta.url)));
 
-    if (file === "settings.wasm")
+    if (file === "islands.wasm")
       assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(bytes)), []);
   }
 

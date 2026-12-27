@@ -19,7 +19,7 @@ suite also compiles a separate app without the Board package. Browser builds
 serve the runtime, DOM, keyboard and effects modules under `/platform/`; include nested
 files when verifying the release. The Cloudflare adapter stays server-side.
 
-The [settings island](../board-settings/README.md) uses Anomaly's `web`
+The [settings and search islands](../board-islands/README.md) use Anomaly's `web`
 package in a separate workspace; check its first-build prerequisites before
 running `sh build.sh`. `board-blood/workspace.blood` pins the other four targets. If the compiler is missing, run
 `blood toolchain install 0.0.25`. Run `blood --version` in this directory
@@ -259,7 +259,7 @@ Use the raw dispatcher for HTML, text and mixed success/error replies.
 Worker requests and separate canvas instances never share browser state.
 
 `platform/dom.blood` describes changes using a separate node enum per screen.
-The settings form instead uses Anomaly's `web.View` and `IslandHost`.
+The settings form and suggestion list use Anomaly's `web.View` and `IslandHost`.
 `web/account.mjs` forwards native validity, clipping and UTF-16 counts on
 input and invalid events; the preview reads the value locally.
 Search uses `platform/keyboard.mjs` for active-option tracking and scrolling.

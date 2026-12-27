@@ -158,7 +158,6 @@ pub fn browser(input:[u8]) -> str {
         "suggestion-effects" => std.json.encode(suggestion_effects(args)),
         "search-submit" => search_submission(args[1]),
         "tag-query" => "tag:${search_literal(args[1])}",
-        "suggestion-list" => suggestion_list(args[1]),
         "caret-action" => std.json.encode(caret_action(args)),
         "combobox-key" => std.json.encode(combobox_key(args)),
         "drag-feedback" => drag_feedback(args),

@@ -1,0 +1,38 @@
+namespace board_islands
+
+// Keep the full query accessible even when only the active token is shown.
+// The editor owns insertion, so selection never reads text back from the DOM.
+@derive(std.Json)
+priv struct Suggestion {
+    priv before:str,
+    priv after:str,
+    priv label:str,
+    priv hint:str,
+}
+
+priv fn draw_suggestions(rows:Vec<Suggestion>, mut v:web.View<u32>) {
+    for i in 0..rows.len() {
+        let row=rows[i]
+        v.div { v =>
+            v.id("suggestion-$i")
+            v.attr("role", "option")
+            v.attr("aria-selected", "false")
+            v.aria_label("${row.before}${row.after}")
+            if row.hint=="" { v.attr("title", row.label) }
+            v.span { v => v.text(row.label) }
+            if row.hint!="" { v.small { v => v.text(row.hint) } }
+        }
+    }
+}
+
+test "option titles, hints and complete query labels are escaped independently" {
+    let rows:Vec<Suggestion> = [
+        Suggestion {before:"<tag",after:"&\"",label:"<tag",hint:""},
+        Suggestion {before:"type:",after:"",label:"type:",hint:"<format>"},
+    ]
+    let v=web.View.new<u32>()
+    draw_suggestions(rows,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("aria-label=\"&lt;tag&amp;&quot;\" title=\"&lt;tag\"")
+    assert html.contains("<span>type:</span><small>&lt;format&gt;</small>")
+}

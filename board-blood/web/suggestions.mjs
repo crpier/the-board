@@ -1,5 +1,6 @@
 import { delay, getJson, readScope, runEffects } from "../platform/effects.mjs";
 import { listboxKeys } from "../platform/keyboard.mjs";
+import { mountIsland } from "./islands.mjs";
 
 const endpoints = { authors: "/api/authors", tags: "/api/tags" };
 
@@ -35,6 +36,7 @@ export function attachSuggestions(app, board) {
     },
   });
 
+  let island;
   let pending;
   const request = readScope();
   let cursor;
@@ -75,7 +77,8 @@ export function attachSuggestions(app, board) {
   function hide() {
     list.hidden = true;
     input.ariaExpanded = "false";
-    list.replaceChildren();
+
+    if (list.childElementCount) island?.update([]);
   }
 
   function accept({ before, after, more }, inset) {
@@ -94,20 +97,27 @@ export function attachSuggestions(app, board) {
     if (more) refresh();
   }
 
-  function display(options, group = "") {
+  async function display({ options, inset }, signal, group = "") {
+    if (!options.length) return hide();
+
+    if (!island) {
+      const mounted = await mountIsland("suggestions", list, signal);
+
+      if (signal.aborted) return mounted.close();
+      island = mounted;
+    }
+
     list.dataset.group = group;
-    const plan = board.plan("suggestion-list", JSON.stringify(options));
-    list.innerHTML = plan.html;
-    list.style.setProperty("--search-space", plan.space);
+    island.update(options);
 
     for (const [index, option] of options.entries()) {
       const row = list.children[index];
       row.onmousedown = (event) => event.preventDefault();
-      row.onclick = () => accept(option, plan.inset);
+      row.onclick = () => accept(option, inset);
     }
 
     list.scrollTop = 0;
-    list.hidden = !plan.html;
+    list.hidden = !list.childElementCount;
     input.ariaExpanded = String(!list.hidden);
 
     if (!list.hidden) {
@@ -140,7 +150,7 @@ export function attachSuggestions(app, board) {
 
         return JSON.stringify(rows);
       },
-      display: ({ options }) => display(options, plan.lookup?.label),
+      display: (step) => display(step, signal, plan.lookup?.label),
       failed() {
         close();
         note.textContent = note.dataset.failed;
@@ -234,5 +244,9 @@ export function attachSuggestions(app, board) {
 
   input.onkeydown = (event) => keys.keydown(event, composing);
 
-  return close;
+  return () => {
+    close();
+    island?.close();
+    island = undefined;
+  };
 }

@@ -1,8 +1,25 @@
-namespace board_settings
+namespace board_islands
 
-@export("bw_open")
-pub fn open(input:[u8]) -> u64 {
-    let state:State=std.json.decode(std.text.from_utf8_lossy(input)) ?? return 0u64
+// A single module and ABI; every mounted root owns a separate host and tree.
+priv enum State { Form(Settings), Suggestions(Vec<Suggestion>) }
+
+priv fn draw(state:State,mut v:web.View<u32>) {
+    match state {
+        .Form(form) => draw_settings(form,mut v),
+        .Suggestions(rows) => draw_suggestions(rows,mut v),
+    }
+}
+
+@export("bw_open_entry")
+pub fn open(entry:[u8],input:[u8]) -> u64 {
+    let state:State=match std.text.from_utf8_lossy(entry) {
+        "suggestions" => .Suggestions([]),
+        "settings" => {
+            let form:Settings=std.json.decode(std.text.from_utf8_lossy(input)) ?? return 0u64
+            .Form(move form)
+        },
+        _ => return 0u64,
+    }
     std.hot.box_new(web.IslandHost.new<State,u32>(state))
 }
 
@@ -26,9 +43,17 @@ pub fn mount(handle:u64,mut out:[u8]) -> u32 {
 @export("bw_notify")
 pub fn notify(handle:u64,kind:u32,id:u32,input:[u8],mut out:[u8]) -> u32 {
     if kind!=web.HOST_CUSTOM.to_u32() || id>1u32 {return 0u32}
-    let field:Field=std.json.decode(std.text.from_utf8_lossy(input)) ?? return 0u32
     let h=std.hot.try_box_take<web.IslandHost<State,u32>>(handle) ?? return 0u32
-    update(mut h.state,field,id==1u32)
+    let raw=std.text.from_utf8_lossy(input)
+    let previous=std.mem.replace(mut h.state,State.Suggestions([]))
+    h.state=match previous {
+        .Form(form) => {
+            let field:Option<Field> = std.json.decode(raw) ?? .None
+            if field is .Some(snapshot) {update(mut form,snapshot,id==1u32)}
+            State.Form(move form)
+        },
+        .Suggestions(_) => State.Suggestions(std.json.decode(raw) ?? []),
+    }
     let v=web.View.new<u32>()
     draw(h.state,mut v)
     let n=h.commit(move v,mut out)

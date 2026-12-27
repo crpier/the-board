@@ -35,6 +35,9 @@ nav #search-note {
 nav .search-done {
   display: none;
 }
+nav #suggestions {
+  --search-space: max(46px, var(--available, 100vh) - 32px);
+}
 nav #suggestions,
 nav #search-note:not(:empty) {
   position: absolute;

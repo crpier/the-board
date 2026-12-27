@@ -1,4 +1,5 @@
 import { textField } from "../platform/dom.mjs";
+import { mountIsland } from "./islands.mjs";
 import { browser } from "./runtime.mjs";
 
 // DOM continuity only. The client owns requests, confirmation and remounts;
@@ -9,28 +10,15 @@ const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
 // Mount off-document: never replace an input someone has already started
 // editing. Only the compiled module is reusable, not an account's instance.
-let settingsModule;
 let activeSettings;
 
 export async function prepareSettings(name, signal) {
-  const [{ mountWasm }, module] = await Promise.all([
-    import("/blood-dom.mjs"),
-    settingsModule ?? WebAssembly.compileStreaming(fetch("/settings.wasm", { signal })),
-  ]);
-
-  signal.throwIfAborted();
-  settingsModule = module;
   const root = document.createElement("div");
-
-  const island = await mountWasm(module, root, {
-    state: JSON.stringify({ name, units: name.length }),
-  });
-
+  const island = await mountIsland("settings", root, signal, { name, units: name.length });
   const input = root.querySelector("#display-name");
 
-  if (!input || signal.aborted) {
+  if (!input) {
     island.close();
-    signal.throwIfAborted();
     throw Error("Settings unavailable.");
   }
 
@@ -41,11 +29,7 @@ export async function prepareSettings(name, signal) {
 
     if (rejected) event.preventDefault();
     // HOST_CUSTOM carries only native validity and geometry, not the draft.
-    island.notify(
-      15,
-      Number(rejected),
-      JSON.stringify(textField(input, rejected ? "reject" : "edit")),
-    );
+    island.update(textField(input, rejected ? "reject" : "edit"), Number(rejected));
     preview.querySelector("strong").textContent = preview.hidden ? "" : input.value;
 
     if (rejected) input.focus();

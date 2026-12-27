@@ -22,7 +22,8 @@ if [ ! -d .wrangler/web ]; then
 fi
 verify .wrangler/web || { echo 'Unexpected blood-web files or digest' >&2; exit 1; }
 out=../board-blood/dist
+rm -f "$out/settings.wasm"
 mkdir -p "$out"
-blood build board_settings.root --release --opt z --emit cdylib --target wasm32-unknown-unknown -o "$out/settings.wasm"
+blood build board_islands.root --release --opt z --emit cdylib --target wasm32-unknown-unknown -o "$out/islands.wasm"
 cp .wrangler/web/js/blood-dom.min.js "$out/blood-dom.mjs"
 cp .wrangler/web/LICENSE "$out/blood-web-license.txt"

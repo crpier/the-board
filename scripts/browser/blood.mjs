@@ -62,6 +62,50 @@ try {
     assert.match(await inactive.text(), /No files were published/);
     page.setDefaultTimeout(5000);
     const errors = [];
+    // Cold feed visits need neither island asset. Hold compilation across a
+    // blur, then reuse the same download for a fresh editor and Settings.
+    const cold = await browser.newPage({ viewport });
+    cold.setDefaultTimeout(5000);
+    cold.on("pageerror", (error) => errors.push(error.message));
+    const assets = [];
+    const release = Promise.withResolvers();
+    cold.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+
+      if (["/islands.wasm", "/blood-dom.mjs"].includes(path)) assets.push(path);
+    });
+    await cold.route("**/islands.wasm", async (route) => {
+      await release.promise;
+      await route.continue();
+    });
+    await cold.goto(`${root}/login?return=/`);
+    const editor = cold.getByRole("combobox");
+    await editor.waitFor();
+    assert.deepEqual(assets, []);
+    const fetching = cold.waitForRequest("**/islands.wasm");
+    await editor.fill("typ");
+    await fetching;
+    await editor.blur();
+    const finished = cold.waitForResponse("**/islands.wasm");
+    release.resolve();
+    await finished;
+    await cold.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await editor.getAttribute("aria-expanded"), "false");
+    await cold.getByRole("button", { name: "Menu", exact: true }).click();
+    await cold.locator('#menu a[href="/settings"]').click();
+    await cold.locator("#display-name").fill("Independent draft");
+    assert.equal(await editor.getAttribute("aria-expanded"), "false");
+    await editor.fill("typ");
+    await cold.getByRole("option", { name: "type:image" }).waitFor();
+    await editor.fill("type:v");
+    await cold.getByRole("option", { name: "type:video" }).click();
+    assert.equal(await editor.inputValue(), "type:video");
+    assert.equal(await cold.locator("#display-name").inputValue(), "Independent draft");
+    assert.deepEqual(
+      assets.sort((a, b) => a.localeCompare(b)),
+      ["/blood-dom.mjs", "/islands.wasm"],
+    );
+    await cold.close();
     page.on("pageerror", (error) => errors.push(error.message));
     const loading = Promise.withResolvers();
     await page.route(
