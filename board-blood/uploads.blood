@@ -588,7 +588,7 @@ priv fn tag_chips(args:Vec<str>) -> str {
         let value=escape(values[i])
         html.push("<button type=\"button\"$fresh aria-label=\"Remove tag $value\">#$value ×</button>")
     }
-    // Dense pastes can expand beyond the bridge buffer. Leave them editable.
+    // Limit markup expansion for dense pastes. Leave the raw CSV editable.
     let result=std.json.encode(html)
     if result.len()>8192+8*args[1].len() {return "null"}
     result

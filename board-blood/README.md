@@ -137,7 +137,17 @@ the route’s JavaScript adapter before showing the editor. A failed
 download can be retried. The compiled module is reused within the tab;
 upload queues share one instance per account and each new composition
 editor receives a fresh instance. `web/bridge.mjs` runs the Wasm constructor
-once per instance and releases scratch buffers even on allocation failure.
+once per instance and releases the input buffer even if dispatch fails.
+
+All four targets import `env.board_reply`. `board_dispatch` takes a UTF-8
+input slice (at most 2 MiB). Blood lends the actual reply bytes to the host
+for the duration of a synchronous call. The bridge reads at most 16 MiB,
+refreshes its memory view on each callback and retains no Wasm pointers.
+An empty reply is an unknown operation, not a successful empty string.
+`verify.mjs` checks the exact import set on the compiled modules. Rebuild and
+package the JavaScript bridge and Wasm targets together; do not mix versions
+across a release. Test a previously installed share receiver after an update.
+
 The phone receiver loads only `creator.wasm` for incoming shares.
 Blood limits the multipart stream to 101 MiB including framing, then
 checks the 100 MiB file total. If the device receiver misses `/share-target`,
@@ -349,7 +359,13 @@ a fresh upload; a competing edit or deletion blocks replacement.
 Cropping preserves the digest used to recognize retries of the initial
 upload. Duplicate detection and indexing use the current image digest.
 
-The creator uses browser font measurements and Blood line layout.
+The creator's `paint` operation uses three synchronous imports from
+`canvas/main.blood`: `canvas_advance` measures text, `canvas_font` applies
+font size and stroke, and `canvas_line` strokes and fills one line. The
+editor binds these to its own 2D context. Blood keeps words, graphemes and
+baselines inside Wasm; only updated layer bounds and ink measurements come
+back in the reply. Upload and share-receiver instances use the same creator
+module without invoking drawing operations.
 Paste takes the first image file from clipboard items, falling back to the
 file list. Handled events, open modals, dialogs and text editors keep their
 own paste behavior.

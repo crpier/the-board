@@ -52,6 +52,30 @@ await test("control plans preserve native focusability and unchanged live text",
   );
 });
 
+await test("only the creator imports canvas operations; every target imports one reply sink", () => {
+  for (const path of [
+    "dist/board.wasm",
+    "dist/creator.wasm",
+    "server/worker.wasm",
+    "offline/convert.wasm",
+  ]) {
+    const module = new WebAssembly.Module(readFileSync(new URL(path, import.meta.url)));
+    const expected = ["board_reply"];
+
+    if (path === "dist/creator.wasm") expected.push("canvas_advance", "canvas_font", "canvas_line");
+
+    const imports = WebAssembly.Module.imports(module).map(
+      ({ module, kind, name }) => `${module}:${kind}:${name}`,
+    );
+
+    assert.deepEqual(
+      imports.sort(),
+      expected.map((name) => `env:function:${name}`),
+      path,
+    );
+  }
+});
+
 await test("Wasm replies are borrowed synchronously, bounded and cleared on every exit", (t) => {
   const calls = [];
   const memory = new WebAssembly.Memory({ initial: 1 });
