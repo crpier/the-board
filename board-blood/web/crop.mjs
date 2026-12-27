@@ -1,4 +1,5 @@
 import { applyControls } from "../platform/dom.mjs";
+import { bindCommands } from "../platform/effects.mjs";
 import { guardEditor, restoreAction, untilAbort } from "./editor-session.mjs";
 import { readStill } from "./still.mjs";
 
@@ -9,7 +10,6 @@ export async function crop(board, article, mutate, visit, upload) {
   if (visit.aborted || !article.isConnected || document.querySelector("dialog[open]")) return;
   const width = image.naturalWidth;
   const height = image.naturalHeight;
-  const call = (op, ...args) => board(op, width, height, ...args);
   const template = document.createElement("template");
   template.innerHTML = board("crop-dialog", "");
   const dialog = template.content.firstElementChild;
@@ -36,15 +36,26 @@ export async function crop(board, article, mutate, visit, upload) {
   miniature.removeAttribute("id");
   miniature.alt = "";
   map.prepend(miniature);
-  const zoomOut = find('[value="out"]');
-  const zoomIn = find('[value="zoom"]');
-  const pan = find('[value="pan"]');
-  const apply = find('[value="apply"]');
-  const check = find('[value="review"]');
-  const reviewLabel = check.textContent;
-  const help = find("#crop-help");
-  const editHelp = help.textContent;
+
+  const nodes = {
+    ratio,
+    message,
+    bounds,
+    heading: title,
+    post: find(".crop-check"),
+    proof: review.querySelector("strong"),
+    help: find("#crop-help"),
+  };
+
+  for (const node of dialog.querySelectorAll("button[value]")) nodes[node.value] = node;
+  const { cancel } = nodes;
+  const coordinates = Object.fromEntries(inputs.map((field) => [field.name, field]));
+  const values = () => inputs.map((field) => field.value);
+  const id = article.dataset.post;
   const sourceBox = { left: 0, top: 0, width, height };
+
+  const snapshot = (op, ...values) =>
+    board.plan(op, ...values.map((value) => JSON.stringify(value)));
 
   const viewPlan = (kind, ...boxes) =>
     board.plan("crop-view", kind, ...boxes.map((box) => JSON.stringify(box)));
@@ -55,112 +66,70 @@ export async function crop(board, article, mutate, visit, upload) {
     return { left, top, width: viewport.clientWidth, height: viewport.clientHeight };
   }
 
-  Object.assign(display, JSON.parse(call("crop-canvas")));
+  Object.assign(display, board.plan("crop-canvas", width, height));
   display.getContext("2d").drawImage(image, 0, 0, display.width, display.height);
-  let workspace = null;
-  let stage = "edit";
-  let transfer;
-  let submission;
-  let staged;
-  const cancel = find('[value="cancel"]');
-
+  let state;
   let pendingFocus;
-
-  function phase(state, reason = "") {
-    clearTimeout(pendingFocus);
-    const plan = board.plan("crop-save", state, reason);
-    const saveButton = find('[value="save"]');
-    applyControls(
-      { save: saveButton, adjust: find('[value="adjust"]'), cancel, message },
-      plan.controls,
-    );
-    stage = plan.phase;
-    dialog.dataset.state = plan.status;
-    dialog.toggleAttribute("data-recovery", plan.recovery);
-    const checkPost = find(".crop-check");
-    checkPost.inert = plan.lock;
-    title.querySelector("span").textContent = plan.heading;
-
-    if (plan.focus === "heading") {
-      title.focus({ preventScroll: true });
-
-      if (plan.delayed)
-        pendingFocus = setTimeout(
-          () => {
-            if (!dialog.open) return;
-            message.textContent = plan.message;
-
-            if (document.activeElement === title) cancel.focus({ preventScroll: true });
-          },
-          Number(board("editor-deadline", "progress")),
-        );
-    } else if (plan.focus === "cancel") {
-      review.querySelector("strong").prepend("Preview · ");
-      cancel.setAttribute("aria-describedby", message.id);
-      cancel.focus();
-    } else if (plan.focus === "post") checkPost.focus();
-    else if (plan.focus === "save") saveButton.focus();
-  }
-
-  const lifetime = guardEditor(board, dialog, visit, () => board("editor-exit", stage));
-
-  let pointer;
-  let geometry;
   let panning;
+  const lifetime = guardEditor(board, dialog, visit, () => board("editor-exit", state.phase));
+
+  function phase({ view, prefix, delay }) {
+    clearTimeout(pendingFocus);
+    applyControls(nodes, view.controls);
+    dialog.dataset.state = view.status;
+    dialog.toggleAttribute("data-recovery", view.recovery);
+    nodes.post.inert = view.lock;
+    title.querySelector("span").textContent = view.heading;
+
+    if (prefix) {
+      article.querySelector('[value="crop-start"]').disabled = true;
+      nodes.proof.prepend(prefix);
+      cancel.setAttribute("aria-describedby", message.id);
+    }
+
+    nodes[view.focus]?.focus({ preventScroll: view.focus === "heading" });
+
+    if (delay)
+      pendingFocus = setTimeout(() => {
+        if (!dialog.open) return;
+        message.textContent = view.message;
+
+        if (document.activeElement === title) cancel.focus({ preventScroll: true });
+      }, delay);
+  }
 
   // FLIP only the view, never interpolate the validated pixel rectangle.
   // New input interrupts immediately (including another zoom step).
-  let motion;
   const handles = [...overlay.querySelectorAll("button")];
-  let fades = [];
+  const anchors = { overlay, display, surface, preview };
+  const animations = [];
+  let prior;
+  let clip;
 
   function settle() {
-    motion?.cancel();
-
-    for (const fade of fades) fade.cancel();
-    fades = [];
+    for (const animation of animations) animation.cancel();
+    animations.length = 0;
   }
 
-  // During a view scale the image and mask move together, but grab targets
-  // stay at a fixed size. Reveal them only at the end of the move.
-  function animate(node, plan) {
+  function measure(name) {
+    const box = anchors[name].getBoundingClientRect();
+
+    return name === "preview" ? viewPlan("proof", state.selection.rect, box) : box;
+  }
+
+  function animate({ node, to, kind }) {
+    if (reduced.matches) return;
+    const end = measure(to);
+    const box = anchors[node].getBoundingClientRect();
+
+    const plan = snapshot("crop-animation", { kind, prior, end, box, node });
+
     if (!plan) return;
-    const { transformOrigin, transform, duration, easing } = plan;
 
-    if (node !== preview)
-      fades = handles.map((handle) =>
-        handle.animate([{ opacity: 0 }, { opacity: 0, offset: 0.73 }, { opacity: 1 }], duration),
-      );
-    motion = node.animate(
-      [
-        { transformOrigin, transform },
-        { transformOrigin, transform: "none" },
-      ],
-      { duration, easing },
-    );
-  }
-
-  function changeSelection(change) {
-    settle();
-    const prior = overlay.getBoundingClientRect();
-    change();
-    reveal();
-
-    if (reduced.matches || overlay.inert) return;
-    const after = overlay.getBoundingClientRect();
-    animate(overlay, viewPlan("resize", prior, after, after));
-  }
-
-  function frame(node, from, to = node.getBoundingClientRect()) {
-    if (!reduced.matches) animate(node, viewPlan("frame", from, to, node.getBoundingClientRect()));
-  }
-
-  function proofBounds() {
-    return viewPlan(
-      "proof",
-      { left: 0, top: 0, width: preview.width, height: preview.height },
-      preview.getBoundingClientRect(),
-    );
+    if (plan.handles.length)
+      for (const handle of handles)
+        animations.push(handle.animate(plan.handles, plan.timing.duration));
+    animations.push(anchors[node].animate(plan.frames, plan.timing));
   }
 
   reduced.addEventListener("change", settle, { signal: lifetime.signal });
@@ -179,138 +148,16 @@ export async function crop(board, article, mutate, visit, upload) {
   function layout() {
     if (editor.hidden) return;
 
-    Object.assign(surface.style, viewPlan("layout", sourceBox, clipBox(), workspace.zoom));
+    Object.assign(surface.style, viewPlan("layout", sourceBox, clipBox(), state.workspace.zoom));
     surface.style.setProperty("--picture-height", surface.style.height);
-    map.hidden = workspace.zoom === 1;
+    map.hidden = state.workspace.zoom === 1;
     updateMap();
-  }
-
-  // Never scroll the page or the enclosing dialog to expose a handle.
-  function reveal(target = overlay) {
-    viewport.scrollBy(viewPlan("reveal", target.getBoundingClientRect(), clipBox()));
-  }
-
-  function controls(action = "sync") {
-    const plan = board.plan(
-      "crop-controls",
-      JSON.stringify(workspace),
-      action,
-      Boolean(pointer),
-      JSON.stringify(geometry.rect),
-      inputs.some((field) => field.ariaInvalid === "true"),
-    );
-
-    workspace = plan.state;
-    overlay.inert = plan.inert;
-    pan.setAttribute("aria-pressed", String(workspace.pan));
-    find("output").value = plan.label;
-    dialog.classList.toggle("zoom-limit", plan.limit);
-
-    viewport.classList.toggle("pan-view", workspace.pan);
-    overlay.classList.toggle("dragging", Boolean(pointer));
-
-    if (plan.announce) {
-      if (check.textContent !== reviewLabel) check.textContent = reviewLabel;
-      check.removeAttribute("aria-describedby");
-
-      const guidance = plan.guidance || editHelp;
-
-      if (help.textContent !== guidance) help.textContent = guidance;
-      dialog.dataset.state = plan.status;
-
-      if (message.textContent !== plan.message) message.textContent = plan.message;
-      bounds.textContent = plan.message;
-    }
-
-    for (const input of editor.querySelectorAll("input,select,button[value]"))
-      input.disabled = Boolean(pointer);
-    check.disabled = plan.reviewDisabled;
-    // A successful apply must not dump keyboard focus on the document.
-    apply.setAttribute("aria-disabled", String(plan.applyDisabled));
-    ratio.disabled = plan.ratioDisabled;
-    zoomIn.disabled = plan.zoomDisabled;
-    zoomOut.disabled = plan.outDisabled;
-  }
-
-  function draw(next, action = "applied") {
-    geometry = next;
-    const r = next.rect;
-
-    for (const field of inputs) {
-      field.value = String(r[field.name]);
-      field.removeAttribute("aria-invalid");
-      field.removeAttribute("aria-describedby");
-    }
-
-    const position = viewPlan("selection", r, sourceBox);
-    Object.assign(overlay.style, position);
-    Object.assign(cropMarker.style, position);
-    controls(action);
-  }
-
-  function commit(freeform = false) {
-    const result = JSON.parse(
-      call(
-        "rect",
-        ...inputs.map((input) => input.value),
-        freeform ? ratio.options[0].value : ratio.value,
-      ),
-    );
-
-    if (result.error) {
-      controls("input");
-      bounds.textContent = message.textContent = result.error;
-      dialog.dataset.state = "error";
-
-      for (const field of inputs) {
-        const affected = result.affected.includes(field.name);
-        field.setAttribute("aria-invalid", String(affected));
-        field.classList.toggle("bound-limit", field.name === result.focus);
-
-        if (affected) field.setAttribute("aria-describedby", message.id);
-        else field.removeAttribute("aria-describedby");
-      }
-
-      apply.setAttribute("aria-disabled", "true");
-      const source = inputs.find((field) => field.name === result.focus);
-
-      if (source) {
-        source.focus();
-        source.select();
-      }
-
-      return;
-    }
-
-    if (freeform) ratio.selectedIndex = 0;
-    draw({ rect: result });
-  }
-
-  function reset() {
-    ratio.selectedIndex = 0;
-    draw({ rect: { left: 0, top: 0, width, height } }, "reset");
-
-    if (dialog.open) layout();
-  }
-
-  function adjust(original, grip, dx, dy, operation = "adjust") {
-    const result = call(
-      operation,
-      JSON.stringify(original.rect),
-      grip,
-      String(dx),
-      String(dy),
-      ratio.value,
-      JSON.stringify(original.carry ?? null),
-      ...(pointer ? [JSON.stringify(pointer.box)] : []),
-    );
-
-    if (result.startsWith("{")) draw(JSON.parse(result));
   }
 
   // Touch and trackpad panning use native scrolling. Also allow mouse drag.
   viewport.onpointerdown = (event) => {
-    if (!workspace.pan || event.pointerType !== "mouse" || event.button !== 0 || panning) return;
+    if (!state.workspace.pan || event.pointerType !== "mouse" || event.button !== 0 || panning)
+      return;
     event.preventDefault();
     viewport.focus({ preventScroll: true });
     viewport.setPointerCapture(event.pointerId);
@@ -331,8 +178,7 @@ export async function crop(board, article, mutate, visit, upload) {
   };
 
   overlay.onpointerdown = (event) => {
-    if (pointer || event.button !== 0 || !event.isPrimary || overlay.inert) return;
-    event.preventDefault();
+    if (event.button !== 0 || !event.isPrimary) return;
     const hits = [];
 
     for (const handle of document.elementsFromPoint(event.clientX, event.clientY)) {
@@ -346,92 +192,59 @@ export async function crop(board, article, mutate, visit, upload) {
     const index = board("crop-hit", event.clientX, event.clientY, JSON.stringify(boxes));
 
     const target = hits[index] ?? overlay;
-    target.focus({ preventScroll: true });
-    overlay.setPointerCapture(event.pointerId);
-    pointer = {
-      x: event.clientX,
-      y: event.clientY,
-      id: event.pointerId,
-      grip: target.dataset.grip,
-      original: geometry,
-      box: display.getBoundingClientRect(),
-    };
-    controls();
+    const box = display.getBoundingClientRect();
+    send({ Grab: { ...point(event), grip: target.dataset.grip, box } }, event, target);
   };
 
-  overlay.onpointermove = (event) => {
-    if (pointer?.id !== event.pointerId) return;
-    adjust(pointer.original, pointer.grip, event.clientX - pointer.x, event.clientY - pointer.y);
-  };
-
-  function interrupt() {
-    if (!pointer) return;
-    const { id, original } = pointer;
-    pointer = null;
-
-    if (overlay.hasPointerCapture(id)) overlay.releasePointerCapture(id);
-    draw(original);
+  function point(event) {
+    return { id: event.pointerId, x: event.clientX, y: event.clientY };
   }
 
-  overlay.onpointerup = (event) => {
-    if (pointer?.id !== event.pointerId) return;
-    overlay.onpointermove(event);
-    pointer = null;
-    controls();
+  overlay.onpointermove = overlay.onpointerup = (event) => {
+    if (state.drag) send({ Move: { ...point(event), finish: event.type === "pointerup" } });
   };
 
-  overlay.onpointercancel = overlay.onlostpointercapture = (event) => {
-    if (pointer?.id === event.pointerId) interrupt();
-  };
-
-  window.addEventListener("blur", interrupt, { signal: lifetime.signal });
-
+  overlay.onpointercancel = overlay.onlostpointercapture = (event) =>
+    send({ Interrupt: { id: event.pointerId } });
+  window.addEventListener("blur", () => send({ Interrupt: { id: null } }), {
+    signal: lifetime.signal,
+  });
   overlay.onkeydown = (event) => {
-    if (pointer || event.altKey || event.metaKey || event.ctrlKey || !event.key.startsWith("Arrow"))
-      return;
-    event.preventDefault();
-    adjust(geometry, event.target.dataset.grip, event.key, event.shiftKey, "crop-key");
-    reveal(event.target);
+    const { key, shiftKey: shift, altKey, metaKey, ctrlKey, target } = event;
+    const modified = altKey || metaKey || ctrlKey;
+    send({ Key: { grip: target.dataset.grip, key, modified, shift } }, event);
   };
 
+  editor.oninput = (event) =>
+    send({ Input: { preset: event.target === ratio, ratio: ratio.value, values: values() } });
   editor.onkeydown = (event) => {
     if (event.key === "Enter" && inputs.includes(event.target) && !event.isComposing) {
       event.preventDefault();
-      apply.click();
+      nodes.apply.click();
     }
   };
 
-  editor.oninput = (event) => {
-    if (event.target === ratio) return changeSelection(commit);
-
-    for (const field of inputs) {
-      field.removeAttribute("aria-invalid");
-      field.removeAttribute("aria-describedby");
-    }
-
-    controls("input");
+  // Holding Enter through a focus change must not activate the next
+  // control (notably Save after cancellation or View post on timeout).
+  dialog.onkeydown = (event) => {
+    if (event.key === "Enter" && event.repeat && event.target.matches("button, a"))
+      event.preventDefault();
   };
 
-  function command(action, repeat = false) {
-    return board(
-      "crop-command",
-      stage,
-      action,
-      Boolean(pointer),
-      !check.disabled,
-      submission ?? "",
-      repeat,
-    );
+  // A second mouse press after cancel should not move focus or select
+  // the label of the control that just replaced Cancel upload.
+  dialog.onmousedown = (event) => {
+    if (event.detail > 1 && event.target.closest("button")) event.preventDefault();
+  };
+
+  function click(action, repeated = false) {
+    send({ Click: { action, repeated, values: values() } });
   }
 
+  dialog.onclick = (event) => click(event.target.closest("button")?.value ?? "", event.detail > 1);
   dialog.oncancel = (event) => {
-    const effect = command("cancel");
-
-    if (effect !== "close") event.preventDefault();
-
-    if (effect === "interrupt") interrupt();
-
-    if (effect === "abort") transfer.abort();
+    event.preventDefault();
+    click("cancel");
   };
 
   const observer = new ResizeObserver(layout);
@@ -489,223 +302,197 @@ export async function crop(board, article, mutate, visit, upload) {
     return true;
   }
 
-  async function save(action) {
-    const id = article.dataset.post;
-    const fields = new FormData();
-    fields.set("revision", article.dataset.revision);
-    let local;
+  let source;
+  let transfer;
+  let signal;
+  let staged;
+  let local;
 
-    function dropLocal() {
-      if (local) URL.revokeObjectURL(local.src);
-      local = null;
-    }
+  function dropLocal() {
+    if (local) URL.revokeObjectURL(local.src);
+    local = null;
+  }
 
-    try {
-      if (action === "upload") {
-        transfer = new AbortController();
+  lifetime.signal.addEventListener("abort", dropLocal, { once: true });
 
-        const signal = AbortSignal.any([
-          lifetime.signal,
-          transfer.signal,
-          AbortSignal.timeout(Number(board("editor-deadline", "crop-upload"))),
-        ]);
+  function fields() {
+    const data = new FormData();
+    data.set("revision", article.dataset.revision);
 
-        phase("uploading");
-        const file = await untilAbort(new Promise((resolve) => preview.toBlob(resolve)), signal);
-        signal.throwIfAborted();
+    return data;
+  }
 
-        if (!file || board("file-check", file.type, file.size) !== "ok")
-          throw Error("Choose a smaller crop.");
-        fields.set("file", file, "crop.png");
-        const result = await upload(id, fields, signal);
-        signal.throwIfAborted();
+  // Keep the encoder and upload on the same cancelable deadline. Once a
+  // ticket has been issued, writes outlive the upload signal.
+  const execute = bindCommands({
+    async Read({ timeout }) {
+      source = await readStill(
+        board,
+        image,
+        AbortSignal.any([lifetime.signal, AbortSignal.timeout(timeout)]),
+      );
 
-        if (!dialog.open || !article.isConnected) return;
-        fields.delete("file");
-        const receipt = board("crop-ticket", result);
+      return "Verified";
+    },
+    async Encode({ timeout }) {
+      transfer = new AbortController();
+      signal = AbortSignal.any([lifetime.signal, transfer.signal, AbortSignal.timeout(timeout)]);
+      staged = await untilAbort(new Promise((resolve) => preview.toBlob(resolve)), signal);
+      signal.throwIfAborted();
 
-        if (!receipt.startsWith("{")) throw Error(receipt);
-        submission = JSON.parse(receipt).submission;
-        staged = file;
-        transfer = null;
-      }
+      return { Encoded: { mime: staged?.type ?? "", size: staged?.size ?? 0 } };
+    },
+    async Upload({ filename }) {
+      const data = fields();
+      data.set("file", staged, filename);
+      const receipt = await upload(id, data, signal);
+      signal.throwIfAborted();
 
-      phase(action === "retry" ? "retrying" : "saving");
-      fields.set("submission", submission);
-      // Warm the already submitted PNG during the write, never delaying it.
+      if (article.isConnected) return { Uploaded: { receipt } };
+    },
+    async Write({ submission }) {
+      const data = fields();
+      data.set("submission", submission);
       local = new Image();
       local.src = URL.createObjectURL(staged);
-      lifetime.signal.addEventListener("abort", dropLocal, { once: true });
-      await mutate("crop", id, fields);
+      await mutate("crop", id, data);
 
+      return "Saved";
+    },
+    Local: ({ action }) => localCommands[action](),
+    Controls: ({ changes }) => applyControls(nodes, changes),
+    Workspace({ label, inert, pan, dragging, limit, status }) {
+      overlay.inert = inert;
+      nodes.pan.ariaPressed = String(pan);
+      find("output").value = label;
+      dialog.classList.toggle("zoom-limit", limit);
+      viewport.classList.toggle("pan-view", pan);
+      overlay.classList.toggle("dragging", dragging);
+
+      for (const field of inputs) field.disabled = dragging;
+
+      if (status) {
+        dialog.dataset.state = status;
+        nodes.review.removeAttribute("aria-describedby");
+      }
+    },
+    Fields({ fields }) {
+      for (const { name, value, invalid, focus } of fields) {
+        const field = coordinates[name];
+
+        if (value != null) field.value = String(value);
+        field.ariaInvalid = invalid == null ? null : String(invalid);
+        field.classList.toggle("bound-limit", focus);
+
+        if (invalid) field.setAttribute("aria-describedby", message.id);
+        else field.removeAttribute("aria-describedby");
+      }
+    },
+    Draw({ position, ratio: preset }) {
+      ratio.value = preset;
+      Object.assign(overlay.style, position);
+      Object.assign(cropMarker.style, position);
+    },
+    Capture({ id }, target) {
+      target.focus({ preventScroll: true });
+      overlay.setPointerCapture(id);
+    },
+    Release({ id }) {
+      if (overlay.hasPointerCapture(id)) overlay.releasePointerCapture(id);
+    },
+    Animate: animate,
+    Measure({ box }) {
+      settle();
+      prior = measure(box);
+
+      if (box === "display") clip = clipBox();
+    },
+    Zoom({ previous }) {
+      const { rect } = state.selection;
+      const next = measure("display");
+      viewport.scrollBy(viewPlan("zoom", prior, clip, next, rect, sourceBox, previous));
+      updateMap();
+    },
+    Reveal({ handle }, target) {
+      viewport.scrollBy(
+        viewPlan("reveal", (handle ? target : overlay).getBoundingClientRect(), clipBox()),
+      );
+    },
+    Phase: phase,
+    Focus({ target, preventScroll }) {
+      const field = coordinates[target];
+      (field ?? nodes[target]).focus({ preventScroll });
+      field?.select();
+    },
+    Source({ busy, status, retry }) {
+      editor.inert = busy;
+      dialog.dataset.state = status;
+
+      if (retry) nodes.review.setAttribute("aria-describedby", message.id);
+    },
+    Preview({ rect: { width, height, left, top } }) {
+      preview.width = width;
+      preview.height = height;
+      preview.getContext("2d").drawImage(source, left, top, width, height, 0, 0, width, height);
+      source = null;
+    },
+    Panel({ review: show }) {
+      editor.inert = false;
+      editor.hidden = show;
+      review.hidden = !show;
+    },
+  });
+
+  const localCommands = {
+    layout,
+    abort: () => transfer.abort(),
+    drop: () => {
+      staged = null;
+    },
+    close: () => dialog.close(),
+    complete() {
       if (local && handoff(local.src)) local = null;
+      dropLocal();
       dialog.close();
 
       if (!visit.aborted) restoreAction(board, id, "crop-start");
+    },
+  };
+
+  async function respond(request) {
+    let event;
+
+    try {
+      event = await request;
     } catch (error) {
-      const state = board(
-        "editor-failure",
-        transfer ? "upload" : "crop",
-        error.status ?? 0,
-        error.name,
-        Boolean(transfer?.signal.aborted),
-      );
-
-      if (state === "review") submission = staged = null;
-
-      if (state === "stale") article.querySelector('[value="crop-start"]').disabled = true;
-      phase(state, error.message);
-    } finally {
-      lifetime.signal.removeEventListener("abort", dropLocal);
       dropLocal();
-      transfer = null;
+      const { status = 0, name = "", message = "" } = error;
+      event = { Failed: { status, name, message, aborted: Boolean(transfer?.signal.aborted) } };
+    }
+
+    if (event && dialog.open && !lifetime.signal.aborted) send(event);
+  }
+
+  function render(plan, target) {
+    state = plan.state;
+
+    for (const effect of plan.effects) {
+      const request = execute(effect, target);
+
+      if (request) void respond(request);
     }
   }
 
-  // Holding Enter through a focus change must not activate the next
-  // control (notably Save after cancellation or View post on timeout).
-  dialog.onkeydown = (event) => {
-    if (event.key === "Enter" && event.repeat && event.target.matches("button, a"))
-      event.preventDefault();
-  };
+  function send(input, event, target = event?.target) {
+    const plan = snapshot("crop-session", state, input);
 
-  // A second mouse press after cancel should not move focus or select
-  // the label of the control that just replaced Cancel upload.
-  dialog.onmousedown = (event) => {
-    if (event.detail > 1 && event.target.closest("button")) event.preventDefault();
-  };
-
-  dialog.onclick = async (event) => {
-    const action = command(event.target.closest("button")?.value ?? "", event.detail > 1);
-
-    if (action === "ignore") return;
-
-    if (action === "interrupt") return interrupt();
-
-    if (action === "abort") return transfer.abort();
-
-    if (action === "close") return dialog.close();
-
-    if (action === "reset") return changeSelection(reset);
-
-    if (action === "apply") {
-      if (apply.ariaDisabled === "true") return;
-
-      return changeSelection(() => commit(true));
-    }
-
-    if (action === "pan") return controls(action);
-
-    if (["zoom", "out", "fit"].includes(action)) {
-      const box = display.getBoundingClientRect();
-      const clip = clipBox();
-      const zoom = workspace.zoom;
-      controls(action);
-      layout();
-      viewport.scrollBy(
-        viewPlan(
-          "zoom",
-          box,
-          clip,
-          display.getBoundingClientRect(),
-          geometry.rect,
-          sourceBox,
-          zoom,
-        ),
-      );
-      updateMap();
-      frame(surface, box);
-
-      if (event.target.closest("button").disabled)
-        find('[value="fit"]').focus({ preventScroll: true });
-
-      return;
-    }
-
-    if (action === "upload" || action === "retry") {
-      settle();
-
-      return void save(action);
-    }
-
-    if (action === "review") {
-      title.focus({ preventScroll: true });
-      editor.inert = true;
-      dialog.dataset.state = "loading";
-      bounds.textContent = message.textContent = "Checking source image…";
-      let source;
-
-      try {
-        source = await readStill(
-          board,
-          image,
-          AbortSignal.any([
-            lifetime.signal,
-            AbortSignal.timeout(Number(board("editor-deadline", "source"))),
-          ]),
-        );
-
-        if (!dialog.open) return;
-      } catch (error) {
-        dialog.dataset.state = "source-error";
-        bounds.textContent = message.textContent = board.plan(
-          "editor-read-error",
-          "source",
-          error.name,
-          error.message,
-        );
-        check.textContent = "Retry review";
-        check.setAttribute("aria-describedby", message.id);
-
-        return;
-      } finally {
-        editor.inert = false;
-
-        if (dialog.open && dialog.dataset.state === "source-error") check.focus();
-      }
-
-      message.textContent = "";
-      const selection = geometry.rect;
-      review.querySelector("strong").textContent =
-        `${selection.width} × ${selection.height} px · PNG`;
-      preview.width = selection.width;
-      preview.height = selection.height;
-      preview
-        .getContext("2d")
-        .drawImage(
-          source,
-          selection.left,
-          selection.top,
-          selection.width,
-          selection.height,
-          0,
-          0,
-          preview.width,
-          preview.height,
-        );
-    }
-
-    const original = editor.hidden ? proofBounds() : overlay.getBoundingClientRect();
-    editor.hidden = action === "review";
-    phase(editor.hidden ? "review" : "edit");
-
-    if (!editor.hidden) draw(geometry);
-    review.hidden = !editor.hidden;
-
-    if (!editor.hidden) {
-      layout();
-      reveal();
-    }
-
-    title.focus();
-
-    if (editor.hidden) frame(preview, original, proofBounds());
-    else frame(surface, original, overlay.getBoundingClientRect());
-  };
+    if (plan.handled) event.preventDefault();
+    render(plan, target);
+  }
 
   if (matchMedia("(max-width: 800px) and (max-height: 700px)").matches)
     editor.querySelector("details").open = false;
-  reset();
+  render(snapshot("crop-session", sourceBox));
   dialog.showModal();
   layout();
   title.focus();

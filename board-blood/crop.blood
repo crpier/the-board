@@ -6,36 +6,44 @@ priv enum CropNode { save, adjust, cancel, message }
 @derive(std.Json)
 priv struct CropTicket { priv submission:str }
 
+priv const missing_crop_ticket:str="Crop upload not confirmed. Try again."
+
 priv fn crop_ticket(raw:str) -> str {
-    let error="Crop upload not confirmed. Try again."
-    let ticket:CropTicket=std.json.decode(raw) ?? return error
-    if ticket.submission=="" || !valid_submission(ticket.submission) {return error}
+    let .Some(ticket)=confirmed_ticket(raw) else {return missing_crop_ticket}
     std.json.encode(ticket)
+}
+
+priv fn confirmed_ticket(raw:str) -> Option<CropTicket> {
+    let ticket:CropTicket=std.json.decode(raw) ?? return .None
+    if ticket.submission=="" || !valid_submission(ticket.submission) {return .None}
+    .Some(ticket)
 }
 
 // Only an uncertain replacement may reuse a ticket. Adjusting the preview
 // after a definitive rejection must always stage fresh bytes.
 priv fn crop_command(args:Vec<str>) -> str {
     if args.len()!=7 {return "ignore"}
-    let phase=args[1]
-    let action=args[2]
+    crop_action(args[1],args[2],args[3]=="true",args[4]=="true",args[5],args[6]=="true")
+}
+
+priv fn crop_action(phase:str,action:str,dragging:bool,ready:bool,ticket:str,repeated:bool) -> str {
     if phase=="saving" {return "ignore"}
     // The second click of a double-click must not save a new preview
     // or dismiss it after cancelling an in-flight upload.
-    if args[6]=="true" && (action=="save" || action=="cancel" || action=="adjust") {return "ignore"}
-    if action=="cancel" && args[3]=="true" {return "interrupt"}
+    if repeated && (action=="save" || action=="cancel" || action=="adjust") {return "ignore"}
+    if action=="cancel" && dragging {return "interrupt"}
     if action=="cancel" {return if phase=="uploading" {"abort"} else {"close"}}
-    if args[3]=="true" {return "ignore"}
+    if dragging {return "ignore"}
     match phase {
         "edit"=>match action {
             "reset" | "apply" | "pan" | "zoom" | "out" | "fit"=>action.clone(),
-            "review" if args[4]=="true"=>"review",
+            "review" if ready=>"review",
             _=>"ignore",
         },
         "review" | "timeout" | "canceled"=>match action {
             "adjust"=>"adjust","save"=>"upload",_=>"ignore",
         },
-        "uncertain" if action=="save" && args[5]!="" && valid_submission(args[5])=>"retry",
+        "uncertain" if action=="save" && ticket!="" && valid_submission(ticket)=>"retry",
         _=>"ignore",
     }
 }
@@ -84,6 +92,10 @@ priv struct CropSave {
 }
 
 priv fn crop_save(phase:str,reason:str) -> str {
+    std.json.encode(crop_save_view(phase,reason))
+}
+
+priv fn crop_save_view(phase:str,reason:str) -> CropSave {
     let upload=phase=="uploading"
     let uncertain=phase=="uncertain"
     let retrying=phase=="retrying"
@@ -109,7 +121,7 @@ priv fn crop_save(phase:str,reason:str) -> str {
         blood_web.Control {target:.cancel,disabled:.Some(saving),text:.Some(cancel)},
         blood_web.Control {target:.message,text:.Some(if upload {""} else {message.clone()})},
     ]
-    std.json.encode(CropSave {phase:if saving {"saving"} else {phase.clone()},
+    CropSave {phase:if saving {"saving"} else {phase.clone()},
         recovery:uncertain || retrying,
         status:if saving {"saving"} else if phase=="review" && reason!="" {"error"} else {phase.clone()},
         focus:if upload || saving {"heading"} else if stale {"cancel"} else if uncertain {"post"}
@@ -122,7 +134,7 @@ priv fn crop_save(phase:str,reason:str) -> str {
             "edit"=>"Edit image",
             _=>"Review crop",
         },
-        lock,message})
+        lock,message}
 }
 
 @derive(Copy,std.Json)

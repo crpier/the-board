@@ -32,14 +32,16 @@ export async function untilAbort(request, signal) {
 export function restoreAction(board, id, command) {
   const card = document.querySelector(`article[data-post="${CSS.escape(id)}"]`);
 
-  if (!card || document.querySelector("dialog[open]")) return;
+  if (!card) return;
   const trigger = card.querySelector(".overflow");
   const button = card.querySelector(`[value="${command}"]`);
 
-  const action = board(
-    "editor-restore",
+  const { target: action, decode } = board.plan(
+    "editor-focus",
     Boolean(trigger?.getClientRects().length),
     [document.body, trigger, button].includes(document.activeElement),
+    Boolean(document.querySelector("dialog[open]")),
+    command,
   );
 
   const target = { trigger, button }[action];
@@ -58,7 +60,7 @@ export function restoreAction(board, id, command) {
 
   reveal();
 
-  if (command === "crop-start")
+  if (decode)
     card
       .querySelector("img")
       ?.decode()
@@ -67,78 +69,67 @@ export function restoreAction(board, id, command) {
 
 export function guardEditor(board, dialog, visit, protect, ask) {
   const controller = new AbortController();
-  const { signal } = controller;
+  const signal = AbortSignal.any([visit, controller.signal]);
   let destination;
-  let approved = false;
-  visit.addEventListener(
-    "abort",
-    () => {
-      controller.abort();
-      dialog.close();
-    },
-    { once: true, signal },
-  );
+  let state = "idle";
 
-  window.addEventListener(
-    "beforeunload",
-    (event) => {
-      if (dialog.open && !approved && protect() !== "leave") event.preventDefault();
-    },
-    { signal },
-  );
-  globalThis.navigation?.addEventListener(
-    "navigate",
-    (event) => {
-      if (!dialog.open || approved) return;
+  function step(input, guard = "leave") {
+    const plan = board.plan("editor-departure", JSON.stringify({ state, input, guard }));
 
-      const action = board(
-        "editor-navigation",
-        protect(),
-        event.cancelable,
-        event.canIntercept,
-        event.navigationType,
-        Boolean(destination),
-      );
+    state = plan.state;
 
-      if (action === "native") return;
-      event.preventDefault();
+    return plan.action;
+  }
 
-      if (action === "ask") {
-        destination = event.destination;
-        ask();
-      }
-    },
-    { signal, capture: true },
-  );
+  const close = () => dialog.close();
+  visit.addEventListener("abort", close, { once: true, signal: controller.signal });
   dialog.addEventListener("close", () => controller.abort(), { once: true });
+
+  function guard(event) {
+    if (!dialog.open) return;
+    const { cancelable, canIntercept: intercept, navigationType: kind } = event;
+
+    const input =
+      event.type === "navigate" ? { Navigate: { cancelable, intercept, kind } } : "Unload";
+
+    const action = step(input, protect());
+
+    if (action === "native") return;
+    event.preventDefault();
+
+    if (action === "ask") {
+      destination = event.destination;
+      ask();
+    }
+  }
+
+  window.addEventListener("beforeunload", guard, { signal });
+  globalThis.navigation?.addEventListener("navigate", guard, { signal, capture: true });
 
   return {
     signal,
     get leaving() {
-      return Boolean(destination);
+      return state !== "idle";
     },
     stay() {
+      step("Stay");
       destination = null;
     },
     discard() {
-      if (!destination?.key) {
-        dialog.close();
+      const action = step({ Discard: { traversable: Boolean(destination?.key) } });
 
-        if (destination) location.assign(destination.url);
+      if (action === "traverse") {
+        // Keep focus inside the outgoing dialog until the visit takes over.
+        globalThis.navigation
+          .traverseTo(destination.key)
+          .finished.then(close, () => step("Rejected"));
 
         return;
       }
 
-      // Let the destination visit close the dialog and take focus in one
-      // handoff. Closing earlier briefly focuses the outgoing post menu.
-      approved = true;
-      const traversal = globalThis.navigation.traverseTo(destination.key);
-      traversal.finished.then(
-        () => dialog.close(),
-        () => {
-          approved = false;
-        },
-      );
+      close();
+
+      if (action === "assign") location.assign(destination.url);
     },
   };
 }

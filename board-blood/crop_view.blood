@@ -12,10 +12,14 @@ priv struct CropStyle { priv left:str, priv top:str, priv width:str, priv height
 priv struct CropScroll { priv left:f64, priv top:f64, priv behavior:str }
 
 priv fn crop_percent(box:CropBox, source:CropBox) -> str {
-    std.json.encode(CropStyle {
+    std.json.encode(crop_style(box,source))
+}
+
+priv fn crop_style(box:CropBox,source:CropBox) -> CropStyle {
+    CropStyle {
         left:"${100.0*box.left/source.width}%",top:"${100.0*box.top/source.height}%",
         width:"${100.0*box.width/source.width}%",height:"${100.0*box.height/source.height}%",
-    })
+    }
 }
 
 // Oversized selections reveal a corner, rather than a featureless center.
@@ -88,22 +92,26 @@ priv struct CropMotion {
 }
 
 priv fn crop_motion(from:CropBox,to:CropBox,node:CropBox,resize:bool) -> str {
-    if to.width<=0.0 || to.height<=0.0 {return "null"}
+    std.json.encode(crop_transform(from,to,node,resize))
+}
+
+priv fn crop_transform(from:CropBox,to:CropBox,node:CropBox,resize:bool) -> Option<CropMotion> {
+    if to.width<=0.0 || to.height<=0.0 {return .None}
     let sx=from.width/to.width
     let sy=from.height/to.height
     let x=from.left-to.left
     let y=from.top-to.top
     // Avoid enlarging a tiny crop's handles and shadow into huge layers.
     if resize {
-        if sx>8.0 || sy>8.0 || (x==0.0 && y==0.0 && sx==1.0 && sy==1.0) {return "null"}
-        return std.json.encode(CropMotion {transformOrigin:"top left",duration:140,easing:"ease-out",
+        if sx>8.0 || sy>8.0 || (x==0.0 && y==0.0 && sx==1.0 && sy==1.0) {return .None}
+        return .Some(CropMotion {transformOrigin:"top left",duration:140,easing:"ease-out",
             transform:"translate(${x}px,${y}px) scale($sx,$sy)"})
     }
     let scale=std.num.min(sx,sy)
-    if scale>8.0 {return "null"}
+    if scale>8.0 {return .None}
     x+=(from.width-to.width)/2.0
     y+=(from.height-to.height)/2.0
-    std.json.encode(CropMotion {duration:185,easing:"cubic-bezier(.22,.75,.22,1)",
+    .Some(CropMotion {duration:185,easing:"cubic-bezier(.22,.75,.22,1)",
         transformOrigin:"${to.left+to.width/2.0-node.left}px ${to.top+to.height/2.0-node.top}px",
         transform:"translate(${x}px,${y}px) scale($scale)"})
 }
@@ -171,4 +179,40 @@ test "pointer deltas scale from the captured display box into original pixels" {
     let box=r#"{"left":30,"top":40,"width":100,"height":50}"#
     let result=adjust_rect(["adjust","400","300",box.clone(),"move","3","4","Freeform","null",box])
     assert result.contains(r#""left":42"#) && result.contains(r#""top":64"#)
+}
+
+// A CSS transform moves painted pixels, never the canonical selection. The
+// handles are fixed-size targets and must not grow with a scaled parent.
+@derive(std.Json)
+priv struct CropFrame { priv transformOrigin:str, priv transform:str }
+
+@derive(Copy,std.Json)
+priv struct GripFrame { priv opacity:u64, priv offset:f64 }
+
+@derive(std.Json)
+priv struct CropTiming { priv duration:u64, priv easing:str }
+
+@derive(std.Json)
+priv struct CropAnimation {
+    priv frames:Vec<CropFrame>, priv timing:CropTiming, priv handles:Vec<GripFrame>,
+}
+
+@derive(std.Json)
+priv struct CropMeasurements {
+    priv kind:str, priv prior:CropBox, priv end:CropBox, priv box:CropBox, priv node:CropAnchor,
+}
+
+priv fn crop_animation(raw:str) -> str {
+    let m:CropMeasurements=std.json.decode(raw) ?? return "null"
+    let .Some(motion)=crop_transform(m.prior,m.end,m.box,m.kind=="resize") else {return "null"}
+    let handles:Vec<GripFrame> = []
+    if !(m.node is .preview) {
+        handles.push(GripFrame {opacity:0,offset:0.0})
+        handles.push(GripFrame {opacity:0,offset:0.73})
+        handles.push(GripFrame {opacity:1,offset:1.0})
+    }
+    let timing=CropTiming {duration:motion.duration,easing:motion.easing}
+    let frames:Vec<CropFrame> = [CropFrame {transformOrigin:motion.transformOrigin.clone(),transform:motion.transform},
+        CropFrame {transformOrigin:motion.transformOrigin,transform:"none"}]
+    std.json.encode(CropAnimation {frames,timing,handles})
 }

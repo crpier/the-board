@@ -3,21 +3,30 @@ namespace board_blood
 priv const unconfirmed_save: str = "Save not confirmed. Retry or close and reload to check."
 
 priv fn editor_deadline(operation:str) -> str {
+    "${editor_timeout(operation)}"
+}
+
+priv fn editor_timeout(operation:str) -> u64 {
     match operation {
-        "write" | "crop-upload"=>"30000",
-        "publish"=>"300000",
-        "source" | "details" | "template"=>"15000",
-        "tag-pause"=>"800",
-        "progress"=>"140",
-        _=>"0",
+        "write" | "crop-upload"=>30000,
+        "publish"=>300000,
+        "source" | "details" | "template"=>15000,
+        "tag-pause"=>800,
+        "progress"=>140,
+        _=>0,
     }
 }
 
 // A replacement card may have switched between inline and overflow actions.
 // Don't steal focus if the user moved on while a write was completing.
 priv fn editor_restore(args:Vec<str>) -> str {
-    if args.len()!=3 || args[2]!="true" {return "skip"}
-    if args[1]=="true" {return "trigger"}
+    if args.len()!=3 {return "skip"}
+    restore_target(args[1]=="true",args[2]=="true")
+}
+
+priv fn restore_target(overflow:bool,eligible:bool) -> str {
+    if !eligible {return "skip"}
+    if overflow {return "trigger"}
     "button"
 }
 
@@ -34,10 +43,17 @@ priv fn editor_reveal(args:Vec<str>) -> str {
 // A protected edit remembers only the first requested destination. Reloads
 // and cross-origin departures use the browser's native unload warning.
 priv fn editor_navigation(args:Vec<str>) -> str {
-    if args.len()!=6 || args[2]!="true" || args[3]!="true" || args[4]=="reload" {return "native"}
-    if args[1]=="wait" {return "block"}
-    if args[1]=="confirm" {return if args[5]=="true" {"block"} else {"ask"}}
-    "native"
+    if args.len()!=6 {return "native"}
+    match navigation_action(args[1],args[2]=="true",args[3]=="true",args[4],args[5]=="true") {
+        .ask=>"ask", .block=>"block", _=>"native",
+    }
+}
+
+priv fn navigation_action(guard:str,cancelable:bool,intercept:bool,kind:str,pending:bool) -> DepartureAction {
+    if !cancelable || !intercept || kind=="reload" {return .native}
+    if guard=="wait" {return .block}
+    if guard=="confirm" {return if pending {.block} else {.ask}}
+    return .native
 }
 
 test "dirty Back retains the first destination and submission locks until confirmation" {
@@ -55,14 +71,17 @@ test "dirty Back retains the first destination and submission locks until confir
 // initial details read never enables editing the stale card snapshot.
 priv fn editor_read_error(args:Vec<str>) -> str {
     if args.len()!=4 {return "null"}
-    let timeout=args[2]=="TimeoutError"
-    let message=match args[1] {
+    std.json.encode(read_message(args[1],args[2],args[3]))
+}
+
+priv fn read_message(operation:str,name:str,reason:str) -> str {
+    let timeout=name=="TimeoutError"
+    match operation {
         "source" if timeout=>"Source check timed out.",
         "source"=>"Couldn’t verify the source image.",
         _ if timeout=>"Loading timed out.",
-        _=>args[3].clone(),
+        _=>reason.clone(),
     }
-    std.json.encode(message)
 }
 
 // Upload failures cannot commit a change. After submission, transport
@@ -70,10 +89,14 @@ priv fn editor_read_error(args:Vec<str>) -> str {
 priv fn editor_failure(args:Vec<str>) -> str {
     if args.len()!=5 {return "uncertain"}
     let status=std.num.parse_u64(args[2]) ?? 0
-    if status==409 {return if args[1]=="details" {"conflict"} else {"stale"}}
-    if args[1]=="upload" {
-        if args[4]=="true" {return "canceled"}
-        if args[3]=="TimeoutError" {return "timeout"}
+    edit_failure(args[1],status,args[3],args[4]=="true")
+}
+
+priv fn edit_failure(operation:str,status:u64,name:str,aborted:bool) -> str {
+    if status==409 {return if operation=="details" {"conflict"} else {"stale"}}
+    if operation=="upload" {
+        if aborted {return "canceled"}
+        if name=="TimeoutError" {return "timeout"}
         return "review"
     }
     if status==0 || status>=500 || status==408 {return "uncertain"}
@@ -482,7 +505,7 @@ priv fn adjust_rect(args: Vec<str>) -> str {
     let w=std.num.parse_u64(args[1]) ?? 0
     let h=std.num.parse_u64(args[2]) ?? 0
     let r: Rect=std.json.decode(args[3]) ?? return "No selection."
-    let carry:CropCarry=std.json.decode(args[8]) ?? CropCarry {x:0.0,y:0.0,west:0.0,east:0.0,north:0.0,south:0.0,scale:0.0}
+    let carry:CropCarry=std.json.decode(args[8]) ?? empty_carry()
     let grip=args[4]
     let dx=std.num.parse_f64(args[5]) ?? 0.0
     let dy=std.num.parse_f64(args[6]) ?? 0.0
@@ -492,22 +515,48 @@ priv fn adjust_rect(args: Vec<str>) -> str {
         dx=dx*w.to_f64()/box.width
         dy=dy*h.to_f64()/box.height
     }
-    if args[0]=="crop-key" {
-        let step:f64=if args[6]=="true" {10.0} else {1.0}
-        match args[5] {
+    let input:CropDelta=if args[0]=="crop-key" {.Key {key:args[5].clone(),shift:args[6]=="true"}}
+        else {.Pointer {dx,dy}}
+    match crop_delta(CropCanvas {width:w,height:h},Adjustment {rect:r,carry},grip,args[7],input) {
+        .Ok(next)=>std.json.encode(next), .Err(reason)=>reason.clone(),
+    }
+}
+
+priv fn empty_carry() -> CropCarry {
+    CropCarry {x:0.0,y:0.0,west:0.0,east:0.0,north:0.0,south:0.0,scale:0.0}
+}
+
+priv enum CropDelta {
+    Key {key:str,shift:bool}
+    Pointer {dx:f64,dy:f64}
+}
+
+priv fn crop_delta(source:CropCanvas,original:Adjustment,grip:str,preset:str,input:CropDelta) -> Result<Adjustment,str> {
+    let w=source.width
+    let h=source.height
+    let r=original.rect
+    let carry=original.carry
+    let dx=0.0
+    let dy=0.0
+    if input is .Pointer {dx:across,dy:down} {
+        dx=across
+        dy=down
+    } else if input is .Key {key,shift} {
+        let step:f64=if shift {10.0} else {1.0}
+        match key {
             "ArrowLeft"=>{dx= -step}, "ArrowRight"=>{dx=step},
             "ArrowUp"=>{dy= -step}, "ArrowDown"=>{dy=step},
-            _=>return "ignore",
+            _=>return .Err("ignore"),
         }
-        if (grip=="e" || grip=="w") && dx==0.0 {return "ignore"}
-        if (grip=="n" || grip=="s") && dy==0.0 {return "ignore"}
+        if (grip=="e" || grip=="w") && dx==0.0 {return .Err("ignore")}
+        if (grip=="n" || grip=="s") && dy==0.0 {return .Err("ignore")}
     }
-    if w>100000 || h>100000 || r.width==0 || r.height==0 || r.width>w || r.height>h || r.left>w-r.width || r.top>h-r.height { return "Invalid selection." }
-    if dx>100000.0 || dx< -100000.0 || dy>100000.0 || dy< -100000.0 { return "Invalid adjustment." }
+    if w>100000 || h>100000 || r.width==0 || r.height==0 || r.width>w || r.height>h || r.left>w-r.width || r.top>h-r.height { return .Err("Invalid selection.") }
+    if dx>100000.0 || dx< -100000.0 || dy>100000.0 || dy< -100000.0 { return .Err("Invalid adjustment.") }
     if grip=="move" {
         r.left=slide(r.left,dx,0,w-r.width,mut carry.x)
         r.top=slide(r.top,dy,0,h-r.height,mut carry.y)
-        return std.json.encode(Adjustment {rect:r,carry})
+        return .Ok(Adjustment {rect:r,carry})
     }
     let right=r.left+r.width
     let bottom=r.top+r.height
@@ -515,7 +564,7 @@ priv fn adjust_rect(args: Vec<str>) -> str {
     let north=grip.contains("n")
     let east=grip.contains("e")
     let south=grip.contains("s")
-    let ratio:f64=match args[7] {
+    let ratio:f64=match preset {
         "square"=>1.0, "4:3"=>4.0/3.0, "16:9"=>16.0/9.0, "9:16"=>9.0/16.0, _=>0.0,
     }
     if ratio==0.0 {
@@ -546,7 +595,7 @@ priv fn adjust_rect(args: Vec<str>) -> str {
     }
     if west { r.left=right-r.width }
     if north { r.top=bottom-r.height }
-    std.json.encode(Adjustment {rect:r,carry})
+    .Ok(Adjustment {rect:r,carry})
 }
 
 test "partial translations and edge resizes accumulate independently and reverse" {
@@ -590,23 +639,33 @@ test "opposite edge remains anchored for minimum size and preset resizes" {
 @derive(std.Json)
 priv struct CoordinateError { priv error: str, priv affected: Vec<str>, priv focus:str }
 
-priv fn coordinate_error(error:str, horizontal:bool, vertical:bool, focus:str) -> str {
+priv fn coordinate_error(error:str, horizontal:bool, vertical:bool, focus:str) -> Result<Rect,CoordinateError> {
     let affected: Vec<str> = []
     if horizontal {affected.push("left");affected.push("width")}
     if vertical {affected.push("top");affected.push("height")}
-    std.json.encode(CoordinateError {error:error.clone(),affected,focus:focus.clone()})
+    .Err(CoordinateError {error:error.clone(),affected,focus:focus.clone()})
 }
 
 // Coordinates are always measured in source pixels. The canvas preview and
 // final upload use the same validated rectangle, even after resizing the page.
 priv fn crop_rect(args: Vec<str>) -> str {
+    match selection_result(args) {
+        .Ok(rect)=>std.json.encode(rect), .Err(problem)=>std.json.encode(problem),
+    }
+}
+
+priv fn selection_result(args:Vec<str>) -> Result<Rect,CoordinateError> {
     if args.len() != 8 { return coordinate_error("Incomplete selection.",true,true,"width") }
     let w = std.num.parse_u64(args[1]) ?? 0
     let h = std.num.parse_u64(args[2]) ?? 0
-    let x = std.num.parse_u64(args[3]) ?? w
-    let y = std.num.parse_u64(args[4]) ?? h
-    let width = std.num.parse_u64(args[5]) ?? 0
-    let height = std.num.parse_u64(args[6]) ?? 0
+    fit_selection(w,h,args.slice(3,7),args[7])
+}
+
+priv fn fit_selection(w:u64,h:u64,values:Vec<str>,preset:str) -> Result<Rect,CoordinateError> {
+    let x = std.num.parse_u64(values[0]) ?? w
+    let y = std.num.parse_u64(values[1]) ?? h
+    let width = std.num.parse_u64(values[2]) ?? 0
+    let height = std.num.parse_u64(values[3]) ?? 0
     let horizontal=w>100000 || x>=w || width==0 || width>w-x
     let vertical=h>100000 || y>=h || height==0 || height>h-y
     if horizontal && vertical {return coordinate_error("Both coordinate pairs must fit inside the image.",true,true,"width")}
@@ -620,7 +679,7 @@ priv fn crop_rect(args: Vec<str>) -> str {
     }
     let a: u64 = 0
     let b: u64 = 1
-    match args[7] {
+    match preset {
         "square" => { a = 1 },
         "4:3" => { a = 4; b = 3 },
         "16:9" => { a = 16; b = 9 },
@@ -632,7 +691,7 @@ priv fn crop_rect(args: Vec<str>) -> str {
         else { height = (width*b + a/2)/a }
     }
     if width == 0 || height == 0 { return coordinate_error("Choose a larger selection for this ratio.",true,true,"width") }
-    std.json.encode(Rect { left:x, top:y, width, height })
+    .Ok(Rect { left:x, top:y, width, height })
 }
 
 priv fn crop_tools(mut v:web.View<u32>) {
@@ -753,7 +812,7 @@ priv fn crop_settings(mut v:web.View<u32>) {
             editor_action(mut v,"apply","Apply coordinates")
         }
         v.text("\n            ")
-        v.p { v => v.id("crop-help"); v.text("Drag to adjust. Arrow keys move 1 px, Shift + arrow moves 10 px.") }
+        v.p { v => v.id("crop-help"); v.text(crop_help) }
         v.text("\n          ")
     }
 }
@@ -792,6 +851,9 @@ priv fn crop_review(mut v:web.View<u32>) {
     }
 }
 
+priv const crop_help:str="Drag to adjust. Arrow keys move 1 px, Shift + arrow moves 10 px."
+priv const crop_review_label:str="Review crop"
+
 priv fn crop_dialog() -> str {
     let v=web.View.new<u32>()
     v.dialog { v =>
@@ -826,7 +888,7 @@ priv fn crop_dialog() -> str {
             v.div { v =>
                 v.class("edit-actions")
                 editor_action(mut v,"reset","Reset")
-                editor_action(mut v,"review","Review crop")
+                editor_action(mut v,"review",crop_review_label)
             }
             v.text("\n        ")
         }
