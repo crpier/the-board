@@ -454,23 +454,28 @@ test "creator drag scales from the initial layer and clamps both edges" {
     assert sized.state.layers[0].width==325
 }
 
-// Pointer coordinates and handle radii arrive in natural image pixels.
-// The handle must leave room to grab the layer and avoid adjacent layers.
+// A hit arrives in CSS pixels relative to the canvas. Use the same image
+// extent as the composition, excluding the right and bottom edges.
+priv fn canvas_pixel(raw:str,display:str,extent:u64) -> u64 {
+    let position=std.num.parse_f64(raw) ?? return extent
+    let size=std.num.parse_f64(display) ?? return extent
+    if !(position>=0.0 && position<size) {return extent}
+    (position*extent.to_f64()/size).to_u64()
+}
+
 priv fn layer_target(args:Vec<str>) -> str {
-    if args.len()!=5 {return "none"}
+    if args.len()!=7 || args[2]!="hit" {return "none"}
     let state:Composition=std.json.decode(args[1]) ?? return "none"
-    let x=std.num.parse_u64(args[3]) ?? return "none"
-    let y=std.num.parse_u64(args[4]) ?? return "none"
-    if args[2]=="hit" {
-        let i=state.layers.len()
-        while i>0 {
-            i-=1
-            let l=state.layers[i]
-            if x>=l.x && y>=l.y && x<l.x+l.width && y<l.y+l.height {return "$i"}
-        }
-        return "none"
+    let x=canvas_pixel(args[3],args[5],state.width)
+    let y=canvas_pixel(args[4],args[6],state.height)
+    if x>=state.width || y>=state.height {return "none"}
+    let i=state.layers.len()
+    while i>0 {
+        i-=1
+        let l=state.layers[i]
+        if x>=l.x && y>=l.y && x<l.x+l.width && y<l.y+l.height {return "$i"}
     }
-    resize_target(state,x,y)
+    return "none"
 }
 
 priv fn resize_target(state:Composition,x:u64,y:u64) -> str {
@@ -497,22 +502,18 @@ test "topmost caption wins and crowded resize controls stay hidden" {
     let layers: Vec<Layer> = []
     layers.push(caption(500,500,"center"))
     let state=Composition {width:500,height:500,selected:0,layers}
-    let args: Vec<str> = std.json.decode(r#"["target","","handle","16","16"]"#)?
-    args[1]=std.json.encode(state)
-    assert layer_target(args)=="resize"
+    assert resize_target(state,16,16)=="resize"
     state.layers.push(caption(500,500,"center"))
-    args[1]=std.json.encode(state)
-    assert layer_target(args)=="none"
-    args[2]="hit"
-    args[3]="250"
-    args[4]="250"
+    assert resize_target(state,16,16)=="none"
+    let args:Vec<str> = ["target",std.json.encode(state),"hit","125","125","250","250"]
     assert layer_target(args)=="1"
+    args[3]="-0.1"
+    assert layer_target(args)=="none"
+    args[3]="125"
+    args[5]="0"
+    assert layer_target(args)=="none"
     state.layers[1].width=250
-    args[1]=std.json.encode(state)
-    args[2]="handle"
-    args[3]="16"
-    args[4]="16"
-    assert layer_target(args)=="resize"
+    assert resize_target(state,16,16)=="resize"
 }
 
 priv fn bounded(value: u64, limit: u64) -> u64 {
@@ -571,6 +572,7 @@ test "one pixel resize does not replace the original image aspect" {
 priv struct CompositionUpdate {
     priv state: Composition,
     priv options: Vec<LayerLabel>,
+    priv strip: Option<LayerStrip>,
     priv label: Option<LayerLabel>,
     priv scale: str,
     priv picker: str,
@@ -612,7 +614,11 @@ priv fn layer_update(move state:Composition,args:Vec<str>,move removed:str) -> s
     let refocus=action=="remove" || action=="duplicate" || action=="previous" || action=="next"
     let picker="Choose layer, ${index+1} of $n"
     let scale=if index<n && (action=="style" || !options.is_empty()) {"${state.layers[index].scale}%"} else {""}
-    std.json.encode(CompositionUpdate {state,options,label,scale,picker,refocus,first:index==0,last:index+1==n,focus,release})
+    let strip:Option<LayerStrip> = match action {
+        "pair" | "caption" | "insert" | "remove" | "duplicate"=>.Some(layer_strip(state)),
+        _=>.None,
+    }
+    std.json.encode(CompositionUpdate {state,options,strip,label,scale,picker,refocus,first:index==0,last:index+1==n,focus,release})
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {
@@ -663,7 +669,7 @@ test "inserted image fits the free space in a landscape caption pair" {
     let copy:CompositionUpdate=std.json.decode(compose(["compose",std.json.encode(state),"duplicate","",""]))?
     assert copy.options[3].name=="4. Image copy"
     assert copy.state.layers[3].x==layer.x+layer.width/2
-    assert layer_target(["target",std.json.encode(copy.state),"handle","22","22"])=="resize"
+    assert resize_target(copy.state,22,22)=="resize"
 }
 
 priv fn compose(args: Vec<str>) -> str {

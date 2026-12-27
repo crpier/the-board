@@ -325,12 +325,19 @@ export function setupCanvas(board, browser) {
     draw();
     const current = state.layers[state.selected];
 
-    if (!current) {
-      chooser.replaceChildren();
-      focus(panel.querySelector('[value="caption"]'));
+    const refocus = chooser.contains(document.activeElement);
 
-      return;
+    if (change.strip) {
+      layerSelect.innerHTML = change.strip.options;
+      chooser.innerHTML = change.strip.buttons;
+
+      for (const thumb of chooser.querySelectorAll("canvas")) {
+        const layer = state.layers[thumb.parentElement.dataset.layer];
+        thumb.getContext("2d").drawImage(images.get(layer.image), 0, 0, thumb.width, thumb.height);
+      }
     }
+
+    if (!current) return focus(panel.querySelector('[value="caption"]'));
 
     if (change.scale) scaleLabel.textContent = field("scale").ariaValueText = change.scale;
 
@@ -338,37 +345,8 @@ export function setupCanvas(board, browser) {
 
     if (!change.options.length) return;
 
-    const refocus = chooser.contains(document.activeElement);
     previous.disabled = change.first;
     next.disabled = change.last;
-
-    // Retain the strip and its focus/scroll position through selection,
-    // numeric edits and every keyboard repeat. Only rebuild on structural edits.
-    if (chooser.childElementCount !== change.options.length) {
-      // A native picker gives direct access to every layer when the
-      // two-slot strip can no longer show all choices at once.
-      layerSelect.replaceChildren(...change.options.map((_, i) => new Option("", String(i))));
-      chooser.replaceChildren(
-        ...change.options.map((_, index) => {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.dataset.layer = String(index);
-          button.ariaPressed = String(index === state.selected);
-          const image = images.get(state.layers[index].image);
-
-          if (image) {
-            const thumb = document.createElement("canvas");
-            thumb.width = thumb.height = 48;
-            thumb.getContext("2d").drawImage(image, 0, 0, 48, 48);
-            button.append(thumb);
-          }
-
-          button.append(document.createElement("span"));
-
-          return button;
-        }),
-      );
-    }
 
     change.options.forEach((label, index) => {
       const button = chooser.children[index];
@@ -776,15 +754,14 @@ export function setupCanvas(board, browser) {
     const box = canvas.getBoundingClientRect();
 
     if (!event.target.matches("span")) {
-      const x = ((event.clientX - box.left) * canvas.width) / box.width;
-      const y = ((event.clientY - box.top) * canvas.height) / box.height;
-
       const index = board(
         "target",
         JSON.stringify(state),
         "hit",
-        String(Math.floor(x)),
-        String(Math.floor(y)),
+        String(event.clientX - box.left),
+        String(event.clientY - box.top),
+        String(box.width),
+        String(box.height),
       );
 
       if (index === "none") return;

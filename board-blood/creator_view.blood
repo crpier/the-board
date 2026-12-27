@@ -135,3 +135,30 @@ test "layer preview updates without renaming or rebuilding during styling" {
     assert creator_key(["creator-key","Escape","true","1"])=="cancel"
     assert creator_key(["creator-key","+","false","0"])=="ignore"
 }
+
+// Rebuild controls only on structural changes. Selection and typing preserve
+// the existing strip, including its focus and horizontal scroll position.
+@derive(std.Json)
+priv struct LayerStrip { priv buttons:str, priv options:str }
+
+priv fn layer_strip(state:Composition) -> LayerStrip {
+    let buttons=""
+    let options=""
+    for i in 0..state.layers.len() {
+        let preview=if state.layers[i].image=="" {""} else {r#"<canvas width="48" height="48"></canvas>"#}
+        buttons.push("<button type=\"button\" data-layer=\"$i\">$preview<span></span></button>")
+        options.push("<option value=\"$i\"></option>")
+    }
+    LayerStrip {buttons,options}
+}
+
+test "layer controls expose positions, never image handles or caption markup" {
+    let state=Composition {width:200,height:200,selected:0,layers:[caption(200,200,"center")]}
+    state.layers[0].text="<hidden>"
+    let strip=layer_strip(state)
+    assert !strip.buttons.contains("hidden") && !strip.buttons.contains("canvas")
+    state.layers[0].image="local-handle"
+    let image=layer_strip(state)
+    assert image.buttons.contains("canvas") && !image.buttons.contains("local-handle")
+    assert image.options==r#"<option value="0"></option>"#
+}
