@@ -10,7 +10,7 @@ export function bridge(module) {
     // Search plans carry separate creator and content patterns for up to 24 terms.
     const large =
       args[0] === "query" ||
-      (args[0] === "statement" && args[1] === "search") ||
+      args[0] === "statement" ||
       (args[0] === "view" && args[1] === "create");
 
     // Each one-character word may expand into both a word and a glyph record.

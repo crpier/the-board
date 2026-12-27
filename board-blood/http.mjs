@@ -7,21 +7,18 @@ const json = (data) => Response.json(data, { headers: { "Cache-Control": "privat
 class SearchError extends Error {}
 
 export function statement(db, board, action, values) {
-  const params = [];
-
   const raw = board("statement", action, values.q ?? "", values.tags ?? "", values.ai_tags ?? "");
 
   if (!raw.startsWith("{")) throw new SearchError(raw);
-  const plan = JSON.parse(raw);
+  const { sql, slots, ...plan } = JSON.parse(raw);
   const bindings = { submission: null, ...values, ...plan, boundary };
 
   if (plan.action === "template") bindings.digest ??= null;
 
-  const sql = board("query", plan.action).replace(/:(\w+)/g, (_, key) => {
+  const params = slots.map((key) => {
     if (!Object.hasOwn(bindings, key)) throw Error(`Missing ${key}`);
-    params.push(bindings[key]);
 
-    return "?";
+    return bindings[key];
   });
 
   return db.prepare(sql).bind(...params);
