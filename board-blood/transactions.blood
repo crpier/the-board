@@ -115,12 +115,6 @@ test "creator staging always requires a still even with optimization disabled" {
     assert !motion.still && motion.kind=="gif"
 }
 
-priv fn transaction(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let plan:WritePlan=std.json.decode(args[1]) ?? return "invalid"
-    plan_transaction(plan,args[2]=="true",args[3]=="resume",args[4]=="true")
-}
-
 priv fn plan_transaction(plan:WritePlan,creator:bool,resume:bool,submitted:bool) -> str {
     let receipt=plan.receipt!="" && submitted
     if (creator || resume) && !receipt {return "invalid"}
@@ -173,18 +167,15 @@ priv fn transaction_result(args:Vec<str>) -> str {
 
 test "creator staging and resumption never delete a referenced object" {
     let request: Vec<str> = std.json.decode(r#"["write-plan","template","template","true","100"]"#)?
-    let args: Vec<str> = std.json.decode(r#"["transaction","","true","template","true"]"#)?
-    args[1]=write_plan(request)
-    let stage:Transaction=std.json.decode(transaction(args))?
+    let upload:WritePlan=std.json.decode(write_plan(request))?
+    let stage:Transaction=std.json.decode(plan_transaction(upload,true,false,true))?
     assert std.json.encode(stage.steps)==r#"["inspect","receipt","reuse","reserve","retire","store","commit"]"#
     assert stage.sql=="creator-store" && stage.success=="staged"
     assert std.json.encode(stage.conflict)==r#"["receipt","reuse"]"#
     request[1]="resume-template"
     request[2]="resume"
-    args[1]=write_plan(request)
-    args[2]="false"
-    args[3]="resume"
-    let resume:Transaction=std.json.decode(transaction(args))?
+    let retry:WritePlan=std.json.decode(write_plan(request))?
+    let resume:Transaction=std.json.decode(plan_transaction(retry,false,true,true))?
     assert std.json.encode(resume.steps)==r#"["accepted","restore","commit"]"#
     assert resume.sql=="resume-template" && resume.success=="ready"
 }

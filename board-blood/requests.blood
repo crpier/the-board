@@ -100,17 +100,6 @@ priv fn write_plan(args:Vec<str>) -> str {
         fields:max_form_fields,characters:65536})
 }
 
-// Inspect the form shape before copying any untrusted text into Wasm.
-// The host measures UTF-16 code units and keeps the file stream opaque.
-priv fn form_shape(args:Vec<str>) -> str {
-    if args.len()!=7 {return "400"}
-    let plan:WritePlan=std.json.decode(args[1]) ?? return "400"
-    let fields=std.num.parse_u64(args[2]) ?? return "400"
-    let characters=std.num.parse_u64(args[3]) ?? return "400"
-    if fields>plan.fields || characters>plan.characters || args[6]=="true" {return "400"}
-    file_parts(plan,args[4],args[5]=="true")
-}
-
 priv fn file_parts(plan:WritePlan,files:str,named:bool) -> str {
     // Missing files defer to account and metadata errors, as in the
     // original inspect step. Malformed or excessive parts stop immediately.
@@ -122,34 +111,20 @@ priv fn file_parts(plan:WritePlan,files:str,named:bool) -> str {
 }
 
 test "multipart files must be unique, named file and allowed by the operation" {
-    let request: Vec<str> = std.json.decode(r#"["write-plan","publish","publish","true","100"]"#)?
-    let args: Vec<str> = std.json.decode(r#"["form-shape","","64","65536","1","true","false"]"#)?
-    args[1]=write_plan(request)
-    assert form_shape(args)=="file"
-    args[4]="2"
-    assert form_shape(args)=="400"
-    args[4]="1"
-    args[5]="false"
-    assert form_shape(args)=="400"
-    request[1]="edit"
-    request[2]="edit"
-    args[1]=write_plan(request)
-    args[5]="true"
-    assert form_shape(args)=="400"
-    args[4]="0"
-    assert form_shape(args)=="text"
-    args[6]="true"
-    assert form_shape(args)=="400"
-    args[6]="false"
-    args[3]="65537"
-    assert form_shape(args)=="400"
+    let publish:WritePlan=std.json.decode(write_plan(["write-plan","publish","publish","true","100"]))?
+    assert publish.fields==64 && publish.characters==65536
+    assert file_parts(publish,"1",true)=="file"
+    assert file_parts(publish,"2",true)=="400"
+    assert file_parts(publish,"1",false)=="400"
+    let edit:WritePlan=std.json.decode(write_plan(["write-plan","edit","edit","true","100"]))?
+    assert file_parts(edit,"1",true)=="400" && file_parts(edit,"0",false)=="text"
 }
 
 @derive(std.Json)
 priv struct ReadPlan { priv q: str, priv secondary: str, priv id: str, priv cursor: str }
 
 priv fn read_plan(args:Vec<str>) -> str {
-    if args.len()!=5 && args.len()!=6 {return "invalid"}
+    if args.len()!=6 {return "invalid"}
     let q=args[2].clone()
     if args[1]=="search" && args[3]!="" {
         if q!="" {q.push(" ")}
@@ -158,7 +133,7 @@ priv fn read_plan(args:Vec<str>) -> str {
     let secondary=""
     if args[1]=="profile" && args[4]=="" {secondary="profile-header"}
     if args[1]=="search" && args[4]=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
-    let id=if args.len()==6 {args[5].clone()} else {""}
+    let id=args[5].clone()
     std.json.encode(ReadPlan {q,secondary,id,cursor:args[4].clone()})
 }
 
@@ -215,14 +190,6 @@ priv fn bounded_identifier(value:str,limit:u64) -> bool {
 
 // Only these form values may reach SQL. Identity, timestamps, storage keys
 // and digests are supplied independently by the host.
-priv fn write_fields(args:Vec<str>) -> str {
-    if args.len()<3 || args.len()%2==0 {return "400"}
-    match parse_fields(args[1],args[2],args.view_of()[3..]) {
-        .Ok(data)=>std.json.encode(data),
-        .Err(reason)=>reason,
-    }
-}
-
 priv fn parse_fields(action:str,viewer:str,args:[str]) -> Result<WriteFields,str> {
     let data=WriteFields {submission:"",old_title:"",old_tags:"",revision:"",description:"",
         ocr:"",transcript:"",ai_tags:"",id:"",name:"",title:"",visibility:"",tags:"",details:"",reason:"",report:"",creator:false}
@@ -277,12 +244,15 @@ priv fn parse_fields(action:str,viewer:str,args:[str]) -> Result<WriteFields,str
 }
 
 test "write fields reject ambiguous audiences and ignore storage parameters" {
-    let args: Vec<str> = std.json.decode(r#"["write-fields","publish","owner","visibility","hidden","key","ignored","title","  title  "]"#)?
-    let data:WriteFields=std.json.decode(write_fields(args))?
-    assert data.title=="title" && data.visibility=="hidden" && !write_fields(args).contains("ignored")
-    args.push("visibility")
-    args.push("public")
-    assert write_fields(args)=="400"
+    let fields:Vec<str> = ["visibility","hidden","key","ignored","title","  title  "]
+    let data=match parse_fields("publish","owner",fields.view_of()) {
+        .Ok(value)=>value,
+        .Err(_)=>fail std.Malformed {at:0},
+    }
+    assert data.title=="title" && data.visibility=="hidden" && !std.json.encode(data).contains("ignored")
+    fields.push("visibility")
+    fields.push("public")
+    assert match parse_fields("publish","owner",fields.view_of()) { .Ok(_)=>false, .Err(reason)=>reason=="400" }
 }
 
 priv fn receipt_state(args:Vec<str>) -> str {

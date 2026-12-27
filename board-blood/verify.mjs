@@ -1699,7 +1699,7 @@ await test("relevance precedes chronology and a page boundary does not repeat re
 await test("format-only pages collapse matching copies before applying the cursor", () => {
   const { db, run, board } = setup();
   const q = "type:image type:image";
-  assert.equal(JSON.parse(board("read-plan", "search", q, "", "")).secondary, "");
+  assert.equal(JSON.parse(board("read-plan", "search", q, "", "", "")).secondary, "");
   assert.equal(
     JSON.parse(browser("continuation", "/search", "false", q, "", "p0")).endpoint,
     "search",
