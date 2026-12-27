@@ -5,6 +5,52 @@ const app = document.querySelector("#app");
 const status = document.querySelector("#status");
 let pending;
 
+// Native lazy loading may fetch several screenfuls ahead. Keep that traffic
+// out of the way of controls and on-demand islands, even after activation.
+function watchMedia(deferred) {
+  if (!deferred.size) return;
+  const main = app.querySelector("main");
+
+  const replaced = new MutationObserver(() => {
+    if (!app.contains(main)) stop();
+  });
+
+  const nearby = new IntersectionObserver(
+    (entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting || !target.isConnected) continue;
+        nearby.unobserve(target);
+
+        if (target.localName === "video") target.preload = "metadata";
+        else target.src = deferred.get(target);
+        deferred.delete(target);
+      }
+
+      if (!deferred.size) stop();
+    },
+    { rootMargin: "0px 0px 200px" },
+  );
+
+  function start() {
+    window.removeEventListener("scroll", start);
+
+    for (const media of deferred.keys()) nearby.observe(media);
+  }
+
+  function stop() {
+    window.removeEventListener("scroll", start);
+    deferred.clear();
+    replaced.disconnect();
+    nearby.disconnect();
+  }
+
+  // The rendered page can outlive both the opening read and its timeout.
+  replaced.observe(app, { childList: true });
+  window.addEventListener("scroll", start, { once: true, passive: true });
+
+  return start;
+}
+
 async function open(signal) {
   // A traversal needs the rows, but only the restoration pass may paint them.
   const returning = performance.getEntriesByType("navigation")[0]?.type === "back_forward";
@@ -26,13 +72,6 @@ async function open(signal) {
   if (view) {
     const deferred = new Map();
 
-    // Native lazy loading may fetch several screenfuls ahead. Give the first
-    // picture and the controls that bandwidth until the reader starts scrolling.
-    function releaseImages() {
-      for (const [image, src] of deferred) image.src = src;
-      deferred.clear();
-    }
-
     // Only the Worker supplies markup, from the same authorized rows. Parse
     // off-document so no unbound action can submit or start a media race.
     delete body.view;
@@ -46,16 +85,12 @@ async function open(signal) {
       first.fetchPriority = "high";
     }
 
-    for (const image of fragment.querySelectorAll("article img")) {
-      if (image === first) continue;
-      deferred.set(image, image.getAttribute("src"));
-      image.removeAttribute("src");
-    }
+    for (const media of fragment.querySelectorAll("article :is(img,video)")) {
+      if (media === first) continue;
+      deferred.set(media, media.getAttribute("src"));
 
-    window.addEventListener("scroll", releaseImages, { once: true, passive: true, signal });
-
-    for (const video of fragment.querySelectorAll("video")) {
-      if (video !== first) video.preload = "none";
+      if (media.localName === "video") media.preload = "none";
+      else media.removeAttribute("src");
     }
 
     // Native links and GET search work while the interaction code downloads.
@@ -67,12 +102,14 @@ async function open(signal) {
     app.setAttribute("aria-busy", "true");
     app.replaceChildren(fragment);
     status.replaceChildren();
+
+    const start = watchMedia(deferred);
+
     activate = () => {
-      releaseImages();
+      start?.();
 
       for (const control of controls) control.inert = false;
 
-      for (const video of app.querySelectorAll('video[preload="none"]')) video.preload = "metadata";
       app.removeAttribute("aria-busy");
     };
   }

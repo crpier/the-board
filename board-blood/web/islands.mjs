@@ -5,7 +5,9 @@ let loading;
 async function compile() {
   const [{ mountWasm }, module] = await Promise.all([
     import("/blood-dom.mjs"),
-    WebAssembly.compileStreaming(fetch("/islands.wasm", { signal: AbortSignal.timeout(15000) })),
+    WebAssembly.compileStreaming(
+      fetch("/islands.wasm", { priority: "high", signal: AbortSignal.timeout(15000) }),
+    ),
   ]);
 
   return { mountWasm, module };
