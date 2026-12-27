@@ -144,7 +144,7 @@ export async function copyMedia(board, card, signal) {
     },
     Manual: ({ dialog }) => manualCopy(board, dialog, url, signal),
     Receipt({ message, label, delay }) {
-      button.dataset.copied = String(setTimeout(clear, delay));
+      button.dataset.copied = String(window.setTimeout(clear, delay));
       receipt.textContent = message;
       button.dataset.success = label;
     },

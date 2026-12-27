@@ -593,6 +593,7 @@ async function mountPage({
       reports: page.reports,
     }),
   );
+
   const settings =
     mount.editor === "settings"
       ? await prepareSettings(rows[0]?.name ?? "", readSignal(signal))
@@ -705,6 +706,7 @@ async function mountPage({
 
   if (restoreError) showError(restoreError);
   else status.replaceChildren();
+
   if (page.reports.length) {
     page.reports = [];
     url.searchParams.delete("report");
@@ -738,7 +740,9 @@ async function mountPage({
   }
 
   closeSuggestions = attachSuggestions(app, board);
+
   if (mount.suffix) app.querySelector("#return").after(mount.suffix);
+
   if (mount.warm) void warmNext(board, id, page.random);
 
   const poll = app.querySelector("[data-poll-ms]");
@@ -755,6 +759,7 @@ async function mountPage({
   document.title = app.querySelector("h1")?.textContent || "The Board";
 
   if (version !== state.generation) return;
+
   if (mount.editor === "resume") {
     app.querySelector("#creator").replaceWith(composition);
     void creator.loadTemplate();
@@ -927,7 +932,7 @@ function offerUndo({ notice, duration, undo }, id) {
   action.onclick = async () => {
     if (
       !send("Restore")?.restore ||
-      dispatch({Restore:{owner,transferring:Boolean(activeQueue?.busy())}}) === "ignore"
+      dispatch({ Restore: { owner, transferring: Boolean(activeQueue?.busy()) } }) === "ignore"
     )
       return;
     const { visit } = state;
@@ -988,6 +993,7 @@ async function mutate(action, id, fields) {
       const focused = form?.contains(document.activeElement);
       menu?.hidePopover();
       form?.remove();
+
       const patch = board.plan(
         "receipt-patch",
         JSON.stringify({
@@ -998,10 +1004,14 @@ async function mutate(action, id, fields) {
           ),
         }),
       );
+
       const trigger = patch.before && card.querySelector(patch.before);
+
       if (trigger) trigger.before(note);
       else card.append(note);
+
       for (const selector of patch.remove) card.querySelector(selector)?.remove();
+
       if (patch.focus) focusTarget(card.querySelector(patch.focus));
     }
 
