@@ -10,7 +10,7 @@ Use Blood 0.0.25, Clang and `wasm-ld` 23, Node 26 and pnpm. Set
 `BLOOD_WASM_LD` if the matching linker is outside `PATH`. Build the native
 [codec](../board-codec/README.md) before the media test. With the codec prerequisites and root dependencies
 installed, `pnpm test:blood` from the repository root runs the compiler checks,
-builds the codec and all five Wasm targets, then runs the Node suite and
+builds the codec and all seven Wasm targets, then runs the Node suite and
 local Wrangler rehearsal. The Chromium suite below is separate.
 
 The [blood_web package](platform/README.md) provides the shared Wasm host,
@@ -21,7 +21,7 @@ files when verifying the release. The Cloudflare adapter stays server-side.
 
 The [settings and search islands](islands/README.md) use Anomaly's `web`
 package alongside the Board's local `blood_web` bindings. The same workspace
-builds all five targets. Its menu and confirmations use `web.View` static
+builds all seven targets. Its menu and confirmations use `web.View` static
 HTML in the main browser module, not a second runtime download. `sh build.sh`
 verifies the framework automatically. For direct compiler commands, prepare
 it first. If the compiler is missing, run
@@ -162,15 +162,16 @@ Post HTML uses only public, ready metadata, even for signed-in requests.
 The Worker skips session lookup for this shell and reads metadata alongside
 the HTML asset. HEAD needs neither read. Post data and media requests still
 resolve the viewer and enforce audience rules independently.
-Authorized Upload and Create visits load `dist/creator.wasm` alongside
+Authorized Upload and Create visits load `dist/uploads.wasm` and
+`dist/canvas.wasm` respectively alongside
 the route’s JavaScript adapter before showing the editor. A failed
 download can be retried. The compiled module is reused within the tab;
 upload queues share one instance per account and each new composition
 editor receives a fresh instance. `platform/runtime.mjs` runs the Wasm constructor
 once per instance and releases the input buffer even if dispatch fails.
 
-The browser, creator, server and converter targets import `env.web_reply`.
-The fifth target, `islands.wasm`, has no imports and uses the upstream
+The browser, creator, upload, server and converter targets import `env.web_reply`.
+`islands.wasm` has no imports and uses the upstream
 `bw_*` protocol described in the [islands guide](islands/README.md). `web_dispatch` takes a UTF-8
 input slice (at most 2 MiB). Blood lends the actual reply bytes to the host
 for the duration of a synchronous call. The bridge reads at most 16 MiB,
@@ -180,7 +181,12 @@ An empty reply is an unknown operation, not a successful empty string.
 package the JavaScript bridge and Wasm targets together; do not mix versions
 across a release. Test a previously installed share receiver after an update.
 
-The phone receiver loads only `creator.wasm` for incoming shares.
+The current phone receiver uses `uploads.wasm`, with no Canvas imports.
+Keep `creator.wasm` at the old URL for previously installed service workers.
+This seventh target is a zero-import adapter for the original `board_dispatch`
+caller-owned buffer. It delegates only `share-policy`, `receive` and
+`share-failure` to the same Blood logic. `verify-receiver.mjs` exercises the
+old binary interface. This supports incoming shares, not old open editor tabs.
 Blood limits the multipart stream to 101 MiB including framing, then
 checks the 100 MiB file total. If the device receiver misses `/share-target`,
 the server responds with 503 and recovery instructions before reading the
@@ -241,8 +247,8 @@ Upload and creator transfers bind to the account that started them.
 1. `history.blood`, `return_trail.blood` and `discovery.blood` decide which
    visits to intercept, which return links to trust, and where a step lands.
    `page_read.blood` reconciles responses, while `page_mount.blood` chooses
-   the editor, publication handoff and report target. `visits.blood` supplies
-   loading and recovery views. The browser owns actual history entries.
+   the editor, publication handoff and report target. `visits.blood` renders recovery with the reconciled identity.
+   `reading.blood` bounds replay and corrects late layout shifts. The browser owns actual history entries.
 2. `card_events.blood` tracks selection, shortcut chords and swipe state.
    `motion.blood`, `presentation.blood` and `card_travel.blood` project layout
    samples into animations. `autoplay.blood` tracks the active player and
@@ -537,8 +543,8 @@ tab-local files detached until a fresh read confirms their owner.
 
 ### Storage maintenance
 
-`jobs.blood` selects the page query and outcome writes for reclamation and
-explicit fingerprint backfill. `jobs.mjs` runs the storage operation per row;
+`maintenance.blood` compiles the ordered lease, cursor, object and backfill
+plans and prepares SQL once per plan. `jobs.blood` supplies job policy. `jobs.mjs` runs the storage operation per row;
 a storage failure does not skip later rows, but a database error stops the
 page. Scheduled maintenance does not implicitly start a backfill.
 
@@ -792,7 +798,7 @@ also clamps seeks to the known duration and formats the playback clock.
 Pause and seek completion refresh the slider between playback ticks. Focused
 sliders accept session letters while retaining native arrow keys. A guest
 must activate the report link explicitly to start sign-in. Browser
-APIs drive playback. `playback.blood` tracks the owner and attempt number
+APIs drive playback. `autoplay.blood` tracks the owner and attempt number
 for each mounted list. Keyboard selection (including a still image) or
 explicit playback holds priority until scrolling. An audible autoplay
 rejection can retry muted once; a later pause, owner change or page exit

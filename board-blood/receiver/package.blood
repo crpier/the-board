@@ -1,0 +1,7 @@
+Package {
+    name: "board_receiver"
+    entry: "board_receiver.dispatch"
+    deps: [Dep { name: "board_blood" }]
+    caps: []
+    ffi: Ffi { symbols: ["board_dispatch"] }
+}

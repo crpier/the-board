@@ -5,7 +5,7 @@ async function save(request) {
   let board;
 
   try {
-    board = bridge(await WebAssembly.compileStreaming(fetch("/creator.wasm")));
+    board = bridge(await WebAssembly.compileStreaming(fetch("/uploads.wasm")));
     const mime = request.headers.get("content-type") ?? "";
     const policy = storagePlan(board, "share-policy", mime, Boolean(request.body));
     let remaining = policy.limit;

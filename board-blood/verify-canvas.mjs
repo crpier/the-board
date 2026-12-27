@@ -7,7 +7,7 @@ await test("creator Wasm measures graphemes once per caption and paints in layer
   globalThis.matchMedia = () => ({ matches: false });
   t.after(() => delete globalThis.matchMedia);
   const { canvasBridge } = await import("./web/creator.mjs");
-  const wasm = new WebAssembly.Module(readFileSync(new URL("dist/creator.wasm", import.meta.url)));
+  const wasm = new WebAssembly.Module(readFileSync(new URL("dist/canvas.wasm", import.meta.url)));
   const calls = [];
   const advances = [];
 

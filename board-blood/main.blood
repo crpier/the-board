@@ -81,10 +81,34 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
         "template-field" => template_field(args),
         "publication" => publication_event(args),
         "paint" => paint_caption(args),
+        "upload-receipt" => upload_receipt(args),
+        _=>"",
+    }
+}
+
+priv fn receiver_operation(args:Vec<str>) -> str {
+    if args.len()<2 {return ""}
+    match args[0] {
         "receive" => share_receipt(args),
-        "stored-blobs" => stored_blobs(args[1]),
         "share-policy" => share_policy(args),
         "share-failure" => share_failure(args[1]),
+        _=>"",
+    }
+}
+
+pub fn receive_share(input:[u8]) -> str {
+    let text=std.text.from_utf8_slice(input) ?? return ""
+    let args:Vec<str> = std.json.decode(text) ?? return ""
+    receiver_operation(args)
+}
+
+pub fn upload(input:[u8]) -> str {
+    let text=std.text.from_utf8_slice(input) ?? return ""
+    let args:Vec<str> = std.json.decode(text) ?? return ""
+    if args.len()<2 {return ""}
+    match args[0] {
+        "receive" | "share-policy" | "share-failure" => receiver_operation(args),
+        "stored-blobs" => stored_blobs(args[1]),
         "pending-share" => pending_share(args),
         "inbox" => inbox(args),
         "draft-write" => draft_write(args[1]),

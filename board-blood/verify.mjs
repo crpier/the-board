@@ -86,17 +86,18 @@ await test("control plans preserve native focusability and unchanged live text",
   );
 });
 
-await test("only the creator imports canvas operations; every target imports one reply sink", () => {
+await test("only the creator imports canvas operations; each dispatcher imports one reply sink", () => {
   for (const path of [
     "dist/board.wasm",
-    "dist/creator.wasm",
+    "dist/canvas.wasm",
+    "dist/uploads.wasm",
     "server/worker.wasm",
     "offline/convert.wasm",
   ]) {
     const module = new WebAssembly.Module(readFileSync(new URL(path, import.meta.url)));
     const expected = ["web_reply"];
 
-    if (path === "dist/creator.wasm") expected.push("canvas_advance", "canvas_font", "canvas_line");
+    if (path === "dist/canvas.wasm") expected.push("canvas_advance", "canvas_font", "canvas_line");
 
     const imports = WebAssembly.Module.imports(module).map(
       ({ module, kind, name }) => `${module}:${kind}:${name}`,
@@ -156,11 +157,18 @@ await test("Wasm replies are borrowed synchronously, bounded and cleared on ever
 
 await test("browser and Worker exports only dispatch their own operations", () => {
   const creator = bridge(
-    new WebAssembly.Module(readFileSync(new URL("dist/creator.wasm", import.meta.url))),
+    new WebAssembly.Module(readFileSync(new URL("dist/canvas.wasm", import.meta.url))),
   );
 
   assert.equal(creator("template-intent", "load", "base", "false", "1"), "/base/base");
-  assert.equal(creator("receive", "[]", "batch", "1", "[]"), "Choose at least one file.");
+
+  const upload = bridge(
+    new WebAssembly.Module(readFileSync(new URL("dist/uploads.wasm", import.meta.url))),
+  );
+
+  assert.throws(() => creator("receive", "[]", "batch", "1", "[]"), /Unknown operation/);
+  assert.throws(() => upload("template-intent", "load", "base", "false", "1"), /Unknown operation/);
+  assert.equal(upload("receive", "[]", "batch", "1", "[]"), "Choose at least one file.");
   assert.throws(() => browser("receive", "[]", "batch", "1", "[]"), /Unknown operation/);
   assert.throws(
     () => browser("template-intent", "load", "base", "false", "1"),

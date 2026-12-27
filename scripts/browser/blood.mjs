@@ -1240,7 +1240,7 @@ try {
     await page.keyboard.press("Escape");
     await page.setViewportSize(viewport);
     await page.route(
-      "**/creator.wasm",
+      "**/uploads.wasm",
       (route) => route.fulfill({ status: 503, body: "Unavailable" }),
       { times: 1 },
     );
@@ -1813,7 +1813,7 @@ try {
     assert.equal(await page.evaluate(() => history.length), depth);
     assert.deepEqual(stages, []);
     await page.route(
-      "**/creator.wasm",
+      "**/canvas.wasm",
       (route) => route.fulfill({ status: 503, body: "Unavailable" }),
       { times: 1 },
     );

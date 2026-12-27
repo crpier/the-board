@@ -134,7 +134,7 @@ function reconcile(viewer, admin, check) {
 }
 
 let creator;
-let creatorModule;
+const editorModules = new Map();
 let uploadEngine;
 
 const queues = new Map();
@@ -498,8 +498,8 @@ async function load(initial = [], background = false, published) {
 async function editorAssets(adapter, signal) {
   const [host, module] = await Promise.all([
     adapter === "uploads" ? import("./uploads.mjs") : import("./creator.mjs"),
-    creatorModule ??
-      WebAssembly.compileStreaming(fetch("/creator.wasm", { signal: readSignal(signal) })),
+    editorModules.get(adapter) ??
+      WebAssembly.compileStreaming(fetch(`/${adapter}.wasm`, { signal: readSignal(signal) })),
   ]);
 
   return { host, module };
@@ -579,7 +579,7 @@ async function mountPage({
     const { host: adapter, module } = await (assets ?? editorAssets(mount.asset, signal));
 
     if (signal.aborted || version !== state.generation) return;
-    creatorModule = module;
+    editorModules.set(mount.asset, module);
     await adapter.prepareFont?.(readSignal(signal));
 
     if (signal.aborted || version !== state.generation) return;
@@ -758,7 +758,7 @@ async function mountPage({
     app.querySelector("#creator").replaceWith(composition);
     void creator.loadTemplate();
   } else if (mount.editor === "create") {
-    creator = host.setupCanvas(creatorModule, board);
+    creator = host.setupCanvas(editorModules.get(mount.asset), board);
     composition = app.querySelector("#creator");
   } else if (mount.editor === "upload") {
     const { selection } = page;
@@ -773,7 +773,7 @@ async function mountPage({
       return;
     }
 
-    uploadEngine ??= bridge(creatorModule);
+    uploadEngine ??= bridge(editorModules.get(mount.asset));
 
     activeQueue = host.uploads(
       uploadEngine,

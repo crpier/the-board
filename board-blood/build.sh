@@ -7,7 +7,9 @@ build() {
   blood build "$1" --release --opt z --emit cdylib --target wasm32-unknown-unknown -o "$2"
 }
 build board_browser.dispatch dist/board.wasm
-build board_canvas.dispatch dist/creator.wasm
+build board_canvas.dispatch dist/canvas.wasm
+build board_upload.dispatch dist/uploads.wasm
+build board_receiver.dispatch dist/creator.wasm
 build board_server.dispatch server/worker.wasm
 build board_offline.dispatch offline/convert.wasm
 build board_islands.root dist/islands.wasm
