@@ -1,25 +1,30 @@
 namespace board_blood
 
+priv const detail_article:str="article:has(>h1)"
+
 // Compile delegation once, not once per card or focus change. The native
 // popover keeps its draft, focus restoration and Escape behavior.
 @derive(Copy,std.Json)
-priv enum ReportEvent { click, focusin }
+priv enum PresentationNode { app, window }
 
 @derive(Copy,std.Json)
 priv enum ReportAction { disclose, remember }
 
 @derive(std.Json)
-priv struct ReportBinding {
-    priv event:ReportEvent,
-    priv action:ReportAction,
-    priv target:str="app",
-}
-
-@derive(std.Json)
 priv struct Presentation {
-    priv events:Vec<ReportBinding>,
-    priv travel:Vec<TravelBinding>,
-    priv release:str=release_animation,
+    priv visit:VisitBindings=VisitBindings {},
+    priv focus:Vec<VisitFocus>,
+    priv returning:Vec<VisitFocus>,
+    priv events:Vec<blood_web.Subscription<PresentationNode,ReportAction>>,
+    priv travel:Vec<blood_web.Subscription<PresentationNode,TravelEvent>>,
+    priv key:Vec<TravelCommand>,
+    priv drag:Vec<TravelCommand>,
+    priv instant:Vec<TravelCommand>,
+    priv cards:str="article[data-post]",
+    priv outgoing_detail:str=detail_article,
+    priv detail:str="article[data-post]:has(>h1)",
+    priv heading:str="main > h1",
+    priv media:str="img",
     priv menu:str=".template-menu",
     priv remember:str=".template-menu :is(input,select,summary)",
     priv summary:str=":is(.template-menu,.commands):popover-open [data-report] > summary",
@@ -29,10 +34,14 @@ priv struct Presentation {
 }
 
 priv fn presentation() -> Presentation {
-    Presentation {travel:travel_bindings(),events:[
-        ReportBinding {event:.click,action:.disclose},
-        ReportBinding {event:.focusin,action:.remember},
-    ]}
+    Presentation {
+        focus:focus_order(false),returning:focus_order(true),travel:travel_bindings(),
+        key:travel_step(.key),drag:travel_step(.gesture),instant:travel_step(.instant),
+        events:[
+            blood_web.Subscription {target:.app,event:.click,action:.disclose},
+            blood_web.Subscription {target:.app,event:.focusin,action:.remember},
+        ],
+    }
 }
 
 // A mount sends just the cached dimensions in image order. URLs never cross

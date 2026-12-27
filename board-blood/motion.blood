@@ -61,8 +61,8 @@ priv struct StepSample {
     priv before:f64,
     priv after:f64,
     priv interrupted:bool,
-    priv dragged:i64,
-    priv translate:str,
+    priv dragged:i64= -1,
+    priv translate:str="",
     priv cards:Vec<CardBounds>,
 }
 
@@ -214,14 +214,18 @@ test "arrivals prefer shared media, fall back to a heading and limit frame stret
     assert translate[0]=="0.0px 48.0px"
 }
 
+@derive(Copy,std.Json,std.Eq)
+priv enum DragCommit {next, previous}
+
 @derive(std.Json)
-priv struct CardDrag {priv translate:str, priv commit:str}
+priv struct CardDrag {priv translate:str, priv commit:Option<DragCommit>}
 
 priv fn drag_feedback(args:Vec<str>) -> str {
     let x=std.num.parse_f64(args[1]) ?? 0.0
     let commit=args.len()==3 && args[2]=="true" && (x<= -18.0 || x>=18.0)
     let lift=if !commit {0.0} else if x<0.0 {(x+18.0)*2.0} else {(x-18.0)*2.0}
-    std.json.encode(CardDrag {translate:"${pixels(x)} ${pixels(lift)}",commit:if !commit {""} else if x<0.0 {"next"} else {"previous"}})
+    let direction:Option<DragCommit>=if !commit {.None} else if x<0.0 {.Some(.next)} else {.Some(.previous)}
+    std.json.encode(CardDrag {translate:"${pixels(x)} ${pixels(lift)}",commit:direction})
 }
 
 // Read the card's top *after* applying the lift.
@@ -237,8 +241,8 @@ priv fn drag_marker(args:Vec<str>) -> str {
 
 test "drag commitment requires a neighbor and keeps the marker inside the lifted card" {
     let next:CardDrag=std.json.decode(drag_feedback(["drag-feedback","-28","true"]))?
-    assert next.commit=="next" && next.translate=="-28.0px -20.0px"
+    assert next.commit==.Some(.next) && next.translate=="-28.0px -20.0px"
     let blocked:CardDrag=std.json.decode(drag_feedback(["drag-feedback","-28","false"]))?
-    assert blocked.commit=="" && blocked.translate=="-28.0px 0.0px"
+    assert blocked.commit.is_none() && blocked.translate=="-28.0px 0.0px"
     assert drag_marker(["drag-marker","300","600","200","100"])=="172.0px"
 }

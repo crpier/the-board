@@ -3,10 +3,42 @@ namespace board_blood
 // Never move a hit target between pointerdown and pointerup. Pause at
 // the sampled time, and only resume after the last held pointer leaves.
 @derive(Copy,std.Json)
-priv enum TravelEvent { pointerdown, pointerup, pointercancel, blur, wheel, resize }
+priv enum TravelEvent { press, release, blur, interrupt }
 
-@derive(Copy,std.Json,std.Eq)
-priv enum TravelAction { keep, pause, play, cancel }
+// These commands run synchronously. Capture painted coordinates (including
+// the drag release) before cancellation; scroll from the settled position;
+// take one final layout sample for the bridge. Reduced motion needs neither
+// measurement batch, but must still settle an interrupted step.
+@derive(std.Json)
+priv enum TravelCommand {
+    Capture,
+    Residual {id:str},
+    Cancel,
+    Scroll,
+    Bridge,
+    Freeze,
+    Resume,
+}
+
+@derive(Copy)
+priv enum TravelMode {key, gesture, instant}
+
+priv fn travel_step(mode:TravelMode) -> Vec<TravelCommand> {
+    match mode {
+        .instant=>[.Cancel,.Scroll],
+        .key=>[.Capture,.Cancel,.Scroll,.Bridge],
+        .gesture=>[.Capture,.Residual {id:release_animation},.Cancel,.Scroll,.Bridge],
+    }
+}
+
+test "travel captures a drag before cancellation and bridges only after the scroll" {
+    let drag=travel_step(.gesture)
+    assert drag[0] is .Capture && drag[1] is .Residual {id:release_animation}
+    assert drag[2] is .Cancel && drag[3] is .Scroll && drag[4] is .Bridge
+    assert travel_step(.key)[1] is .Cancel
+    let instant=travel_step(.instant)
+    assert instant.len()==2 && instant[0] is .Cancel && instant[1] is .Scroll
+}
 
 @derive(std.Json)
 priv struct TravelInput {
@@ -18,23 +50,23 @@ priv struct TravelInput {
 @derive(std.Json)
 priv struct TravelControl {
     priv held:Vec<i64> = [],
-    priv action:TravelAction,
+    priv commands:Vec<TravelCommand> = [],
 }
 
 priv fn travel_control(held:Vec<i64>,event:TravelEvent,pointer:i64) -> TravelControl {
     match event {
-        .blur=>TravelControl {action:.play},
-        .pointerdown=>{
-            let next=TravelControl {held:held.clone(),action:.pause}
+        .blur=>TravelControl {commands:[.Resume]},
+        .press=>{
+            let next=TravelControl {held:held.clone(),commands:[.Freeze]}
             if !held.contains(pointer) {next.held.push(pointer)}
             next
         },
-        .pointerup | .pointercancel=>{
+        .release=>{
             let remaining=held.filter { id => id!=pointer }
             let resume=remaining.is_empty() && !held.is_empty()
-            TravelControl {held:remaining,action:if resume {.play} else {.keep}}
+            TravelControl {held:remaining,commands:if resume {[.Resume]} else {[]}}
         },
-        .wheel | .resize=>TravelControl {action:.cancel},
+        .interrupt=>TravelControl {commands:[.Cancel]},
     }
 }
 
@@ -44,27 +76,29 @@ priv fn travel_event(raw:str) -> str {
 }
 
 test "travel ignores unrelated release, supports multiple pointers and resets on blur" {
-    let first=travel_control([],.pointerdown,1)
-    assert first.action==.pause
-    let second=travel_control(first.held,.pointerdown,2)
-    let repeated=travel_control(second.held,.pointerdown,2)
+    let first=travel_control([],.press,1)
+    assert first.commands[0] is .Freeze
+    let second=travel_control(first.held,.press,2)
+    let repeated=travel_control(second.held,.press,2)
     assert repeated.held.len()==2
-    let remaining=travel_control(second.held,.pointercancel,1)
-    assert remaining.action==.keep && remaining.held.len()==1
-    assert travel_control(remaining.held,.pointerup,1).action==.keep
-    assert travel_control(remaining.held,.pointerup,2).action==.play
+    let remaining=travel_control(second.held,.release,1)
+    assert remaining.commands.is_empty() && remaining.held.len()==1
+    assert travel_control(remaining.held,.release,1).commands.is_empty()
+    assert travel_control(remaining.held,.release,2).commands[0] is .Resume
     let blur=travel_control(remaining.held,.blur,0)
-    assert blur.action==.play && blur.held.is_empty()
-    assert travel_control(remaining.held,.wheel,0).action==.cancel
+    assert blur.commands[0] is .Resume && blur.held.is_empty()
+    assert travel_control(remaining.held,.interrupt,0).commands[0] is .Cancel
 }
 
-@derive(Copy,std.Json)
-priv struct TravelBinding {priv event:TravelEvent, priv capture:bool=false}
-
-priv fn travel_bindings() -> Vec<TravelBinding> {
-    [TravelBinding {event:.pointerdown,capture:true}, TravelBinding {event:.pointerup,capture:true},
-        TravelBinding {event:.pointercancel,capture:true}, TravelBinding {event:.blur},
-        TravelBinding {event:.wheel}, TravelBinding {event:.resize}]
+priv fn travel_bindings() -> Vec<blood_web.Subscription<PresentationNode,TravelEvent>> {
+    [
+        blood_web.Subscription {target:.window,event:.pointerdown,action:.press,capture:true,passive:true},
+        blood_web.Subscription {target:.window,event:.pointerup,action:.release,capture:true,passive:true},
+        blood_web.Subscription {target:.window,event:.pointercancel,action:.release,capture:true,passive:true},
+        blood_web.Subscription {target:.window,event:.blur,action:.blur,passive:true},
+        blood_web.Subscription {target:.window,event:.wheel,action:.interrupt,passive:true},
+        blood_web.Subscription {target:.window,event:.resize,action:.interrupt,passive:true},
+    ]
 }
 
 // CSSOM serializes the computed translation of a released drag in px.

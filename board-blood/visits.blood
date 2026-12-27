@@ -14,25 +14,43 @@ priv struct VisitSnapshot {
     priv reduced:bool=false,
 }
 
-// A delayed mount is one transaction: an overlay alone needs teardown,
-// and only a queue mount is allowed to insert a sibling of the live tabs.
+// Select the live handles once. In particular, never look up the blocked
+// nodes again after mounting a shell: the new screen may already be live.
 @derive(std.Json)
-priv enum VisitMount {
+priv struct VisitBindings {
+    priv outgoing:str="main",
+    priv nav:str="nav",
+    priv layers:str=":popover-open",
+    priv tabs:str=".review-tabs:focus-within",
+    priv queue:str=r#"[aria-busy="true"]"#,
+    priv heading:str="[data-loading-queue]",
+}
+
+@derive(Copy,std.Json)
+priv enum VisitNode {heading, nav, outgoing}
+
+@derive(std.Json)
+priv enum VisitCommand {
+    Depart {selector:str, animations:Vec<CardMotion>},
+    Controls {changes:Vec<blood_web.Control<VisitNode>>},
+    Inert {value:bool},
+    Busy {value:Option<str>},
     Overlay {html:str},
+    Dismiss,
+    RemoveBlocked,
     Queue {heading:str, html:str},
     Replace {html:str},
+    Back {selector:str},
+    Scroll {top:u64},
 }
 
 @derive(std.Json)
 priv struct VisitPlan {
     priv delay:u64=160,
-    priv label:str="",
-    priv blocked:str="",
-    priv depart:str="",
-    priv animations:Vec<CardMotion> = [],
-    priv focus:bool=false,
-    priv mount:VisitMount,
-    priv scroll:bool,
+    priv blocked:Option<str> = .None,
+    priv begin:Vec<VisitCommand> = [],
+    priv slow:Vec<VisitCommand> = [],
+    priv release:Vec<VisitCommand> = [],
 }
 
 priv fn visit_back(cancellable:bool) -> str {
@@ -72,25 +90,40 @@ priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
 
 priv fn pending_visit(s:VisitSnapshot) -> VisitPlan {
     let shared=s.transition.shared.is_some()
+    let plan=VisitPlan {}
+    if !shared && !s.reduced {
+        let frames=CardFrames {translate:["0 0","${pixels(-s.transition.direction*12.0)} 0"],opacity:["1","0.7"]}
+        let options=MotionOptions {duration:135,fill:"forwards",easing:"ease-out"}
+        plan.begin.push(.Depart {selector:detail_article,animations:[CardMotion {index:0,frames,options}]})
+    }
     let label=if s.queue!="" {"Loading ${s.queue}…"} else {"Loading…"}
-    let mount:VisitMount=if shared {
-        .Overlay {html:visit_shell(s.detail,true,s.back)}
+    if s.tabs {
+        plan.blocked=.Some(":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])")
+        if s.heading {
+            plan.begin.push(.Controls {changes:[blood_web.Control {target:.heading,text:.Some(label.clone())}]})
+        }
+    } else if s.focused {
+        // Move focus before blocking its old owner.
+        plan.begin.push(.Controls {changes:[blood_web.Control {target:.nav,tabIndex:.Some(-1),focus:.Some(true)}]})
+    }
+    plan.begin.push(.Inert {value:true})
+    plan.begin.push(.Busy {value:.Some("true")})
+
+    if shared {
+        plan.slow.push(.Overlay {html:visit_shell(s.detail,true,s.back)})
+        plan.release.push(.Dismiss)
     } else if s.tabs {
         let heading=if s.heading {""} else {"<h1 data-loading-queue>${escape(label)}</h1>"}
-        .Queue {heading,html:visit_back(s.back)}
+        plan.slow.push(.RemoveBlocked)
+        plan.slow.push(.Controls {changes:[blood_web.Control {target:.outgoing,ariaBusy:.Some(true)}]})
+        plan.slow.push(.Queue {heading,html:visit_back(s.back)})
     } else {
-        .Replace {html:visit_shell(s.detail,false,s.back)}
+        plan.slow.push(.Replace {html:visit_shell(s.detail,false,s.back)})
     }
-    let plan=VisitPlan {mount,scroll:!shared,focus:s.focused && !s.tabs}
-    if !shared && !s.reduced {
-        plan.depart="article:has(>h1)"
-        let frames=CardFrames {translate:["0 0","${pixels(-s.transition.direction*12.0)} 0"],opacity:["1","0.7"]}
-        plan.animations.push(CardMotion {index:0,frames,options:MotionOptions {duration:135,fill:"forwards",easing:"ease-out"}})
-    }
-    if s.tabs {
-        plan.blocked=":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])"
-        plan.label=label
-    }
+    if s.back {plan.slow.push(.Back {selector:".cancel-visit"})}
+    if !shared {plan.slow.push(.Scroll {top:0})}
+    plan.release.push(.Inert {value:false})
+    plan.release.push(.Busy {value:.None})
     plan
 }
 
@@ -106,54 +139,63 @@ priv struct VisitFocus {
     priv selector:str,
     priv card:bool=false,
     priv block:str="",
-    priv tab:bool=false,
+    priv native:str="",
 }
 
 priv fn focus_order(return_link:bool) -> Vec<VisitFocus> {
     let order:Vec<VisitFocus> = [VisitFocus {card:true,selector:":is(h2,h3) a"}]
     if return_link {order.push(VisitFocus {selector:"[data-opener]",block:"nearest"})}
     for selector in ["[data-visit-focus]","main h1","main h2","main"] {
-        order.push(VisitFocus {selector:selector.clone(),tab:true})
+        order.push(VisitFocus {selector:selector.clone(),native:"a,button,input"})
     }
     order
 }
 
 test "focus prefers the precise card, revealing a return link only when declared" {
     let order=focus_order(true)
-    assert order[0].card && !order[0].tab
+    assert order[0].card && order[0].native==""
     assert order[1].selector=="[data-opener]" && order[1].block=="nearest"
     let fallback=focus_order(false)
-    assert fallback[1].selector=="[data-visit-focus]" && fallback[1].tab
+    assert fallback[1].selector=="[data-visit-focus]" && fallback[1].native.contains("input")
 }
 
 test "pending queue headings escape visible text and preserve focused tabs across visits" {
     let s=VisitSnapshot {transition:ScreenTransition {direction:0.0},queue:"<queue>",tabs:true,back:true,focused:true}
     let pending=pending_visit(s)
-    let .Queue {heading,html}=pending.mount else {assert false; return}
-    assert heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
+    let .Queue {heading,html}=pending.slow[2] else {assert false; return}
+    assert heading.contains("Loading &lt;queue&gt;…") && (pending.blocked ?? "").contains(".review-tabs")
     assert html.contains("cancel-visit") && !html.contains("placeholder")
-    assert !pending.focus && pending.scroll
+    assert pending.begin[1] is .Inert {value:true}
+    assert pending.slow[0] is .RemoveBlocked
+    assert pending.slow[3] is .Back {..} && pending.slow[4] is .Scroll {..}
     s.heading=true
     s.back=false
     let repeated=pending_visit(s)
-    let .Queue {heading:next,html:back}=repeated.mount else {assert false; return}
-    assert next=="" && back=="" && repeated.label=="Loading <queue>…"
+    let .Queue {heading:next,html:back}=repeated.slow[2] else {assert false; return}
+    let .Controls {changes}=repeated.begin[1] else {assert false; return}
+    assert next=="" && back=="" && changes[0].text==.Some("Loading <queue>…")
+    assert repeated.slow[3] is .Scroll {..}
 }
 
 test "shared openings keep the outgoing layout and reduced motion skips departure" {
     let shared=SharedMedia {source:"post",top:20.0}
     let s=VisitSnapshot {transition:ScreenTransition {direction:1.0,shared:.Some(shared)},detail:true,focused:true}
     let overlay=pending_visit(s)
-    let .Overlay {html}=overlay.mount else {assert false; return}
-    assert overlay.focus && !overlay.scroll && overlay.animations.is_empty()
+    let .Overlay {html}=overlay.slow[0] else {assert false; return}
+    let .Controls {changes}=overlay.begin[0] else {assert false; return}
+    assert changes[0].focus==.Some(true) && changes[0].tabIndex==.Some(-1)
+    assert overlay.begin[1] is .Inert {value:true}
+    assert overlay.slow.len()==1 && overlay.release[0] is .Dismiss
+    assert overlay.release[1] is .Inert {value:false}
     assert html.contains("Loading meme…") && !html.contains("placeholder") && !html.contains("cancel-visit")
     s.transition.shared=.None
     let shell=pending_visit(s)
-    let .Replace {html:replacement}=shell.mount else {assert false; return}
-    assert shell.scroll && replacement.contains("placeholder") && shell.depart!=""
-    assert shell.animations[0].frames.translate[1]=="-12.0px 0"
+    let .Replace {html:replacement}=shell.slow[0] else {assert false; return}
+    assert shell.slow[1] is .Scroll {..} && replacement.contains("placeholder")
+    let .Depart {animations,..}=shell.begin[0] else {assert false; return}
+    assert animations[0].frames.translate[1]=="-12.0px 0"
     s.reduced=true
-    assert pending_visit(s).animations.is_empty()
+    assert pending_visit(s).begin[0] is .Controls {..}
 }
 
 // A missing page says nothing about the identity behind retained drafts.
