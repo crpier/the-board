@@ -13,6 +13,24 @@ priv fn editor_deadline(operation:str) -> str {
     }
 }
 
+// A replacement card may have switched between inline and overflow actions.
+// Don't steal focus if the user moved on while a write was completing.
+priv fn editor_restore(args:Vec<str>) -> str {
+    if args.len()!=3 || args[2]!="true" {return "skip"}
+    if args[1]=="true" {return "trigger"}
+    "button"
+}
+
+priv fn editor_reveal(args:Vec<str>) -> str {
+    if args.len()!=5 {return "skip"}
+    let top=std.num.parse_f64(args[1]) ?? return "skip"
+    let bottom=std.num.parse_f64(args[2]) ?? return "skip"
+    let nav=std.num.parse_f64(args[3]) ?? 0.0
+    let height=std.num.parse_f64(args[4]) ?? return "skip"
+    if top<std.num.max(0.0,nav) || bottom>height {return "center"}
+    "skip"
+}
+
 // A protected edit remembers only the first requested destination. Reloads
 // and cross-origin departures use the browser's native unload warning.
 priv fn editor_navigation(args:Vec<str>) -> str {
@@ -31,6 +49,20 @@ test "dirty Back retains the first destination and submission locks until confir
     assert editor_navigation(args)=="block"
     args[4]="reload"
     assert editor_navigation(args)=="native"
+}
+
+// A failed source read stays in the editor and can be retried. A failed
+// initial details read never enables editing the stale card snapshot.
+priv fn editor_read_error(args:Vec<str>) -> str {
+    if args.len()!=4 {return "null"}
+    let timeout=args[2]=="TimeoutError"
+    let message=match args[1] {
+        "source" if timeout=>"Source check timed out.",
+        "source"=>"Couldn’t verify the source image.",
+        _ if timeout=>"Loading timed out.",
+        _=>args[3].clone(),
+    }
+    std.json.encode(message)
 }
 
 // Upload failures cannot commit a change. After submission, transport
@@ -124,7 +156,7 @@ priv fn edit_dialog() -> str {
       </div>
       <p role="status" id="details-note">Loading current details…</p>
       <div class="edit-actions"><button type="button" value="cancel">Cancel</button>
-        <button type="button" value="reload" hidden>Try again</button><button value="save" disabled>Save</button></div>
+        <button type="button" value="reload" hidden>Try again</button><button value="save" aria-describedby="details-note" disabled>Save</button></div>
       </form>
       <div hidden id="discard-edit" role="group" aria-labelledby="discard-title">
         <strong id="discard-title">Discard your changes?</strong>
@@ -190,12 +222,60 @@ test "accepting a conflicting title keeps local tags and vice versa" {
     assert same.field=="" && same.save
 }
 
+@derive(std.Json)
+priv struct DetailView {
+    priv plan:DetailPlan, priv base:Details, priv phase:str, priv status:str,
+    priv saved:str, priv local:str, priv heading:str, priv accept:str, priv keep:str,
+}
+
+priv fn draft_label(value:str) -> str {if value=="" {"—"} else {value.clone()}}
+
+// A choice advances only the chosen baseline. Recompare immediately so a
+// second divergent field still uses its own original value.
+priv fn detail_view(original:Details, local:Details, latest:Details, action:str, phase:str) -> DetailView {
+    let base=original.clone()
+    let draft=local.clone()
+    let resolving=action=="conflict" || action=="latest" || action=="mine"
+    if action=="latest" || action=="mine" {
+        let choice=detail_plan(original,local,latest,action)
+        if choice.field=="title" {
+            base.title=latest.title.clone()
+            draft.title=choice.values.title.clone()
+        } else if choice.field=="tags" {
+            base.tags=latest.tags.clone()
+            draft.tags=choice.values.tags.clone()
+        }
+    }
+    let plan=detail_plan(base,draft,latest,if resolving {"conflict"} else {action.clone()})
+    let field=plan.field.clone()
+    let next=phase.clone()
+    if resolving && field=="" {base=latest.clone();next="edit"}
+    let saved=match field {"title"=>draft_label(latest.title),"tags"=>draft_label(latest.tags),_=>""}
+    let mine=match field {"title"=>draft_label(plan.values.title),"tags"=>draft_label(plan.values.tags),_=>""}
+    let status=if plan.invalid {"error"} else {next.clone()}
+    DetailView {plan,base,phase:next,status,saved,local:mine,heading:"The saved $field changed",
+        accept:"Use latest $field",keep:"Keep my $field"}
+}
+
 priv fn details_state(args: Vec<str>) -> str {
-    if args.len()!=8 {return "invalid"}
-    std.json.encode(detail_plan(
+    if args.len()!=9 {return "invalid"}
+    std.json.encode(detail_view(
         Details {title:args[2].clone(),tags:args[3].clone()},
         Details {title:args[4].clone(),tags:args[5].clone()},
-        Details {title:args[6].clone(),tags:args[7].clone()},args[1]))
+        Details {title:args[6].clone(),tags:args[7].clone()},args[1],args[8]))
+}
+
+test "successive conflict choices advance exactly one baseline at a time" {
+    let base=Details {title:"old",tags:"one"}
+    let local=Details {title:"my title",tags:""}
+    let latest=Details {title:"new",tags:"two"}
+    let first=detail_view(base,local,latest,"mine","conflict")
+    assert first.phase=="conflict" && first.plan.field=="tags" && !first.plan.save
+    assert first.base.title=="new" && first.base.tags=="one" && first.local=="—"
+    let second=detail_view(first.base,first.plan.values,latest,"latest",first.phase)
+    assert second.phase=="edit" && second.plan.field=="" && second.plan.save
+    assert second.plan.values.title=="my title" && second.plan.values.tags=="two"
+    assert second.base.tags=="two" && second.plan.exit=="confirm"
 }
 
 @derive(std.Json)
@@ -286,7 +366,7 @@ priv fn slide(edge:u64,delta:f64,low:u64,high:u64,mut carry:f64) -> u64 {
 
 // Each sample starts from the state at pointerdown, including its carry.
 priv fn adjust_rect(args: Vec<str>) -> str {
-    if args.len()!=9 { return "Invalid adjustment." }
+    if args.len()!=9 && args.len()!=10 { return "Invalid adjustment." }
     let w=std.num.parse_u64(args[1]) ?? 0
     let h=std.num.parse_u64(args[2]) ?? 0
     let r: Rect=std.json.decode(args[3]) ?? return "No selection."
@@ -294,6 +374,12 @@ priv fn adjust_rect(args: Vec<str>) -> str {
     let grip=args[4]
     let dx=std.num.parse_f64(args[5]) ?? 0.0
     let dy=std.num.parse_f64(args[6]) ?? 0.0
+    if args.len()==10 {
+        let box:CropBox=std.json.decode(args[9]) ?? return "Invalid adjustment."
+        if box.width<=0.0 || box.height<=0.0 {return "Invalid adjustment."}
+        dx=dx*w.to_f64()/box.width
+        dy=dy*h.to_f64()/box.height
+    }
     if args[0]=="crop-key" {
         let step:f64=if args[6]=="true" {10.0} else {1.0}
         match args[5] {
@@ -448,14 +534,14 @@ priv fn crop_dialog() -> str {
           <div id="viewport" tabindex="0" aria-label="Crop workspace"><div id="surface">
             <canvas aria-label="Image"></canvas>
             <div id="selection" role="group" aria-label="Move crop" aria-describedby="crop-help" data-grip="move" tabindex="0">
-              <button aria-label="Resize top left" data-grip="nw"></button>
-              <button aria-label="Resize top" data-grip="n"></button>
-              <button aria-label="Resize top right" data-grip="ne"></button>
-              <button aria-label="Resize right" data-grip="e"></button>
-              <button aria-label="Resize bottom right" data-grip="se"></button>
-              <button aria-label="Resize bottom" data-grip="s"></button>
-              <button aria-label="Resize bottom left" data-grip="sw"></button>
-              <button aria-label="Resize left" data-grip="w"></button>
+              <button aria-describedby="crop-help" aria-label="Resize top left" data-grip="nw"></button>
+              <button aria-describedby="crop-help" aria-label="Resize top" data-grip="n"></button>
+              <button aria-describedby="crop-help" aria-label="Resize top right" data-grip="ne"></button>
+              <button aria-describedby="crop-help" aria-label="Resize right" data-grip="e"></button>
+              <button aria-describedby="crop-help" aria-label="Resize bottom right" data-grip="se"></button>
+              <button aria-describedby="crop-help" aria-label="Resize bottom" data-grip="s"></button>
+              <button aria-describedby="crop-help" aria-label="Resize bottom left" data-grip="sw"></button>
+              <button aria-describedby="crop-help" aria-label="Resize left" data-grip="w"></button>
             </div>
           </div></div>
           <div class="crop-settings">
@@ -468,15 +554,15 @@ priv fn crop_dialog() -> str {
             </div><p id="bounds" aria-hidden="true"></p><button value="apply">Apply coordinates</button></details>
             <p id="crop-help">Drag to adjust. Arrow keys move 1 px, Shift + arrow moves 10 px.</p>
           </div>
-          <div id="crop-map" aria-hidden="true" hidden><i></i></div>
+          <div id="crop-map" aria-hidden="true" hidden><i></i><b></b></div>
           <div class="edit-actions"><button value="reset">Reset</button><button value="review">Review crop</button></div>
         </section>
         <section hidden>
           <div class="crop-proof"><canvas aria-label="Cropped image"></canvas></div>
           <div class="crop-settings"><strong></strong><p>Saving replaces this image permanently.</p><p>The link and reports stay the same.</p><p class="crop-uncertain">Your crop may already be saved.</p></div>
-          <div class="edit-actions"><button value="adjust">Adjust crop</button><a class="crop-check" target="_blank" rel="noopener noreferrer" aria-label="View post in a new tab">View post ↗</a><button value="save">Save crop</button></div>
+          <div class="edit-actions"><button value="adjust">Adjust crop</button><a class="crop-check" aria-describedby="crop-status" target="_blank" rel="noopener noreferrer" aria-label="View post in a new tab">View post ↗</a><button value="save" aria-describedby="crop-status">Save crop</button></div>
         </section>
-        <p role="status"></p><button value="cancel">Cancel</button>
+        <p role="status" id="crop-status"></p><button value="cancel">Cancel</button>
     </dialog>"#
 }
 

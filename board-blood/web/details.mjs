@@ -11,7 +11,6 @@ export async function details(board, article, mutate, visit, checkViewer) {
   const cancel = dialog.querySelector('[value="cancel"]');
   const save = form.querySelector('[value="save"]');
   const message = dialog.querySelector("[role=status]");
-  save.setAttribute("aria-describedby", message.id);
   const conflict = dialog.querySelector("#conflicts");
   const discard = dialog.querySelector("#discard-edit");
   const { title, tags } = form.elements;
@@ -86,10 +85,10 @@ export async function details(board, article, mutate, visit, checkViewer) {
   function departure() {
     const { exit } = savePlan();
 
-    return exit === "draft" ? plan().exit : exit;
+    return exit === "draft" ? draftView().plan.exit : exit;
   }
 
-  function plan(action = conflict.hidden ? "edit" : "conflict") {
+  function draftView(action = conflict.hidden ? "edit" : "conflict") {
     return JSON.parse(
       board(
         "details-state",
@@ -100,14 +99,15 @@ export async function details(board, article, mutate, visit, checkViewer) {
         tags.value,
         latest?.title ?? "",
         latest?.tags ?? "",
+        phase,
       ),
     );
   }
 
-  function refresh(result = plan()) {
+  function refresh({ plan: result, status } = draftView()) {
     save.disabled = !result.save;
     tags.setAttribute("aria-invalid", String(result.invalid));
-    dialog.dataset.state = result.invalid ? "error" : phase;
+    dialog.dataset.state = status;
 
     if (message.textContent !== result.message) message.textContent = result.message;
   }
@@ -149,7 +149,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
 
     clearTimeout(pause);
 
-    if (!visit.aborted && !guard.leaving) restoreAction(id, "edit");
+    if (!visit.aborted && !guard.leaving) restoreAction(board, id, "edit");
   };
 
   form.addEventListener("focusin", (event) => {
@@ -160,7 +160,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
     clearTimeout(pause);
 
     if (event.target !== tags) return refresh();
-    refresh(plan("typing"));
+    refresh(draftView("typing"));
 
     if (!event.isComposing)
       pause = setTimeout(() => refresh(), Number(board("editor-deadline", "tag-pause")));
@@ -179,9 +179,11 @@ export async function details(board, article, mutate, visit, checkViewer) {
     if (event.target.value === "keep") resume();
   };
 
-  function compare() {
-    const result = plan("conflict");
-    const { field, values } = result;
+  function compare(action = "conflict") {
+    const result = draftView(action);
+    const { field, values, message: note } = result.plan;
+    base = result.base;
+    phase = result.phase;
 
     if (title.value !== values.title) title.value = values.title;
 
@@ -191,18 +193,16 @@ export async function details(board, article, mutate, visit, checkViewer) {
     conflict.hidden = !field;
 
     if (field) {
-      saved.textContent = latest[field] || "—";
-      local.textContent = values[field] || "—";
-      conflict.querySelector("strong").textContent = `The saved ${field} changed`;
-      conflict.querySelector('[value="latest"]').textContent = `Use latest ${field}`;
-      conflict.querySelector('[value="mine"]').textContent = `Keep my ${field}`;
+      saved.textContent = result.saved;
+      local.textContent = result.local;
+      conflict.querySelector("strong").textContent = result.heading;
+      conflict.querySelector('[value="latest"]').textContent = result.accept;
+      conflict.querySelector('[value="mine"]').textContent = result.keep;
       conflict.querySelector(".comparison").scrollTop = 0;
-      conflict.querySelector("#compare-note").textContent = result.message;
+      conflict.querySelector("#compare-note").textContent = note;
       conflict.querySelector("strong").focus();
     } else {
       saved.textContent = local.textContent = "";
-      base = latest;
-      phase = "edit";
 
       if (!fields.disabled) focused.focus();
     }
@@ -211,17 +211,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
   }
 
   conflict.onclick = (event) => {
-    if (!event.target.matches("button")) return;
-    const { field, values } = plan(event.target.value);
-
-    if (!field) return;
-    const input = form.elements[field];
-
-    if (input.value !== values[field]) input.value = values[field];
-    // Advance only this field's baseline. The next comparison still needs
-    // the original version of any other field edited in both windows.
-    base = { ...base, [field]: latest[field] };
-    compare();
+    if (event.target.matches("button")) compare(event.target.value);
   };
 
   async function submit() {
@@ -242,7 +232,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
       await mutate("edit", id, data);
       dialog.close();
 
-      if (!visit.aborted) restoreAction(id, "edit");
+      if (!visit.aborted) restoreAction(board, id, "edit");
     } catch (error) {
       const state = board(
         "editor-failure",
@@ -277,7 +267,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
     } finally {
       cancel.disabled = fields.disabled = false;
 
-      if (conflict.hidden) save.disabled = !retry && !plan().save;
+      if (conflict.hidden) save.disabled = !retry && !draftView().plan.save;
 
       if (dialog.open) {
         if (!conflict.hidden) conflict.querySelector("strong").focus();
@@ -329,7 +319,9 @@ export async function details(board, article, mutate, visit, checkViewer) {
       if (document.activeElement !== cancel) title.focus();
     } catch (error) {
       if (!dialog.open) return;
-      message.textContent = error.name === "TimeoutError" ? "Loading timed out." : error.message;
+      message.textContent = JSON.parse(
+        board("editor-read-error", "load", error.name, error.message),
+      );
       dialog.dataset.state = "unavailable";
       reload.setAttribute("aria-describedby", message.id);
       reload.hidden = false;

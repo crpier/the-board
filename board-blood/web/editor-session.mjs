@@ -29,23 +29,22 @@ export async function untilAbort(request, signal) {
   }
 }
 
-export function restoreAction(id, command) {
+export function restoreAction(board, id, command) {
   const card = document.querySelector(`article[data-post="${CSS.escape(id)}"]`);
 
   if (!card || document.querySelector("dialog[open]")) return;
   const trigger = card.querySelector(".overflow");
   const button = card.querySelector(`[value="${command}"]`);
-  const target = trigger?.getClientRects().length ? trigger : button;
 
-  if (
-    !target ||
-    !(
-      document.activeElement === document.body ||
-      document.activeElement === trigger ||
-      document.activeElement === button
-    )
-  )
-    return;
+  const action = board(
+    "editor-restore",
+    String(Boolean(trigger?.getClientRects().length)),
+    String([document.body, trigger, button].includes(document.activeElement)),
+  );
+
+  const target = { trigger, button }[action];
+
+  if (!target) return;
   target.focus({ preventScroll: true });
 
   function reveal() {
@@ -53,7 +52,15 @@ export function restoreAction(id, command) {
     const box = target.getBoundingClientRect();
     const top = document.querySelector("nav")?.getBoundingClientRect().bottom ?? 0;
 
-    if (box.top < Math.max(0, top) || box.bottom > innerHeight)
+    if (
+      board(
+        "editor-reveal",
+        String(box.top),
+        String(box.bottom),
+        String(top),
+        String(innerHeight),
+      ) === "center"
+    )
       target.scrollIntoView({ block: "center", behavior: "instant" });
   }
 

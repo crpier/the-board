@@ -72,6 +72,10 @@ priv struct CropSave {
     priv phase: str,
     priv heading: str,
     priv recovery: bool,
+    priv status: str,
+    priv focus: str,
+    priv delayed: bool,
+    priv cancelDisabled: bool,
     priv save: str,
     priv cancel: str,
     priv lock: bool,
@@ -79,7 +83,7 @@ priv struct CropSave {
     priv message: str,
 }
 
-priv fn crop_save(phase:str) -> str {
+priv fn crop_save(phase:str,reason:str) -> str {
     let upload=phase=="uploading"
     let uncertain=phase=="uncertain"
     let retrying=phase=="retrying"
@@ -93,11 +97,15 @@ priv fn crop_save(phase:str) -> str {
         "timeout"=>"Upload timed out. Try again.",
         "uncertain"=>"View the post. If it looks right, close here.",
         "stale"=>"Post changed or is no longer available. Close and reload before editing.",
-        _=>"",
+        _=>reason.clone(),
     }
     // Lock retries like any other write, without flashing first-save labels.
     std.json.encode(CropSave {phase:if saving {"saving"} else {phase.clone()},
         recovery:uncertain || retrying,
+        status:if saving {"saving"} else if phase=="review" && reason!="" {"error"} else {phase.clone()},
+        focus:if upload || saving {"heading"} else if stale {"cancel"} else if uncertain {"post"}
+            else if message!="" {"save"} else {""},
+        delayed:upload,cancelDisabled:saving,
         heading:match phase {
             "uncertain"=>"Save not confirmed",
             "retrying"=>"Confirming save…",
@@ -119,6 +127,10 @@ priv struct CropControls {
     priv label: str,
     priv message: str,
     priv inert: bool,
+    priv guidance: str,
+    priv status: str,
+    priv announce: bool,
+    priv limit: bool,
     priv zoomDisabled: bool,
     priv outDisabled: bool,
     priv reviewDisabled: bool,
@@ -149,6 +161,9 @@ priv fn crop_step(previous:Workspace, action:str, dragging:bool, rect:Rect) -> C
     else if state.pan {message="Pan view on · Turn off to adjust the crop."}
     CropControls {
         state,label,message,inert:state.pan || state.dirty,
+        guidance:if state.dirty {"Apply coordinates to resume dragging."}
+            else if state.pan {"Drag the image or use arrow keys to pan."} else {""},
+        status:if state.dirty {"dirty"} else {"edit"},announce:action!="sync",limit:state.zoom==8,
         zoomDisabled:dragging || state.zoom==8,
         outDisabled:dragging || state.zoom==1,
         reviewDisabled:dragging || state.dirty || large,
@@ -158,11 +173,14 @@ priv fn crop_step(previous:Workspace, action:str, dragging:bool, rect:Rect) -> C
 }
 
 priv fn crop_controls(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
+    if args.len()!=6 {return "invalid"}
     let state:Workspace=std.json.decode(args[1]) ?? Workspace {zoom:1,pan:false,dirty:false}
     let rect:Rect=std.json.decode(args[4]) ?? return "invalid"
     if state.zoom>8 || rect.width>100000 || rect.height>100000 {return "invalid"}
-    std.json.encode(crop_step(state,args[2],args[3]=="true",rect))
+    let plan=crop_step(state,args[2],args[3]=="true",rect)
+    // Zooming a rejected selection must not erase the field correction.
+    if args[5]=="true" {plan.announce=false; plan.applyDisabled=true}
+    std.json.encode(plan)
 }
 
 test "drag locks workspace; dirty values survive zoom and block review" {
@@ -192,12 +210,25 @@ test "escape interrupts an active drag and reset leaves pan and zoom" {
 }
 
 test "pending crop retries keep their labels while protecting a submitted write" {
-    let uncertain:CropSave=std.json.decode(crop_save("uncertain"))?
-    let retry:CropSave=std.json.decode(crop_save("retrying"))?
-    let rejected:CropSave=std.json.decode(crop_save("review"))?
+    let uncertain:CropSave=std.json.decode(crop_save("uncertain",""))?
+    let retry:CropSave=std.json.decode(crop_save("retrying",""))?
+    let rejected:CropSave=std.json.decode(crop_save("review",""))?
     assert rejected.heading=="Review crop" && rejected.adjust
     assert retry.phase=="saving" && retry.lock && !retry.adjust
     assert uncertain.heading=="Save not confirmed" && uncertain.save=="Retry save"
     assert uncertain.recovery && retry.recovery && !rejected.recovery
     assert retry.save=="Retrying…" && retry.cancel==uncertain.cancel
+}
+
+test "failed crop keeps correction through zoom and delays upload feedback only" {
+    let rect=Rect {left:0,top:0,width:20,height:30}
+    let state=Workspace {zoom:1,pan:false,dirty:true}
+    let plan:CropControls=std.json.decode(crop_controls(["crop-controls",std.json.encode(state),"zoom","false",std.json.encode(rect),"true"]))?
+    assert !plan.announce && plan.applyDisabled && plan.state.zoom==2
+    let rejected:CropSave=std.json.decode(crop_save("review","Try again"))?
+    assert rejected.status=="error" && rejected.focus=="save" && rejected.message=="Try again"
+    let upload:CropSave=std.json.decode(crop_save("uploading",""))?
+    assert upload.delayed && upload.focus=="heading" && !upload.cancelDisabled
+    let write:CropSave=std.json.decode(crop_save("retrying",""))?
+    assert !write.delayed && write.cancelDisabled && write.status=="saving"
 }
