@@ -380,14 +380,6 @@ priv fn detail_view(original:Details, local:Details, latest:Details, action:str,
         accept:"Use latest $field",keep:"Keep my $field"}
 }
 
-priv fn details_state(args: Vec<str>) -> str {
-    if args.len()!=9 {return "invalid"}
-    std.json.encode(detail_view(
-        Details {title:args[2].clone(),tags:args[3].clone()},
-        Details {title:args[4].clone(),tags:args[5].clone()},
-        Details {title:args[6].clone(),tags:args[7].clone()},args[1],args[8]))
-}
-
 test "successive conflict choices advance exactly one baseline at a time" {
     let base=Details {title:"old",tags:"one"}
     let local=Details {title:"my title",tags:""}
@@ -414,36 +406,33 @@ priv struct DetailSave {
 
 // A rejected retry says nothing about whether the original request reached
 // storage. Only a conflict supplies a new base for editing.
-priv fn detail_save(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let phase=args[1]
-    let frozen=args[2]=="true"
+priv fn detail_save(state:str, frozen:bool, valid:bool) -> DetailSave {
+    let phase=state.clone()
     if phase=="review" && frozen {phase="uncertain"}
     let freeze=phase=="uncertain"
     let submit=match phase {
         "uncertain"=>"retry",
-        "edit" | "review" if args[3]=="true"=>"write",
+        "edit" | "review" if valid=>"write",
         _=>"ignore",
     }
     let exit=match phase {
+        "retrying"=>"wait",
+        "unavailable"=>"leave",
         "saving" | "loading" | "uncertain"=>editor_exit(phase),
         _=>"draft",
     }
-    std.json.encode(DetailSave {phase:phase.clone(),freeze,submit,exit,
+    DetailSave {phase:phase.clone(),freeze,submit,exit,
         label:if freeze {"Retry save"} else if phase=="saving" {"Saving…"} else {"Save"},
         cancel:if freeze {"Close"} else {"Cancel"},
-        message:match phase {"saving"=>"Updating post details…","uncertain"=>unconfirmed_save,_=>""}})
+        message:match phase {"saving"=>"Updating post details…","uncertain"=>unconfirmed_save,_=>""}}
 }
 
 test "details remain frozen after a rejected retry until conflict reconciliation" {
-    let args:Vec<str> = ["detail-save","review","true","true"]
-    let retry:DetailSave=std.json.decode(detail_save(args))?
+    let retry=detail_save("review",true,true)
     assert retry.freeze && retry.submit=="retry" && retry.exit=="leave"
-    args[1]="conflict"
-    let conflict:DetailSave=std.json.decode(detail_save(args))?
+    let conflict=detail_save("conflict",true,true)
     assert !conflict.freeze && conflict.submit=="ignore" && conflict.exit=="draft"
-    args[1]="saving"
-    let saving:DetailSave=std.json.decode(detail_save(args))?
+    let saving=detail_save("saving",true,true)
     assert saving.submit=="ignore" && saving.exit=="wait"
 }
 
