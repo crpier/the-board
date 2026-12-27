@@ -17,13 +17,25 @@ priv enum LayerEdit {
 @derive(Copy,std.Json)
 priv enum Coordinate { x, y, width }
 
+priv fn layer_button(action:str,index:str) -> Option<LayerEdit> {
+    match action {
+        "select" => .Some(.Select {index:std.num.parse_u64(index) ?? return .None}),
+        "pair" => .Some(.pair),
+        "caption" => .Some(.caption),
+        "previous" => .Some(.previous),
+        "next" => .Some(.next),
+        "center" => .Some(.center),
+        "duplicate" => .Some(.duplicate),
+        "remove" => .Some(.remove),
+        _ => .None,
+    }
+}
+
 priv fn compose(args:Vec<str>) -> str {
     if args.len()<3 {return "Invalid composition."}
     let edit:LayerEdit=if args.len()==3 {
         std.json.decode(args[2]) ?? return "Invalid edit."
-    } else if args[2]=="select" {
-        .Select {index:std.num.parse_u64(args[3]) ?? return "Invalid layer."}
-    } else {std.json.decode(std.json.encode(args[2])) ?? return "Invalid command."}
+    } else {layer_button(args[2],args[3]) ?? return "Invalid command."}
     apply_edit(args[1],edit)
 }
 

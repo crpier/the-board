@@ -1,84 +1,119 @@
 namespace board_blood
 
-// A retained editor can be mounted again before an earlier bitmap decode
-// or PNG export finishes. Tickets belong to the visit as well as the base.
+// Persist only the screen and outstanding operation. DOM controls, keyboard
+// eligibility and upload affordances are projections, never the next input.
+@derive(Copy,std.Json)
+priv enum StudioScreen { Picker, Editor, Review }
+
+@derive(Copy,std.Json)
+priv enum StudioWork { base, insert, copy, download, details }
+
+@derive(Copy,std.Json)
+priv struct StudioSession {
+    priv ticket:u64=0,
+    priv screen:StudioScreen=.Picker,
+    priv work:Option<StudioWork> = .None,
+}
+
 @derive(std.Json)
 priv struct Studio {
-    priv ticket: u64,
-    priv base: bool,
-    priv review: bool,
-    priv work: str,
-    priv effect: str,
-    priv locked: bool,
-    priv editing: bool,
-    priv pick: bool,
-    priv output: Option<StudioOutput>,
-    priv controls: Vec<blood_web.Control<ReviewNode>> = [],
+    priv session:StudioSession,
+    priv base:bool,
+    priv review:bool,
+    priv effect:str,
+    priv locked:bool,
+    priv pick:bool,
+    priv edit:Option<LayerEdit>,
+    priv output:Option<StudioOutput>,
+    priv controls:Vec<blood_web.Control<ReviewNode>>,
+}
+
+priv fn start_work(action:str,screen:StudioScreen) -> Option<StudioWork> {
+    if action=="base" {return .Some(.base)}
+    if screen is .Review {return .None}
+    if action=="paste" {return if screen is .Picker {.Some(.base)} else {.Some(.insert)}}
+    if screen is .Picker {return .None}
+    match action {
+        "insert"=>.Some(.insert),
+        "copy"=>.Some(.copy),
+        "download"=>.Some(.download),
+        "details"=>.Some(.details),
+        _=>.None,
+    }
+}
+
+// The native file input/button name doubles as the focus target on failure.
+priv fn work_control(work:StudioWork) -> str {
+    match work {
+        .base=>"base", .insert=>"insert", .copy=>"copy", .download=>"download", .details=>"details",
+    }
 }
 
 priv fn studio_event(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let s:Studio=if args[2]=="" {
-        Studio {ticket:0,base:false,review:false,work:"",effect:"",locked:false,editing:false,pick:true,output:.None}
-    } else {std.json.decode(args[2]) ?? return "invalid"}
+    if args.len()<5 {return "invalid"}
+    let s:StudioSession=if args[2]=="" {StudioSession {}} else {std.json.decode(args[2]) ?? return "invalid"}
     let action=args[1]
-    s.effect="ignore"
-    s.controls.clear()
-    let pending=args[4]!="editable"
-    if action=="discard" || action=="confirmed" {
-        if s.base && !s.locked && (!pending || s.review) {
-            if action=="discard" {s.effect=if pending {"discard-local"} else {"local"}}
-            else if args[3]=="${s.ticket}" {
-                s.ticket+=1
-                s.base=false
-                s.review=false
-                s.effect="clear"
-            }
-        }
-    } else if action=="reset" || action=="leave" {
+    let current=args[3]=="${s.ticket}"
+    let mode:ReviewMode=match args[4] {
+        "editable"=>.editable, "pending"=>.pending, "skippable"=>.skippable, "accepted"=>.accepted,
+        _=>return "invalid",
+    }
+    let frozen= !(mode is .editable)
+    let effect="ignore"
+    let edit:Option<LayerEdit> = .None
+    let output:Option<StudioOutput> = .None
+    let reset=false
+    if action=="reset" || action=="leave" {
         s.ticket+=1
-        s.work=""
-        if action=="reset" {s.base=false;s.review=false}
-    } else if action=="finish" || action=="cancel" {
-        if args[3]=="${s.ticket}" && s.work!="" {
-            if action=="finish" {
-                s.effect=s.work.clone()
-                if s.work=="base" {s.base=true;s.review=false}
-                if s.work=="details" {s.review=true}
-            } else {s.effect="cancel"}
-            s.work=""
-        }
-    } else if action=="back" && s.review && !pending && !s.locked {
-        s.review=false
-        s.effect="edit"
-    } else if s.review && !s.locked && action=="publish" {
-        s.effect=if pending {"retry"} else {"prepare"}
-    } else if s.review && !s.locked && args[4]=="skippable" && action=="skip" {
-        s.effect="accepted"
-    } else if !s.locked && (!s.review || action=="base") && !pending {
-        let next=if action=="paste" {if s.base {"insert"} else {"base"}} else {action.clone()}
-        if next=="base" || s.base && (next=="insert" || next=="details" || next=="download" || next=="copy") {
-            s.ticket+=1
-            s.work=next.clone()
-            s.effect=next
-        } else if s.editing {
-            match action {
-                "caption" | "pair" | "duplicate" | "remove" | "center" | "previous" | "next" | "select"=>{s.effect="layer"},
-                _=>(),
+        s.work=.None
+        reset=action=="reset"
+        if reset {s.screen=.Picker}
+    } else if s.work is .Some(work) {
+        // A retained editor can remount while an earlier PNG encode or decode
+        // is still in flight. Only the matching ticket may settle the work.
+        if current && action=="finish" {
+            s.work=.None
+            effect=work_control(work)
+            if work is .base {s.screen=.Editor;reset=true}
+            if work is .details {s.screen=.Review}
+        } else if current && action=="cancel" {s.work=.None;effect="cancel"}
+    } else if action=="discard" || action=="confirmed" {
+        if s.screen is .Review || s.screen is .Editor && !frozen {
+            if action=="discard" {effect=if frozen {"discard-local"} else {"local"}}
+            else if current {
+                s.ticket+=1
+                s.screen=.Picker
+                effect="clear"
+                reset=true
             }
         }
+    } else if s.screen is .Review && action=="back" && !frozen {
+        s.screen=.Editor
+        reset=true
+        effect="edit"
+    } else if s.screen is .Review && action=="publish" {
+        effect=if frozen {"retry"} else {"prepare"}
+    } else if s.screen is .Review && mode is .skippable && action=="skip" {
+        effect="accepted"
+    } else if !frozen {
+        if start_work(action,s.screen) is .Some(work) {
+            s.ticket+=1
+            s.work=.Some(work)
+            effect=work_control(work)
+            output=studio_output(work)
+        } else if s.screen is .Editor {
+            edit=layer_button(action,if args.len()>5 {args[5].clone()} else {""})
+            if edit.is_some() {effect="layer"}
+        }
     }
-    s.locked=s.work!=""
-    s.editing=s.base && !s.review
-    s.pick= !s.locked && !s.review
-    s.output=if s.locked {studio_output(s.effect)} else {.None}
-    if action=="reset" || s.effect=="clear" || s.effect=="base" && action=="finish" || s.effect=="edit" {
-        s.controls=review_controls("Publish meme",false,false)
-    }
-    s.controls.push(blood_web.Control {target:.panel,disabled:.Some(s.locked),hidden:.Some(!s.editing)})
-    s.controls.push(blood_web.Control {target:.details,hidden:.Some(!s.review)})
-    s.controls.push(blood_web.Control {target:.base,disabled:.Some(!s.pick)})
-    std.json.encode(s)
+    let locked=s.work.is_some()
+    let review=s.screen is .Review
+    let pick= !locked && !review
+    let controls=if reset {review_controls("Publish meme",false,false)} else {[]}
+    controls.push(blood_web.Control {target:.panel,disabled:.Some(locked),hidden:.Some(!(s.screen is .Editor))})
+    controls.push(blood_web.Control {target:.details,hidden:.Some(!review)})
+    controls.push(blood_web.Control {target:.base,disabled:.Some(!pick)})
+    std.json.encode(Studio {session:s,base:!(s.screen is .Picker),review,effect,locked,pick,edit,output,controls})
 }
 
 priv const discard_warning:str="All layers and publish details will be lost. This can’t be undone."
@@ -94,13 +129,13 @@ priv struct StudioOutput {
 
 // Clipboard writes must start in the user gesture. Other outputs can
 // show a delayed notice while the browser encodes the PNG.
-priv fn studio_output(effect:str) -> Option<StudioOutput> {
+priv fn studio_output(effect:StudioWork) -> Option<StudioOutput> {
     match effect {
-        "copy" => .Some(StudioOutput {clipboard:true,preparing:"",download:"",success:"Image copied",
+        .copy => .Some(StudioOutput {clipboard:true,preparing:"",download:"",success:"Image copied",
             failure:"Couldn’t copy. Use Download PNG to save the image."}),
-        "download" => .Some(StudioOutput {clipboard:false,preparing:"Preparing image…",download:"meme.png",
+        .download => .Some(StudioOutput {clipboard:false,preparing:"Preparing image…",download:"meme.png",
             success:"PNG download started",failure:""}),
-        "details" => .Some(StudioOutput {clipboard:false,preparing:"Preparing image…",download:"",success:"",failure:""}),
+        .details => .Some(StudioOutput {clipboard:false,preparing:"Preparing image…",download:"",success:"",failure:""}),
         _ => .None,
     }
 }
@@ -114,11 +149,11 @@ test "studio exports only start once per ticket" {
             let .Some(plan)=next.output else {assert false;return}
             assert plan.clipboard && plan.preparing==""
         } else {assert next.output.is_none()}
-        args[2]=std.json.encode(next)
-        args[3]="${next.ticket}"
+        args[2]=std.json.encode(next.session)
+        args[3]="${next.session.ticket}"
     }
-    let last:Studio=std.json.decode(args[2])?
-    assert last.effect=="ignore" && last.work=="copy"
+    let last:StudioSession=std.json.decode(args[2])?
+    assert last.work is .Some(.copy) && last.ticket==2
 }
 
 test "creator review freezes retries and skip requires a meme receipt" {
@@ -128,8 +163,8 @@ test "creator review freezes retries and skip requires a meme receipt" {
     for action in ["base","finish","details","finish","publish"] {
         args[1]=action.clone()
         let next:Studio=std.json.decode(studio_event(args))?
-        args[3]="${next.ticket}"
-        args[2]=std.json.encode(next)
+        args[3]="${next.session.ticket}"
+        args[2]=std.json.encode(next.session)
         if action=="publish" {assert next.effect=="prepare"}
     }
     args[4]="pending"
@@ -143,23 +178,28 @@ test "creator review freezes retries and skip requires a meme receipt" {
     assert accepted.effect=="accepted"
 }
 
+priv fn next_session(args:Vec<str>) -> str fails { std.json.Bad } {
+    let next:Studio=std.json.decode(studio_event(args))?
+    std.json.encode(next.session)
+}
+
 test "creator commands require an editable base and discard belongs to its visit" {
     let args:Vec<str> = ["studio","caption","","","editable"]
     let empty:Studio=std.json.decode(studio_event(args))?
     assert empty.effect=="ignore"
     args[1]="base"
-    args[2]=studio_event(args)
+    args[2]=next_session(args)?
     args[1]="finish"
     args[3]="1"
-    args[2]=studio_event(args)
+    args[2]=next_session(args)?
     args[1]="pair"
     let pair:Studio=std.json.decode(studio_event(args))?
-    assert pair.effect=="layer"
+    assert pair.effect=="layer" && pair.edit is .Some(.pair)
     args[1]="discard"
     let confirm:Studio=std.json.decode(studio_event(args))?
     assert confirm.effect=="local"
     args[1]="leave"
-    args[2]=studio_event(args)
+    args[2]=next_session(args)?
     args[1]="confirmed"
     let stale:Studio=std.json.decode(studio_event(args))?
     assert stale.base && stale.effect=="ignore"
@@ -173,15 +213,15 @@ test "creator exports wait for images, stale encodes never open review and pendi
     for action in ["paste","finish","insert","details","cancel","details","leave","finish","details","finish","paste","back","back"] {
         args[1]=action.clone()
         let s:Studio=std.json.decode(studio_event(args))?
-        if s.ticket==1 && action=="paste" {assert s.effect=="base"}
-        if action=="details" && s.ticket==2 {assert s.effect=="ignore" && s.work=="insert"}
-        if action=="finish" && s.ticket==4 {assert !s.review && s.effect=="ignore"}
-        if action=="paste" && s.ticket==5 {assert s.review && s.effect=="ignore";args[4]="pending"}
+        if s.session.ticket==1 && action=="paste" {assert s.effect=="base"}
+        if action=="details" && s.session.ticket==2 {assert s.effect=="ignore" && s.session.work is .Some(.insert)}
+        if action=="finish" && s.session.ticket==4 {assert !s.review && s.effect=="ignore"}
+        if action=="paste" && s.session.ticket==5 {assert s.review && s.effect=="ignore";args[4]="pending"}
         if action=="back" {
             if args[4]=="pending" {assert s.review;args[4]="editable"}
             else {assert !s.review && s.base}
         }
-        args[2]=std.json.encode(s)
-        if action!="leave" {args[3]="${s.ticket}"}
+        args[2]=std.json.encode(s.session)
+        if action!="leave" {args[3]="${s.session.ticket}"}
     }
 }

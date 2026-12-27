@@ -39,10 +39,10 @@ priv enum StudioResult {
 
 // Keep the initial intent separate from the current studio: another visit
 // may have started, or an unrelated ignored command may have cleared effect.
-priv fn plan_work(s:Studio, source:StudioRequest, stage:StudioResult, path:str) -> StudioPlan {
+priv fn plan_work(s:StudioSession, source:StudioRequest, stage:StudioResult, path:str) -> StudioPlan {
     if s.ticket!=source.ticket || stage is .Cancelled {return StudioPlan {}}
     if source.action=="local" || source.action=="discard-local" {
-        if s.locked || !s.base {return StudioPlan {}}
+        if s.work.is_some() || s.screen is .Picker {return StudioPlan {}}
         return match stage {
             .Start => StudioPlan {effect:"confirm",label:"Discard composition",dialog:source.action.clone(),
                 warning:if source.action=="local" {discard_warning} else {""}},
@@ -51,8 +51,9 @@ priv fn plan_work(s:Studio, source:StudioRequest, stage:StudioResult, path:str) 
             _ => StudioPlan {},
         }
     }
-    if !s.locked || s.work!=source.action {return StudioPlan {}}
-    if studio_output(s.work) is .Some(output) {
+    let .Some(work)=s.work else {return StudioPlan {}}
+    if work_control(work)!=source.action {return StudioPlan {}}
+    if studio_output(work) is .Some(output) {
         return match stage {
             .Start => StudioPlan {effect:if output.clipboard {"copy"} else {"encode"}},
             .Encoded => StudioPlan {output:.Some(output)},
@@ -60,7 +61,6 @@ priv fn plan_work(s:Studio, source:StudioRequest, stage:StudioResult, path:str) 
             _ => StudioPlan {},
         }
     }
-    if s.work!="base" && s.work!="insert" {return StudioPlan {}}
     if source.path!="" && source.path!=path {return StudioPlan {}}
     match stage {
         .Start => {
@@ -79,10 +79,10 @@ priv fn plan_work(s:Studio, source:StudioRequest, stage:StudioResult, path:str) 
     }
 }
 
-priv fn ready_image(s:Studio, source:StudioRequest, width:u64, height:u64, approved:bool) -> StudioPlan {
+priv fn ready_image(s:StudioSession, source:StudioRequest, width:u64, height:u64, approved:bool) -> StudioPlan {
     if !valid_creator_size(width,height) {return StudioPlan {error:creator_size_error}}
-    if s.work=="insert" {return StudioPlan {insert:true}}
-    if s.base && !approved {
+    if s.work is .Some(.insert) {return StudioPlan {insert:true}}
+    if !(s.screen is .Picker) && !approved {
         return StudioPlan {effect:"confirm",label:"Replace the composition",
             warning:"$discard_warning New image: ${width}×${height}."}
     }
@@ -92,7 +92,7 @@ priv fn ready_image(s:Studio, source:StudioRequest, width:u64, height:u64, appro
 
 priv fn creator_work(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
-    let studio:Studio=std.json.decode(args[1]) ?? return "invalid"
+    let studio:StudioSession=std.json.decode(args[1]) ?? return "invalid"
     let source:StudioRequest=std.json.decode(args[2]) ?? return "invalid"
     let stage:StudioResult=std.json.decode(args[3]) ?? return "invalid"
     std.json.encode(plan_work(studio,source,stage,args[4]))
@@ -105,7 +105,7 @@ priv fn valid_creator_size(width:u64,height:u64) -> bool {
 }
 
 test "studio imports validate bytes, recheck template identity after approval and reject stale bitmaps" {
-    let s:Studio=std.json.decode(studio_event(["studio","base","","","editable"]))?
+    let s=StudioSession {ticket:1,work:.Some(.base)}
     let source=StudioRequest {ticket:s.ticket,action:"base",mime:"image/png",size:100,path:"/base/one"}
     let path=source.path.clone()
     assert plan_work(s,source,.Start,path).effect=="identify"
@@ -114,7 +114,7 @@ test "studio imports validate bytes, recheck template identity after approval an
     assert plan_work(s,source,.Decoded {width:16000001,height:1},path).error==creator_size_error
     let ready=plan_work(s,source,.Decoded {width:300,height:200},path)
     assert ready.initial.is_some() && !ready.local
-    s.base=true
+    s.screen=.Editor
     let replace=plan_work(s,source,.Decoded {width:300,height:200},path)
     assert replace.effect=="confirm" && replace.warning.contains("300×200") && replace.initial.is_none()
     let ok=StudioResult.Approved {width:300,height:200}
@@ -125,16 +125,16 @@ test "studio imports validate bytes, recheck template identity after approval an
 }
 
 test "studio dispatch preserves the user gesture and ignores late export results" {
-    let s:Studio=std.json.decode(studio_event(["studio","base","","","editable"]))?
-    s.base=true
-    s.work="copy"
+    let s=StudioSession {ticket:1,work:.Some(.base)}
+    s.screen=.Editor
+    s.work=.Some(.copy)
     let source=StudioRequest {ticket:s.ticket,action:"copy",mime:"",size:0,path:""}
     assert plan_work(s,source,.Start,"").effect=="copy"
     assert plan_work(s,source,.Failed {message:"denied"},"").error.contains("Download PNG")
     assert plan_work(s,source,.Encoded,"").output.is_some()
     s.ticket+=1
     assert plan_work(s,source,.Encoded,"").output.is_none()
-    s.locked=false
+    s.work=.None
     source.ticket=s.ticket
     source.action="discard-local"
     let prompt=plan_work(s,source,.Start,"")

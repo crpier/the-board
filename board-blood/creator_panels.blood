@@ -139,7 +139,7 @@ priv fn creator_bindings() -> str {
         typography:[.caption,.fill,.stroke,.align,.uppercase,.scale],
         geometry:[.x,.y,.width],review:[.title,.tags,.visibility,.contribute,.templateName],
         pasteExclusions:"input:not([type=file]),textarea,[contenteditable]:not([contenteditable=false]),[role=textbox],dialog,[role=dialog],[role=alertdialog]",
-        templateTimeout:std.num.parse_u64(editor_deadline("template")) ?? 0,
+        templateTimeout:editor_timeout("template"),
         unavailable:"Template unavailable.",
         notice:3200,error:8500,
     })

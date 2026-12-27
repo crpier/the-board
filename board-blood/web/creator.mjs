@@ -128,6 +128,7 @@ export function setupCanvas(module, browser) {
   const sticky = () => getComputedStyle(stage).position === "sticky";
   const layout = (event) => board("creator-layout", JSON.stringify(event));
   let studio;
+  const session = () => JSON.stringify(studio?.session) ?? "";
   let noticeTimeout;
 
   function feedback(text = "", error = false) {
@@ -188,22 +189,17 @@ export function setupCanvas(module, browser) {
     if (workspace.hasPointerCapture(id)) workspace.releasePointerCapture(id);
 
     if (cancel) state = JSON.parse(origin);
-    update("select", state.selected);
+    update({ Select: { index: state.selected } });
   }
 
-  function transition(action, ticket = "") {
-    studio = board.plan(
-      "studio",
-      action,
-      JSON.stringify(studio) ?? "",
-      ticket,
-      publication?.mode ?? "editable",
-    );
+  function transition(action, ticket = "", layer = "") {
+    const mode = publication?.mode ?? "editable";
+    studio = board.plan("studio", action, session(), ticket, mode, layer);
 
     if (studio.locked) stopDrag();
 
     applyControls(review, studio.controls);
-    form.dataset.work = studio.work;
+    form.dataset.work = studio.session.work ?? "";
     form.setAttribute("aria-busy", String(studio.locked));
 
     return studio.effect;
@@ -292,9 +288,9 @@ export function setupCanvas(module, browser) {
     layerSelect.options[index].text = label.option;
   }
 
-  function update(...edit) {
+  function update(edit) {
     stopDrag();
-    const result = board("compose", JSON.stringify(state), ...edit);
+    const result = board("compose", JSON.stringify(state), JSON.stringify(edit));
 
     if (!result.startsWith("{")) throw Error(result);
     applyChange(JSON.parse(result));
@@ -347,6 +343,15 @@ export function setupCanvas(module, browser) {
     if (inspector.focus) focus(field("caption"));
   }
 
+  function replacePreview(file) {
+    const preview = details.querySelector("img");
+
+    if (preview.src) URL.revokeObjectURL(preview.src);
+
+    if (file) preview.src = URL.createObjectURL(file);
+    else preview.removeAttribute("src");
+  }
+
   function reset() {
     stopDrag();
     feedback();
@@ -368,24 +373,22 @@ export function setupCanvas(module, browser) {
     details.disabled = false;
     hint("reset");
 
-    const preview = details.querySelector("img");
-
-    if (preview.src) URL.revokeObjectURL(preview.src);
-    preview.removeAttribute("src");
+    replacePreview();
     form.reset();
   }
 
   function launch(event) {
     const url = new URL(location.href);
     const ids = url.searchParams.getAll("template");
+    const [id = ""] = ids;
     const current = pending?.entry?.key === globalThis.navigation?.currentEntry?.key;
 
     const request = {
       event,
-      id: ids[0] ?? "",
+      id,
       count: ids.length,
       loaded: loadedTemplate ?? "",
-      ticket: studio.ticket,
+      ticket: studio.session.ticket,
       current,
       frozen: Boolean(pending),
     };
@@ -412,7 +415,7 @@ export function setupCanvas(module, browser) {
 
   async function command(action, layer, file, path = "") {
     if (details.disabled) return;
-    const effect = transition(action);
+    const effect = transition(action, "", layer);
 
     feedback();
 
@@ -428,27 +431,17 @@ export function setupCanvas(module, browser) {
       return focus(panel.querySelector('[value="details"]'));
     }
 
-    if (effect === "layer") return update(action, layer);
+    if (studio.edit) return update(studio.edit);
 
     if (effect === "ignore") return;
-    const { ticket, output } = studio;
-
-    const source = JSON.stringify({
-      ticket,
-      action: effect,
-      mime: file?.type ?? "",
-      size: file?.size ?? 0,
-      path,
-    });
+    const { ticket } = studio.session;
+    const { output } = studio;
+    const current = () => ticket === studio.session.ticket;
+    const { type: mime = "", size: bytes = 0 } = file ?? {};
+    const source = JSON.stringify({ ticket, action: effect, mime, size: bytes, path });
 
     const plan = (stage) =>
-      board.plan(
-        "creator-work",
-        JSON.stringify(studio),
-        source,
-        JSON.stringify(stage),
-        path && launch("Check"),
-      );
+      board.plan("creator-work", session(), source, JSON.stringify(stage), path && launch("Check"));
 
     const advance = (_, outcome, value) =>
       plan(outcome === "error" ? { Failed: { message: value.message } } : value);
@@ -485,7 +478,7 @@ export function setupCanvas(module, browser) {
     };
 
     function preparing() {
-      if (ticket !== studio.ticket || !form.isConnected) return;
+      if (!current() || !form.isConnected) return;
 
       if (document.activeElement === document.body) workspace.focus({ preventScroll: true });
       feedback(output.preparing);
@@ -496,7 +489,7 @@ export function setupCanvas(module, browser) {
     try {
       const next = await runEffects(plan("Start"), handlers, advance, signal);
 
-      if (!next || ticket !== studio.ticket || !form.isConnected || details.disabled) return;
+      if (!next || !current() || !form.isConnected || details.disabled) return;
 
       if (next.error) throw Error(next.error);
 
@@ -507,7 +500,7 @@ export function setupCanvas(module, browser) {
       } else if (next.insert) {
         key = crypto.randomUUID();
         images.set(key, image);
-        update(JSON.stringify({ Insert: { image: key, ...size() } }));
+        update({ Insert: { image: key, ...size() } });
         image = null;
         transition("finish", ticket);
         focus(chooser.children[state.selected]);
@@ -536,7 +529,7 @@ export function setupCanvas(module, browser) {
       if (image && key) images.delete(key);
       image?.close();
 
-      if (studio.locked && ticket === studio.ticket && transition("cancel", ticket) === "cancel")
+      if (studio.locked && current() && transition("cancel", ticket) === "cancel")
         focus(file ? field(effect) : panel.querySelector(`[value="${effect}"]`));
     }
   }
@@ -554,10 +547,7 @@ export function setupCanvas(module, browser) {
 
     snapshot = file;
     submission = crypto.randomUUID();
-    const preview = details.querySelector("img");
-
-    if (preview.src) URL.revokeObjectURL(preview.src);
-    preview.src = URL.createObjectURL(snapshot);
+    replacePreview(snapshot);
 
     if (details.getBoundingClientRect().top < 72 || sticky())
       details.scrollIntoView({ block: "start" });
@@ -611,7 +601,7 @@ export function setupCanvas(module, browser) {
   form.addEventListener("focusout", ({ target: input }) => {
     if (input.type !== "number" || input.disabled) return;
 
-    update(JSON.stringify({ Geometry: { field: input.name, ...values(bindings.geometry) } }));
+    update({ Geometry: { field: input.name, ...values(bindings.geometry) } });
   });
 
   form.onkeydown = (event) => {
@@ -628,7 +618,7 @@ export function setupCanvas(module, browser) {
     else if (action === "Commit") {
       event.target.blur();
       focus(event.target);
-    } else update(JSON.stringify(action.Edit.edit));
+    } else update(action.Edit.edit);
   };
 
   form.oninput = (event) => {
@@ -636,15 +626,15 @@ export function setupCanvas(module, browser) {
 
     if (!event.target.closest(".typography")) return;
     const name = chooser.children[state.selected].dataset.name;
-    update(JSON.stringify({ Style: { ...values(bindings.typography), name } }));
+    update({ Style: { ...values(bindings.typography), name } });
   };
 
   const pointer = bindCommands({
     CaptureLayer({ start }) {
-      if (start.select != null) update("select", start.select);
+      if (start.select != null) update({ Select: { index: start.select } });
       feedback();
       workspace.focus({ preventScroll: true });
-      dragging = { id: start.id, start, origin: JSON.stringify(state) };
+      dragging = { id: start.id, start: JSON.stringify(start), origin: JSON.stringify(state) };
       workspace.dataset.drag = start.action;
       workspace.setPointerCapture(start.id);
     },
@@ -669,17 +659,12 @@ export function setupCanvas(module, browser) {
     )
       active.blur();
     const sample = JSON.stringify(event, bindings.pointer);
-    const start = JSON.stringify(dragging?.start ?? null);
+    const start = dragging?.start ?? "null";
     const box = dragging ? "" : JSON.stringify(canvas.getBoundingClientRect());
 
-    const step = board.plan(
-      "creator-pointer",
-      sample,
-      start,
-      box,
-      event.target.matches("span"),
-      dragging?.origin ?? JSON.stringify(state),
-    );
+    const origin = dragging?.origin ?? JSON.stringify(state);
+    const handle = event.target.matches("span");
+    const step = board.plan("creator-pointer", sample, start, box, handle, origin);
 
     if (step) pointer(step);
   }
@@ -734,7 +719,7 @@ export function setupCanvas(module, browser) {
     const path = launch({ Visit: { accepted: accepted ?? "" } });
 
     if (!path) return;
-    const ticket = studio.ticket;
+    const ticket = studio.session.ticket;
     const read = templates.start();
     const timeout = AbortSignal.timeout(bindings.templateTimeout);
 
@@ -764,14 +749,8 @@ export function setupCanvas(module, browser) {
 
     if (effect === "accepted") return publication.state.post;
 
-    const draft = pending
-      ? ""
-      : JSON.stringify({
-          ...values(bindings.review),
-          submission,
-          size: snapshot.size,
-          local: Boolean(original),
-        });
+    const metadata = { submission, size: snapshot.size, local: Boolean(original) };
+    const draft = pending ? "" : JSON.stringify({ ...values(bindings.review), ...metadata });
 
     const request = board("publication", effect, JSON.stringify(publication?.state), draft, "");
 
