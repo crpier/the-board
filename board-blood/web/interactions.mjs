@@ -388,6 +388,7 @@ export function browse(app, board, route, routeBusy) {
     Header: ({ hidden }) => header.classList.toggle("away", hidden),
     Restore: ({ y }) => scrollTo(0, y),
     Autoplay: autoplay,
+    Dismiss: ({ selector }) => app.querySelector(selector)?.hidePopover(),
     Focus: ({ index }) => focusTarget(cards[index].querySelector(mount.title)),
     Move({ index, inset, gesture }) {
       move(cards[index], header.offsetHeight + inset, gesture);

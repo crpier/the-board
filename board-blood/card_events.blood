@@ -50,6 +50,7 @@ priv enum CardEffect {
     Header {hidden:bool},
     Restore {y:f64},
     Autoplay {reason:LayoutChange, index:i64},
+    Dismiss {selector:str},
     Focus {index:i64},
     Move {index:i64, inset:u64, gesture:bool},
     Click {selector:str},
@@ -98,6 +99,9 @@ priv fn move_card(mut plan:CardUpdate,direction:CardDirection,origin:i64,gesture
     }
     let index=card_step(direction,plan.state.selected,origin,plan.state.count)
     if index<0 {return}
+    // Keyboard steps bypass native pointer light-dismiss. Never leave commands
+    // for the previous post floating over the newly focused one.
+    plan.effects.push(.Dismiss {selector:".commands:popover-open"})
     plan.effects.push(.Header {hidden:false})
     plan.effects.push(.Focus {index})
     // The host sends Moved with the actual scroll position after clamping.
@@ -331,7 +335,9 @@ test "append unlocks next without losing selection, then step settles at actual 
     assert appended.state.playback.lock is .Manual {index:0}
     assert appended.state.selected==0 && appended.effects[2] is .Arrows {previous:false,next:true}
     let step=card_update(appended.state,.Arrow {direction:.next},20.0)
-    assert step.effects[2] is .Move {index:1,inset:12,gesture:false}
+    assert step.effects[0] is .Dismiss {selector:".commands:popover-open"}
+    assert step.effects[2] is .Focus {index:1}
+    assert step.effects[3] is .Move {index:1,inset:12,gesture:false}
     let landed=card_update(step.state,.Moved {index:1},150.5)
     assert landed.state.selected==1 && landed.state.header_y==150.5
     assert landed.effects[1] is .Autoplay {reason:.step,index:1}
