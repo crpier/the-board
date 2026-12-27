@@ -9,20 +9,20 @@ export function attachSuggestions(app, board) {
   const input = app.querySelector('nav [role="combobox"]');
   const list = app.querySelector("#suggestions");
   const note = app.querySelector("#search-note");
-  const done = input.form.querySelector(".search-done");
+  const viewport = window.visualViewport;
 
   for (const remove of app.querySelectorAll("[data-unfiltered]")) {
     remove.search = new URLSearchParams({ q: remove.dataset.unfiltered });
   }
 
+  // Keep the mobile editor open on both correction and completion taps.
+  const retain = (event) => event.preventDefault();
+
+  for (const link of app.querySelectorAll("[data-search-error] .search-formats a"))
+    link.onmousedown = retain;
   const invalid = app.querySelector("[data-search-error]");
 
   if (invalid) {
-    for (const link of invalid.querySelectorAll(".search-formats a")) {
-      // Keep the mobile editor from collapsing under a correction tap.
-      link.onmousedown = (event) => event.preventDefault();
-    }
-
     input.setCustomValidity(invalid.dataset.searchError);
     input.ariaInvalid = "true";
     input.addEventListener("focus", () => input.select(), { once: true });
@@ -32,7 +32,7 @@ export function attachSuggestions(app, board) {
     decide: (snapshot) =>
       board.plan("combobox-key", JSON.stringify(snapshot), list.hidden && !note.textContent),
     close,
-    refresh,
+    refresh: edit,
     onSelect() {
       delete list.dataset.pointer;
     },
@@ -53,8 +53,6 @@ export function attachSuggestions(app, board) {
 
   // A soft keyboard can cover part of the layout viewport.
   function fitList() {
-    const viewport = window.visualViewport;
-
     if (!viewport) return;
     const bottom = viewport.offsetTop + viewport.height;
     list.style.setProperty("--available", `${bottom - input.getBoundingClientRect().bottom}px`);
@@ -62,7 +60,6 @@ export function attachSuggestions(app, board) {
   }
 
   function reset() {
-    window.visualViewport?.removeEventListener("resize", fitList);
     request.abort();
     note.textContent = "";
     delete list.dataset.pointer;
@@ -75,7 +72,7 @@ export function attachSuggestions(app, board) {
   }
 
   list.onmousedown = (event) => {
-    if (event.target.closest('[role="option"]')) event.preventDefault();
+    if (event.target.closest('[role="option"]')) retain(event);
   };
 
   const command = bindCommands({
@@ -88,7 +85,7 @@ export function attachSuggestions(app, board) {
       close();
       cursor = insertAtCaret(input, option);
 
-      if (option.more) void refresh();
+      if (option.more) edit();
     },
     Notice({ message }) {
       note.textContent = note.dataset[message];
@@ -102,18 +99,13 @@ export function attachSuggestions(app, board) {
 
       if (!list.hidden) {
         fitList();
-        window.visualViewport?.addEventListener("resize", fitList);
+        viewport?.addEventListener("resize", fitList, { signal: request.signal });
       }
     },
   });
 
-  async function refresh() {
+  async function lookup() {
     reset();
-    cursor = input.selectionStart;
-    input.setCustomValidity("");
-    input.removeAttribute("aria-invalid");
-
-    if (keys.composing || cursor !== input.selectionEnd) return close();
     snapshot = caretSnapshot(input);
     const plan = board.plan("suggest", ...snapshot.parts);
 
@@ -143,54 +135,46 @@ export function attachSuggestions(app, board) {
     if (event.pointerType === "mouse") list.dataset.pointer = "";
   };
 
-  input.onfocus = ({ relatedTarget }) => {
-    const edit = relatedTarget?.dataset;
+  function edit(event = { type: "input" }) {
+    const source = event.relatedTarget?.dataset;
 
-    if (edit?.filter && input.value === input.defaultValue) {
-      input.setSelectionRange(edit.prefix.length, edit.prefix.length + edit.filter.length);
-    }
-
-    cursor = input.selectionStart;
-
-    if (!input.value) void refresh();
-    else if (!input.validity.valid) note.textContent = input.validationMessage;
-  };
-
-  input.oninput = refresh;
-  input.onselectionchange = () => {
-    const action = board.plan(
-      "caret-action",
-      document.activeElement === input,
-      input.selectionStart,
-      input.selectionEnd,
+    const editor = {
+      event: event.type,
+      start: input.selectionStart,
+      end: input.selectionEnd,
       cursor,
-      input.validity.valid,
-    );
+      composing: keys.composing,
+      focused: document.activeElement === input,
+      valid: input.validity.valid,
+      unchanged: input.value === input.defaultValue,
+      prefix: source?.prefix?.length,
+      filter: source?.filter?.length,
+    };
 
-    if (action === "ignore") return;
+    const plan = board.plan("suggestion-flow", JSON.stringify(editor), input.value);
 
-    if (action === "refresh") return refresh();
-    cursor = undefined;
+    cursor = plan.cursor;
 
-    if (action === "close") close();
-  };
+    for (const step of plan.steps) {
+      if (step === "Dismiss") close();
+      else if (step === "Lookup") void lookup();
+      else if (step === "Prevent") event.preventDefault();
+      else if (step.Select) input.setSelectionRange(step.Select.start, step.Select.end);
+      else if (step === "Feedback") note.textContent = input.validationMessage;
+      else if (step.Validate) {
+        const { error } = step.Validate;
+        input.setCustomValidity(error);
+        input.ariaInvalid = error ? "true" : null;
+        note.textContent = error;
+      }
+    }
+  }
 
-  input.form.onsubmit = (event) => {
-    const result = board("search-submit", input.value);
-    close();
-
-    if (result === "submit") return;
-    event.preventDefault();
-
-    if (result === "empty") return;
-    input.setCustomValidity(result);
-    input.ariaInvalid = "true";
-    note.textContent = result;
-  };
-
-  input.onblur = close;
-  done.onclick = (event) => {
-    done.blur();
+  for (const type of ["focus", "input", "selectionchange", "blur"])
+    input.addEventListener(type, edit);
+  input.form.onsubmit = edit;
+  input.form.querySelector(".search-done").onclick = (event) => {
+    event.currentTarget.blur();
 
     if (!event.detail) app.querySelector('nav [popovertarget="menu"]')?.focus();
   };

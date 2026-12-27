@@ -1,0 +1,154 @@
+namespace board_blood
+
+// Navigation entries and DOM nodes live only in the host. A delayed queue
+// read remembers a keyboard destination until a fresh main is mounted.
+@derive(std.Json)
+priv struct AccountFocus {
+    priv initial:bool=true,
+    priv follow:str="",
+}
+
+@derive(std.Json)
+priv enum AccountEvent {
+    Click {tab:str, keyboard:bool, busy:bool, origin:str, report:str, top:f64, bottom:f64, height:f64}
+    Focus {busy:bool, tab:str}
+    Mount {ready:bool, settings:bool, busy:bool, idle:bool}
+}
+
+@derive(std.Json)
+priv struct AccountChange {
+    priv state:AccountFocus,
+    priv prevent:bool=false,
+    priv remember:str="",
+    priv heading:bool=false,
+    priv tab:str="",
+}
+
+priv fn account_change(move state:AccountFocus,event:AccountEvent) -> AccountChange {
+    let next=AccountChange {state:move state}
+    match event {
+        .Click {tab,keyboard,busy,origin,report,top,bottom,height} => {
+            if busy {
+                next.prevent=true
+                return next
+            }
+            // Return to a visible report link, not an action which may no
+            // longer apply after switching queues and navigating back.
+            next.remember=if tab!="" && report!="" && top>=0.0 && bottom<=height {report.clone()} else {origin.clone()}
+            next.state.follow=if keyboard {tab.clone()} else {""}
+        },
+        .Focus {busy,tab} => {
+            if busy && next.state.follow!="" {next.state.follow=tab.clone()}
+        },
+        .Mount {ready,settings,busy,idle} => {
+            next.heading=next.state.initial && settings && !busy && idle
+            if ready {
+                next.state.initial=false
+                next.tab=std.mem.take(mut next.state.follow)
+            }
+        },
+    }
+    next
+}
+
+@derive(Copy,std.Json)
+priv enum AccountWrite { skip, more, field, write }
+
+priv fn account_write(args:Vec<str>) -> AccountWrite {
+    if args.len()!=5 {return .skip}
+    if args[1]=="next" && args[2]=="true" {return .more}
+    if args[3]!="true" {return .skip}
+    if args[4]=="true" {.field} else {.write}
+}
+
+@derive(Copy,std.Json)
+priv struct AccountRestore {
+    priv same_url:bool,
+    priv same_entry:bool,
+    priv idle:bool,
+    priv inside:bool,
+    priv connected:bool,
+    priv feedback:bool,
+    priv action:AccountWrite,
+}
+
+@derive(Copy,std.Json)
+priv enum AccountTarget { none, form, feedback, appended, row }
+
+// A later navigation or deliberate focus change always wins, even if the
+// original form remains attached when a confirmation dialog closes.
+priv fn account_target(s:AccountRestore) -> AccountTarget {
+    if !s.same_url || !s.same_entry || (!s.idle && !s.inside) {return .none}
+    if s.connected {return if s.feedback {.feedback} else {.form}}
+    if s.action is .more {.appended} else {.row}
+}
+
+@derive(std.Json)
+priv struct AccountPulse {
+    priv boxShadow:Vec<str>=["0 0 0 3px #8ceac55c","0 0 0 5px #8ceac500"],
+}
+
+@derive(std.Json)
+priv struct AccountBindings {
+    priv pulse:AccountPulse=AccountPulse {},
+    priv options:MotionOptions=MotionOptions {duration:360,easing:"ease-out"},
+    priv login_delay:u64=150,
+    priv repeat_guard:str=".review-report, .review-retry",
+    priv links:str=".review-tabs a, .account-primary, .review-refresh",
+}
+
+priv fn account_flow(args:Vec<str>) -> str {
+    match args[1] {
+        "bindings" => std.json.encode(AccountBindings {}),
+        "begin" => std.json.encode(account_write(args)),
+        "restore" if args.len()==3 => {
+            let snapshot:AccountRestore=std.json.decode(args[2]) ?? return "invalid"
+            std.json.encode(account_target(snapshot))
+        },
+        "change" if args.len()==4 => {
+            let state:AccountFocus=std.json.decode(args[2]) ?? return "invalid"
+            let event:AccountEvent=std.json.decode(args[3]) ?? return "invalid"
+            std.json.encode(account_change(move state,event))
+        },
+        _ => "invalid",
+    }
+}
+
+test "queue tabs follow keyboard changes through loading and consume the destination once" {
+    let click=account_change(AccountFocus {},.Click {tab:"reports",keyboard:true,busy:false,
+        origin:"",report:"report-1",top:20.0,bottom:400.0,height:500.0})
+    assert click.remember=="report-1"
+    let focus=account_change(click.state.clone(),.Focus {busy:true,tab:"failures"})
+    let loading=account_change(focus.state.clone(),.Mount {ready:false,settings:false,busy:true,idle:true})
+    assert loading.tab=="" && loading.state.initial
+    let ready=AccountEvent.Mount {ready:true,settings:false,busy:false,idle:true}
+    let landed=account_change(loading.state.clone(),ready)
+    assert landed.tab=="failures" && !landed.state.initial
+    assert account_change(landed.state.clone(),ready).tab==""
+}
+
+test "account restoration respects navigation and intentional focus after a write" {
+    let s=AccountRestore {same_url:true,same_entry:true,idle:true,inside:false,connected:false,
+        feedback:false,action:account_write(["begin","next","true","false","false"])}
+    assert account_target(s) is .appended
+    s.connected=true
+    s.feedback=true
+    assert account_target(s) is .feedback
+    s.idle=false
+    assert account_target(s) is .none
+    s.inside=true
+    s.same_entry=false
+    assert account_target(s) is .none
+}
+
+test "account host snapshots skip hidden reports and do not steal settings focus" {
+    let click=account_flow(["account-flow","change","{}",
+        r#"{"Click":{"tab":"reports","keyboard":false,"busy":false,"origin":"","report":"report-1","top":-0.5,"bottom":90,"height":100}}"#])
+    let result:AccountChange=std.json.decode(click)?
+    assert result.remember=="" && result.state.follow==""
+    let mount=AccountEvent.Mount {ready:true,settings:true,busy:false,idle:true}
+    let first=account_change(result.state.clone(),mount)
+    assert first.heading && !account_change(first.state.clone(),mount).heading
+    assert account_write(["begin","next","false","false","false"]) is .skip
+    assert account_write(["begin","save","false","true","true"]) is .field
+}

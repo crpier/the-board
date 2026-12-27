@@ -1,0 +1,123 @@
+namespace board_blood
+
+// Keep offsets in DOM units. In particular a filter containing an astral
+// character cannot be selected by adding the byte length of its UTF-8 text.
+@derive(Copy,std.Json)
+priv struct SuggestionEditor {
+    priv event:SuggestionEvent=.input,
+    priv start:u64,
+    priv end:u64,
+    priv cursor:Option<u64> = .None,
+    priv composing:bool,
+    priv focused:bool,
+    priv valid:bool,
+    priv unchanged:bool,
+    priv prefix:u64=0,
+    priv filter:u64=0,
+}
+
+@derive(Copy,std.Json)
+priv enum SuggestionEvent { focus, input, selectionchange, submit, blur }
+
+@derive(std.Json)
+priv enum EditorStep {
+    Select {start:u64,end:u64}
+    Feedback
+    Validate {error:str}
+    Lookup
+    Dismiss
+    Prevent
+}
+
+@derive(std.Json)
+priv struct SuggestionEdit {
+    priv cursor:Option<u64>,
+    priv steps:Vec<EditorStep> = [],
+}
+
+priv fn suggestion_edit(s:SuggestionEditor,value:str) -> SuggestionEdit {
+    let edit=SuggestionEdit {cursor:s.cursor}
+    match s.event {
+        .focus => {
+            edit.cursor=.Some(s.start)
+            if s.unchanged && s.filter>0 && s.prefix<=std.u64.MAX-s.filter {
+                edit.steps.push(.Select {start:s.prefix,end:s.prefix+s.filter})
+                edit.cursor=.Some(s.prefix)
+            }
+            if value!="" {
+                if !s.valid {edit.steps.push(.Feedback)}
+                return edit
+            }
+        },
+        .selectionchange => {
+            // Reuse the combobox rule so selecting an invalid search does
+            // not erase the correction displayed by the focus event.
+            let cursor=if s.cursor is .Some(pos) {"$pos"} else {""}
+            let action=caret_action(["caret-action","${s.focused}","${s.start}","${s.end}",cursor,"${s.valid}"])
+            if action=="ignore" {return edit}
+            if action!="refresh" {
+                edit.cursor=.None
+                if action=="close" {edit.steps.push(.Dismiss)}
+                return edit
+            }
+        },
+        .submit => {
+            let result=search_submission(value)
+            edit.steps.push(.Dismiss)
+            if result!="submit" {
+                edit.steps.push(.Prevent)
+                if result!="empty" {edit.steps.push(.Validate {error:result})}
+            }
+            return edit
+        },
+        .blur => {edit.steps.push(.Dismiss);return edit},
+        .input => (),
+    }
+    edit.cursor=.Some(s.start)
+    edit.steps.push(.Validate {error:""})
+    edit.steps.push(if s.composing || s.start!=s.end {.Dismiss} else {.Lookup})
+    edit
+}
+
+priv fn suggestion_flow(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let editor:SuggestionEditor=std.json.decode(args[1]) ?? return "invalid"
+    std.json.encode(suggestion_edit(editor,args[2]))
+}
+
+test "filter selection preserves correction until a collapsed edit" {
+    let s=SuggestionEditor {start:0,end:0,composing:false,focused:true,valid:false,unchanged:true,prefix:6,filter:2}
+    s.event=.focus
+    let focus=suggestion_edit(s,"title:🌲")
+    assert focus.steps[0] is .Select {start:6,end:8}
+    assert focus.steps[1] is .Feedback
+    s.start=6
+    s.end=8
+    s.event=.selectionchange
+    let selection=suggestion_edit(s,"title:🌲")
+    assert selection.steps.is_empty() && selection.cursor.is_none()
+    s.end=6
+    assert suggestion_edit(s,"title:🌲").steps[1] is .Lookup
+    s.event=.input
+    s.composing=true
+    assert suggestion_edit(s,"title:🌲").steps[1] is .Dismiss
+}
+
+test "search submission closes the list before accepting or rejecting the query" {
+    let s=SuggestionEditor {start:0,end:0,composing:false,focused:true,valid:true,unchanged:false}
+    s.event=.submit
+    let blank=suggestion_edit(s," ")
+    assert blank.steps[0] is .Dismiss && blank.steps[1] is .Prevent && blank.steps.len()==2
+    assert suggestion_edit(s,"type:image").steps.len()==1
+    let rejected=suggestion_edit(s,"type:invalid")
+    assert rejected.steps[2] is .Validate {..}
+}
+
+test "browser selection snapshots omit the cursor before focus and remember zero after focus" {
+    let state=r#"{"event":"focus","start":0,"end":0,"composing":false,"focused":true,"valid":true,"unchanged":true}"#
+    let plan:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",state,""]))?
+    assert plan.cursor is .Some(0) && plan.steps[1] is .Lookup
+    let selection=r#"{"event":"selectionchange","cursor":0,"start":0,"end":0,"composing":false,"focused":true,"valid":true,"unchanged":true}"#
+    let stable:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",selection,""]))?
+    assert stable.steps.is_empty()
+}

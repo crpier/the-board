@@ -2,8 +2,19 @@ import { bindField, focusTarget } from "../platform/dom.mjs";
 import { mountIsland } from "./islands.mjs";
 import { browser } from "./runtime.mjs";
 
-// DOM continuity only. The client owns requests, confirmation and remounts;
-// Blood supplies constraints, available actions and all feedback text.
+const flow = (...args) => browser.plan("account-flow", ...args);
+const rows = () => [...app.querySelectorAll(actions)];
+const currentEntry = () => globalThis.navigation?.currentEntry;
+let bindings;
+let state = {};
+
+function change(event) {
+  const next = flow("change", JSON.stringify(state), JSON.stringify(event));
+  state = next.state;
+
+  return next;
+}
+
 const app = document.querySelector("#app");
 const actions = "form[data-account-action]";
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
@@ -33,49 +44,40 @@ export function showSettings(next) {
   app.querySelector(".account-panel").append(next.root);
 }
 
-function returnToLink(target) {
-  if (target?.dataset.accountReturn) target.dataset.returned = "";
-  land(target);
-}
-
-function land(target) {
+function land(target, returned = false) {
   if (!target) return;
+
+  if (returned && target.dataset.accountReturn) target.dataset.returned = "";
   focusTarget(target, "nearest");
 
-  if (!reduced.matches)
-    target.animate([{ boxShadow: "0 0 0 3px #8ceac55c" }, { boxShadow: "0 0 0 5px #8ceac500" }], {
-      duration: 360,
-      easing: "ease-out",
-    });
+  if (!reduced.matches) target.animate(bindings.pulse, bindings.options);
 }
 
 export function reviewLanding(mode, rows, position, match = -1) {
-  const { index, target, result } = browser.plan(
-    "review-landing",
-    mode,
-    position,
-    rows.length,
-    match,
-  );
+  const plan = browser.plan("review-landing", mode, position, rows.length, match);
+  const row = rows[plan.index];
 
-  const row = rows[index];
-
-  return { row, target: row?.querySelector(target), result };
+  return { row, target: row?.querySelector(plan.target), result: plan.result };
 }
 
-// Begin only after confirmation, not on speculative submit. Track the entry
-// across a remount; a later navigation or deliberate focus change wins.
+// Keep live handles here, including the entry identity across a remount.
 export function beginAccountWrite(button) {
   const form = button.form;
-  const more = button.value === "next" && app.querySelector(".review-head");
-
-  if (!more && !form.matches(actions)) return;
-  const entry = globalThis.navigation?.currentEntry;
-  const url = location.href;
-  const previous = more && form.previousElementSibling;
-  const index = [...app.querySelectorAll(actions)].indexOf(form);
   const field = form.querySelector("#display-name");
-  const fromField = document.activeElement === field;
+
+  const action = flow(
+    "begin",
+    button.value,
+    !!app.querySelector(".review-head"),
+    form.matches(actions),
+    document.activeElement === field,
+  );
+
+  if (action === "skip") return;
+  const entry = currentEntry();
+  const url = location.href;
+  const previous = form.previousElementSibling;
+  const index = rows().indexOf(form);
   const label = button.textContent;
   const siblings = [...form.querySelectorAll("button:enabled")].filter((b) => b !== button);
   const output = form.querySelector("output");
@@ -95,14 +97,25 @@ export function beginAccountWrite(button) {
   }
 
   function restore() {
-    if (location.href !== url || entry !== globalThis.navigation?.currentEntry) return;
+    const target = flow(
+      "restore",
+      JSON.stringify({
+        action,
+        same_url: location.href === url,
+        same_entry: entry === currentEntry(),
+        idle: document.activeElement === document.body,
+        inside: form.contains(document.activeElement),
+        connected: form.isConnected,
+        feedback: output?.hidden === false,
+      }),
+    );
 
-    if (document.activeElement !== document.body && !form.contains(document.activeElement)) return;
+    if (target === "none") return;
 
-    if (form.isConnected) {
+    if (target === "form" || target === "feedback") {
       focusTarget(field ?? button);
 
-      if (output && !output.hidden)
+      if (target === "feedback")
         (form.querySelector(".review-report .review-refresh") ?? output).scrollIntoView({
           block: "nearest",
         });
@@ -110,9 +123,10 @@ export function beginAccountWrite(button) {
       return;
     }
 
-    const next = more
-      ? previous?.nextElementSibling?.querySelector("a,button")
-      : reviewLanding(fromField ? "field" : "write", app.querySelectorAll(actions), index).target;
+    const next =
+      target === "appended"
+        ? previous?.nextElementSibling?.querySelector("a,button")
+        : reviewLanding(action, rows(), index).target;
 
     land(next ?? app.querySelector(".review-empty") ?? app.querySelector(".review-head h1"));
   }
@@ -130,27 +144,17 @@ export function beginAccountWrite(button) {
 
 // Only retain a presentation key, never a DOM node or a stale queue snapshot.
 const origins = new WeakMap();
-let followTab;
-
-// A fresh read may invalidate the old action. On return from a queue switch,
-// orient at the visible report link instead of refocusing a destructive button.
 const lastReport = new WeakMap();
+const tabOf = (node) => node.closest(".review-tabs a")?.getAttribute("href") ?? "";
 
-// A held Enter must not activate a new report or Retry when focus transfers.
 app.addEventListener("keydown", (event) => {
-  if (
-    event.key === "Enter" &&
-    event.repeat &&
-    event.target.closest(".review-report, .review-retry")
-  )
-    event.preventDefault();
+  if (!bindings || event.key !== "Enter" || !event.repeat) return;
+
+  if (event.target.closest(bindings.repeat_guard)) event.preventDefault();
 });
 
 app.addEventListener("focusin", ({ target }) => {
-  // During a delayed queue read Tab may already have moved to another
-  // destination. Restore that link on the fresh page, not the initial one.
-  if (followTab && app.hasAttribute("aria-busy"))
-    followTab = target.closest(".review-tabs a")?.getAttribute("href");
+  if (state.follow) change({ Focus: { busy: app.hasAttribute("aria-busy"), tab: tabOf(target) } });
   const report = target.closest(".review-report");
 
   if (report) lastReport.set(report.parentElement, report.querySelector("[data-account-return]"));
@@ -159,45 +163,48 @@ app.addEventListener("focusin", ({ target }) => {
 app.addEventListener("click", (event) => {
   const link = event.target.closest("a");
 
-  if (!link || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-
-  if (link.matches('.review-refresh[aria-busy="true"]')) {
-    event.preventDefault();
-
+  if (!bindings || !link || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
     return;
-  }
+  const tab = tabOf(link);
+  const report = tab ? lastReport.get(link.closest("main")) : null;
+  const { top = 0, bottom = 0 } = report?.getBoundingClientRect() ?? {};
 
-  followTab = link.closest(".review-tabs") && event.detail === 0 ? link.getAttribute("href") : null;
-  const entry = globalThis.navigation?.currentEntry;
+  const { prevent, remember } = change({
+    Click: {
+      tab,
+      keyboard: event.detail === 0,
+      busy: link.matches('.review-refresh[aria-busy="true"]'),
+      origin: link.dataset.accountReturn ?? "",
+      report: report?.dataset.accountReturn ?? "",
+      top,
+      bottom,
+      height: innerHeight,
+    },
+  });
 
-  if (entry && link.dataset.accountReturn) origins.set(entry, link.dataset.accountReturn);
+  if (prevent) event.preventDefault();
+  const entry = currentEntry();
 
-  if (entry && link.closest(".review-tabs")) {
-    const report = lastReport.get(link.closest("main"));
-    const rect = report?.getBoundingClientRect();
-
-    if (rect && rect.top >= 0 && rect.bottom <= innerHeight)
-      origins.set(entry, report.dataset.accountReturn);
-  }
+  if (entry && remember) origins.set(entry, remember);
 });
 
 globalThis.navigation?.addEventListener("navigate", (event) => {
-  const link = event.sourceElement?.closest(".review-tabs a, .account-primary, .review-refresh");
+  const link = bindings && event.sourceElement?.closest(bindings.links);
 
   if (!link || event.defaultPrevented) return;
 
   if (link.matches(".review-refresh")) {
     const row = link.closest(actions);
-    const index = [...app.querySelectorAll(actions)].indexOf(row);
+    const index = rows().indexOf(row);
     const key = row.querySelector("button").dataset.id;
     const top = row.getBoundingClientRect().top;
     navigation.addEventListener(
       "navigatesuccess",
       () => {
-        const rows = [...app.querySelectorAll(actions)];
+        const fresh = rows();
 
-        const match = rows.findIndex((item) => item.querySelector("button").dataset.id === key);
-        const { row: current, target, result } = reviewLanding("refresh", rows, index, match);
+        const match = fresh.findIndex((item) => item.querySelector("button").dataset.id === key);
+        const { row: current, target, result } = reviewLanding("refresh", fresh, index, match);
         const note = current?.querySelector("output[data-checked]");
 
         if (note) {
@@ -207,45 +214,32 @@ globalThis.navigation?.addEventListener("navigate", (event) => {
         }
 
         if (current) scrollBy(0, current.getBoundingClientRect().top - top);
-        returnToLink(target ?? app.querySelector(".review-empty"));
+        land(target ?? app.querySelector(".review-empty"), true);
       },
       { once: true, signal: event.signal },
     );
   }
 
-  if (link.matches(".account-primary")) {
-    const timer = setTimeout(() => loginPending(link, true), 150);
-    event.signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        loginPending(link, false);
-      },
-      { once: true },
-    );
-  }
-
   link.ariaBusy = "true";
-  event.signal.addEventListener("abort", () => link.removeAttribute("aria-busy"), { once: true });
-});
+  const label = link.firstChild;
 
-function loginPending(link, busy) {
-  if (busy) {
-    link.dataset.label = link.firstChild.data;
-    link.firstChild.data = link.dataset.pending;
-  } else if (link.dataset.label) {
-    link.firstChild.data = link.dataset.label;
-    delete link.dataset.label;
-  }
-}
+  const pending = document.createTextNode(link.dataset.pending ?? "");
 
-window.addEventListener("pageshow", () => {
-  const link = app.querySelector(".account-primary");
+  const timer = link.matches(".account-primary")
+    ? setTimeout(() => label.replaceWith(pending), bindings.login_delay)
+    : undefined;
 
-  if (link) {
+  function restore() {
+    clearTimeout(timer);
+
+    pending.replaceWith(label);
     link.removeAttribute("aria-busy");
-    loginPending(link, false);
   }
+
+  event.signal.addEventListener("abort", restore, { once: true });
+
+  if (timer !== undefined)
+    window.addEventListener("pageshow", restore, { once: true, signal: event.signal });
 });
 
 globalThis.navigation?.addEventListener("navigatesuccess", () => {
@@ -255,34 +249,28 @@ globalThis.navigation?.addEventListener("navigatesuccess", () => {
   origins.delete(navigation.currentEntry);
   const target = app.querySelector(`[data-account-return="${CSS.escape(origin)}"]`);
 
-  returnToLink(target);
+  land(target, true);
 });
 
-let initial = true;
+new MutationObserver(() => {
+  if (!browser) return;
+  bindings ??= flow("bindings");
 
-function mounted() {
   if (activeSettings && !activeSettings.root.isConnected) {
     activeSettings.close();
     activeSettings = undefined;
   }
 
-  if (activeSettings) {
-    if (!app.hasAttribute("aria-busy") && document.activeElement === document.body && initial) {
-      focusTarget(app.querySelector(".account-panel h1"));
-    }
-  }
+  const { heading, tab } = change({
+    Mount: {
+      ready: !!app.querySelector("main:not([aria-busy])"),
+      settings: !!activeSettings,
+      busy: app.hasAttribute("aria-busy"),
+      idle: document.activeElement === document.body,
+    },
+  });
 
-  if (app.querySelector("main:not([aria-busy])")) initial = false;
+  if (heading) focusTarget(app.querySelector(".account-panel h1"));
 
-  if (followTab && app.querySelector("main:not([aria-busy])")) {
-    const destination = followTab;
-    followTab = null;
-    app
-      .querySelector(`.review-tabs a[href="${CSS.escape(destination)}"]`)
-      ?.focus({ preventScroll: true });
-  }
-}
-
-new MutationObserver(mounted).observe(app, { childList: true });
-
-mounted();
+  if (tab) focusTarget(app.querySelector(`.review-tabs a[href="${CSS.escape(tab)}"]`));
+}).observe(app, { childList: true });
