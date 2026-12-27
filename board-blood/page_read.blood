@@ -140,6 +140,12 @@ priv fn receive_page(state:Application,ticket:ReadTicket,reply:PageReply,activit
         return next
     }
     let active=refresh_mode(state,activity)=="content" && state.pages==ticket.pages
+    // A denied moderator read is a revocation, not a transient refresh
+    // failure. Do not retain privileged controls just because focus moved.
+    if status==404 && moderation_read(ticket.route) {
+        recover_page(mut next,.Missing)
+        return next
+    }
     if status!=200 && background && !active {return next}
     if status==404 && depth==1 && !ticket.append {
         recover_page(mut next,.Missing)
@@ -210,6 +216,21 @@ test "refresh checks identity before deciding whether to replace an active page"
     ticket.visit = 1
     let stale = receive_page(state,ticket,PageReply {status:401,target:"/"},inactive_page(),address)
     assert stale.action.is_none() && stale.state.account == "viewer"
+}
+
+test "revoked moderation access takes precedence over refresh activity" {
+    let state=initial_application()
+    state.loaded=true
+    state.role=1
+    let ticket=ReadTicket {visit:0,generation:0,pages:1,background:true,route:"reports"}
+    let address=PageAddress {route:"reports"}
+    let denied=PageReply {status:404}
+    let next=receive_page(state,ticket,denied,inactive_page(),address)
+    assert !next.state.loaded && next.action is .Some(.Recover {page:_})
+    let transient=receive_page(state,ticket,PageReply {status:503},inactive_page(),address)
+    assert transient.state.loaded && transient.action.is_none()
+    ticket.visit=1
+    assert receive_page(state,ticket,denied,inactive_page(),address).action.is_none()
 }
 
 test "a refresh uses the twentieth row and stops when the mounted page changes" {

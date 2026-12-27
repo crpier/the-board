@@ -351,6 +351,13 @@ test "write plans preserve crop identity and only stage ordinary posts" {
 @derive(Copy)
 priv enum RequestPolicy { deny(u64), static, read, write(WritePolicy) }
 
+priv fn moderation_read(action:str) -> bool {
+    match action {
+        "reports" | "users" | "safety" | "failures" | "duplicates" => true,
+        _ => false,
+    }
+}
+
 priv fn request_policy(method:str,action:str,viewer:str,moderator:bool) -> RequestPolicy {
     let guest=viewer==""
     if method == "GET" || method == "HEAD" {
@@ -358,7 +365,7 @@ priv fn request_policy(method:str,action:str,viewer:str,moderator:bool) -> Reque
             "about" | "viewer" => .static,
             "upload" => if guest { .deny(401) } else { .static },
             "settings" => if guest { .deny(401) } else { .read },
-            "reports" | "users" | "safety" | "failures" | "duplicates" => if moderator { .read } else { .deny(404) },
+            _ if moderation_read(action) => if moderator { .read } else { .deny(404) },
             "create" | "progress" => if guest { .deny(401) } else { .read },
             "next" | "feed" | "meme" | "profile" | "search" | "random" | "alternates" | "authors" | "tags" => .read,
             _ => .deny(404),

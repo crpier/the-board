@@ -914,7 +914,7 @@ An account change drops in-memory selections and reopens the current route
 with fresh authorization. Blood also checks role changes when the account
 stays the same. A role change on a secondary read remounts the route
 in the same document, retaining that account's uploads and composition.
-A denied admin refresh clears the mounted controls and
+A denied admin read clears mounted controls even if focus has moved and
 displays the same unavailable page as an unknown route. Navigation cancels
 outstanding page and suggestion reads.
 Blood selects native navigation, cancellation or interception to preserve
