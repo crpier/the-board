@@ -237,6 +237,7 @@ priv fn inbox(args:Vec<str>) -> str {
         order.push(ReceiptOrder {time,position:rows[i].order,index:i})
     }
     order.sort_by(compare_receipts)
+    let pending=web.View.new<u32>()
     for entry in order {
         let i=entry.index
         let row=rows[i]
@@ -244,14 +245,19 @@ priv fn inbox(args:Vec<str>) -> str {
         if manual {
             let key=if group {"shared=${row.batchId}"} else {"share=${row.id}"}
             if selected.insert(key.clone()) {
-                result.pending.push("<a href=\"/upload?$key\"><bdi>${escape(row.name)}</bdi><span>Review</span></a>")
+                pending.a("/upload?$key") { v =>
+                    v.el("bdi") { v => v.text(row.name) }
+                    v.span { v => v.text("Review") }
+                }
             }
             continue
         }
         result.empty=false
         if selected.insert(row.id.clone()) && !present.contains(row.id) {result.load.push(i)}
     }
-    if !manual {
+    if manual {
+        result.pending=upload_html(pending)
+    } else {
         for i in 0..active.len() {
             if !selected.contains(active[i].id) {result.remove.push(i)}
         }
@@ -401,22 +407,55 @@ priv fn upload_receipt(args:Vec<str>) -> str {
     let processing=args[2]=="true"
     let label=if processing {"Check processing"} else {"View meme"}
     let path=if processing {"progress"} else {"meme"}
-    let status=if processing {"<span data-upload-state>Processing</span>"} else {"<span data-upload-state>Published</span>"}
-    let watch=if processing {" data-upload-progress=\"$id\""} else {""}
-    let detail=if args.len()==6 && args[5]=="hidden" {" <span>Signed-in only</span>"}
-        else if args.len()==6 && args[5]=="public" {" <span>Public</span>"} else {""}
-    let message=match args[3] {
-        "draft-error"=>"Accepted, but local cleanup failed.",
-        "draft"=>{
-            if args.len()!=6 || (args[5]!="hidden" && args[5]!="public") {return "Invalid receipt."}
-            let outcome=if processing {status.clone()} else {"<span data-upload-state>Published.</span>"}
-            "$outcome <bdi>${escape(args[4])}$detail</bdi>"
-        },
-        "share-error"=>"$status <bdi>${escape(args[4])}$detail</bdi><span class=\"cleanup-warning\">Local copy still on this device. Retry cleanup without publishing again.</span> <button type=\"button\" data-cleanup>Retry local cleanup</button><small hidden data-cleaned>Local copy removed</small>",
-        "queue"=>"$status <bdi>${escape(args[4])}$detail</bdi>",
-        _=>status.clone(),
+    let kind=args[3]
+    let audience=if args.len()==6 && args[5]=="hidden" {"Signed-in only"}
+        else if args.len()==6 && args[5]=="public" {"Public"} else {""}
+    if kind=="draft" && audience=="" {return "Invalid receipt."}
+    let v=web.View.new<u32>()
+    v.span { v =>
+        v.class("upload-receipt")
+        if kind=="draft-error" {
+            v.text("Accepted, but local cleanup failed.")
+        } else {
+            v.span { v =>
+                v.bool_attr("data-upload-state",true)
+                v.text(if processing {"Processing"} else if kind=="draft" {"Published."} else {"Published"})
+            }
+            if kind=="draft" || kind=="queue" || kind=="share-error" {
+                v.text(" ")
+                v.el("bdi") { v =>
+                    v.text(args[4])
+                    if audience!="" {
+                        v.text(" ")
+                        v.span { v => v.text(audience) }
+                    }
+                }
+            }
+            if kind=="share-error" {
+                v.span { v =>
+                    v.class("cleanup-warning")
+                    v.text("Local copy still on this device. Retry cleanup without publishing again.")
+                }
+                v.text(" ")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.bool_attr("data-cleanup",true)
+                    v.text("Retry local cleanup")
+                }
+                v.small { v =>
+                    v.hidden(true)
+                    v.bool_attr("data-cleaned",true)
+                    v.text("Local copy removed")
+                }
+            }
+        }
+        v.text(" ")
+        v.a("/$path/$id") { v =>
+            if processing {v.data("upload-progress",id)}
+            v.text(label)
+        }
     }
-    "<span class=\"upload-receipt\">$message <a href=\"/$path/$id\"$watch>$label</a></span>"
+    upload_html(v)
 }
 
 test "draft receipts pair escaped filenames with the confirmed audience" {
@@ -425,6 +464,11 @@ test "draft receipts pair escaped filenames with the confirmed audience" {
     assert result.contains("&lt;sample&gt;.png <span>Signed-in only</span>") && result.contains("/meme/first")
     args[5]="unknown"
     assert upload_receipt(args)=="Invalid receipt."
+}
+
+test "processing receipts preserve the status, filename and polling link boundaries" {
+    let receipt=upload_receipt(["upload-receipt","first","true","queue","a'&<b>","public"])
+    assert receipt==r#"<span class="upload-receipt"><span data-upload-state>Processing</span> <bdi>a'&amp;&lt;b&gt; <span>Public</span></bdi> <a href="/progress/first" data-upload-progress="first">Check processing</a></span>"#
 }
 
 test "a handoff cannot pull in a different batch or a standalone receipt with the same key" {
