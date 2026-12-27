@@ -6,7 +6,7 @@ priv const batch_rows:u64=128
 // Each UTF-16 code unit contributes at least one UTF-8 byte. One extra
 // unit is enough to detect overflow without copying unbounded input.
 priv fn batch_limits() -> str {
-    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1}}"
+    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1},\"pollMs\":3000,\"timeoutMs\":10000,\"parallel\":4}"
 }
 
 @derive(std.Json)
@@ -65,6 +65,8 @@ priv struct QueueRow {
     priv valid: bool,
     priv audience: str,
     priv failedTitle: str,
+    priv focus: str="",
+    priv feedback: str="",
     priv accepted: bool,
     priv cleaning: bool,
     priv effect: str,
@@ -135,6 +137,16 @@ priv fn queue_event(args:Vec<str>) -> str {
         if args[1]=="accepted" {row.accepted=true;row.valid=false;row.audience="";row.failedTitle=""}
         row.cleaning=args[3]!=""
         row.effect=if row.cleaning {"forget"} else if row.accepted {"receipt"} else {"release"}
+    }
+    row.focus=match row.effect {
+        "share-error"=>"[data-cleanup]",
+        "release"=>"h3",
+        _=>"a, h3, button:not([hidden])",
+    }
+    row.feedback=match row.effect {
+        "restore"=>"Couldn’t remove the local file. Try again.",
+        "release"=>if args[1]=="absent" {"${args[4]} was already cleared in another window."} else {"Removed ${args[4]}"},
+        _=>"",
     }
     std.json.encode(row)
 }
@@ -479,6 +491,17 @@ priv fn upload_page() -> str {
     </details>"#
 }
 
+priv fn preview_media(mime:str,name:str) -> str {
+    if mime.starts_with("video/") {r#"<video controls playsinline preload="metadata"></video>"#}
+    else {"<img alt=\"${escape(name)}\">"}
+}
+
+priv fn draft_preview(mime:str) -> str {
+    if mime=="" {return r#"{"label":"Choose draft file","html":""}"#}
+    let html=std.json.encode(preview_media(mime,""))
+    "{\"label\":\"Replace file\",\"html\":$html}"
+}
+
 priv fn queue_item(args: Vec<str>) -> str {
     if args.len() != 4 { return "Missing file." }
     let name = escape(args[1])
@@ -491,8 +514,7 @@ priv fn queue_item(args: Vec<str>) -> str {
         html.push("<p role=\"alert\">$error</p><small>Choose JPEG, PNG, WebP, GIF, MP4, MOV or WebM.</small>")
     }
     else {
-        if args[2].starts_with("video/") { html.push("<video controls playsinline preload=\"metadata\"></video>") }
-        else { html.push("<img alt=\"$name\">") }
+        html.push(preview_media(args[2],args[1]))
         html.push("<label>Title<input name=\"title\" placeholder=\"Optional\"><span class=\"title-hint\"><span data-title-error role=\"alert\" hidden></span></span></label><label>Audience<select><option value=\"public\">Public</option><option value=\"hidden\">Signed-in only</option></select></label>")
     }
     html.push("<button type=\"button\">Remove</button><p role=\"status\" tabindex=\"-1\"></p><button type=\"button\" data-retry hidden>Retry file</button>")

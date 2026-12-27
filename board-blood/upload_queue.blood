@@ -80,3 +80,34 @@ test "empty handoffs distinguish no files from visible receipts" {
     let cleanup=queue_view(total,true,1)
     assert cleanup.text=="Local cleanup pending" && !cleanup.submit && !cleanup.bulk
 }
+
+// A completed upload is still awaiting the server receipt. Never describe a
+// transport event as successful publication, even for the final file.
+@derive(std.Json)
+priv struct TransferView { priv label:str, priv summary:str }
+
+priv fn transfer_view(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let percent=std.num.parse_u64(args[1]) ?? 0
+    let label=if percent==0 {"Uploading…"} else if percent>=100 {"Confirming…"} else {"Uploading $percent%"}
+    let summary=if args[3]=="" || (percent!=0 && percent<100) {""} else {
+        let event=if percent==0 {"send"} else {"confirm"}
+        transfer_progress(["transfer-progress",args[2].clone(),args[3].clone(),event])
+    }
+    std.json.encode(TransferView {label,summary})
+}
+
+test "transfer feedback distinguishes a draft from a batch awaiting confirmation" {
+    let args:Vec<str> = ["transfer-view","100","",""]
+    let draft:TransferView=std.json.decode(transfer_view(args))?
+    assert draft.label=="Confirming…" && draft.summary==""
+    args[2]="2"
+    args[3]="3"
+    let final:TransferView=std.json.decode(transfer_view(args))?
+    assert final.summary=="Confirming 3 of 3…"
+    args[1]="50"
+    let progress:TransferView=std.json.decode(transfer_view(args))?
+    assert progress.label=="Uploading 50%" && progress.summary==""
+    assert draft_preview("video/webm").contains("playsinline")
+    assert preview_media("image/png","<name>").contains("&lt;name&gt;")
+}

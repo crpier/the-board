@@ -20,14 +20,20 @@ function settle(element) {
 
 // Keep the live region stable while each transfer changes phase. Transport
 // progress reaches 100% before the server has confirmed publication.
-function showTransfer(note, percent = 0) {
+function transfer(board, note, summary, position = "", total = "") {
   note.dataset.phase = "sending";
-  note.style.setProperty("--sent", percent / 100);
-  note.textContent = !percent
-    ? "Uploading…"
-    : percent === 100
-      ? "Confirming…"
-      : `Uploading ${percent}%`;
+
+  function update(percent) {
+    const view = board.plan("transfer-view", percent, position, total);
+    note.style.setProperty("--sent", percent / 100);
+    note.textContent = view.label;
+
+    if (view.summary) summary.textContent = view.summary;
+  }
+
+  update(0);
+
+  return update;
 }
 
 function showError(note, text) {
@@ -56,13 +62,13 @@ function reveal(control, block = "nearest") {
 
 // A retained queue may be detached during navigation. Watch the live link,
 // not the filename or row index: either can be reused by a later upload.
-function receipts(board, viewer, main, signal) {
+function receipts(board, viewer, main, signal, limits) {
   const pending = new Set();
   let timer;
 
   function schedule() {
     if (!timer && pending.size && main.isConnected && !signal.aborted)
-      timer = setTimeout(() => void poll(), 3000);
+      timer = setTimeout(() => void poll(), limits.pollMs);
   }
 
   async function check(link) {
@@ -70,7 +76,7 @@ function receipts(board, viewer, main, signal) {
 
     try {
       const response = await fetch(`/api/progress?${new URLSearchParams({ id })}`, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(limits.timeoutMs)]),
         cache: "no-store",
       });
 
@@ -105,7 +111,7 @@ function receipts(board, viewer, main, signal) {
         if (!link.isConnected) pending.delete(link);
         else batch.push(link);
 
-        if (batch.length === 4) break;
+        if (batch.length === limits.parallel) break;
       }
 
       for (const link of batch) {
@@ -264,20 +270,12 @@ function draft(board, owner, publish, signal, status, receipt) {
   function preview() {
     clearPreview();
     output.textContent = file?.name || "";
-    form.querySelector(".file-button span").textContent = file
-      ? "Replace file"
-      : "Choose draft file";
+    const plan = board.plan("draft-preview", file?.type ?? "");
+    form.querySelector(".file-button span").textContent = plan.label;
 
-    if (!file || signal.aborted) return;
-    const media = document.createElement(file.type.startsWith("video/") ? "video" : "img");
-
-    if (media instanceof HTMLVideoElement) {
-      media.controls = true;
-      media.playsInline = true;
-      media.preload = "metadata";
-    } else media.alt = "";
-    media.src = URL.createObjectURL(file);
-    output.parentElement.before(media);
+    if (!plan.html || signal.aborted) return;
+    output.parentElement.insertAdjacentHTML("beforebegin", plan.html);
+    output.parentElement.previousElementSibling.src = URL.createObjectURL(file);
   }
 
   let pending = Promise.resolve();
@@ -470,7 +468,7 @@ function draft(board, owner, publish, signal, status, receipt) {
         }
 
         if (!decision.startsWith("{")) throw Error(decision);
-        showTransfer(message);
+        const update = transfer(board, message);
         reveal(message);
         const fields = new FormData();
 
@@ -479,12 +477,7 @@ function draft(board, owner, publish, signal, status, receipt) {
 
         transferring = true;
 
-        const result = accepted(
-          board,
-          await publish(fields, (percent) => {
-            showTransfer(message, percent);
-          }),
-        );
+        const result = accepted(board, await publish(fields, update));
 
         const filename = current.file.name;
         const audience = fields.get("visibility");
@@ -530,7 +523,8 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   const controller = new AbortController();
   const { signal } = controller;
   const main = document.querySelector("main");
-  const receipt = receipts(board, viewer, main, signal);
+  const limits = board.plan("batch-limits", "");
+  const receipt = receipts(board, viewer, main, signal, limits);
   let writing = () => false;
   const queue = document.querySelector("#queue");
   const items = queue.querySelector("#items");
@@ -540,7 +534,6 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   const pick = queue.querySelector("#pick");
   const { mode, id: receiptId, handoff } = selection;
   const entries = new Set();
-  const limits = board.plan("batch-limits", "");
   const jump = queue.querySelector("#jump-file");
   const fileList = jump.querySelector("select");
   fileList.onchange = () => {
@@ -666,7 +659,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     const { card, id } = row;
     const focused = card.contains(document.activeElement);
     const neighbor = card.nextElementSibling || card.previousElementSibling;
-    let effect = advance(row, event);
+    let effect = advance(row, event, row.name);
 
     if (effect === "ignore") return;
 
@@ -686,7 +679,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
       try {
         await forgetShare(id);
-        effect = advance(row, "cleaned");
+        effect = advance(row, "cleaned", row.name);
       } catch {
         effect = advance(row, "blocked");
       }
@@ -705,10 +698,10 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
         control.disabled = sending;
 
       if (row.state.audience) row.title.disabled = row.select.disabled = true;
-      showError(card.querySelector("[role=status]"), "Couldn’t remove the local file. Try again.");
+      showError(card.querySelector("[role=status]"), row.state.feedback);
     } else {
       if (effect === "release")
-        queue.querySelector("[data-removed]").textContent = `Removed ${row.name}`;
+        queue.querySelector("[data-removed]").textContent = row.state.feedback;
       release(row, effect);
     }
 
@@ -728,13 +721,8 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     if (focused && document.activeElement === document.body) {
       const target = card.isConnected ? card : neighbor;
       reveal(
-        target?.querySelector(
-          effect === "share-error"
-            ? "[data-cleanup]"
-            : effect === "release"
-              ? "h3"
-              : "a, h3, button:not([hidden])",
-        ) || (handoff ? main.querySelector("#manual-link") : pick.querySelector("input")),
+        target?.querySelector(row.state.focus) ||
+          (handoff ? main.querySelector("#manual-link") : pick.querySelector("input")),
       );
     }
   }
@@ -863,7 +851,6 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
       for (const [position, { index, ...metadata }] of transfers.entries()) {
         if (signal.aborted) break;
-        count.textContent = board("transfer-progress", String(position), String(transfers.length));
         const row = rows[index];
         const fields = new FormData();
         fields.set("file", row.file);
@@ -872,7 +859,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
         const note = row.card.querySelector("[role=status]");
         const again = row.card.querySelector("[data-retry]");
         again.hidden = !retry;
-        showTransfer(note);
+        const update = transfer(board, note, count, position, transfers.length);
 
         if (track && progress === note) note.focus({ preventScroll: true });
 
@@ -885,27 +872,13 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
             if (signal.aborted) break;
 
             if (!pending) {
-              release(row, advance(row, "absent"));
-              main.querySelector("[data-removed]").textContent =
-                `${row.name} was already cleared in another window.`;
+              release(row, advance(row, "absent", row.name));
+              main.querySelector("[data-removed]").textContent = row.state.feedback;
               continue;
             }
           }
 
-          result = accepted(
-            board,
-            await publish(fields, (percent) => {
-              showTransfer(note, percent);
-
-              if (percent === 100)
-                count.textContent = board(
-                  "transfer-progress",
-                  String(position),
-                  String(transfers.length),
-                  "confirm",
-                );
-            }),
-          );
+          result = accepted(board, await publish(fields, update));
         } catch (error) {
           again.hidden = advance(row, "failed", metadata.visibility, metadata.title) !== "retry";
           showTransferError(note, error.message);
