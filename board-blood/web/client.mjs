@@ -1,6 +1,6 @@
 import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
 import { bindCommands, delay, postForm, readScope } from "../platform/effects.mjs";
-import { beginAccountWrite, prepareSettings, showSettings } from "./account.mjs";
+import { attachAccount, beginAccountWrite, prepareSettings, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
 import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
@@ -29,6 +29,7 @@ import {
   restorePosition,
   searchOrigin,
 } from "./navigation.mjs";
+import { finishOpening, takeOpening } from "./opening.mjs";
 import { initializeRuntime } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
@@ -52,6 +53,7 @@ function loading(placeholder) {
 }
 
 function retryPage(retryLoad = () => location.reload()) {
+  finishOpening();
   app.replaceChildren();
   const retry = document.createElement("button");
   retry.textContent = "Retry loading page";
@@ -70,16 +72,19 @@ function retryPage(retryLoad = () => location.reload()) {
   retry.focus({ preventScroll: true });
 }
 
-loading();
+if (!app.hasChildNodes()) loading();
 
 const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
   .then(bridge)
   .catch((error) => {
+    takeOpening();
     retryPage();
     throw error;
   });
 
 initializeRuntime(board);
+
+attachAccount();
 
 let url, page, route, id, q, discovery;
 
@@ -360,7 +365,7 @@ function activity() {
   };
 }
 
-async function load({ initial = [], background = false, published, append } = {}) {
+async function load({ initial = [], background = false, published, append, opening } = {}) {
   const signal = append?.signal ?? reading.start();
 
   const address = JSON.stringify({ route, id, q, cursor: append?.after ?? page.cursor });
@@ -382,6 +387,7 @@ async function load({ initial = [], background = false, published, append } = {}
   assets?.catch(() => {});
   const refreshed = [];
   let payload;
+  let mounted = false;
 
   const execute = bindCommands({
     Append() {
@@ -398,6 +404,7 @@ async function load({ initial = [], background = false, published, append } = {}
         published,
         payload,
         refreshed,
+        mounted,
         assets,
       }),
     Recover: ({ page }) => recoveryPage(page),
@@ -412,9 +419,12 @@ async function load({ initial = [], background = false, published, append } = {}
   });
 
   async function read({ path, decode, window, cursor }) {
-    const response = await fetch(path, { signal: readSignal(signal) });
+    const early = opening?.(path, signal);
+    opening = undefined;
+    const response = await (early ?? fetch(path, { signal: readSignal(signal) }));
     const { status } = response;
-    const body = decode.includes(status) ? await response.json() : null;
+    const body = early ? response.body : decode.includes(status) ? await response.json() : null;
+    mounted = response.mounted ?? false;
 
     signal.throwIfAborted();
     const { viewer, admin, rows, error } = body ?? {};
@@ -513,6 +523,7 @@ async function mountPage({
   published,
   payload,
   refreshed,
+  mounted,
   assets,
 }) {
   const { viewer, admin, rows, people = [] } = payload;
@@ -568,7 +579,7 @@ async function mountPage({
     aborted: signal.aborted,
     retrying: Boolean(status.querySelector("button[aria-busy=true]")),
     receipt: Boolean(document.activeElement?.closest(".upload-stage")),
-    busy: app.hasAttribute("aria-busy"),
+    busy: !mounted && app.hasAttribute("aria-busy"),
     restoring: Boolean(position),
   });
 
@@ -583,15 +594,17 @@ async function mountPage({
   browsing?.release();
   closeSuggestions?.();
 
-  const markup = board(
-    "view",
-    route,
-    viewer,
-    admin,
-    JSON.stringify(rows),
-    q,
-    mount.transcript ? searchOrigin(board) : JSON.stringify(people),
-  );
+  const markup = mounted
+    ? null
+    : board(
+        "view",
+        route,
+        viewer,
+        admin,
+        JSON.stringify(rows),
+        q,
+        mount.transcript ? searchOrigin(board) : JSON.stringify(people),
+      );
 
   if (paint.decode) {
     const template = document.createElement("template");
@@ -608,7 +621,8 @@ async function mountPage({
     }
   }
 
-  app.innerHTML = markup;
+  if (mounted) finishOpening();
+  else app.innerHTML = markup;
 
   if (settings) showSettings(settings);
 
@@ -1323,4 +1337,4 @@ window.addEventListener("focus", () => void refresh());
 
 setInterval(() => void refresh(), page.refresh_ms);
 
-load().catch(showError);
+load({ opening: takeOpening }).catch(showError);

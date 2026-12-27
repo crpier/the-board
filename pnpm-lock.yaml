@@ -191,10 +191,10 @@ importers:
 
   .:
     devDependencies:
-      '@fontsource/anton':
+      '@fontsource-variable/inter':
         specifier: ^5.3.0
-        version: 5.3.0
-      '@fontsource/inter':
+        version: 5.3.2
+      '@fontsource/anton':
         specifier: ^5.3.0
         version: 5.3.0
       '@fontsource/space-mono':
@@ -242,11 +242,11 @@ packages:
   '@borewit/text-codec@0.2.2':
     resolution: {integrity: sha512-DDaRehssg1aNrH4+2hnj1B7vnUGEjU6OIlyRdkMd0aUdIUvKXrJfXsy8LVtXAy7DRvYVluWbMspsRhz2lcW0mQ==}
 
+  '@fontsource-variable/inter@5.3.2':
+    resolution: {integrity: sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==}
+
   '@fontsource/anton@5.3.0':
     resolution: {integrity: sha512-OR1D5n124n2XRs66SbX7IjcOSptljEJE8FcDNnlni2y1/M6KpTx7cU2PIWzTSsBj4WFkHPw24On8qw3qkQZuTw==}
-
-  '@fontsource/inter@5.3.0':
-    resolution: {integrity: sha512-RofMylZmjlJEfELXeNHFWBRcSs75rGU/6bV2S2jfnvv/3rPXPGe0LgUJTklcHZ9lM4OZmAVFhcJPnACfb91A3g==}
 
   '@fontsource/space-mono@5.3.0':
     resolution: {integrity: sha512-FrpBMOVWn3PRdRHlrZWC55X3kZG/2BTH7SM5ZyS/bky3iKya2BturI5lk+t0RoDQL2JyHzURsVq/EisCsxpI5A==}
@@ -1216,9 +1216,9 @@ snapshots:
 
   '@borewit/text-codec@0.2.2': {}
 
-  '@fontsource/anton@5.3.0': {}
+  '@fontsource-variable/inter@5.3.2': {}
 
-  '@fontsource/inter@5.3.0': {}
+  '@fontsource/anton@5.3.0': {}
 
   '@fontsource/space-mono@5.3.0': {}
 

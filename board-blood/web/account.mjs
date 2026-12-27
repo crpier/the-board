@@ -229,14 +229,16 @@ function resume() {
 
 const handlers = { repeat, focus, click, navigate, resume };
 
-new MutationObserver(() => {
-  if (!browser) return;
+// A server-rendered feed is already mounted and won't replace its children
+// when the dispatcher arrives. Bind once, then observe later replacements.
+export function attachAccount() {
+  bindings = flow("bindings", !!nav);
+  subscribe({ app, navigation: nav }, bindings.events, handlers);
+  new MutationObserver(mounted).observe(app, { childList: true });
+  mounted();
+}
 
-  if (!bindings) {
-    bindings = flow("bindings", !!nav);
-    subscribe({ app, navigation: nav }, bindings.events, handlers);
-  }
-
+function mounted() {
   if (activeSettings && !activeSettings.root.isConnected) {
     activeSettings.close();
     activeSettings = undefined;
@@ -250,4 +252,4 @@ new MutationObserver(() => {
       idle: document.activeElement === document.body,
     },
   });
-}).observe(app, { childList: true });
+}

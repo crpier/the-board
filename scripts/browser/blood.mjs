@@ -68,6 +68,21 @@ try {
     cold.setDefaultTimeout(5000);
     cold.on("pageerror", (error) => errors.push(error.message));
     const assets = [];
+    // A cold read paints the real authorized card while Wasm is held. The
+    // same input, focus, scroll and decoded image must survive activation.
+    const startup = Promise.withResolvers();
+    let feedReads = 0;
+    cold.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/feed") feedReads++;
+    });
+    await cold.route(
+      "**/board.wasm",
+      async (route) => {
+        await startup.promise;
+        await route.continue();
+      },
+      { times: 1 },
+    );
     const release = Promise.withResolvers();
     cold.on("request", (request) => {
       const path = new URL(request.url()).pathname;
@@ -78,13 +93,46 @@ try {
       await release.promise;
       await route.continue();
     });
-    await cold.goto(`${root}/login?return=/`);
+    await cold.goto(`${root}/login?return=/`, { waitUntil: "commit" });
+    const lead = cold.locator('article[data-post="first"] img');
+    await lead.evaluate((image) => image.decode());
+    const originalImage = await lead.elementHandle();
+    const following = cold.locator('article[data-post="second"] img');
+    assert.equal(await following.getAttribute("src"), null);
+    assert.equal(await cold.locator("#app").getAttribute("aria-busy"), "true");
+    assert.ok(
+      await cold
+        .locator('[value="share"]')
+        .first()
+        .evaluate((button) => button.inert),
+    );
     const editor = cold.getByRole("combobox");
     await editor.waitFor();
     assert.deepEqual(assets, []);
     const fetching = cold.waitForRequest("**/islands.wasm");
     await editor.fill("typ");
+
+    const scroll = await cold.evaluate(() => {
+      window.scrollTo(0, 100);
+
+      return scrollY;
+    });
+
+    await cold.locator('article[data-post="second"] img[src]').waitFor({ state: "attached" });
+    await following.evaluate((image) => image.decode());
+    startup.resolve();
     await fetching;
+    assert.equal(feedReads, 1);
+    assert.ok(await originalImage.evaluate((image) => image.isConnected));
+    assert.equal(await editor.inputValue(), "typ");
+    assert.ok(await editor.evaluate((input) => input === document.activeElement));
+    assert.equal(await cold.evaluate(() => scrollY), scroll);
+    assert.ok(
+      !(await cold
+        .locator('[value="share"]')
+        .first()
+        .evaluate((button) => button.inert)),
+    );
     await editor.blur();
     const finished = cold.waitForResponse("**/islands.wasm");
     release.resolve();
@@ -208,8 +256,10 @@ try {
       await stalledImage.promise;
       await route.fulfill({ path: "public/pwa-512.png" });
     });
+    // Never mix the server-rendered view with different synthetic rows.
     await reading.route("**/api/feed?*", async (r) => {
       const payload = await (await r.fetch({ url: `${root}/api/feed` })).json();
+      delete payload.view;
       const [first, second] = payload.rows;
 
       const before = Array.from({ length: inserted ? 61 : 18 }, (_, i) => ({
@@ -288,6 +338,7 @@ try {
     await reading.emulateMedia({ reducedMotion: "reduce" });
     await reading.route("**/api/feed?*", async (route) => {
       const payload = await (await route.fetch({ url: `${root}/api/feed` })).json();
+      delete payload.view;
       const cursor = new URL(route.request().url()).searchParams.get("cursor");
 
       const rows = Array.from({ length: 21 }, (_, i) => ({
@@ -332,6 +383,7 @@ try {
         "**/api/feed?*",
         async (r) => {
           const payload = await (await r.fetch({ url: `${root}/api/feed` })).json();
+          delete payload.view;
 
           const rows = [
             { ...payload.rows[0], id: "mock0", title },
@@ -2394,6 +2446,7 @@ try {
       async (route) => {
         const response = await route.fetch();
         const payload = await response.json();
+        delete payload.view;
         const player = payload.rows.find((row) => row.id === movie);
         const still = payload.rows.find((row) => row.kind === "image");
         payload.rows = [
@@ -2405,7 +2458,10 @@ try {
       },
       { times: 1 },
     );
-    await page.goto(`${root}/`);
+    // A real in-tab link preserves Chromium's user activation. A fresh
+    // automation navigation may legitimately deny audible autoplay.
+    await page.getByRole("link", { name: "The Board", exact: true }).click();
+    await video.nth(1).waitFor({ state: "attached" });
     const levels = page.getByRole("slider", { name: "Volume" });
     await page.waitForFunction(() => document.querySelector("video")?.paused === false);
     assert.deepEqual(await playbackState(video.first()), [false, false]);

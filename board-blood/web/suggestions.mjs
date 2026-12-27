@@ -131,6 +131,9 @@ export function attachSuggestions(app, board) {
 
   for (const step of bindings.initial) command(step);
 
+  // A native search may already be in progress when the feed becomes interactive.
+  if (document.activeElement === input && input.value !== input.defaultValue) edit();
+
   const dispose = subscribe(nodes, bindings.events, {
     edit,
     keydown: keys.keydown,
