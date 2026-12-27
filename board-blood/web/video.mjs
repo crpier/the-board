@@ -1,4 +1,5 @@
-import { applyControls } from "../platform/dom.mjs";
+import { applyControls, listen } from "../platform/dom.mjs";
+import { bindCommands } from "../platform/effects.mjs";
 import { preference } from "./preferences.mjs";
 
 export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
@@ -12,7 +13,14 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
   const note = player.querySelector(".player-note");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const bindings = board.plan("video-bindings", "");
-  let frame, noteTimer, bufferTimer, adjustmentTimer, cue;
+  const nodes = { player, toggle, sound, screen, retry, video, reduced, document };
+  const ranges = { seek, volume };
+
+  const timers = {},
+    presses = {},
+    drags = {};
+
+  let frame, cue;
   let lastTime = 0;
 
   function label(button, plan) {
@@ -49,21 +57,40 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     frame = requestAnimationFrame(paint);
   }
 
-  function clearAdjustments() {
-    clearTimeout(adjustmentTimer);
-    volume.removeAttribute("data-adjusting");
-    seek.removeAttribute("data-adjusting");
+  function track(target, events) {
+    const input = ranges[target];
+
+    return listen(
+      { input, window },
+      events,
+      (event, e) =>
+        dispatch(event, {
+          pointer: {
+            target,
+            press: presses[target],
+            value: input.value,
+            id: e.pointerId,
+            primary: e.isPrimary,
+            button: e.button,
+            x: e.clientX,
+            y: e.clientY,
+            touch: e.pointerType === "touch",
+          },
+        }),
+      signal,
+    );
   }
 
-  function dispatch(event, extra, input = volume) {
-    if (signal.aborted) return;
-
+  function dispatch(event, extra) {
+    if (signal.aborted && event !== "dispose") return;
     const audio = bindings.audio.includes(event);
+    const target = extra?.pointer?.target;
 
     const plan = board.plan(
       "video-event",
       JSON.stringify({
         event,
+        rate: video.playbackRate,
         paused: video.paused,
         muted: video.muted,
         volume: String(video.volume),
@@ -83,195 +110,106 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
       audio ? (preference("audio") ?? "") : "",
     );
 
-    render(plan, input);
-    perform(plan);
+    if (target) presses[target] = plan.press;
 
-    return plan.press;
+    for (const command of plan.commands) apply(command, target);
   }
 
-  function render(plan, input) {
-    if (plan.focus) toggle.focus({ preventScroll: true });
-    applyControls(controls, plan.controls);
-
-    if (plan.note) {
-      clearTimeout(noteTimer);
-      clearTimeout(bufferTimer);
-      note.textContent = plan.note.message;
-
-      if (plan.note.dismiss) noteTimer = setTimeout(() => dispatch("clear"), plan.note.dismiss);
-    }
-
-    if (plan.wait) {
-      clearTimeout(bufferTimer);
-      bufferTimer = setTimeout(() => dispatch("buffering"), plan.wait);
-    }
-
-    if (plan.toggle) {
-      label(toggle, plan.toggle);
+  const apply = bindCommands({
+    Focus: () => toggle.focus({ preventScroll: true }),
+    Controls: ({ changes }) => applyControls(controls, changes),
+    Label: ({ target, control }) => label(nodes[target], control),
+    Animate({ active }) {
       cancelAnimationFrame(frame);
 
-      if (plan.animate) frame = requestAnimationFrame(paint);
-    }
+      if (active) frame = requestAnimationFrame(paint);
+    },
+    Reveal: () =>
+      screen.closest(".transport").scrollIntoView({ block: "nearest", behavior: "instant" }),
+    Note({ message }) {
+      note.textContent = message;
+    },
+    Timer({ event, delay }) {
+      clearTimeout(timers[event]);
 
-    if (plan.screen) {
-      clearAdjustments();
-
-      if (plan.reveal)
-        screen.closest(".transport").scrollIntoView({ block: "nearest", behavior: "instant" });
-      label(screen, plan.screen);
-    }
-
-    if (plan.freeze) {
-      try {
-        video.playbackRate = 0;
-      } catch {
-        // Some browsers only support live seeking.
-      }
-    }
-
-    if (plan.reset != null) input.value = plan.reset;
-
-    if (plan.clock) {
-      const { position, preview, duration, label: clock } = plan.clock;
+      if (delay) timers[event] = setTimeout(() => dispatch(event), delay);
+    },
+    Clock({ clock: { position, preview, duration, label: clock } }) {
       lastTime = position;
       range(seek, position, preview, preview, duration);
 
-      if (plan.clock.seek) video.currentTime = position;
-
       if (output.value !== clock) output.value = clock;
-    }
-
-    // Apply sound inside the gesture, before play() spends the activation.
-    if (plan.audio) {
-      const { level, percent, feedback, apply, muted, share, preference: consent } = plan.audio;
-      label(sound, plan.audio);
-      range(volume, level, percent, feedback, 1);
-
-      if (apply && video.volume !== level) video.volume = level;
-
-      if (apply && video.muted !== muted) video.muted = muted;
-
-      if (share) shareSound(share);
-
-      if (consent) preference("audio", consent);
-    }
-
-    if (plan.adjustment != null) {
-      clearAdjustments();
-      input.toggleAttribute("data-adjusting", true);
-
-      if (plan.adjustment) adjustmentTimer = setTimeout(clearAdjustments, plan.adjustment);
-    }
-  }
-
-  function perform(plan) {
-    switch (plan.action) {
-      case "reload":
-        video.load();
-        togglePlayback();
-        break;
-      case "toggle":
-        cue?.remove();
-
-        if (plan.cue) {
-          cue = toggle.querySelector("svg").cloneNode(true);
-          cue.classList.add("picture-cue");
-          player.append(cue);
-        }
-
-        togglePlayback();
-        dispatch("timeupdate");
-        break;
-      case "enter":
-      case "exit": {
-        const request =
-          plan.action === "exit" ? document.exitFullscreen() : player.requestFullscreen();
-
-        request.then(
-          () => dispatch("fullscreenchange"),
-          () => dispatch("denied"),
-        );
+    },
+    Seek({ position }) {
+      video.currentTime = position;
+    },
+    Volume: ({ level, percent, feedback }) => range(volume, level, percent, feedback, 1),
+    Level({ level }) {
+      video.volume = level;
+    },
+    Mute({ muted }) {
+      video.muted = muted;
+    },
+    Share: ({ shared }) => shareSound(shared),
+    Consent: ({ choice }) => preference("audio", choice),
+    Adjust({ target }) {
+      for (const [name, input] of Object.entries(ranges))
+        input.toggleAttribute("data-adjusting", name === target);
+    },
+    Track({ events }, target) {
+      drags[target]?.();
+      drags[target] = track(target, events);
+      ranges[target].toggleAttribute("data-held", true);
+    },
+    Release({ target }) {
+      drags[target]();
+      delete drags[target];
+      ranges[target].removeAttribute("data-held");
+    },
+    Rate({ rate }) {
+      try {
+        video.playbackRate = rate;
+      } catch {
+        // Some browsers only support live seeking.
       }
-    }
-  }
+    },
+    Reset({ value }, target) {
+      ranges[target].value = value;
+    },
+    Load: () => video.load(),
+    Toggle: () => togglePlayback(),
+    Cue({ show }) {
+      cue?.remove();
 
-  // A native range can finish off-track. One listener lifetime per press
-  // keeps an interrupted drag from affecting a later gesture.
-  for (const input of [seek, volume]) {
-    let press = null;
-
-    function sample(event, pointer) {
-      press = dispatch(
-        event,
-        {
-          pointer: {
-            press,
-            seek: input === seek,
-            value: input.value,
-            x: pointer?.clientX,
-            y: pointer?.clientY,
-            touch: pointer?.pointerType === "touch",
-          },
-        },
-        input,
+      if (!show) return;
+      cue = toggle.querySelector("svg").cloneNode(true);
+      cue.classList.add("picture-cue");
+      player.append(cue);
+    },
+    Dispatch: ({ event }) => dispatch(event),
+    Fullscreen({ enter }) {
+      const request = enter ? player.requestFullscreen() : document.exitFullscreen();
+      request.then(
+        () => dispatch("fullscreenchange"),
+        () => dispatch("denied"),
       );
-    }
-
-    input.onpointerdown = (event) => {
-      if (!event.isPrimary || event.button !== 0 || press) return;
-      input.toggleAttribute("data-held", true);
-      const rate = video.playbackRate;
-      sample("down", event);
-      const drag = new AbortController();
-      const options = { signal: drag.signal, capture: true };
-
-      function release(end) {
-        if (end.pointerId !== undefined && end.pointerId !== event.pointerId) return;
-        drag.abort();
-        input.removeAttribute("data-held");
-
-        if (input === seek && !video.playbackRate) video.playbackRate = rate;
-
-        if (end.type !== "pointerup") clearAdjustments();
-        sample(end.type === "pointerup" ? "commit" : "cancel");
-      }
-
-      window.addEventListener("pointerup", release, options);
-      window.addEventListener("pointercancel", release, options);
-      window.addEventListener("blur", release, { signal: drag.signal });
-      signal.addEventListener("abort", release, options);
-    };
-
-    input.onpointermove = (event) => {
-      if (press && !press.horizontal) sample("moveRange", event);
-    };
-
-    input.oninput = () => sample("input");
-  }
+    },
+  });
 
   toggle.ariaDescription = video.ariaLabel;
   screen.hidden = !document.fullscreenEnabled;
-  const playback = () => dispatch("playback");
+  listen(nodes, bindings.events, (event) => dispatch(event), signal);
 
-  for (const [action, node] of Object.entries({ toggle, sound, screen, retry, picture: video }))
-    node.addEventListener("click", () => dispatch(action), { signal });
-
-  for (const event of bindings.media)
-    video.addEventListener(event, () => dispatch(event), { signal });
-  reduced.addEventListener("change", playback, { signal });
-  document.addEventListener("fullscreenchange", () => dispatch("fullscreenchange"), { signal });
-  player.addEventListener("pointerdown", clearAdjustments, { signal });
+  for (const name of Object.keys(ranges)) track(name, bindings.ranges);
   signal.addEventListener(
     "abort",
-    () => {
-      cancelAnimationFrame(frame);
-      clearAdjustments();
-      clearTimeout(noteTimer);
-      clearTimeout(bufferTimer);
-    },
+    () => dispatch("dispose", { heldSeek: presses.seek, heldVolume: !!presses.volume }),
     { once: true },
   );
   dispatch("mount");
 
-  return { setSound: (shared) => dispatch("shared", { shared }), playback };
+  return {
+    setSound: (shared) => dispatch("shared", { shared }),
+    playback: () => dispatch("playback"),
+  };
 }

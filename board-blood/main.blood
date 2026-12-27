@@ -197,7 +197,10 @@ pub fn browser(input:[u8]) -> str {
         "travel-event" => travel_event(args[1]),
         "video-bindings" => std.json.encode(video_bindings()),
         "video-event" => video_event(args),
-        "control-label" => if args.len()==3 {std.json.encode(control_label(args[1],args[2]=="true"))} else {"invalid"},
+        "control-label" => if args.len()==3 {
+            let control:VideoControl=match args[1] {"retry"=>.retry,"screen"=>.screen,_=>.play}
+            std.json.encode(control_label(control,args[2]=="true"))
+        } else {"invalid"},
         "visit-links" => visit_links(args),
         "transcript-origin" => transcript_origin(args[1]),
         "page" => page(args),

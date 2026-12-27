@@ -296,13 +296,16 @@ priv fn card_step(direction:CardDirection,selected:i64,origin:i64,count:i64) -> 
 @derive(std.Json)
 priv struct ControlLabel { priv label: str, priv icon: str }
 
-priv fn control_label(control:str,active:bool) -> ControlLabel {
+@derive(Copy)
+priv enum VideoControl { retry, screen, play }
+
+priv fn control_label(control:VideoControl,active:bool) -> ControlLabel {
     match control {
-        "retry"=>ControlLabel {label:"Retry video",icon:"retry"},
-        "screen" if active=>ControlLabel {label:"Exit fullscreen",icon:"exit"},
-        "screen"=>ControlLabel {label:"Enter fullscreen",icon:"expand"},
-        _ if active=>ControlLabel {label:"Pause",icon:"pause"},
-        _=>ControlLabel {label:"Play",icon:"play"},
+        .retry=>ControlLabel {label:"Retry video",icon:"retry"},
+        .screen if active=>ControlLabel {label:"Exit fullscreen",icon:"exit"},
+        .screen=>ControlLabel {label:"Enter fullscreen",icon:"expand"},
+        .play if active=>ControlLabel {label:"Pause",icon:"pause"},
+        .play=>ControlLabel {label:"Play",icon:"play"},
     }
 }
 
@@ -544,7 +547,10 @@ priv fn clock_label(time:f64) -> str {
 @derive(std.Json)
 priv struct Timeline { priv duration:f64, priv position:f64, priv label:str, priv preview:str, priv seek:bool }
 
-priv fn timeline(event:str,raw:str,total:str) -> Timeline {
+@derive(Copy,std.Eq)
+priv enum ClockUpdate { seek, progress }
+
+priv fn timeline(event:ClockUpdate,raw:str,total:str) -> Timeline {
     let duration=std.num.parse_f64(total) ?? -1.0
     let time=std.num.parse_f64(raw) ?? -1.0
     let known=duration>=0.0 && duration<=9007199254740991.0
@@ -555,17 +561,17 @@ priv fn timeline(event:str,raw:str,total:str) -> Timeline {
     let preview=if hundredths==100 {"${clock_label(position+1.0)}.00"} else {"${clock_label(position)}.$digits"}
     Timeline {preview,duration:if known {duration} else {0.0},position,
         label:"${clock_label(position)} / ${clock_label(duration)}",
-        seek:event=="seek" && valid && known && duration>0.0}
+        seek:event==.seek && valid && known && duration>0.0}
 }
 
 test "media metadata gates seeks and the time display rounds down" {
-    assert timeline("seek","0.05","8").preview=="0:00.05"
-    assert timeline("seek","7.95","8").preview=="0:07.95"
-    let pending=timeline("seek","2","NaN")
+    assert timeline(.seek,"0.05","8").preview=="0:00.05"
+    assert timeline(.seek,"7.95","8").preview=="0:07.95"
+    let pending=timeline(.seek,"2","NaN")
     assert !pending.seek && pending.duration==0.0 && pending.label=="0:02 / —"
-    assert !timeline("seek","2","Infinity").seek
-    assert !timeline("seek","NaN","10").seek
-    let end=timeline("seek","62","61.9")
+    assert !timeline(.seek,"2","Infinity").seek
+    assert !timeline(.seek,"NaN","10").seek
+    let end=timeline(.seek,"62","61.9")
     assert end.seek && end.position==61.9 && end.label=="1:01 / 1:01"
-    assert timeline("progress","59.99","120.2").label=="0:59 / 2:00"
+    assert timeline(.progress,"59.99","120.2").label=="0:59 / 2:00"
 }

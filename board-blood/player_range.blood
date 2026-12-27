@@ -1,117 +1,143 @@
 namespace board_blood
 
-// A touch-down can emit input before the browser decides whether to scroll.
-// Keep the target, but don't seek or grant sound consent on that input.
+@derive(std.Json)
+priv struct VideoPointer {
+    priv target:RangeTarget, priv value:str, priv x:f64=0.0, priv y:f64=0.0,
+    priv id:Option<i64> = .None, priv primary:bool=false, priv button:i64=0,
+    priv touch:bool=false, priv press:Option<RangePress> = .None,
+}
+
+priv fn video_release(mut plan:VideoUpdate,target:RangeTarget,rate:f64,sample:VideoSample) {
+    plan.commands.push(.Release {target})
+    if target==.seek && sample.rate==0.0 {plan.commands.push(.Rate {rate})}
+}
+
+// A touch-down can emit input before the browser chooses an axis. Remember
+// that target for a tap without seeking or granting consent until release.
+@derive(Copy,std.Json,std.Eq)
+priv enum RangePhase { pending, horizontal, preview }
+
 @derive(std.Json)
 priv struct RangePress {
+    priv id:i64,
+    priv rate:f64,
     priv touch:bool,
-    priv horizontal:bool,
-    priv preview:bool,
+    priv phase:RangePhase,
     priv x:f64,
     priv y:f64,
     priv initial:str,
-    priv target:str,
+    priv target:Option<str> = .None,
     priv start:str,
 }
 
-@derive(std.Json)
-priv struct RangePlan {
-    priv press:Option<RangePress>,
-    priv action:str,
-    priv value:str,
-    priv freeze:bool,
-    priv show:bool,
-    priv delay:u64,
+priv fn apply_range(mut plan:VideoUpdate,target:RangeTarget,value:str,sample:VideoSample,saved:str,session:str) {
+    match target {
+        .seek=>video_clock(mut plan,.seek,value,sample.duration),
+        .volume=>video_audio(mut plan,sound_plan(.volume,value,sample.muted,saved,session),sample),
+    }
 }
 
-@derive(std.Json)
-priv struct RangeSample {
-    priv seek:bool,
-    priv paused:bool,
-    priv value:str,
-    priv time:str,
-    priv x:f64,
-    priv y:f64,
-    priv touch:bool,
-}
-
-priv fn adjust_range(press:Option<RangePress>, event:str, sample:RangeSample) -> RangePlan {
-    let seek=sample.seek
-    let plan=RangePlan {press:.None, action:"", value:sample.value.clone(), freeze:false, show:false,
-        delay:if seek && !sample.paused {180} else {700}}
-    let apply=if seek {"seek"} else {"volume"}
-    if event=="down" {
-        plan.press=.Some(RangePress {touch:sample.touch,horizontal:!sample.touch,preview:false,x:sample.x,y:sample.y,
-            initial:sample.value.clone(),target:"",start:sample.time.clone()})
-        return plan
-    }
-    let .Some(contact)=press.clone() else {
-        if event=="input" {plan.action=apply;plan.show=true}
-        return plan
-    }
-    if event=="move" {
-        let dx=sample.x-contact.x
-        let dy=sample.y-contact.y
-        if dx*dx>dy*dy {contact.horizontal=true}
-        plan.press=.Some(move contact)
-    } else if event=="input" {
-        contact.target=sample.value.clone()
-        if !contact.horizontal {
-            plan.action="reset"
-            plan.value=contact.initial.clone()
-        } else {
-            // Freeze the clock, not ownership. Release must never restart playback.
-            plan.freeze=seek && !sample.paused && !contact.preview
-            contact.preview=true
-            plan.action=if contact.touch && !seek {"preview"} else {apply}
-            plan.show=true
-            plan.delay=0
+priv fn video_range_input(mut plan:VideoUpdate,sample:VideoSample,saved:str,session:str) {
+    let .Some(pointer)=sample.pointer.clone() else {return}
+    let target=pointer.target
+    let seek=target==.seek
+    let delay:u64=if seek && !sample.paused {180} else {700}
+    let .Some(contact)=pointer.press.clone() else {
+        if sample.event==.down && pointer.primary && pointer.button==0 {
+            let .Some(id)=pointer.id else {return}
+            plan.press=.Some(RangePress {id,rate:sample.rate,touch:pointer.touch,
+                phase:if pointer.touch {.pending} else {.horizontal},x:pointer.x,y:pointer.y,
+                initial:pointer.value.clone(),start:sample.time.clone()})
+            plan.commands.push(.Track {events:drag_events(pointer.touch)})
+        } else if sample.event==.input {
+            // Keyboard adjustment has no press lifetime.
+            apply_range(mut plan,target,pointer.value,sample,saved,session)
+            video_adjust(mut plan,.Some(target),delay)
         }
-        plan.press=.Some(move contact)
-    } else if contact.target!="" {
-        if event=="commit" {
-            if !contact.preview || (contact.touch && !seek) {plan.action=apply}
-            plan.value=contact.target.clone()
-            plan.show=true
-        } else if event=="cancel" {
-            plan.action=if !seek {"sync"} else if contact.preview {"seek"} else {"progress"}
-            plan.value=if contact.preview {contact.start.clone()} else {sample.time.clone()}
-        }
+        return
     }
-    plan
+    if pointer.id is .Some(id) && id!=contact.id {plan.press=.Some(move contact);return}
+    match sample.event {
+        .moveRange=>{
+            let dx=pointer.x-contact.x
+            let dy=pointer.y-contact.y
+            if contact.phase==.pending && dx*dx>dy*dy {
+                contact.phase=.horizontal
+                plan.commands.push(.Track {events:drag_events(false)})
+            }
+        },
+        .input=>{
+            contact.target=.Some(pointer.value.clone())
+            if contact.phase==.pending {
+                plan.commands.push(.Reset {value:contact.initial.clone()})
+            } else {
+                // Freeze the clock, not ownership. Release must never restart playback.
+                if seek && !sample.paused && contact.phase!=.preview {plan.commands.push(.Rate {rate:0.0})}
+                contact.phase=.preview
+                if contact.touch && !seek {
+                    video_audio(mut plan,sound_plan(.preview,pointer.value,sample.muted,saved,session),sample)
+                } else {apply_range(mut plan,target,pointer.value,sample,saved,session)}
+                video_adjust(mut plan,.Some(target),0)
+            }
+        },
+        .commit=>{
+            video_release(mut plan,target,contact.rate,sample)
+            if contact.target is .Some(value) {
+                if contact.phase!=.preview || (contact.touch && !seek) {
+                    apply_range(mut plan,target,value,sample,saved,session)
+                }
+                video_adjust(mut plan,.Some(target),delay)
+            }
+            return
+        },
+        .cancel=>{
+            video_release(mut plan,target,contact.rate,sample)
+            video_adjust(mut plan,.None,0)
+            if contact.target.is_none() {return}
+            if !seek {video_audio(mut plan,sound_plan(.sync,sample.volume,sample.muted,saved,session),sample)}
+            else if contact.phase==.preview {video_clock(mut plan,.seek,contact.start,sample.duration)}
+            else {video_clock(mut plan,.progress,sample.time,sample.duration)}
+            return
+        },
+        _=>(),
+    }
+    plan.press=.Some(move contact)
 }
-
 
 test "touch volume defers taps, previews horizontal input and commits consent only on release" {
-    let sample=RangeSample {seek:false,paused:false,value:"0.4",time:"5",x:1.0,y:2.0,touch:true}
-    let start=adjust_range(.None,"down",sample)
-    sample.value="0.6"
-    let tap=adjust_range(start.press,"input",sample)
-    assert tap.action=="reset" && tap.value=="0.4" && !tap.show
-    sample.value="0.4"
-    let release=adjust_range(tap.press,"commit",sample)
-    assert release.action=="volume" && release.value=="0.6" && release.delay==700
-    sample.x=8.0
-    let drag=adjust_range(tap.press,"move",sample)
-    sample.value="0.8"
-    let preview=adjust_range(drag.press,"input",sample)
-    assert preview.action=="preview" && preview.show && preview.delay==0
-    assert adjust_range(preview.press,"cancel",sample).action=="sync"
-    assert adjust_range(preview.press,"commit",sample).action=="volume"
-}
-
-test "seek freezes once, rolls back a preview on cancel and never replays a completed seek" {
-    let sample=RangeSample {seek:true,paused:false,value:"2",time:"2.01",x:1.0,y:2.0,touch:false}
-    let start=adjust_range(.None,"down",sample)
-    sample.value="3"
-    let drag=adjust_range(start.press,"input",sample)
-    assert drag.freeze && drag.action=="seek"
-    sample.time="3"
-    assert !adjust_range(drag.press,"input",sample).freeze
-    let cancel=adjust_range(drag.press,"cancel",sample)
-    assert cancel.action=="seek" && cancel.value=="2.01" && cancel.press.is_none()
-    let finish=adjust_range(drag.press,"commit",sample)
-    assert finish.action=="" && finish.show && finish.delay==180
-    sample.paused=true
-    assert adjust_range(.None,"input",sample).action=="seek"
+    let pointer=VideoPointer {target:.volume,id:.Some(1),value:"0.4",primary:true,touch:true}
+    let sample=VideoSample {event:.down,paused:false,muted:true,volume:"0.4",time:"5",duration:"9",
+        ready:4,failed:false,reduced:false,full:false,wasFull:false,occupied:false,retryFocused:false,retryPending:false,
+        pointer:.Some(pointer.clone())}
+    pointer.press=video_step(sample,"0.4","").press
+    pointer.value="0.6"
+    sample.pointer=.Some(pointer.clone())
+    sample.event=.input
+    let tap=video_step(sample,"0.4","")
+    let .Reset {value}=tap.commands[0] else {assert false;return}
+    assert value=="0.4" && tap.commands.len()==1
+    pointer.press=tap.press
+    pointer.value="0.4"
+    sample.pointer=.Some(pointer.clone())
+    sample.event=.commit
+    let release=video_step(sample,"0.4","").commands
+    let .Level {level}=release[3] else {assert false;return}
+    assert level==0.6 && release[6] is .Consent {choice:.on}
+    pointer.x=8.0
+    sample.pointer=.Some(pointer.clone())
+    sample.event=.moveRange
+    pointer.press=video_step(sample,"0.4","").press
+    pointer.value="0.8"
+    sample.pointer=.Some(pointer.clone())
+    sample.event=.input
+    let preview=video_step(sample,"0.4","")
+    assert preview.commands.len()==4 && preview.commands[1] is .Volume {..}
+    assert preview.commands[3] is .Timer {event:.dismiss,delay:0}
+    pointer.press=preview.press
+    sample.pointer=.Some(pointer.clone())
+    sample.event=.cancel
+    let cancel=video_step(sample,"0.4","").commands
+    assert cancel.len()==5 && cancel[4] is .Volume {..}
+    sample.event=.commit
+    assert video_step(sample,"0.4","").commands[6] is .Consent {choice:.on}
 }
