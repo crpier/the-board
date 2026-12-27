@@ -27,27 +27,41 @@ priv fn media_feedback(args:Vec<str>) -> str {
     if args.len()!=5 && args.len()!=7 {return "invalid"}
     let video=args[2]=="video"
     let fade=args.len()==7 && args[1]=="load" && args[2]=="image" && args[5]=="true" && args[6]=="false"
+    if video {return std.json.encode(video_feedback(args[1],std.num.parse_u64(args[3]) ?? 0,args[4]=="true"))}
+    let complete=args[3]=="true"
+    std.json.encode(media_status(args[1],MediaState {video:false,fade,ready:complete,failed:complete && args[4]=="0"}))
+}
+
+@derive(Copy)
+priv struct MediaState {
+    priv video:bool, priv ready:bool, priv failed:bool, priv buffering:bool=false, priv fade:bool=false,
+}
+
+priv fn video_feedback(event:str,ready:u64,failed:bool) -> MediaFeedback {
+    media_status(event,MediaState {video:true,ready:ready>=2,failed,buffering:ready==2 && !failed})
+}
+
+priv fn media_status(event:str,state:MediaState) -> MediaFeedback {
+    let video=state.video
     let plan=MediaFeedback {message:"Loading media…",retry:false,reload:"",fade:.None,dismiss:0}
-    if fade {
+    if state.fade {
         let frames:Map<str,Vec<str>> = Map.new()
         frames.insert("opacity",["0.42","1"])
         plan.fade=.Some(CardMotion {index:0,frames,options:MotionOptions {duration:125,easing:"ease-out"}})
     }
-    if args[1]=="fullscreen" {plan.message="Fullscreen unavailable";plan.dismiss=2500}
-    else if args[1]=="waiting" {
+    if event=="fullscreen" {plan.message="Fullscreen unavailable";plan.dismiss=2500}
+    else if event=="waiting" {
         // Waiting can arrive after buffered playback has already recovered.
-        plan.message=if args[3]=="2" && args[4]!="true" {"Buffering…"} else {""}
+        plan.message=if state.buffering {"Buffering…"} else {""}
     }
-    else if args[1]=="retry" {
+    else if event=="retry" {
         plan.reload=if video {"video"} else {"image"}
     } else {
         // A decoded frame can remain available after a video error.
-        let failed=if video {args[4]=="true"} else {args[3]=="true" && args[4]=="0"}
-        let ready=if video {(std.num.parse_u64(args[3]) ?? 0)>=2} else {args[3]=="true"}
-        if failed {plan.retry=true;plan.message="Media unavailable."}
-        else if ready {plan.message=""}
+        if state.failed {plan.retry=true;plan.message="Media unavailable."}
+        else if state.ready {plan.message=""}
     }
-    if args[1]!="fullscreen" && args[1]!="waiting" {
+    if event!="fullscreen" && event!="waiting" {
         // Unlike an image reload, a video retry stays in the tab order.
         let pending=plan.reload=="video"
         plan.controls=[
@@ -56,7 +70,7 @@ priv fn media_feedback(args:Vec<str>) -> str {
             blood_web.Control {target:.retry,hidden:.Some(!plan.retry && !pending),ariaDisabled:if video {.Some(pending)} else {.None}},
         ]
     }
-    std.json.encode(plan)
+    plan
 }
 
 test "media retry distinguishes broken images from pending frames and late video errors" {
@@ -186,14 +200,14 @@ priv fn card_step(direction:str,selected:i64,origin:i64,count:i64) -> i64 {
 @derive(std.Json)
 priv struct ControlLabel { priv label: str, priv icon: str }
 
-priv fn control_label(control:str,active:bool) -> str {
-    if control=="retry" {return std.json.encode(ControlLabel {label:"Retry video",icon:"retry"})}
-    if control=="screen" {
-        return std.json.encode(if active {ControlLabel {label:"Exit fullscreen",icon:"exit"}}
-            else {ControlLabel {label:"Enter fullscreen",icon:"expand"}})
+priv fn control_label(control:str,active:bool) -> ControlLabel {
+    match control {
+        "retry"=>ControlLabel {label:"Retry video",icon:"retry"},
+        "screen" if active=>ControlLabel {label:"Exit fullscreen",icon:"exit"},
+        "screen"=>ControlLabel {label:"Enter fullscreen",icon:"expand"},
+        _ if active=>ControlLabel {label:"Pause",icon:"pause"},
+        _=>ControlLabel {label:"Play",icon:"play"},
     }
-    std.json.encode(if active {ControlLabel {label:"Pause",icon:"pause"}}
-        else {ControlLabel {label:"Play",icon:"play"}})
 }
 
 test "movement respects focused controls and clamps the last card" {

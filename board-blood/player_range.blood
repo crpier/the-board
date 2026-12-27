@@ -81,12 +81,6 @@ priv fn adjust_range(press:Option<RangePress>, event:str, sample:RangeSample) ->
     plan
 }
 
-priv fn player_range(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let press:Option<RangePress> = std.json.decode(args[2]) ?? return "invalid"
-    let sample:RangeSample=std.json.decode(args[3]) ?? return "invalid"
-    std.json.encode(adjust_range(press,args[1],sample))
-}
 
 test "touch volume defers taps, previews horizontal input and commits consent only on release" {
     let sample=RangeSample {seek:false,paused:false,value:"0.4",time:"5",x:1.0,y:2.0,touch:true}
