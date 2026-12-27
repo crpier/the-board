@@ -143,43 +143,65 @@ const reading = readScope();
 let clipboard = new AbortController();
 let tails = [];
 
-let position =
-  discovery && performance.getEntriesByType("navigation")[0]?.type === "back_forward"
-    ? savedPosition(board)
-    : null;
-
+let position;
 let restore = new AbortController();
 let snapshot;
 let journey = new AbortController();
 const routeBusy = () => state.busy;
 
-{
-  history.scrollRestoration = "manual";
-  window.addEventListener("pagehide", () => {
-    dismissUndo();
+function releaseView() {
+  browsing?.release();
+  closeSuggestions?.();
+  browsing = null;
+  restore.abort();
+}
+
+const entryEffects = {
+  dismissUndo,
+  suspend() {
     closeConfirmations();
     creator?.suspend();
     journey.abort();
-    restore.abort();
-    browsing?.release();
-    browsing = null;
-    cancelStep();
+  },
+  abortReads() {
     clipboard.abort();
-    closeSuggestions?.();
     reading.abort();
-
-    if (discovery && state.loaded && !position) rememberPosition(board, app, state.pages);
-  });
-  window.addEventListener("pageshow", (event) => {
-    if (!event.persisted) return;
-    journey = new AbortController();
-
-    if (!discovery) return location.reload();
-    position = savedPosition(board);
-
+  },
+  releaseView,
+  cancelStep,
+  lookup: () => (position = savedPosition(board)),
+  returnLink: () => history.replaceState({ ...history.state, returnToLink: true }, ""),
+  save: () => rememberPosition(board, app, state.pages),
+  bookmark(link) {
+    const card = link.closest("article[data-post]");
+    rememberPosition(board, app, state.pages, card);
+    history.replaceState({ ...history.state, opener: cardPlace(card) }, "");
+  },
+  renew: () => (journey = new AbortController()),
+  reload: () => location.reload(),
+  reread() {
     if (position) beginRestore();
     load().catch(showError);
-  });
+  },
+  focus: () => focusDestination(app),
+  animate: (transition) => arrive(app, transition),
+};
+
+function historyPlan(kind, snapshot) {
+  return board.plan(kind, JSON.stringify(snapshot));
+}
+
+function entry(event, resource, restoring = Boolean(position)) {
+  const facts = { event, stream: discovery, loaded: state.loaded, restoring };
+
+  for (const effect of historyPlan("history-entry", facts)) entryEffects[effect](resource);
+}
+
+{
+  history.scrollRestoration = "manual";
+  entry({ Initial: { kind: performance.getEntriesByType("navigation")[0]?.type ?? "" } });
+  window.addEventListener("pagehide", () => entry("Hide"));
+  window.addEventListener("pageshow", ({ persisted }) => entry({ Show: { persisted } }));
 }
 
 function clearEditors() {
@@ -195,104 +217,79 @@ function clearEditors() {
 }
 
 async function navigate(initial = [], direction = 0, published) {
-  closeConfirmations();
-  creator?.suspend();
-  journey.abort();
-  journey = new AbortController();
-  clipboard.abort();
-  reading.abort();
+  entry("Depart");
   dispatch("navigate");
   const { visit } = state;
   let finish;
 
   try {
-    browsing?.release();
-    closeSuggestions?.();
-    browsing = null;
-    restore.abort();
+    releaseView();
     delete app.dataset.restoring;
     snapshot = null;
     activeQueue = null;
     ({ url, page } = currentPage());
 
-    const previousHeight = app.querySelector("article:has(>h1)")?.offsetHeight;
-    const shared = sharedMedia(app, page);
+    const { surface, transition, lookup, reset } = historyPlan("open-entry", {
+      departure: sharedMedia(app, page),
+      main: Boolean(app.querySelector("main")),
+      retrying: Boolean(status.querySelector("button[aria-busy=true]")),
+      direction,
+      random: page.random,
+      stream: page.stream,
+    });
 
-    if (app.querySelector("main") && direction) {
+    if (surface === "pending") {
       status.replaceChildren();
-      finish = pendingVisit(app, page.loading, journey.signal, shared, page.random ? 0 : direction);
-    } else if (!status.querySelector("button[aria-busy=true]")) loading(page.loading);
+      finish = pendingVisit(app, page.loading, journey.signal, transition);
+    } else if (surface === "loading") loading(page.loading);
     route = page.route;
     ({ id, q, stream: discovery } = page);
-    position = discovery ? savedPosition(board) : null;
-
+    position = lookup ? savedPosition(board) : null;
     const returning = Boolean(position);
 
     if (returning) beginRestore();
-    else if (!finish) scrollTo(0, 0);
+    else if (reset) scrollTo(0, 0);
     await load(initial, false, published);
-
-    if (visit === state.visit && state.loaded) {
-      focusDestination(app);
-
-      if (!returning) arrive(app, page.random ? 0 : direction, shared, previousHeight);
-    }
+    entry({ Loaded: { visit, current: state.visit } }, transition, returning);
   } finally {
     finish?.();
     dispatch({ Mounted: { visit } });
   }
 }
 
-// Keep File and ImageBitmap references inside this document only. Each
-// destination gets a fresh authorized read before reattaching an editor.
 globalThis.navigation?.addEventListener("navigate", (event) => {
   if (event.defaultPrevented || event.downloadRequest != null) return;
   const target = new URL(event.destination.url);
-  const local = target.origin === location.origin;
 
-  const mode = board(
-    "navigation",
-    JSON.stringify({
-      same_document: event.destination.sameDocument,
-      kind: event.navigationType,
-      interceptable: event.canIntercept,
-      hash: event.hashChange,
-      download: event.downloadRequest != null,
-      local,
-      known: local && describe(target).route !== "missing",
-      busy: Boolean(state.writes || activeQueue?.busy()),
-      cancelable: event.cancelable,
-    }),
-  );
+  const mode = historyPlan("navigation", {
+    kind: event.navigationType,
+    route: target.origin === location.origin ? describe(target).route : null,
+    same_document: event.destination.sameDocument,
+    interceptable: event.canIntercept,
+    hash: event.hashChange,
+    writes: state.writes,
+    transferring: Boolean(activeQueue?.busy()),
+    cancelable: event.cancelable,
+    destination: event.destination.index,
+    current: navigation.currentEntry?.index ?? -1,
+  });
 
-  if (mode === "cancel") event.preventDefault();
+  if (mode === "Cancel") return event.preventDefault();
 
-  if (mode === "intercept") {
-    const back =
-      event.destination.index >= 0 && event.destination.index < navigation.currentEntry.index;
-
+  if (mode.Intercept)
     event.intercept({
       scroll: "manual",
       focusReset: "manual",
-      handler: () => navigate([], back ? -1 : 1).catch(showError),
+      handler: () => navigate([], mode.Intercept.direction).catch(showError),
     });
-  }
 });
 
 app.addEventListener(
   "click",
-  (event) => {
-    const link = event.target.closest("a[href]");
+  ({ target }) => {
+    const link = target.closest("a[href]");
 
-    if (link?.hasAttribute("data-opener"))
-      history.replaceState({ ...history.state, returnToLink: true }, "");
-
-    if (discovery && link && !position && state.loaded) {
-      const card = link.closest("article[data-post]");
-      rememberPosition(board, app, state.pages, card);
-      const opener = cardPlace(card);
-      history.replaceState({ ...history.state, opener }, "");
-    }
+    if (link) entry({ Link: { opener: link.hasAttribute("data-opener") } }, link);
   },
   { capture: true },
 );

@@ -1,0 +1,231 @@
+namespace board_blood
+
+// Push/replace can update the current entry without loading a document.
+// Traversal to one of these entries, on the other hand, needs a fresh read.
+@derive(Copy,std.Json,std.Eq)
+priv enum NavigationKind { push, replace, traverse, reload }
+
+@derive(std.Json)
+priv struct NavigationEvent {
+    priv kind:NavigationKind,
+    priv route:Option<str>, // Absent for another origin.
+    priv same_document:bool,
+    priv interceptable:bool,
+    priv hash:bool,
+    priv writes:u64,
+    priv transferring:bool,
+    priv cancelable:bool,
+    priv destination:i64,
+    priv current:i64,
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum NavigationMode { Native, Cancel, Intercept {direction:i64} }
+
+priv fn choose_navigation(e:NavigationEvent) -> NavigationMode {
+    let .Some(route)=e.route else {return .Native}
+    if !e.interceptable || e.hash || e.kind==.reload || route=="missing" {return .Native}
+    if e.same_document && e.kind!=.traverse {return .Native}
+    if e.writes>0 || e.transferring {
+        if e.cancelable {return .Cancel}
+        // A non-cancelable same-document traversal must still render the
+        // destination even if a successful publish disposed its editor.
+        if !e.same_document {return .Native}
+    }
+    let back=e.destination>=0 && e.destination<e.current
+    .Intercept {direction:if back {-1} else {1}}
+}
+
+priv fn navigation_mode(raw:str) -> str {
+    let e:NavigationEvent=std.json.decode(raw) ?? return r#""Native""#
+    std.json.encode(choose_navigation(e))
+}
+
+// History stores only focus/geometry hints. Never reuse the contents of a
+// frozen page without a new authorized read, including when no hint exists.
+@derive(std.Json)
+priv enum EntryEvent {
+    Initial {kind:str},
+    Link {opener:bool},
+    Depart,
+    Hide,
+    Show {persisted:bool},
+    Loaded {visit:u64, current:u64},
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum EntryEffect {
+    dismissUndo, suspend, renew, abortReads, releaseView, cancelStep,
+    lookup, returnLink, bookmark, save, reload, reread, focus, animate,
+}
+
+@derive(std.Json)
+priv struct EntrySnapshot {
+    priv event:EntryEvent,
+    priv stream:bool,
+    priv loaded:bool,
+    priv restoring:bool,
+}
+
+priv fn entry_effects(s:EntrySnapshot) -> Vec<EntryEffect> {
+    // Saving a partial stream mid-restore would overwrite the target itself.
+    let can_save=s.stream && s.loaded && !s.restoring
+    let effects:Vec<EntryEffect> = []
+    match s.event {
+        .Initial {kind}=>if s.stream && kind=="back_forward" {effects.push(.lookup)},
+        .Link {opener}=>{
+            if opener {effects.push(.returnLink)}
+            if can_save {effects.push(.bookmark)}
+        },
+        .Depart=>effects=[.suspend,.renew,.abortReads],
+        .Hide=>{
+            effects=[.dismissUndo,.suspend,.releaseView,.cancelStep,.abortReads]
+            if can_save {effects.push(.save)}
+        },
+        .Show {persisted}=>if persisted {
+            effects.push(.renew)
+            if s.stream {
+                effects.push(.lookup)
+                effects.push(.reread)
+            } else {effects.push(.reload)}
+        },
+        .Loaded {visit,current}=>if visit==current && s.loaded {
+            effects.push(.focus)
+            if !s.restoring {effects.push(.animate)}
+        },
+    }
+    effects
+}
+
+priv fn history_entry(raw:str) -> str {
+    let s:EntrySnapshot=std.json.decode(raw) ?? return "[]"
+    std.json.encode(entry_effects(s))
+}
+
+@derive(std.Json)
+priv struct VisitDestination {
+    priv departure:DepartureSample,
+    priv main:bool,
+    priv retrying:bool,
+    priv direction:i64,
+    priv random:bool,
+    priv stream:bool,
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum VisitSurface { pending, loading, retry }
+
+@derive(std.Json)
+priv struct EntryOpening {
+    priv surface:VisitSurface,
+    priv transition:ScreenTransition,
+    priv lookup:bool,
+    priv reset:bool,
+}
+
+priv fn opening(d:VisitDestination) -> EntryOpening {
+    // Random visits keep the outgoing main mounted but have no directional
+    // motion. Pending surfaces own scroll timing until the read settles.
+    let surface:VisitSurface=if d.main && d.direction!=0 {.pending}
+        else if d.retrying {.retry} else {.loading}
+    let direction=if d.random {0.0} else {d.direction.to_f64()}
+    let transition=screen_transition(d.departure,direction)
+    EntryOpening {surface,transition,lookup:d.stream,reset:surface!=.pending}
+}
+
+priv fn open_entry(raw:str) -> str {
+    let d:VisitDestination=std.json.decode(raw) ?? return "null"
+    std.json.encode(opening(d))
+}
+
+test "history traversal respects writes, uploads and noncancelable entries" {
+    let e=NavigationEvent {kind:.traverse,route:.Some("feed"),same_document:true,
+        interceptable:true,hash:false,writes:0,transferring:false,cancelable:true,
+        destination:0,current:2}
+    assert navigation_mode(std.json.encode(e))==r#"{"Intercept":{"direction":-1}}"#
+    e.writes=1
+    assert choose_navigation(e)==.Cancel
+    e.writes=0
+    e.transferring=true
+    assert choose_navigation(e)==.Cancel
+    e.cancelable=false
+    assert choose_navigation(e)==.Intercept {direction:-1}
+    e.same_document=false
+    assert choose_navigation(e)==.Native
+    e.transferring=false
+    e.destination=-1
+    assert choose_navigation(e)==.Intercept {direction:1}
+    e.route=.None
+    assert choose_navigation(e)==.Native
+    e.route=.Some("missing")
+    assert choose_navigation(e)==.Native
+    e.route=.Some("meme")
+    e.kind=.reload
+    assert choose_navigation(e)==.Native
+    e.kind=.push
+    e.same_document=true
+    assert choose_navigation(e)==.Native
+    e.kind=.replace
+    assert choose_navigation(e)==.Native
+    e.same_document=false
+    assert choose_navigation(e)==.Intercept {direction:1}
+    e.hash=true
+    assert choose_navigation(e)==.Native
+}
+
+test "history entries bookmark only fully mounted uninterrupted streams" {
+    let s=EntrySnapshot {event:.Link {opener:true},stream:true,loaded:true,restoring:false}
+    assert entry_effects(s)==[.returnLink,.bookmark]
+    s.restoring=true
+    assert entry_effects(s)==[.returnLink]
+    s.event=.Hide
+    assert !entry_effects(s).contains(.save)
+    s.restoring=false
+    assert entry_effects(s).contains(.save)
+    s.loaded=false
+    assert !entry_effects(s).contains(.save)
+}
+
+test "history restoration distinguishes first show, traversal and bfcache" {
+    let s=EntrySnapshot {event:.Initial {kind:"back_forward"},stream:true,loaded:false,restoring:false}
+    assert entry_effects(s)==[.lookup]
+    s.event=.Initial {kind:"reload"}
+    assert entry_effects(s).is_empty()
+    s.event=.Show {persisted:false}
+    assert entry_effects(s).is_empty()
+    s.event=.Show {persisted:true}
+    assert entry_effects(s)==[.renew,.lookup,.reread]
+    s.stream=false
+    assert entry_effects(s)==[.renew,.reload]
+}
+
+test "history transitions keep random visits pending and preserve retry affordances" {
+    let sample=DepartureSample {viewport:720.0}
+    let d=VisitDestination {departure:sample,main:true,retrying:false,direction:1,random:true,stream:false}
+    let random=opening(d)
+    assert random.surface==.pending && random.transition.direction==0.0 && !random.reset && !random.lookup
+    d.random=false
+    d.stream=true
+    d.direction=-1
+    assert opening(d).transition.direction== -1.0 && opening(d).lookup
+    d.main=false
+    assert opening(d).surface==.loading && opening(d).reset
+    d.retrying=true
+    assert opening(d).surface==.retry
+    d.main=true
+    d.direction=0
+    assert opening(d).surface==.retry
+}
+
+test "history arrival never refocuses a superseded visit or animates a return" {
+    let s=EntrySnapshot {event:.Loaded {visit:1,current:2},stream:true,loaded:true,restoring:false}
+    assert entry_effects(s).is_empty()
+    s.event=.Loaded {visit:2,current:2}
+    s.loaded=false
+    assert entry_effects(s).is_empty()
+    s.loaded=true
+    s.restoring=true
+    assert entry_effects(s)==[.focus]
+    s.restoring=false
+    assert entry_effects(s)==[.focus,.animate]
+}

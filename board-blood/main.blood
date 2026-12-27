@@ -197,6 +197,8 @@ pub fn browser(input:[u8]) -> str {
         "restore-step" => if args.len()==5 {restore_step(std.num.parse_u64(args[1]) ?? 0,
             std.num.parse_u64(args[2]) ?? 0,args[3],args[4]=="true")} else {"offset"},
         "navigation" => navigation_mode(args[1]),
+        "history-entry" => history_entry(args[1]),
+        "open-entry" => open_entry(args[1]),
         "page-result" => page_result(args),
         "session" => session_transition(args),
         "drop" => drop_policy(args[1]),

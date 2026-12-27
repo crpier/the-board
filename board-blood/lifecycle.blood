@@ -1,51 +1,5 @@
 namespace board_blood
 
-// The Navigation API reports pushState as a same-document navigation.
-// Only history traversal needs a new read in that case.
-@derive(std.Json)
-priv struct NavigationEvent {
-    priv same_document: bool,
-    priv kind: str,
-    priv interceptable: bool,
-    priv hash: bool,
-    priv download: bool,
-    priv local: bool,
-    priv known: bool,
-    priv busy: bool,
-    priv cancelable: bool,
-}
-
-priv fn navigation_mode(raw:str) -> str {
-    let e:NavigationEvent=std.json.decode(raw) ?? return "native"
-    if !e.interceptable || e.hash || e.download || e.kind=="reload" || !e.local || !e.known ||
-        (e.same_document && e.kind!="traverse") {return "native"}
-    if e.busy && e.cancelable {return "cancel"}
-    // pushState does not load a document. A traversal to such an entry
-    // must render it even after a successful publish disposed the editor.
-    if e.same_document {return "intercept"}
-    if e.busy {return "native"}
-    // A known local GET can keep its chrome without keeping its data. Every
-    // intercepted visit still performs a fresh, authorized route read.
-    "intercept"
-}
-
-test "internal traversal retains tab drafts and respects in-flight writes" {
-    let e=NavigationEvent {same_document:true,kind:"traverse",interceptable:true,hash:false,
-        download:false,local:true,known:true,busy:false,cancelable:true}
-    assert navigation_mode(std.json.encode(e))=="intercept"
-    e.busy=true
-    assert navigation_mode(std.json.encode(e))=="cancel"
-    e.cancelable=false
-    assert navigation_mode(std.json.encode(e))=="intercept"
-    e.kind="push"
-    assert navigation_mode(std.json.encode(e))=="native"
-    e.same_document=false
-    e.busy=false
-    assert navigation_mode(std.json.encode(e))=="intercept"
-    e.local=false
-    assert navigation_mode(std.json.encode(e))=="native"
-}
-
 @derive(std.Json)
 priv struct ReadingPlace {
     priv key: str,
