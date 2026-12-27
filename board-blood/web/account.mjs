@@ -1,4 +1,4 @@
-import { applyControls, bindField, focusTarget, subscribe } from "../platform/dom.mjs";
+import { applyControls, bindField, focusTarget, subscribe, textField } from "../platform/dom.mjs";
 import { bindCommands } from "../platform/effects.mjs";
 import { mountIsland } from "./islands.mjs";
 import { browser } from "./runtime.mjs";
@@ -32,11 +32,21 @@ export function prepareSettings(name, signal) {
   return mountIsland("settings", root, signal, {
     initial: { name, units: name.length },
     bind(island) {
-      bindField(root.querySelector("#display-name"), island, {
-        preview: root.querySelector(".name-preview"),
-        mirror: root.querySelector(".name-preview strong"),
-        output: root.querySelector("output"),
+      const input = root.querySelector("#display-name");
+      const preview = root.querySelector(".name-preview");
+      const mirror = preview.querySelector("strong");
+
+      bindField(input, island, { preview, mirror, output: root.querySelector("output") });
+
+      // Rotation can clip a draft without an input event. Remeasure without
+      // synthesizing edits, moving the caret or clearing write feedback.
+      const observer = new ResizeObserver(() => {
+        island.update(textField(input, "mount"));
+        mirror.textContent = preview.hidden ? "" : input.value;
       });
+
+      observer.observe(input);
+      island.signal.addEventListener("abort", () => observer.disconnect(), { once: true });
     },
   });
 }

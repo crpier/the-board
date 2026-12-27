@@ -12,10 +12,11 @@ priv struct Settings {
 }
 
 priv fn update(mut s:Settings, field:blood_web.TextField) {
+    s.preview=field.changed && field.valid && field.clipped
+    if field.event is .mount {return}
     s.units=field.units
     s.changed=field.changed
     s.invalid=field.show_error()
-    s.preview=field.changed && field.valid && field.clipped
 }
 
 priv fn draw_settings(s:Settings, mut v:web.View<Msg>) {
@@ -93,4 +94,23 @@ test "invalid feedback persists until correction without exposing a clipped inva
     field.changed=false
     update(mut state,field)
     assert !state.preview
+}
+
+test "remeasuring a name updates clipping without dismissing rejection" {
+    let state=Settings {name:"Example",units:7}
+    let field=blood_web.TextField {event:.edit,changed:true,valid:true,reported:false,clipped:false,units:30,limit:80}
+    update(mut state,field)
+    field.event=.mount
+    field.clipped=true
+    update(mut state,field)
+    assert state.preview && state.changed
+    field.clipped=false
+    update(mut state,field)
+    assert !state.preview
+    field.event=.reject
+    field.valid=false
+    update(mut state,field)
+    field.event=.mount
+    update(mut state,field)
+    assert state.invalid
 }
