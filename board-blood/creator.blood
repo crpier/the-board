@@ -1,7 +1,7 @@
 namespace board_blood
 
 @derive(Copy,std.Json)
-priv enum ReviewNode { publish, skip, discard, title, tags, visibility, contribute, templateName, back }
+priv enum ReviewNode { panel, details, base, publish, skip, discard, title, tags, visibility, contribute, templateName, back }
 
 // A URL may request one base. Publication, replacement or discard
 // consumes that request; adding a layer does not change the base.
@@ -41,7 +41,7 @@ priv struct CreatorRequest {
     priv size: u64,
     priv local: bool,
     priv contribute: bool,
-    priv name: str,
+    priv templateName: str,
 }
 
 @derive(std.Json)
@@ -65,7 +65,7 @@ priv fn creator_request(raw:str) -> str {
     let meme=MemeFields {title:request.title,tags:request.tags,visibility:request.visibility,submission:request.submission}
     let validation=prepare_meme(mut meme)
     if validation!="ok" {return validation}
-    let template=if request.local && request.contribute {request.name.trim()} else {""}
+    let template=if request.local && request.contribute {request.templateName.trim()} else {""}
     if request.local && request.contribute && (template=="" || template.len()>120) {
         return "Enter a template name up to 120 bytes."
     }
@@ -94,14 +94,12 @@ priv fn creator_image(args:Vec<str>) -> str {
     if args.len()!=4 {return "Invalid image."}
     let width=std.num.parse_u64(args[2]) ?? 0
     let height=std.num.parse_u64(args[3]) ?? 0
-    if width>16000000 || height>16000000 || width==0 || height==0 || width*height>16000000 {
-        return "Use an image up to 16 megapixels."
-    }
+    if !valid_creator_size(width,height) {return creator_size_error}
     std.json.encode(Composition {width,height,layers:[],selected:0})
 }
 
 test "a library base cannot be republished as a template" {
-    let raw=r#"{"title":"  New ","tags":"red,red","visibility":"hidden","submission":"test","size":128,"local":false,"contribute":true,"name":"Base"}"#
+    let raw=r#"{"title":"  New ","tags":"red,red","visibility":"hidden","submission":"test","size":128,"local":false,"contribute":true,"templateName":"Base"}"#
     let result:CreatorSubmission=std.json.decode(creator_request(raw))?
     assert result.forms.len()==2 && !result.publication.state.requested
     assert result.forms[1].fields[0][1]=="New" && result.forms[1].fields[1][1]=="red"
@@ -510,26 +508,22 @@ test "creator drag scales from the initial layer and clamps both edges" {
 
 // A hit arrives in CSS pixels relative to the canvas. Use the same image
 // extent as the composition, excluding the right and bottom edges.
-priv fn canvas_pixel(raw:str,display:str,extent:u64) -> u64 {
-    let position=std.num.parse_f64(raw) ?? return extent
-    let size=std.num.parse_f64(display) ?? return extent
+priv fn canvas_pixel(position:f64,size:f64,extent:u64) -> u64 {
     if !(position>=0.0 && position<size) {return extent}
     (position*extent.to_f64()/size).to_u64()
 }
 
-priv fn layer_target(args:Vec<str>) -> str {
-    if args.len()!=7 || args[2]!="hit" {return "none"}
-    let state:Composition=std.json.decode(args[1]) ?? return "none"
-    let x=canvas_pixel(args[3],args[5],state.width)
-    let y=canvas_pixel(args[4],args[6],state.height)
-    if x>=state.width || y>=state.height {return "none"}
+priv fn layer_target(state:Composition,left:f64,top:f64,width:f64,height:f64) -> Option<u64> {
+    let x=canvas_pixel(left,width,state.width)
+    let y=canvas_pixel(top,height,state.height)
+    if x>=state.width || y>=state.height {return .None}
     let i=state.layers.len()
     while i>0 {
         i-=1
         let l=state.layers[i]
-        if x>=l.x && y>=l.y && x<l.x+l.width && y<l.y+l.height {return "$i"}
+        if x>=l.x && y>=l.y && x<l.x+l.width && y<l.y+l.height {return .Some(i)}
     }
-    return "none"
+    .None
 }
 
 priv fn resize_target(state:Composition,x:u64,y:u64) -> str {
@@ -559,13 +553,9 @@ test "topmost caption wins and crowded resize controls stay hidden" {
     assert resize_target(state,16,16)=="resize"
     state.layers.push(caption(500,500,"center"))
     assert resize_target(state,16,16)=="none"
-    let args:Vec<str> = ["target",std.json.encode(state),"hit","125","125","250","250"]
-    assert layer_target(args)=="1"
-    args[3]="-0.1"
-    assert layer_target(args)=="none"
-    args[3]="125"
-    args[5]="0"
-    assert layer_target(args)=="none"
+    assert (layer_target(state,125.0,125.0,250.0,250.0) ?? 0)==1
+    assert layer_target(state,-0.1,125.0,250.0,250.0).is_none()
+    assert layer_target(state,125.0,125.0,0.0,250.0).is_none()
     state.layers[1].width=250
     assert resize_target(state,16,16)=="resize"
 }
@@ -629,11 +619,7 @@ priv struct CompositionUpdate {
     priv strip: Option<LayerStrip>,
     priv label: Option<LayerLabel>,
     priv scale: str,
-    priv picker: str,
-    priv refocus: bool,
-    priv first: bool,
-    priv last: bool,
-    priv focus: bool,
+    priv inspector: Option<LayerInspector>,
     priv release: str,
 }
 
@@ -649,7 +635,7 @@ priv fn layer_update(move state:Composition,args:Vec<str>,move removed:str) -> s
     match action {
         "drag" | "stretch"=>(),
         "style"=>{
-            if index<n && args.len()==10 {label=.Some(layer_label(index,state.layers[index],args[9].clone()))}
+            if index<n && args.len()==10 {label=.Some(layer_label(index,index,state.layers[index],args[9].clone()))}
         },
         _=>{
             let images=Set.new<str>()
@@ -660,19 +646,19 @@ priv fn layer_update(move state:Composition,args:Vec<str>,move removed:str) -> s
                     else if layer.y + layer.height > 2*state.height/3 {"Bottom caption"}
                     else {"Center caption"}
                 let i=options.len()
-                options.push(layer_label(i,layer,"${i+1}. $kind"))
+                options.push(layer_label(i,index,layer,"${i+1}. $kind"))
             }
         },
     }
-    let focus=action=="caption" || action=="pair"
-    let refocus=action=="remove" || action=="duplicate" || action=="previous" || action=="next"
-    let picker="Choose layer, ${index+1} of $n"
+    let inspector:Option<LayerInspector> = if index<n && !options.is_empty() {
+        .Some(layer_inspector(state.layers[index],index,n,action))
+    } else {.None}
     let scale=if index<n && (action=="style" || !options.is_empty()) {"${state.layers[index].scale}%"} else {""}
     let strip:Option<LayerStrip> = match action {
         "pair" | "caption" | "insert" | "remove" | "duplicate"=>.Some(layer_strip(state)),
         _=>.None,
     }
-    std.json.encode(CompositionUpdate {state,options,strip,label,scale,picker,refocus,first:index==0,last:index+1==n,focus,release})
+    std.json.encode(CompositionUpdate {state,options,strip,label,scale,inspector,release})
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {
@@ -906,7 +892,7 @@ priv fn composition_form(mut v:web.View<u32>) {
             v.text("\n        ")
             studio_legend(mut v,"Composition")
             v.text("\n        ")
-            layer_inspector(mut v)
+            layer_inspector_view(mut v)
             v.text("\n        ")
             artboard(mut v)
             v.text("\n      ")
@@ -946,7 +932,7 @@ priv fn studio_button(mut v:web.View<u32>,action:str,label:str) {
     v.button { v => v.type_attr("button"); v.attr("value",action); v.text(label) }
 }
 
-priv fn layer_inspector(mut v:web.View<u32>) {
+priv fn layer_inspector_view(mut v:web.View<u32>) {
     v.div { v =>
         v.class("inspector")
         v.text("\n          ")
@@ -1259,7 +1245,6 @@ priv fn template_controls(mut v:web.View<u32>) {
             v.hidden(true); v.text("Template name (required)")
             v.input { v =>
                 v.name_attr("templateName")
-                v.data("hint","Enter a name for your public template.")
                 v.attr("maxlength","120")
             }
         }

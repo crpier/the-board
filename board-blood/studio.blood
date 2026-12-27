@@ -13,14 +13,13 @@ priv struct Studio {
     priv editing: bool,
     priv pick: bool,
     priv output: Option<StudioOutput>,
-    priv warning: str,
     priv controls: Vec<blood_web.Control<ReviewNode>> = [],
 }
 
 priv fn studio_event(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
     let s:Studio=if args[2]=="" {
-        Studio {ticket:0,base:false,review:false,work:"",effect:"",locked:false,editing:false,pick:true,output:.None,warning:""}
+        Studio {ticket:0,base:false,review:false,work:"",effect:"",locked:false,editing:false,pick:true,output:.None}
     } else {std.json.decode(args[2]) ?? return "invalid"}
     let action=args[1]
     s.effect="ignore"
@@ -73,10 +72,12 @@ priv fn studio_event(args:Vec<str>) -> str {
     s.editing=s.base && !s.review
     s.pick= !s.locked && !s.review
     s.output=if s.locked {studio_output(s.effect)} else {.None}
-    s.warning=if s.effect=="local" || s.work=="base" && s.base {discard_warning} else {""}
     if action=="reset" || s.effect=="clear" || s.effect=="base" && action=="finish" || s.effect=="edit" {
         s.controls=review_controls("Publish meme",false,false)
     }
+    s.controls.push(blood_web.Control {target:.panel,disabled:.Some(s.locked),hidden:.Some(!s.editing)})
+    s.controls.push(blood_web.Control {target:.details,hidden:.Some(!s.review)})
+    s.controls.push(blood_web.Control {target:.base,disabled:.Some(!s.pick)})
     std.json.encode(s)
 }
 

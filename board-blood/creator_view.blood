@@ -44,6 +44,8 @@ priv fn loupe(state:Composition, layer:Layer, ink:f64, stroke:f64) -> Option<Lou
 
 @derive(std.Json)
 priv struct CanvasView {
+    priv controls: Vec<blood_web.Control<InspectorNode>> = [],
+    priv accessible: str = "",
     priv centered: bool,
     priv dimensions: str,
     priv count: str,
@@ -64,7 +66,7 @@ priv fn canvas_view(args:Vec<str>) -> str {
     let h=state.height
     let n=state.layers.len()
     let view=CanvasView {centered:false,dimensions:"$w × $h px",count:"",picker:n>2,outline:.None,detail:.None,handle:false}
-    if state.selected>=n {return std.json.encode(view)}
+    if state.selected>=n {return project_canvas(view)}
     let layer=state.layers[state.selected]
     let middle=2*layer.x+layer.width
     view.centered=middle+1>=w && middle<=w+1
@@ -78,6 +80,12 @@ priv fn canvas_view(args:Vec<str>) -> str {
         let radius=if args[6]=="true" {22.0} else {16.0}
         view.handle=resize_target(state,handle_radius(radius,w,width),handle_radius(radius,h,height))=="resize"
     }
+    project_canvas(view)
+}
+
+priv fn project_canvas(move view:CanvasView) -> str {
+    view.controls=canvas_controls(view)
+    view.accessible="Meme canvas, ${view.dimensions}"
     std.json.encode(view)
 }
 
@@ -103,31 +111,32 @@ test "canvas view samples painted panoramic text but keeps the full outline" {
 // moves the caption into a different third of the image.
 @derive(std.Json)
 priv struct LayerLabel {
+    priv index: u64,
+    priv pressed: bool,
     priv name: str,
     priv title: str,
     priv preview: str,
     priv option: str,
 }
 
-priv fn layer_label(index:u64,layer:Layer,move name:str) -> LayerLabel {
+priv fn layer_label(index:u64,selected:u64,layer:Layer,move name:str) -> LayerLabel {
     let text=layer.text.trim()
     let title=if text=="" {name.clone()} else {"$name: $text"}
     let preview=if text=="" {name.replace(" caption","")} else {"${index+1}. $text"}
     let option="Layer $title"
-    LayerLabel {name,title,preview,option}
+    LayerLabel {index,pressed:index==selected,name,title,preview,option}
 }
 
-priv fn creator_key(args:Vec<str>) -> str {
-    if args.len()!=6 {return "ignore"}
-    match args[4] {
-        "layers" => return match args[1] {"ArrowLeft"=>"previous","ArrowRight"=>"next",_=>"ignore"},
-        "number" if args[1]=="Enter" => return "commit",
-        "canvas" if args[5]=="false" => (),
+priv fn creator_key(key:str,dragging:bool,layers:u64,scope:str,modified:bool) -> str {
+    match scope {
+        "layers" => return match key {"ArrowLeft"=>"previous","ArrowRight"=>"next",_=>"ignore"},
+        "number" if key=="Enter" => return "commit",
+        "canvas" if !modified => (),
         _ => return "ignore",
     }
-    match args[1] {
-        "Escape" if args[2]=="true" => "cancel",
-        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "+" | "-" | "=" if args[3]!="0" => "key",
+    match key {
+        "Escape" if dragging => "cancel",
+        "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" | "+" | "-" | "=" if layers!=0 => "key",
         _ => "ignore",
     }
 }
@@ -138,11 +147,11 @@ test "layer preview updates without renaming or rebuilding during styling" {
     assert change.options.is_empty() && change.scale=="85%"
     let .Some(label)=change.label else {assert false;return}
     assert label.preview=="1. hey" && label.option=="Layer 1. Center caption: hey"
-    assert creator_key(["creator-key","Escape","true","1","canvas","false"])=="cancel"
-    assert creator_key(["creator-key","+","false","0","canvas","false"])=="ignore"
-    assert creator_key(["creator-key","ArrowRight","false","2","canvas","true"])=="ignore"
-    assert creator_key(["creator-key","ArrowRight","false","2","layers","false"])=="next"
-    assert creator_key(["creator-key","Enter","false","2","number","false"])=="commit"
+    assert creator_key("Escape",true,1,"canvas",false)=="cancel"
+    assert creator_key("+",false,0,"canvas",false)=="ignore"
+    assert creator_key("ArrowRight",false,2,"canvas",true)=="ignore"
+    assert creator_key("ArrowRight",false,2,"layers",false)=="next"
+    assert creator_key("Enter",false,2,"number",false)=="commit"
 }
 
 // Rebuild controls only on structural changes. Selection and typing preserve

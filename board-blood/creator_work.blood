@@ -1,0 +1,144 @@
+namespace board_blood
+
+// A bitmap stays local to the request until the last ticket and URL check.
+// A decoded replacement may need approval; adding a layer never does.
+@derive(std.Json)
+priv struct StudioPlan {
+    priv effect: str = "",
+    priv discard: bool = false,
+    priv dialog: str = "local",
+    priv output: Option<StudioOutput> = .None,
+    priv error: str = "",
+    priv label: str = "",
+    priv warning: str = "",
+    priv initial: Option<Composition> = .None,
+    priv insert: bool = false,
+    priv local: bool = false,
+}
+
+@derive(std.Json)
+priv struct StudioRequest {
+    priv ticket: u64,
+    priv action: str,
+    priv mime: str,
+    priv size: u64,
+    priv path: str,
+}
+
+@derive(std.Json)
+priv enum StudioResult {
+    Start,
+    Identified { mime:str },
+    Decoded { width:u64, height:u64 },
+    Approved { width:u64, height:u64 },
+    Failed { message:str },
+    Confirmed,
+    Cancelled,
+    Encoded,
+}
+
+// Keep the initial intent separate from the current studio: another visit
+// may have started, or an unrelated ignored command may have cleared effect.
+priv fn plan_work(s:Studio, source:StudioRequest, stage:StudioResult, path:str) -> StudioPlan {
+    if s.ticket!=source.ticket || stage is .Cancelled {return StudioPlan {}}
+    if source.action=="local" || source.action=="discard-local" {
+        if s.locked || !s.base {return StudioPlan {}}
+        return match stage {
+            .Start => StudioPlan {effect:"confirm",label:"Discard composition",dialog:source.action.clone(),
+                warning:if source.action=="local" {discard_warning} else {""}},
+            .Confirmed => StudioPlan {discard:true},
+            .Failed {message} => StudioPlan {error:message.clone()},
+            _ => StudioPlan {},
+        }
+    }
+    if !s.locked || s.work!=source.action {return StudioPlan {}}
+    if studio_output(s.work) is .Some(output) {
+        return match stage {
+            .Start => StudioPlan {effect:if output.clipboard {"copy"} else {"encode"}},
+            .Encoded => StudioPlan {output:.Some(output)},
+            .Failed {message} => StudioPlan {error:if output.failure!="" {output.failure} else {message.clone()}},
+            _ => StudioPlan {},
+        }
+    }
+    if s.work!="base" && s.work!="insert" {return StudioPlan {}}
+    if source.path!="" && source.path!=path {return StudioPlan {}}
+    match stage {
+        .Start => {
+            let check=creator_image(["creator-image",source.mime.clone(),"${source.size}"])
+            if check!="ok" {return StudioPlan {error:check}}
+            StudioPlan {effect:"identify"}
+        },
+        .Identified {mime} => {
+            if mime!=source.mime {return StudioPlan {error:"Can’t use this file. Pick a still JPG, PNG or WebP."}}
+            StudioPlan {effect:"decode"}
+        },
+        .Decoded {width,height} => ready_image(s,source,width,height,false),
+        .Approved {width,height} => ready_image(s,source,width,height,true),
+        .Failed {message} => StudioPlan {error:message.clone()},
+        _ => StudioPlan {},
+    }
+}
+
+priv fn ready_image(s:Studio, source:StudioRequest, width:u64, height:u64, approved:bool) -> StudioPlan {
+    if !valid_creator_size(width,height) {return StudioPlan {error:creator_size_error}}
+    if s.work=="insert" {return StudioPlan {insert:true}}
+    if s.base && !approved {
+        return StudioPlan {effect:"confirm",label:"Replace the composition",
+            warning:"$discard_warning New image: ${width}×${height}."}
+    }
+    let state=Composition {width,height,layers:[],selected:0}
+    StudioPlan {initial:.Some(state),local:source.path==""}
+}
+
+priv fn creator_work(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let studio:Studio=std.json.decode(args[1]) ?? return "invalid"
+    let source:StudioRequest=std.json.decode(args[2]) ?? return "invalid"
+    let stage:StudioResult=std.json.decode(args[3]) ?? return "invalid"
+    std.json.encode(plan_work(studio,source,stage,args[4]))
+}
+
+priv const creator_size_error:str="Use an image up to 16 megapixels."
+
+priv fn valid_creator_size(width:u64,height:u64) -> bool {
+    width>0 && height>0 && width<=16000000 && height<=16000000 && width*height<=16000000
+}
+
+test "studio imports validate bytes, recheck template identity after approval and reject stale bitmaps" {
+    let s:Studio=std.json.decode(studio_event(["studio","base","","","editable"]))?
+    let source=StudioRequest {ticket:s.ticket,action:"base",mime:"image/png",size:100,path:"/base/one"}
+    let path=source.path.clone()
+    assert plan_work(s,source,.Start,path).effect=="identify"
+    assert plan_work(s,source,.Identified {mime:"image/jpeg"},path).error!=""
+    assert plan_work(s,source,.Identified {mime:"image/png"},path).effect=="decode"
+    assert plan_work(s,source,.Decoded {width:16000001,height:1},path).error==creator_size_error
+    let ready=plan_work(s,source,.Decoded {width:300,height:200},path)
+    assert ready.initial.is_some() && !ready.local
+    s.base=true
+    let replace=plan_work(s,source,.Decoded {width:300,height:200},path)
+    assert replace.effect=="confirm" && replace.warning.contains("300×200") && replace.initial.is_none()
+    let ok=StudioResult.Approved {width:300,height:200}
+    assert plan_work(s,source,ok,"/base/two").initial.is_none()
+    assert plan_work(s,source,ok,path).initial.is_some()
+    s.ticket+=1
+    assert plan_work(s,source,ok,path).initial.is_none()
+}
+
+test "studio dispatch preserves the user gesture and ignores late export results" {
+    let s:Studio=std.json.decode(studio_event(["studio","base","","","editable"]))?
+    s.base=true
+    s.work="copy"
+    let source=StudioRequest {ticket:s.ticket,action:"copy",mime:"",size:0,path:""}
+    assert plan_work(s,source,.Start,"").effect=="copy"
+    assert plan_work(s,source,.Failed {message:"denied"},"").error.contains("Download PNG")
+    assert plan_work(s,source,.Encoded,"").output.is_some()
+    s.ticket+=1
+    assert plan_work(s,source,.Encoded,"").output.is_none()
+    s.locked=false
+    source.ticket=s.ticket
+    source.action="discard-local"
+    let prompt=plan_work(s,source,.Start,"")
+    assert prompt.dialog=="discard-local" && prompt.warning==""
+    assert !plan_work(s,source,.Cancelled,"").discard
+    assert plan_work(s,source,.Confirmed,"").discard
+}
