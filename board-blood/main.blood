@@ -210,7 +210,6 @@ pub fn browser(input:[u8]) -> str {
         "creator-destination" => std.json.encode(creator_destination(args[1])),
         "page-mount" => page_mount(args[1]),
         "mount-ready" => mount_ready(args[1]),
-        "confirm-event" => confirmation_event(args),
         "confirmation" => confirmation(args),
         "bookmark" => bookmark(args),
         "reading-target" => reading_target(args),

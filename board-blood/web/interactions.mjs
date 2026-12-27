@@ -33,15 +33,13 @@ function createDialog(content) {
 }
 
 export function confirmAction(board, label, action = "local", commit, title) {
-  const content = board("confirmation", action, label, title ?? "");
+  const plan = board.plan("confirmation", action, label, title ?? "", Boolean(commit));
 
-  if (content === "skip") return commit();
+  if (!plan) return commit();
 
-  return modalChoice(createDialog(content), {
-    commit,
-    decide: (event, busy, value, flag) => board("confirm-event", event, busy, value, flag),
-    fallback: () => document.querySelector("#undo-notice [value=restore]"),
-  });
+  return modalChoice(createDialog(plan.html), plan, commit, () =>
+    document.querySelector(plan.fallback),
+  );
 }
 
 function capture(media, canvas = document.createElement("canvas")) {
