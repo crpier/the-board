@@ -1,4 +1,4 @@
-import { applyControls } from "./controls.mjs";
+import { applyControls, subscribe } from "../platform/dom.mjs";
 import { browser } from "./runtime.mjs";
 
 // DOM continuity only. The client owns requests, confirmation and remounts;
@@ -37,22 +37,22 @@ function nameHint(input, rejected) {
   preview.querySelector("strong").textContent = preview.hidden ? "" : input.value;
 }
 
-app.addEventListener(
-  "invalid",
-  (event) => {
-    if (event.target.id !== "display-name") return;
-    event.preventDefault();
-    nameHint(event.target, true);
-    event.target.focus();
-  },
-  true,
-);
-
-app.addEventListener("input", ({ target }) => {
-  if (target.id !== "display-name") return;
-  nameHint(target, target.ariaInvalid === "true");
-  target.form.querySelector("output").hidden = true;
-});
+// The app root lives for the whole document, including client navigations.
+export function attachNameEvents() {
+  subscribe({ app }, browser.plan("name-events", ""), {
+    reject(event) {
+      if (event.target.id !== "display-name") return;
+      event.preventDefault();
+      nameHint(event.target, true);
+      event.target.focus();
+    },
+    edit({ target }) {
+      if (target.id !== "display-name") return;
+      nameHint(target, target.ariaInvalid === "true");
+      target.form.querySelector("output").hidden = true;
+    },
+  });
+}
 
 function returnToLink(target) {
   if (target?.dataset.accountReturn) target.dataset.returned = "";

@@ -1,4 +1,4 @@
-import { beginAccountWrite, reviewLanding } from "./account.mjs";
+import { attachNameEvents, beginAccountWrite, reviewLanding } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
 import { readScope, runEffects } from "./effects.mjs";
@@ -78,6 +78,8 @@ const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
   });
 
 initializeRuntime(board);
+
+attachNameEvents();
 
 function describe(url) {
   return board.plan(

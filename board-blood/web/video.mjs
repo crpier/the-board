@@ -1,4 +1,4 @@
-import { applyControls } from "./controls.mjs";
+import { applyControls } from "../platform/dom.mjs";
 import { preference } from "./preferences.mjs";
 
 export function attachPlayer(board, video, signal, togglePlayback, shareSound) {

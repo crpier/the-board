@@ -157,7 +157,10 @@ async function serve(req, res) {
       return;
     }
 
-    const filename = /^\/[\w-]+\.[\w]+$/.test(url.pathname) ? url.pathname.slice(1) : "index.html";
+    const filename = /^\/(?:platform\/)?[\w-]+\.[\w]+$/.test(url.pathname)
+      ? url.pathname.slice(1)
+      : "index.html";
+
     const ext = filename.split(".").at(-1);
 
     if (!Object.hasOwn(types, ext)) {

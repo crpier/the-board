@@ -1,4 +1,4 @@
-import { applyControls } from "./controls.mjs";
+import { applyControls } from "../platform/dom.mjs";
 import { guardEditor, restoreAction, untilAbort } from "./editor-session.mjs";
 import { readStill } from "./still.mjs";
 

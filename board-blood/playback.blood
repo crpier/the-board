@@ -1,5 +1,8 @@
 namespace board_blood
 
+@derive(Copy,std.Json)
+priv enum MediaNode { status, label, retry }
+
 priv fn post_media(id:str,revision:u64) -> str {
     "/media/post/$id?v=$revision"
 }
@@ -18,7 +21,7 @@ priv fn preload(args:Vec<str>) -> str {
 }
 
 @derive(std.Json)
-priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:bool, priv dismiss:u64, priv controls:Vec<Control> = [] }
+priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:bool, priv dismiss:u64, priv controls:Vec<blood_web.Control<MediaNode>> = [] }
 
 priv fn media_feedback(args:Vec<str>) -> str {
     if args.len()!=5 && args.len()!=7 {return "invalid"}
@@ -43,9 +46,9 @@ priv fn media_feedback(args:Vec<str>) -> str {
         // Unlike an image reload, a video retry stays in the tab order.
         let pending=plan.reload=="video"
         plan.controls=[
-            Control {target:"status",hidden:.Some(plan.message=="")},
-            Control {target:"label",text:.Some(plan.message.clone())},
-            Control {target:"retry",hidden:.Some(!plan.retry && !pending),ariaDisabled:if video {.Some(pending)} else {.None}},
+            blood_web.Control {target:.status,hidden:.Some(plan.message=="")},
+            blood_web.Control {target:.label,text:.Some(plan.message.clone())},
+            blood_web.Control {target:.retry,hidden:.Some(!plan.retry && !pending),ariaDisabled:if video {.Some(pending)} else {.None}},
         ]
     }
     std.json.encode(plan)

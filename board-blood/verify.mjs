@@ -8,10 +8,10 @@ import { fileURLToPath } from "node:url";
 import { google, identity, logout } from "./auth.mjs";
 import { handle, statement } from "./http.mjs";
 import { maintain } from "./jobs.mjs";
+import { applyControls } from "./platform/dom.mjs";
 import { forwardModel } from "./provider-fetch.mjs";
 import { convert, verifyMedia, verifyBytes } from "./rehearse.mjs";
 import { bridge } from "./web/bridge.mjs";
-import { applyControls } from "./web/controls.mjs";
 
 const wasm = new WebAssembly.Module(readFileSync(new URL("server/worker.wasm", import.meta.url)));
 

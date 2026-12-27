@@ -1,0 +1,25 @@
+namespace blood_web
+
+// A named, already-mounted control. None leaves the property untouched;
+// false and empty text explicitly clear it. A native disabled control loses
+// focus, so keep ariaDisabled distinct for temporarily unavailable actions.
+@derive(std.Json)
+pub struct Control<T> {
+    pub target:T,
+    pub hidden:Option<bool> = .None,
+    pub disabled:Option<bool> = .None,
+    pub ariaDisabled:Option<bool> = .None,
+    pub text:Option<str> = .None,
+}
+
+// The application supplies closed sets of mounted handles and available actions.
+@derive(Copy,std.Json)
+pub enum EventKind { click, input, change, invalid, submit, focus, blur, keydown }
+
+@derive(Copy,std.Json)
+pub struct Subscription<Node,Action> {
+    pub target:Node,
+    pub event:EventKind,
+    pub action:Action,
+    pub capture:bool = false,
+}

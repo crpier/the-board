@@ -1,4 +1,4 @@
-import { applyControls } from "./controls.mjs";
+import { applyControls } from "../platform/dom.mjs";
 import { runEffects } from "./effects.mjs";
 import {
   cardAt,

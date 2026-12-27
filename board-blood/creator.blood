@@ -1,5 +1,8 @@
 namespace board_blood
 
+@derive(Copy,std.Json)
+priv enum ReviewNode { publish, skip, discard, title, tags, visibility, contribute, templateName, back }
+
 // A URL may request one base. Publication, replacement or discard
 // consumes that request; adding a layer does not change the base.
 priv fn template_intent(args:Vec<str>) -> str {
@@ -131,7 +134,7 @@ priv struct Pending {
     priv label: str = "",
     priv message: str = "",
     priv timeout: u64 = 0,
-    priv controls: Vec<Control> = [],
+    priv controls: Vec<blood_web.Control<ReviewNode>> = [],
     priv status: str = "",
 }
 
@@ -151,14 +154,15 @@ priv fn publication_plan(move p:Publication) -> Pending {
 
 // Only a definitive rejection can reopen editing. Otherwise freeze every
 // field used by the retained forms while keeping receipt actions available.
-priv fn review_controls(label:str,skip:bool,discard:bool) -> Vec<Control> {
-    let changes:Vec<Control> = [
-        Control {target:"publish",text:.Some(label.clone())},
-        Control {target:"skip",hidden:.Some(!skip)},
-        Control {target:"discard",hidden:.Some(!discard)},
+priv fn review_controls(label:str,skip:bool,discard:bool) -> Vec<blood_web.Control<ReviewNode>> {
+    let changes:Vec<blood_web.Control<ReviewNode>> = [
+        blood_web.Control {target:.publish,text:.Some(label.clone())},
+        blood_web.Control {target:.skip,hidden:.Some(!skip)},
+        blood_web.Control {target:.discard,hidden:.Some(!discard)},
     ]
-    for target in ["title","tags","visibility","contribute","templateName","back"] {
-        changes.push(Control {target:target.clone(),disabled:.Some(discard)})
+    let fields:Vec<ReviewNode> = [.title,.tags,.visibility,.contribute,.templateName,.back]
+    for target in fields {
+        changes.push(blood_web.Control {target,disabled:.Some(discard)})
     }
     changes
 }
@@ -246,9 +250,9 @@ test "creator verifies staged uploads and retains the meme through template retr
     assert partial.status=="Template: &lt;bad&gt;<strong>Meme accepted.</strong>"
     assert !partial.controls.is_empty()
     for change in partial.controls {
-        if change.target=="back" {assert change.disabled ?? false}
-        if change.target=="skip" {assert !(change.hidden ?? true)}
-        if change.target=="discard" {assert !(change.hidden ?? true)}
+        if change.target is .back {assert change.disabled ?? false}
+        if change.target is .skip {assert !(change.hidden ?? true)}
+        if change.target is .discard {assert !(change.hidden ?? true)}
     }
     let lookup=publication_result(partial,"retry","","")?
     assert lookup.action=="resume-template" && lookup.label=="Checking…"

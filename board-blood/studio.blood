@@ -14,7 +14,7 @@ priv struct Studio {
     priv pick: bool,
     priv output: Option<StudioOutput>,
     priv warning: str,
-    priv controls: Vec<Control> = [],
+    priv controls: Vec<blood_web.Control<ReviewNode>> = [],
 }
 
 priv fn studio_event(args:Vec<str>) -> str {

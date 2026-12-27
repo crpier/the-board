@@ -1,5 +1,8 @@
 namespace board_blood
 
+@derive(Copy,std.Json)
+priv enum CropNode { save, adjust, cancel, message }
+
 @derive(std.Json)
 priv struct CropTicket { priv submission:str }
 
@@ -75,7 +78,7 @@ priv struct CropSave {
     priv status: str,
     priv focus: str,
     priv delayed: bool,
-    priv controls: Vec<Control>,
+    priv controls: Vec<blood_web.Control<CropNode>>,
     priv lock: bool,
     priv message: str,
 }
@@ -100,11 +103,11 @@ priv fn crop_save(phase:str,reason:str) -> str {
     let lock=upload || saving || stale
     let save=if uncertain {"Retry save"} else if retrying {"Retrying…"} else if upload || saving {"Saving…"} else {"Save crop"}
     let cancel=if upload {"Cancel upload"} else if uncertain || retrying || stale {"Close"} else {"Cancel"}
-    let controls:Vec<Control> = [
-        Control {target:"save",disabled:.Some(lock),text:.Some(save)},
-        Control {target:"adjust",disabled:.Some(lock || uncertain)},
-        Control {target:"cancel",disabled:.Some(saving),text:.Some(cancel)},
-        Control {target:"message",text:.Some(if upload {""} else {message.clone()})},
+    let controls:Vec<blood_web.Control<CropNode>> = [
+        blood_web.Control {target:.save,disabled:.Some(lock),text:.Some(save)},
+        blood_web.Control {target:.adjust,disabled:.Some(lock || uncertain)},
+        blood_web.Control {target:.cancel,disabled:.Some(saving),text:.Some(cancel)},
+        blood_web.Control {target:.message,text:.Some(if upload {""} else {message.clone()})},
     ]
     std.json.encode(CropSave {phase:if saving {"saving"} else {phase.clone()},
         recovery:uncertain || retrying,

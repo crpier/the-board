@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-mkdir -p dist
+mkdir -p dist/platform
 build() {
   blood build "$1" --release --opt z --emit cdylib --target wasm32-unknown-unknown -o "$2"
 }
@@ -16,6 +16,7 @@ const offline = bridge(new WebAssembly.Module(readFileSync("offline/convert.wasm
 writeFileSync("server/boundary.json", JSON.stringify(offline("boundary", "")));
 JS
 cp web/* dist/
+cp platform/dom.mjs dist/platform/
 cp ../public/manifest.webmanifest ../public/pwa-*.png ../public/favicon.ico dist/
 for font in inter space-mono anton; do
   cp "../node_modules/@fontsource/$font/files/$font-latin-400-normal.woff2" "dist/$font.woff2"

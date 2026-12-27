@@ -1,5 +1,5 @@
+import { applyControls } from "../platform/dom.mjs";
 import { bridge } from "./bridge.mjs";
-import { applyControls } from "./controls.mjs";
 import { runEffects } from "./effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 

@@ -1,5 +1,8 @@
 namespace board_blood
 
+@derive(Copy,std.Json)
+priv enum DraftNode { fieldset, reload, cleanup }
+
 // The persisted metadata and file come from one transaction. Do not mix
 // fresh DOM values with an older revision, even if autofill changed a field.
 priv fn draft_publish(args:Vec<str>) -> str {
@@ -46,7 +49,7 @@ priv struct DraftState {
     priv busy: bool,
     priv warn: bool,
     priv effect: str,
-    priv controls: Vec<Control> = [],
+    priv controls: Vec<blood_web.Control<DraftNode>> = [],
     priv retry: bool,
     priv message: str,
     priv announce: bool,
@@ -92,9 +95,9 @@ priv fn draft_event(args:Vec<str>) -> str {
     state.busy=state.submitting || state.cleanup
     state.warn=state.busy || state.failed || state.writes>0
     state.controls=[
-        Control {target:"fieldset",disabled:.Some(state.busy || state.failed)},
-        Control {target:"reload",hidden:.Some(!state.failed || state.retry),disabled:.Some(state.busy)},
-        Control {target:"cleanup",hidden:.Some(!state.retry),disabled:.Some(state.busy)},
+        blood_web.Control {target:.fieldset,disabled:.Some(state.busy || state.failed)},
+        blood_web.Control {target:.reload,hidden:.Some(!state.failed || state.retry),disabled:.Some(state.busy)},
+        blood_web.Control {target:.cleanup,hidden:.Some(!state.retry),disabled:.Some(state.busy)},
     ]
     state.announce=state.message!="" && state.effect!="choose"
     state.hint=if state.writes>0 {"Saving locally…"} else if state.effect=="saved" {"File saved locally"} else {""}

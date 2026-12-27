@@ -133,7 +133,7 @@ export default defineConfig({
         env: { node: true },
       },
       {
-        files: ["scripts/browser/**/*.mjs", "board-blood/web/*.mjs"],
+        files: ["scripts/browser/**/*.mjs", "board-blood/{web,platform}/*.mjs"],
         env: { browser: true },
       },
       {
