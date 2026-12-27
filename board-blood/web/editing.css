@@ -409,6 +409,7 @@
 
 /* Larger hit regions than the actual handles. No interpolation of pixel geometry. */
 #crop #selection {
+  container-type: size;
   outline: 2px solid var(--mint);
   box-shadow: 0 0 0 100vmax #040608ad;
 }
@@ -443,6 +444,19 @@
 }
 #crop #selection :is([data-grip="ne"], [data-grip="sw"]) {
   cursor: nesw-resize;
+}
+/* Let drags on the outline reach its side grip. Extend only the hit area,
+   keeping each handle's measured center intact for focus and overlap tests. */
+#crop #selection :is([data-grip="n"], [data-grip="s"])::before,
+#crop #selection :is([data-grip="w"], [data-grip="e"])::before {
+  content: "";
+  position: absolute;
+  width: max(0px, 100cqw - 40px);
+  height: 12px;
+}
+#crop #selection :is([data-grip="w"], [data-grip="e"])::before {
+  width: 12px;
+  height: max(0px, 100cqh - 40px);
 }
 #crop #selection button::after {
   content: "";
