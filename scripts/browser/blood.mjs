@@ -387,6 +387,19 @@ try {
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
     assert.equal(await reading.evaluate(() => scrollY), afterScroll);
+
+    // Real keystrokes trigger native caret scrolling; fill() alone misses it.
+    const pinnedSearch = reading.getByRole("combobox");
+    assert.ok(afterScroll > 500);
+    await pinnedSearch.focus();
+    await reading.keyboard.type("quiet afternoon");
+    await reading.keyboard.press("Backspace");
+    await reading.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    assert.equal(await pinnedSearch.inputValue(), "quiet afternoo");
+    assert.equal(await reading.evaluate(() => scrollY), afterScroll);
+    await pinnedSearch.blur();
     await reading.emulateMedia({ reducedMotion: "reduce" });
     await reading.route("**/api/feed?*", async (route) => {
       const payload = await (await route.fetch({ url: `${root}/api/feed` })).json();

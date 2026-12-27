@@ -374,6 +374,8 @@ The product should let guests browse public content immediately, let authenticat
   matching People and previews; combining `author:` with post text or a post-field
   clause filters content. Unknown fields, invalid media types, conflicting type
   clauses, and open quotes are errors rather than silently broadened searches.
+  Typing or deleting text in the sticky search field keeps the reader’s place
+  in the underlying feed. Only submitting the search navigates to results.
   Token-aware nav suggestions expose fields, media types, visible creator names,
   and registered Tags. Arrow keys highlight suggestions; Enter or Tab accepts the
   highlighted suggestion, while Tab retains normal focus traversal when none is

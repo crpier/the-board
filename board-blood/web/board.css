@@ -1001,6 +1001,11 @@ textarea {
   color-scheme: dark;
   scroll-padding-top: 5rem;
 }
+/* The sticky search caret is already visible. Reserving the header again
+   makes Chromium scroll the document on every edit to reveal the caret. */
+:root:has(nav [role="search"] input:focus) {
+  scroll-padding-top: 0;
+}
 main:has(#creator, #queue) {
   padding-inline: var(--gutter);
 }
