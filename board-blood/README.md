@@ -16,7 +16,7 @@ local Wrangler rehearsal. The Chromium suite below is separate.
 The [blood_web package](platform/README.md) provides the shared Wasm host,
 typed controls, subscriptions, request plans and Cloudflare adapters. The test
 suite also compiles a separate app without the Board package. Browser builds
-serve the runtime, DOM and effects modules under `/platform/`; include nested
+serve the runtime, DOM, keyboard and effects modules under `/platform/`; include nested
 files when verifying the release. The Cloudflare adapter stays server-side.
 
 `board-blood/workspace.blood` pins all four targets. If the compiler is missing, run
@@ -165,12 +165,21 @@ Blood routes authentication, requires same-origin POSTs for Worker writes,
 checks crop uploads for a still PNG container and selects write errors,
 resource lookups, version checks, HTTP range response metadata,
 sign-in return paths, cookie attributes and registration defaults. Logout
-expires the session and both pending sign-in cookies. `worker_plans.blood` normalizes R2 range
+expires the session and both pending sign-in cookies. On confirmation, the
+browser clears editors and reloads the home entry as a guest. `worker_plans.blood` normalizes R2 range
 metadata, groups search previews by creator, and builds revision-guarded
 comparison writes. An inconsistent storage range stops delivery before any body is sent. JavaScript handles DOM events, canvas,
 fetching, Worker request parsing, input
 size checks, OAuth, Web Crypto, cookie sessions, D1 and R2 calls. A server request
 gets a fresh Wasm instance; browser code has no access to the bindings.
+
+On the client, `mutation.blood` chooses the expected account, target ID,
+receipt format and queued-transfer deadline. `web/client.mjs` binds allowed
+operation names to fixed paths, including sign-out, which the Worker handles
+separately. Keep these bindings in sync when adding a write. The browser
+sends native FormData without copying file contents through Wasm. Only
+progress-reporting uploads use XMLHttpRequest. The transport never resends
+an unconfirmed write; receipt recovery belongs to the calling workflow.
 
 `requests.blood` bounds declared request sizes, selects the accepted form
 fields and checks the expected viewer, submission IDs, tags and content
@@ -249,7 +258,12 @@ Worker requests and separate canvas instances never share browser state.
 
 `platform/dom.blood` describes changes using a separate node enum per screen.
 The account form subscribes at the document's app root so that the invalid
-capture listener and input listener survive panel replacement.
+capture listener and input listener survive panel replacement. Field feedback
+uses native validity and UTF-16 counts; the preview reads the value locally.
+Search uses `platform/keyboard.mjs` for active-option tracking and scrolling.
+`combobox.blood` caps keyboard selection at 100 suggestions and distinguishes
+closing the list from blurring a search with no outstanding feedback.
+
 `platform/dom.mjs` binds only the nodes the caller supplies. An omitted or
 null property leaves the element alone; false and empty text clear state.
 Keep `ariaDisabled` separate from `disabled` when a pending action must

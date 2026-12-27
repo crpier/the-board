@@ -12,7 +12,8 @@ Wasm toolchain and Node 26 available. It copies this directory and the
 [weather fixture](../../scripts/verify-web/main.blood) into a temporary
 workspace, builds a release Wasm module and runs a [host](../../scripts/verify-web/weather.mjs)
 with an EventTarget, a synthetic JSON endpoint and a SQLite-backed D1 test
-double. No network or cloud account is used by the fixture.
+double. A second check submits a native city form to a synthetic endpoint.
+No network or cloud account is used by the fixture.
 
 For another app, copy this directory into its workspace as `platform`, list
 `"platform"` in `workspace.blood` and add `Dep { name: "blood_web" }` to the
@@ -54,3 +55,34 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
    an already authorized object. Return a response init with `body: true` to
    transfer its stream, or `body: false` to cancel. A failed decision or
    response construction also releases the stream.
+
+## Forms and editable lists
+
+1. `textField(input, event)` from `dom.mjs` captures a `blood_web.TextField`
+   for `mount`, `edit` or `reject`. Pass `JSON.stringify(snapshot)` to the
+   dispatcher. It includes validity, whether the value changed, whether an
+   error was already reported through `aria-invalid`, horizontal clipping
+   and UTF-16 counts, but neither current nor default text. Use
+   `field.show_error()` for deferred validation: show errors on rejection,
+   keep them during invalid edits, and clear them on correction. Render the
+   returned state into `aria-invalid` before taking the next snapshot.
+2. `listboxKeys(input, list, { decide, close, onSelect })` from `keyboard.mjs`
+   owns one active option among the direct children of `list`. Give each
+   option a unique ID and a click handler. Forward `keydown(event, composing)`
+   to the returned controller. Its synchronous `decide` callback passes a
+   `ListboxKey` snapshot to Blood and returns the decoded `ListboxAction`
+   from `blood_web.listbox_key`, optionally refining `Dismiss` to `Blur`.
+   Reset the controller **before** replacing options. Modified keys and IME
+   composition keep native behavior; Tab and Enter require an active option.
+3. `postForm(endpoints, plan, formData, options)` from `effects.mjs` applies
+   `blood_web.PostForm.fields` with `FormData.set` and sends once. These
+   scalar keys replace matching parts; keep file and repeated keys separate.
+   The plan chooses a symbolic endpoint, `.json` or `.text` success decoding,
+   and a timeout in ms (zero leaves timing to the caller). The result is
+   `{ response, value }`; non-success bodies remain unread. Network errors,
+   cancellation, timeouts and decoding errors reject without retrying.
+   Pass `signal` to cancel. A `progress(percent)` callback selects XHR,
+   which cannot block redirects; bind only trusted nonredirecting endpoints.
+   Otherwise the host uses fetch with redirects disabled. The optional `send`
+   override is for a fetch-compatible transport, not XHR. A canceled write
+   may already have reached the server.
