@@ -145,8 +145,9 @@ Blood routes authentication, requires same-origin POSTs for Worker writes,
 checks crop uploads for a still PNG container and selects write errors,
 resource lookups, version checks, HTTP range response metadata,
 sign-in return paths, cookie attributes and registration defaults. Logout
-expires the session and both pending sign-in cookies. The host rejects inconsistent
-storage ranges before sending a body. JavaScript handles DOM events, canvas,
+expires the session and both pending sign-in cookies. `worker_plans.blood` normalizes R2 range
+metadata, groups search previews by creator, and builds revision-guarded
+comparison writes. An inconsistent storage range stops delivery before any body is sent. JavaScript handles DOM events, canvas,
 fetching, Worker request parsing, input
 size checks, OAuth, Web Crypto, cookie sessions, D1 and R2 calls. A server request
 gets a fresh Wasm instance; browser code has no access to the bindings.
@@ -175,6 +176,24 @@ refresh lifecycle. The browser passes its last snapshot with each event;
 late completions from a previous visit are ignored. Missing pages retain
 the identity used to compare cached editors against the next viewer.
 Upload and creator transfers bind to the account that started them.
+
+### Where browser decisions live
+
+1. `visits.blood` and `combobox.blood` plan loading and recovery screens,
+   focus order, interrupted searches and escaped suggestion rows. `motion.blood`
+   and `navigation.blood` turn layout snapshots into keyframes, reading anchors
+   and scroll corrections. The host measures actual DOM elements.
+2. `player_range.blood` distinguishes a provisional touch from a committed
+   seek or volume change. `clipboard.blood` selects copy fallbacks. Browser
+   code still calls the permission-sensitive APIs during the user gesture.
+3. `crop_view.blood` projects the viewport, map and selection. `editor.blood`
+   resolves changes against the latest authorized read. `creator_view.blood`
+   projects the layer strip, selection and magnifier. Browser code paints the
+   canvas and owns the original image handles.
+4. `upload_queue.blood` carries aggregate counts between bounded batches and
+   distinguishes transfer progress from confirmation. `inbox.blood` plans
+   phone-share cleanup and validates membership before sending. The host
+   keeps the IndexedDB transaction and file handles local.
 
 ### Host responsibilities
 
@@ -814,8 +833,10 @@ under three pixels and stays visible near the top or during menu/search use.
 
 ## Offline conversion
 
-`sh build.sh` also builds `offline/convert.wasm`. Only the local converter
-loads it. Blood validates IDs (up to 128 ASCII letters, digits, underscores
+`sh build.sh` also builds `offline/convert.wasm`. Both the local converter
+and `d1.mjs` require it. `transfer.blood` selects the runtime tables, orders
+checks and emits size-bounded SQL. Node owns SQLite, file permissions and
+row-by-row replay verification. Blood validates IDs (up to 128 ASCII letters, digits, underscores
 or hyphens), hashes and inventory records, serializes tags, and selects
 index retry counts and retirement deadlines. `projection.blood` supplies
 the content collection list, validation queries and SQLite mappings.
@@ -953,7 +974,9 @@ reuse are agreed. Google subject, name and avatar are persisted in staging D1.
 
 #### Processing and indexing
 
-Build the [native Linux codec](../board-codec/README.md) and copy
+Run `sh build.sh` before packaging **either** Worker: the private codec
+adapter also imports `server/worker.wasm` to select the allowed routes and
+container startup policy. Build the [native Linux codec](../board-codec/README.md) and copy
 `codec.example.json` to `.wrangler/stage/codec.json`. Replace `STAGING_CODEC`
 with the private service name. Use `pnpm dlx wrangler@4.169.1 deploy --dry-run -c .wrangler/stage/codec.json`
 with Docker running. This container configuration requires the newer Wrangler.
