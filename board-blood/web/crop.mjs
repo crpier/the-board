@@ -70,7 +70,6 @@ export async function crop(board, article, mutate, visit, upload) {
   display.getContext("2d").drawImage(image, 0, 0, display.width, display.height);
   let state;
   let pendingFocus;
-  let panning;
   const lifetime = guardEditor(board, dialog, visit, () => board("editor-exit", state.phase));
 
   function phase({ view, prefix, delay }) {
@@ -150,23 +149,25 @@ export async function crop(board, article, mutate, visit, upload) {
 
     Object.assign(surface.style, viewPlan("layout", sourceBox, clipBox(), state.workspace.zoom));
     surface.style.setProperty("--picture-height", surface.style.height);
-    map.hidden = state.workspace.zoom === 1;
     updateMap();
   }
 
-  // Touch and trackpad panning use native scrolling. Also allow mouse drag.
-  viewport.onpointerdown = (event) => {
-    if (!state.workspace.pan || event.pointerType !== "mouse" || event.button !== 0 || panning)
-      return;
-    event.preventDefault();
-    viewport.focus({ preventScroll: true });
-    viewport.setPointerCapture(event.pointerId);
-    panning = {
-      id: event.pointerId,
-      x: event.clientX + viewport.scrollLeft,
-      y: event.clientY + viewport.scrollTop,
+  // Keep the captured scroll loop native; it never edits source pixels.
+  let panning;
+
+  function panView({ pointerType, button }) {
+    return (event) => {
+      if (panning || event.pointerType !== pointerType || event.button !== button) return;
+      event.preventDefault();
+      viewport.focus({ preventScroll: true });
+      viewport.setPointerCapture(event.pointerId);
+      panning = {
+        id: event.pointerId,
+        x: event.clientX + viewport.scrollLeft,
+        y: event.clientY + viewport.scrollTop,
+      };
     };
-  };
+  }
 
   viewport.onpointermove = (event) => {
     if (panning?.id !== event.pointerId) return;
@@ -177,58 +178,46 @@ export async function crop(board, article, mutate, visit, upload) {
     if (panning?.id === event.pointerId) panning = null;
   };
 
+  const grips = new Map([overlay, ...handles].map((node) => [node.dataset.grip, node]));
+
+  function point({ type, pointerId, clientX, clientY, button, isPrimary }) {
+    return { type, pointerId, clientX, clientY, button, isPrimary };
+  }
+
   overlay.onpointerdown = (event) => {
-    if (event.button !== 0 || !event.isPrimary) return;
     const hits = [];
 
     for (const handle of document.elementsFromPoint(event.clientX, event.clientY)) {
       if (handle === overlay) break;
 
-      if (handles.includes(handle)) hits.push(handle);
+      if (handles.includes(handle))
+        hits.push({ grip: handle.dataset.grip, box: handle.getBoundingClientRect() });
     }
 
-    const boxes = hits.map((handle) => handle.getBoundingClientRect());
-
-    const index = board("crop-hit", event.clientX, event.clientY, JSON.stringify(boxes));
-
-    const target = hits[index] ?? overlay;
-    const box = display.getBoundingClientRect();
-    send({ Grab: { ...point(event), grip: target.dataset.grip, box } }, event, target);
+    send({ Grab: { point: point(event), hits, box: display.getBoundingClientRect() } }, event);
   };
 
-  function point(event) {
-    return { id: event.pointerId, x: event.clientX, y: event.clientY };
-  }
-
-  overlay.onpointermove = overlay.onpointerup = (event) => {
-    if (state.drag) send({ Move: { ...point(event), finish: event.type === "pointerup" } });
-  };
-
-  overlay.onpointercancel = overlay.onlostpointercapture = (event) =>
-    send({ Interrupt: { id: event.pointerId } });
-  window.addEventListener("blur", () => send({ Interrupt: { id: null } }), {
-    signal: lifetime.signal,
-  });
-  overlay.onkeydown = (event) => {
-    const { key, shiftKey: shift, altKey, metaKey, ctrlKey, target } = event;
-    const modified = altKey || metaKey || ctrlKey;
-    send({ Key: { grip: target.dataset.grip, key, modified, shift } }, event);
-  };
+  // Ignore hover and the implicit capture loss following pointerup.
+  for (const type of ["pointermove", "pointerup", "pointercancel", "lostpointercapture"])
+    overlay.addEventListener(type, (event) => {
+      if (state.drag?.id === event.pointerId) send({ Pointer: { point: point(event) } });
+    });
+  window.addEventListener("blur", () => state.drag && send("Blur"), { signal: lifetime.signal });
 
   editor.oninput = (event) =>
-    send({ Input: { preset: event.target === ratio, ratio: ratio.value, values: values() } });
-  editor.onkeydown = (event) => {
-    if (event.key === "Enter" && inputs.includes(event.target) && !event.isComposing) {
-      event.preventDefault();
-      nodes.apply.click();
-    }
-  };
+    send(event.target === ratio ? { Preset: { ratio: ratio.value, values: values() } } : "Edit");
 
-  // Holding Enter through a focus change must not activate the next
-  // control (notably Save after cancellation or View post on timeout).
   dialog.onkeydown = (event) => {
-    if (event.key === "Enter" && event.repeat && event.target.matches("button, a"))
-      event.preventDefault();
+    const { key, target, isComposing: composing, repeat } = event;
+
+    if (key === "Enter" && target.matches("input, button, a")) {
+      const coordinate = inputs.includes(target);
+      send({ Enter: { coordinate, composing, repeat, values: coordinate ? values() : [] } }, event);
+    } else if (target.dataset.grip && key.startsWith("Arrow")) {
+      const { shiftKey: shift, altKey, metaKey, ctrlKey } = event;
+      const modified = altKey || metaKey || ctrlKey;
+      send({ Key: { grip: target.dataset.grip, key, modified, shift } }, event);
+    }
   };
 
   // A second mouse press after cancel should not move focus or select
@@ -237,15 +226,13 @@ export async function crop(board, article, mutate, visit, upload) {
     if (event.detail > 1 && event.target.closest("button")) event.preventDefault();
   };
 
-  function click(action, repeated = false) {
-    send({ Click: { action, repeated, values: values() } });
-  }
+  dialog.onclick = (event) => {
+    const action = event.target.closest("button[value]")?.value;
 
-  dialog.onclick = (event) => click(event.target.closest("button")?.value ?? "", event.detail > 1);
-  dialog.oncancel = (event) => {
-    event.preventDefault();
-    click("cancel");
+    if (action) send({ Click: { action, repeated: event.detail > 1, values: values() } });
   };
+
+  dialog.oncancel = (event) => send("Cancel", event);
 
   const observer = new ResizeObserver(layout);
   observer.observe(viewport);
@@ -361,12 +348,14 @@ export async function crop(board, article, mutate, visit, upload) {
     },
     Local: ({ action }) => localCommands[action](),
     Controls: ({ changes }) => applyControls(nodes, changes),
-    Workspace({ label, inert, pan, dragging, limit, status }) {
+    Workspace({ label, inert, pan, dragging, limit, status, overview }) {
+      viewport.onpointerdown = pan && panView(pan);
+      map.hidden = overview;
       overlay.inert = inert;
-      nodes.pan.ariaPressed = String(pan);
+      nodes.pan.ariaPressed = String(Boolean(pan));
       find("output").value = label;
       dialog.classList.toggle("zoom-limit", limit);
-      viewport.classList.toggle("pan-view", pan);
+      viewport.classList.toggle("pan-view", Boolean(pan));
       overlay.classList.toggle("dragging", dragging);
 
       for (const field of inputs) field.disabled = dragging;
@@ -393,8 +382,8 @@ export async function crop(board, article, mutate, visit, upload) {
       Object.assign(overlay.style, position);
       Object.assign(cropMarker.style, position);
     },
-    Capture({ id }, target) {
-      target.focus({ preventScroll: true });
+    Capture({ id, grip }) {
+      grips.get(grip).focus({ preventScroll: true });
       overlay.setPointerCapture(id);
     },
     Release({ id }) {
@@ -483,11 +472,11 @@ export async function crop(board, article, mutate, visit, upload) {
     }
   }
 
-  function send(input, event, target = event?.target) {
+  function send(input, event) {
     const plan = snapshot("crop-session", state, input);
 
     if (plan.handled) event.preventDefault();
-    render(plan, target);
+    render(plan, event?.target);
   }
 
   if (matchMedia("(max-width: 800px) and (max-height: 700px)").matches)

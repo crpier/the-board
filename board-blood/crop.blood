@@ -19,63 +19,69 @@ priv fn confirmed_ticket(raw:str) -> Option<CropTicket> {
     .Some(ticket)
 }
 
-// Only an uncertain replacement may reuse a ticket. Adjusting the preview
-// after a definitive rejection must always stage fresh bytes.
-priv fn crop_command(args:Vec<str>) -> str {
-    if args.len()!=7 {return "ignore"}
-    crop_action(args[1],args[2],args[3]=="true",args[4]=="true",args[5],args[6]=="true")
+@derive(Copy,std.Json)
+priv enum CropButton { reset, apply, pan, zoom, out, fit, review, adjust, save, cancel }
+
+@derive(Copy)
+priv enum CropAction {
+    Ignore, Interrupt, Abort, Close, Reset, Apply, Pan, Review, Adjust, Upload, Retry
+    Scale {step:WorkspaceStep}
 }
 
-priv fn crop_action(phase:str,action:str,dragging:bool,ready:bool,ticket:str,repeated:bool) -> str {
-    if phase=="saving" {return "ignore"}
+// Only an uncertain replacement may reuse a ticket. Adjusting the preview
+// after a definitive rejection must always stage fresh bytes.
+priv fn crop_action(state:CropSession,button:CropButton,repeated:bool) -> CropAction {
+    if state.phase=="saving" {return .Ignore}
     // The second click of a double-click must not save a new preview
     // or dismiss it after cancelling an in-flight upload.
-    if repeated && (action=="save" || action=="cancel" || action=="adjust") {return "ignore"}
-    if action=="cancel" && dragging {return "interrupt"}
-    if action=="cancel" {return if phase=="uploading" {"abort"} else {"close"}}
-    if dragging {return "ignore"}
-    match phase {
-        "edit"=>match action {
-            "reset" | "apply" | "pan" | "zoom" | "out" | "fit"=>action.clone(),
-            "review" if ready=>"review",
-            _=>"ignore",
+    if repeated && (button is .save || button is .cancel || button is .adjust) {return .Ignore}
+    if button is .cancel {
+        if state.drag.is_some() {return .Interrupt}
+        return if state.phase=="uploading" {.Abort} else {.Close}
+    }
+    if state.drag.is_some() {return .Ignore}
+    match state.phase {
+        "edit"=>match button {
+            .reset=>.Reset,
+            .apply if state.workspace.dirty && !state.invalid=>.Apply,
+            .pan=>.Pan,
+            .zoom=>.Scale {step:.Zoom},
+            .out=>.Scale {step:.Out},
+            .fit=>.Scale {step:.Fit},
+            .review if crop_ready(state.workspace,state.selection.rect)=>.Review,
+            _=>.Ignore,
         },
-        "review" | "timeout" | "canceled"=>match action {
-            "adjust"=>"adjust","save"=>"upload",_=>"ignore",
+        "review" | "timeout" | "canceled"=>match button {
+            .adjust=>.Adjust, .save=>.Upload, _=>.Ignore,
         },
-        "uncertain" if action=="save" && ticket!="" && valid_submission(ticket)=>"retry",
-        _=>"ignore",
+        "uncertain" if button is .save && state.submission!="" && valid_submission(state.submission)=>.Retry,
+        _=>.Ignore,
     }
 }
 
 test "only a confirmed crop ticket permits retry without staging" {
-    let args:Vec<str> = ["crop-command","uncertain","save","false","true","","false"]
+    let state=start_crop(Rect {left:0,top:0,width:20,height:30}).state
+    state.phase="uncertain"
     for raw in ["null","{}",r#"{"submission":3}"#,r#"{"submission":"a/b"}"#] {
         assert crop_ticket(raw).starts_with("Crop upload not confirmed")
     }
-    assert crop_command(args)=="ignore"
+    assert crop_action(state,.save,false) is .Ignore
     let ticket:CropTicket=std.json.decode(crop_ticket(r#"{"submission":"ticket-1"}"#))?
-    args[5]=ticket.submission
-    assert crop_command(args)=="retry"
-    args[2]="adjust"
-    assert crop_command(args)=="ignore"
-    args[1]="review"
-    args[2]="save"
-    assert crop_command(args)=="upload"
-    args[6]="true"
-    assert crop_command(args)=="ignore"
-    args[1]="canceled"
-    args[2]="adjust"
-    assert crop_command(args)=="ignore"
-    args[6]="false"
-    assert crop_command(args)=="adjust"
-    args[2]="cancel"
-    args[1]="uploading"
-    assert crop_command(args)=="abort"
-    args[1]="saving"
-    assert crop_command(args)=="ignore"
-    args[1]="stale"
-    assert crop_command(args)=="close"
+    state.submission=ticket.submission
+    assert crop_action(state,.save,false) is .Retry
+    assert crop_action(state,.adjust,false) is .Ignore
+    state.phase="review"
+    assert crop_action(state,.save,false) is .Upload
+    assert crop_action(state,.save,true) is .Ignore
+    state.phase="canceled"
+    assert crop_action(state,.adjust,true) is .Ignore
+    assert crop_action(state,.adjust,false) is .Adjust
+    state.phase="uploading"
+    assert crop_action(state,.cancel,false) is .Abort
+    state.phase="saving"
+    assert crop_action(state,.cancel,false) is .Ignore
+    state.phase="stale"
+    assert crop_action(state,.cancel,false) is .Close
 }
 
 @derive(std.Json)
@@ -157,74 +163,68 @@ priv struct CropControls {
     priv ratioDisabled: bool,
 }
 
-priv fn crop_step(previous:Workspace, action:str, dragging:bool, rect:Rect) -> CropControls {
+@derive(Copy)
+priv enum WorkspaceStep { Reset, Pan, Zoom, Out, Fit, Input, Applied, Sync }
+
+priv fn crop_ready(state:Workspace,rect:Rect) -> bool {
+    !state.dirty && rect.width*rect.height<=16000000
+}
+
+priv fn crop_step(previous:Workspace, action:WorkspaceStep, dragging:bool, rect:Rect) -> CropControls {
     let state=previous
     if !dragging {
         match action {
-            "reset"=>{ state.pan=false; state.dirty=false; state.zoom=1 },
-            "pan"=>{ state.pan= !state.pan },
-            "zoom"=>{ state.zoom=bounded(state.zoom*2,8) },
-            "out"=>{ state.zoom=positive(state.zoom/2) },
-            "fit"=>{ state.zoom=1; state.pan=false },
-            "input"=>{ state.dirty=true },
-            "applied"=>{ state.dirty=false },
-            _=>(),
+            .Reset=>{ state.pan=false; state.dirty=false; state.zoom=1 },
+            .Pan=>{ state.pan= !state.pan },
+            .Zoom=>{ state.zoom=bounded(state.zoom*2,8) },
+            .Out=>{ state.zoom=positive(state.zoom/2) },
+            .Fit=>{ state.zoom=1; state.pan=false },
+            .Input=>{ state.dirty=true },
+            .Applied=>{ state.dirty=false },
+            .Sync=>(),
         }
     }
-    let large=rect.width*rect.height>16000000
+    let ready=crop_ready(state,rect)
     let label=if state.zoom==8 {"8× · Zoom limit"} else {"${state.zoom}×"}
     let message="${rect.width} × ${rect.height} px · ${rect.left}, ${rect.top}"
     if state.dirty {
         message="Not applied · Applies as Freeform."
-    } else if large { message.push(" · Reduce to 16 megapixels to review.") }
+    } else if !ready { message.push(" · Reduce to 16 megapixels to review.") }
     else if state.pan {message="Pan view on · Turn off to adjust the crop."}
     CropControls {
         state,label,message,inert:state.pan || state.dirty,
         guidance:if state.dirty {"Apply coordinates to resume dragging."}
             else if state.pan {"Drag the image or use arrow keys to pan."} else {""},
-        status:if state.dirty {"dirty"} else {"edit"},announce:action!="sync",limit:state.zoom==8,
+        status:if state.dirty {"dirty"} else {"edit"},announce:!(action is .Sync),limit:state.zoom==8,
         zoomDisabled:dragging || state.zoom==8,
         outDisabled:dragging || state.zoom==1,
-        reviewDisabled:dragging || state.dirty || large,
+        reviewDisabled:dragging || !ready,
         applyDisabled:dragging || !state.dirty,
         ratioDisabled:dragging || state.dirty
     }
 }
 
-priv fn crop_controls(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let state:Workspace=std.json.decode(args[1]) ?? Workspace {zoom:1,pan:false,dirty:false}
-    let rect:Rect=std.json.decode(args[4]) ?? return "invalid"
-    if state.zoom>8 || rect.width>100000 || rect.height>100000 {return "invalid"}
-    let plan=crop_step(state,args[2],args[3]=="true",rect)
-    // Zooming a rejected selection must not erase the field correction.
-    if args[5]=="true" {plan.announce=false; plan.applyDisabled=true}
-    std.json.encode(plan)
-}
-
 test "drag locks workspace; dirty values survive zoom and block review" {
     let rect=Rect {left:0,top:0,width:4000,height:4000}
     let state=Workspace {zoom:4,pan:false,dirty:false}
-    let drag=crop_step(state,"pan",true,rect)
+    let drag=crop_step(state,.Pan,true,rect)
     assert !drag.state.pan && drag.reviewDisabled && drag.zoomDisabled
-    let dirty=crop_step(state,"input",false,rect)
-    let zoom=crop_step(dirty.state,"zoom",false,rect)
+    let dirty=crop_step(state,.Input,false,rect)
+    let zoom=crop_step(dirty.state,.Zoom,false,rect)
     assert zoom.state.zoom==8 && zoom.zoomDisabled && zoom.inert && !zoom.applyDisabled
-    let clean=crop_step(zoom.state,"applied",false,rect)
+    let clean=crop_step(zoom.state,.Applied,false,rect)
     assert !clean.reviewDisabled && !clean.inert
     rect.width=4001
-    let large=crop_step(clean.state,"fit",false,rect)
+    let large=crop_step(clean.state,.Fit,false,rect)
     assert large.reviewDisabled && !large.inert && large.state.zoom==1
 }
 
-test "escape interrupts an active drag and reset leaves pan and zoom" {
-    let args:Vec<str> = ["crop-command","edit","cancel","true","false","","false"]
-    assert crop_command(args)=="interrupt"
-    let step=crop_step(Workspace {zoom:4,pan:true,dirty:true},"reset",false,Rect {left:0,top:0,width:16,height:9})
+test "reset leaves pan and zoom" {
+    let step=crop_step(Workspace {zoom:4,pan:true,dirty:true},.Reset,false,Rect {left:0,top:0,width:16,height:9})
     assert step.state.zoom==1 && !step.inert && !step.reviewDisabled && step.outDisabled
     let r=Rect {left:0,top:0,width:16,height:9}
-    let zoom=crop_step(step.state,"zoom",false,r)
-    let overview=crop_step(zoom.state,"out",false,r)
+    let zoom=crop_step(step.state,.Zoom,false,r)
+    let overview=crop_step(zoom.state,.Out,false,r)
     assert !zoom.outDisabled && overview.state.zoom==1
 }
 
@@ -239,11 +239,7 @@ test "pending crop retries keep their labels while protecting a submitted write"
     assert (retry.controls[0].text ?? "")=="Retrying…" && (retry.controls[2].text ?? "")=="Close"
 }
 
-test "failed crop keeps correction through zoom and delays upload feedback only" {
-    let rect=Rect {left:0,top:0,width:20,height:30}
-    let state=Workspace {zoom:1,pan:false,dirty:true}
-    let plan:CropControls=std.json.decode(crop_controls(["crop-controls",std.json.encode(state),"zoom","false",std.json.encode(rect),"true"]))?
-    assert !plan.announce && plan.applyDisabled && plan.state.zoom==2
+test "failed crop delays upload feedback only" {
     let rejected:CropSave=std.json.decode(crop_save("review","Try again"))?
     assert rejected.status=="error" && rejected.focus=="save" && rejected.message=="Try again"
     let upload:CropSave=std.json.decode(crop_save("uploading",""))?

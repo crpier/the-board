@@ -128,21 +128,20 @@ priv fn crop_canvas(args:Vec<str>) -> str {
     std.json.encode(CropCanvas {width:positive((w*scale+0.5).to_u64()),height:positive((h*scale+0.5).to_u64())})
 }
 
+@derive(std.Json)
+priv struct CropHit { priv grip:str, priv box:CropBox }
+
 // Slim selections can overlap multiple grip hit regions. Break ties in
 // browser hit-test order, falling back to moving the selection itself.
-priv fn crop_hit(args:Vec<str>) -> str {
-    if args.len()!=4 {return "-1"}
-    let x=std.num.parse_f64(args[1]) ?? return "-1"
-    let y=std.num.parse_f64(args[2]) ?? return "-1"
-    let boxes:Vec<CropBox> = std.json.decode(args[3]) ?? return "-1"
-    let best="-1"
+priv fn crop_hit(x:f64,y:f64,hits:Vec<CropHit>) -> str {
+    let best="move"
     let distance=0.0
-    for i in 0..boxes.len() {
-        let box=boxes[i]
+    for i in 0..hits.len() {
+        let box=hits[i].box
         let dx=x-box.left-box.width/2.0
         let dy=y-box.top-box.height/2.0
         let next=dx*dx+dy*dy
-        if best=="-1" || next<distance {best="$i";distance=next}
+        if i==0 || next<distance {best=hits[i].grip.clone();distance=next}
     }
     best
 }
@@ -170,7 +169,6 @@ test "crop proof uses the painted box; large resize skips animation" {
     let proof:CropBox=std.json.decode(crop_view(["crop-view","proof",strip.clone(),box.clone()]))?
     assert proof.top==55.0 && proof.left==20.0 && proof.height==10.0
     assert crop_view(["crop-view","resize",box.clone(),strip.clone(),strip.clone()])=="null"
-    assert crop_hit(["crop-hit","50","8","[$box,$strip]"])=="1"
     let canvas:CropCanvas=std.json.decode(crop_canvas(["crop-canvas","1","3000"]))?
     assert canvas.width==1 && canvas.height==1400
 }

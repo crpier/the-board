@@ -23,12 +23,15 @@ priv struct CropSession {
 
 @derive(std.Json)
 priv enum CropEvent {
-    Click {action:str, repeated:bool, values:Vec<str>}
-    Input {preset:bool, ratio:str, values:Vec<str>}
+    Click {action:CropButton, repeated:bool, values:Vec<str>}
+    Cancel
+    Enter {coordinate:bool, composing:bool, repeat:bool, values:Vec<str>}
+    Edit
+    Preset {ratio:str, values:Vec<str>}
     Key {grip:str, key:str, modified:bool, shift:bool}
-    Grab {id:i64, x:f64, y:f64, grip:str, box:CropBox}
-    Move {id:i64, x:f64, y:f64, finish:bool}
-    Interrupt {id:Option<i64>}
+    Grab {point:PointerSample, hits:Vec<CropHit>, box:CropBox}
+    Pointer {point:PointerSample}
+    Blur
     Verified
     Encoded {mime:str, size:u64}
     Uploaded {receipt:str}
@@ -52,13 +55,18 @@ priv enum CropAnchor { overlay, display, surface, preview }
 @derive(Copy,std.Json)
 priv enum CropLocal { layout, abort, drop, close, complete }
 
+// Only the primary mouse button needs a drag binding. Trackpads and touch
+// keep native scrolling even in pan mode.
+@derive(std.Json)
+priv struct CropPan { priv pointerType:str, priv button:i64 }
+
 @derive(std.Json)
 priv enum CropEffect {
     Controls {changes:Vec<blood_web.Control<CropTool>>}
-    Workspace {label:str, inert:bool, pan:bool, dragging:bool, limit:bool, status:str}
+    Workspace {label:str, inert:bool, pan:Option<CropPan>, dragging:bool, limit:bool, status:str, overview:bool}
     Fields {fields:Vec<CoordinateField>}
     Draw {position:CropStyle, ratio:str}
-    Capture {id:i64}
+    Capture {id:i64, grip:str}
     Release {id:i64}
     Measure {box:CropAnchor}
     Animate {node:CropAnchor, to:CropAnchor, kind:str}
@@ -87,7 +95,7 @@ priv fn start_crop(source:Rect) -> CropUpdate {
     let state=CropSession {source,selection:Adjustment {rect:source,carry:empty_carry()},
         workspace:Workspace {zoom:1,pan:false,dirty:false}}
     let plan=CropUpdate {state,effects:[]}
-    refresh_crop(mut plan,"reset",true,.None)
+    refresh_crop(mut plan,.Reset,true,.None)
     plan
 }
 
@@ -111,12 +119,12 @@ priv fn crop_fields(rect:Rect,draw:bool,problem:Option<CoordinateError>) -> Vec<
     fields
 }
 
-priv fn refresh_crop(mut plan:CropUpdate,action:str,draw:bool,problem:Option<CoordinateError>) {
+priv fn refresh_crop(mut plan:CropUpdate,action:WorkspaceStep,draw:bool,problem:Option<CoordinateError>) {
     let dragging=plan.state.drag.is_some()
     let rect=plan.state.selection.rect
     let view=crop_step(plan.state.workspace,action,dragging,rect)
     plan.state.workspace=view.state
-    if draw || action=="input" {
+    if draw || action is .Input {
         plan.state.invalid=problem.is_some()
         plan.effects.push(.Fields {fields:crop_fields(rect,draw,problem)})
     }
@@ -149,7 +157,8 @@ priv fn refresh_crop(mut plan:CropUpdate,action:str,draw:bool,problem:Option<Coo
         changes.push(blood_web.Control {target:.message,text:.Some(message.clone())})
         changes.push(blood_web.Control {target:.bounds,text:.Some(message)})
     }
-    plan.effects.push(.Workspace {label:view.label,inert:view.inert,pan:view.state.pan,dragging,limit:view.limit,status})
+    let pan:Option<CropPan> = if view.state.pan {.Some(CropPan {pointerType:"mouse",button:0})} else {.None}
+    plan.effects.push(.Workspace {label:view.label,inert:view.inert,pan,dragging,limit:view.limit,status,overview:view.state.zoom==1})
     plan.effects.push(.Controls {changes})
     if problem is .Some(error) {plan.effects.push(.Focus {target:error.focus.clone(),preventScroll:false})}
 }
@@ -165,22 +174,24 @@ priv fn crop_commit(mut plan:CropUpdate,values:Vec<str>,ratio:str) {
     if values.len()!=4 {return}
     let source=plan.state.source
     match fit_selection(source.width,source.height,values,ratio) {
-        .Err(problem)=>refresh_crop(mut plan,"input",false,.Some(problem)),
+        .Err(problem)=>refresh_crop(mut plan,.Input,false,.Some(problem)),
         .Ok(rect)=>{
             plan.state.selection=Adjustment {rect,carry:empty_carry()}
             plan.state.ratio=ratio.clone()
-            refresh_crop(mut plan,"applied",true,.None)
+            refresh_crop(mut plan,.Applied,true,.None)
         },
     }
 }
 
 priv fn crop_interrupt(mut plan:CropUpdate,id:Option<i64>) {
-    let .Some(drag)=plan.state.drag.clone() else {return}
+    let .Some(drag)=plan.state.drag else {return}
     if (id ?? drag.id)!=drag.id {return}
+    let pointer=drag.id
+    let original=drag.original.clone()
     plan.state.drag=.None
-    plan.state.selection=drag.original.clone()
-    plan.effects.push(.Release {id:drag.id})
-    refresh_crop(mut plan,"applied",true,.None)
+    plan.state.selection=original
+    plan.effects.push(.Release {id:pointer})
+    refresh_crop(mut plan,.Applied,true,.None)
 }
 
 priv fn crop_move(mut plan:CropUpdate,id:i64,x:f64,y:f64,finish:bool) {
@@ -193,9 +204,16 @@ priv fn crop_move(mut plan:CropUpdate,id:i64,x:f64,y:f64,finish:bool) {
     let adjustment=crop_delta(canvas,drag.original,drag.grip,plan.state.ratio,.Pointer {dx,dy})
     if finish {plan.state.drag=.None}
     if adjustment is .Ok(next) {
+        // Retain subpixel carry without rewriting controls on every sample.
+        // Always finish the drag even if the pointer never crossed a pixel.
+        let before=plan.state.selection.rect
+        let after=next.rect
         plan.state.selection=next
-        refresh_crop(mut plan,"applied",true,.None)
-    } else if finish {refresh_crop(mut plan,"sync",false,.None)}
+        if finish || before.left!=after.left || before.top!=after.top
+                || before.width!=after.width || before.height!=after.height {
+            refresh_crop(mut plan,.Applied,true,.None)
+        }
+    } else if finish {refresh_crop(mut plan,.Sync,false,.None)}
 }
 
 priv fn crop_keypress(mut plan:CropUpdate,grip:str,key:str,shift:bool) {
@@ -206,7 +224,7 @@ priv fn crop_keypress(mut plan:CropUpdate,grip:str,key:str,shift:bool) {
     let canvas=CropCanvas {width:source.width,height:source.height}
     if crop_delta(canvas,original,grip,plan.state.ratio,.Key {key:key.clone(),shift}) is .Ok(next) {
         plan.state.selection=next
-        refresh_crop(mut plan,"applied",true,.None)
+        refresh_crop(mut plan,.Applied,true,.None)
     }
     plan.effects.push(.Reveal {handle:true})
 }
@@ -245,7 +263,7 @@ priv fn crop_panel(mut plan:CropUpdate,review:bool) {
     plan.effects.push(.Panel {review})
     crop_phase(mut plan,if review {"review"} else {"edit"},"")
     if !review {
-        refresh_crop(mut plan,"applied",true,.None)
+        refresh_crop(mut plan,.Applied,true,.None)
         plan.effects.push(.Local {action:.layout})
         plan.effects.push(.Reveal {handle:false})
     }
@@ -259,48 +277,45 @@ priv fn crop_write(mut plan:CropUpdate,phase:str) {
     plan.effects.push(.Write {submission:plan.state.submission.clone()})
 }
 
-priv fn crop_click(mut plan:CropUpdate,button:str,repeated:bool,values:Vec<str>) {
-    let dragging=plan.state.drag.is_some()
-    let view=crop_step(plan.state.workspace,"sync",dragging,plan.state.selection.rect)
-    let action=crop_action(plan.state.phase,button,dragging,!view.reviewDisabled,plan.state.submission,repeated)
-    match action {
-        "interrupt"=>crop_interrupt(mut plan,.None),
-        "abort"=>plan.effects.push(.Local {action:.abort}),
-        "close"=>plan.effects.push(.Local {action:.close}),
-        "pan"=>refresh_crop(mut plan,"pan",false,.None),
-        "zoom" | "out" | "fit"=>{
+priv fn crop_click(mut plan:CropUpdate,button:CropButton,repeated:bool,values:Vec<str>) {
+    match crop_action(plan.state,button,repeated) {
+        .Ignore=>(),
+        .Interrupt=>crop_interrupt(mut plan,.None),
+        .Abort=>plan.effects.push(.Local {action:.abort}),
+        .Close=>plan.effects.push(.Local {action:.close}),
+        .Pan=>refresh_crop(mut plan,.Pan,false,.None),
+        .Scale {step}=>{
             let previous=plan.state.workspace.zoom
             plan.effects.push(.Measure {box:.display})
-            refresh_crop(mut plan,action,false,.None)
+            refresh_crop(mut plan,step,false,.None)
             let zoom=plan.state.workspace.zoom
-            let focus_fit=(action=="out" && zoom==1) || (action=="zoom" && zoom==8)
+            let focus_fit=(step is .Out && zoom==1) || (step is .Zoom && zoom==8)
             plan.effects.push(.Local {action:.layout})
             plan.effects.push(.Zoom {previous})
             plan.effects.push(.Animate {node:.surface,to:.surface,kind:"frame"})
             if focus_fit {plan.effects.push(.Focus {target:"fit",preventScroll:true})}
         },
-        "reset"=>{
+        .Reset=>{
             plan.effects.push(.Measure {box:.overlay})
             plan.state.selection=Adjustment {rect:plan.state.source,carry:empty_carry()}
             plan.state.ratio="Freeform"
-            refresh_crop(mut plan,"reset",true,.None)
+            refresh_crop(mut plan,.Reset,true,.None)
             plan.effects.push(.Local {action:.layout})
             crop_resize(mut plan)
         },
-        "apply" if !view.applyDisabled && !plan.state.invalid=>{
+        .Apply=>{
             plan.effects.push(.Measure {box:.overlay})
             crop_commit(mut plan,values,"Freeform")
             crop_resize(mut plan)
         },
-        "review"=>crop_source(mut plan,true,"Checking source image…"),
-        "adjust"=>crop_panel(mut plan,false),
-        "upload"=>{
+        .Review=>crop_source(mut plan,true,"Checking source image…"),
+        .Adjust=>crop_panel(mut plan,false),
+        .Upload=>{
             plan.state.encoding=true
             crop_phase(mut plan,"uploading","")
             plan.effects.push(.Encode {timeout:editor_timeout("crop-upload")})
         },
-        "retry"=>crop_write(mut plan,"retrying"),
-        _=>(),
+        .Retry=>crop_write(mut plan,"retrying"),
     }
 }
 
@@ -322,22 +337,42 @@ priv fn crop_reduce(mut plan:CropUpdate,event:CropEvent) {
     let checking=plan.state.phase=="checking"
     match event {
         .Click {action,repeated,values}=>crop_click(mut plan,action,repeated,values),
-        .Input {preset,ratio,values} if available=>{
-            if preset {
-                plan.effects.push(.Measure {box:.overlay})
-                crop_commit(mut plan,values,ratio)
-                crop_resize(mut plan)
-            } else {refresh_crop(mut plan,"input",false,.None)}
+        .Cancel=>{
+            plan.handled=true
+            crop_click(mut plan,.cancel,false,[])
+        },
+        // A held Enter must not activate the next button or link after
+        // focus moves (notably Save after cancel or View post on timeout).
+        .Enter {coordinate,composing,repeat,values}=>{
+            if coordinate && !composing {
+                plan.handled=true
+                crop_click(mut plan,.apply,false,values)
+            } else if !coordinate && repeat {plan.handled=true}
+        },
+        .Edit if available=>refresh_crop(mut plan,.Input,false,.None),
+        .Preset {ratio,values} if available=>{
+            plan.effects.push(.Measure {box:.overlay})
+            crop_commit(mut plan,values,ratio)
+            crop_resize(mut plan)
         },
         .Key {grip,key,modified,shift} if adjustable && !modified=>crop_keypress(mut plan,grip,key,shift),
-        .Grab {id,x,y,grip,box} if adjustable && box.width>0.0 && box.height>0.0=>{
+        .Grab {point,hits,box} if adjustable && point.isPrimary && point.button==0
+                && point.type is .pointerdown && box.width>0.0 && box.height>0.0=>{
+            let id=point.pointerId
+            let x=point.clientX
+            let y=point.clientY
+            let grip=crop_hit(x,y,hits)
             plan.handled=true
             plan.state.drag=.Some(CropDrag {id,x,y,grip:grip.clone(),box,original:plan.state.selection.clone()})
-            plan.effects.push(.Capture {id})
-            refresh_crop(mut plan,"sync",false,.None)
+            plan.effects.push(.Capture {id,grip})
+            refresh_crop(mut plan,.Sync,false,.None)
         },
-        .Move {id,x,y,finish}=>crop_move(mut plan,id,x,y,finish),
-        .Interrupt {id}=>crop_interrupt(mut plan,id),
+        .Pointer {point}=>match point.type {
+            .pointermove | .pointerup=>crop_move(mut plan,point.pointerId,point.clientX,point.clientY,point.type is .pointerup),
+            .pointercancel | .lostpointercapture=>crop_interrupt(mut plan,.Some(point.pointerId)),
+            .pointerdown=>(),
+        },
+        .Blur=>crop_interrupt(mut plan,.None),
         .Verified if checking=>crop_panel(mut plan,true),
         .Encoded {mime,size} if uploading && plan.state.encoding=>{
             plan.state.encoding=false
@@ -377,8 +412,8 @@ priv fn crop_session(args:Vec<str>) -> str {
 
 test "crop session only retries a confirmed submission and drops rejected bytes" {
     let plan=start_crop(Rect {left:0,top:0,width:20,height:30})
-    let save=CropEvent.Click {action:"save",repeated:false,values:[]}
-    crop_reduce(mut plan,.Click {action:"review",repeated:false,values:[]})
+    let save=CropEvent.Click {action:.save,repeated:false,values:[]}
+    crop_reduce(mut plan,.Click {action:.review,repeated:false,values:[]})
     assert plan.state.phase=="checking"
     crop_reduce(mut plan,.Verified)
     crop_reduce(mut plan,save)
@@ -396,7 +431,7 @@ test "crop session only retries a confirmed submission and drops rejected bytes"
 
 test "crop session checks source before encoding and ignores late upload callbacks" {
     let plan=start_crop(Rect {left:0,top:0,width:20,height:30})
-    let review=CropEvent.Click {action:"review",repeated:false,values:[]}
+    let review=CropEvent.Click {action:.review,repeated:false,values:[]}
     crop_reduce(mut plan,review)
     plan.effects=[]
     crop_reduce(mut plan,review)
@@ -405,7 +440,7 @@ test "crop session checks source before encoding and ignores late upload callbac
     assert plan.state.phase=="edit" && plan.effects[2] is .Focus {target:"review",..}
     crop_reduce(mut plan,review)
     crop_reduce(mut plan,.Verified)
-    crop_reduce(mut plan,.Click {action:"save",repeated:false,values:[]})
+    crop_reduce(mut plan,.Click {action:.save,repeated:false,values:[]})
     let uploaded=CropEvent.Uploaded {receipt:r#"{"submission":"early"}"#}
     plan.effects=[]
     crop_reduce(mut plan,uploaded)
@@ -420,21 +455,75 @@ test "crop session checks source before encoding and ignores late upload callbac
 
 test "crop session rejects dirty review and restores captured geometry on interrupt" {
     let plan=start_crop(Rect {left:0,top:0,width:100,height:100})
-    let input=CropEvent.Input {preset:false,ratio:"Freeform",values:[]}
+    let input=CropEvent.Edit
     crop_reduce(mut plan,input)
-    crop_reduce(mut plan,.Click {action:"apply",repeated:false,values:["1","1","100","90"]})
+    crop_reduce(mut plan,.Click {action:.apply,repeated:false,values:["1","1","100","90"]})
     assert plan.state.invalid && plan.state.workspace.dirty
-    crop_reduce(mut plan,.Click {action:"zoom",repeated:false,values:[]})
-    crop_reduce(mut plan,.Click {action:"review",repeated:false,values:[]})
+    crop_reduce(mut plan,.Click {action:.zoom,repeated:false,values:[]})
+    crop_reduce(mut plan,.Click {action:.review,repeated:false,values:[]})
     assert plan.state.invalid && plan.state.phase=="edit"
     crop_reduce(mut plan,input)
-    crop_reduce(mut plan,.Click {action:"apply",repeated:false,values:["1","1","90","90"]})
+    crop_reduce(mut plan,.Click {action:.apply,repeated:false,values:["1","1","90","90"]})
     let box=CropBox {left:0.0,top:0.0,width:200.0,height:200.0}
-    crop_reduce(mut plan,.Grab {id:7,x:20.0,y:20.0,grip:"move",box})
-    crop_reduce(mut plan,.Move {id:7,x:27.0,y:20.0,finish:false})
-    crop_reduce(mut plan,.Interrupt {id:.Some(6)})
+    let point=PointerSample {pointerId:7,clientX:20.0,clientY:20.0,type:.pointerdown,isPrimary:true,button:0}
+    crop_reduce(mut plan,.Grab {point,hits:[],box})
+    point.type=.pointermove
+    point.clientX=27.0
+    crop_reduce(mut plan,.Pointer {point})
+    point.type=.lostpointercapture
+    point.pointerId=6
+    crop_reduce(mut plan,.Pointer {point})
     assert plan.state.selection.rect.left==5 && plan.state.drag.is_some()
-    crop_reduce(mut plan,.Interrupt {id:.None})
+    crop_reduce(mut plan,.Blur)
     assert plan.state.selection.rect.left==1 && plan.state.selection.carry.x==0.0
+    assert plan.state.drag.is_none()
+}
+
+test "crop session grabs the nearest painted grip, preserves carry and releases once" {
+    let plan=start_crop(Rect {left:0,top:0,width:100,height:100})
+    let box=CropBox {left:0.0,top:0.0,width:400.0,height:400.0}
+    let point=PointerSample {pointerId:5,clientX:10.0,clientY:20.0,type:.pointerdown,isPrimary:false,button:0}
+    let handle=CropBox {left:0.0,top:10.0,width:20.0,height:20.0}
+    let hits:Vec<CropHit> = [CropHit {grip:"e",box},CropHit {grip:"w",box:handle},CropHit {grip:"nw",box:handle}]
+    plan.effects=[]
+    crop_reduce(mut plan,.Grab {point,hits:hits.clone(),box})
+    assert !plan.handled && plan.effects.is_empty()
+    point.isPrimary=true
+    let grab=CropEvent.Grab {point,hits,box}
+    let captured:CropUpdate=std.json.decode(crop_session(["crop-session",std.json.encode(plan.state),std.json.encode(grab)]))?
+    assert captured.handled && captured.effects[0] is .Capture {id:5,grip:"w"}
+    captured.effects=[]
+    point.type=.pointermove
+    point.clientX=11.0
+    crop_reduce(mut captured,.Pointer {point})
+    assert captured.effects.is_empty() && captured.state.selection.carry.west==0.25
+    point.type=.pointerup
+    crop_reduce(mut captured,.Pointer {point})
+    assert captured.state.drag.is_none() && !captured.effects.is_empty()
+    captured.effects=[]
+    point.type=.lostpointercapture
+    crop_reduce(mut captured,.Pointer {point})
+    assert captured.effects.is_empty() && captured.state.selection.carry.west==0.25
+}
+
+test "crop session Enter respects composition and repeat; Escape interrupts instead of closing" {
+    let plan=start_crop(Rect {left:0,top:0,width:100,height:100})
+    crop_reduce(mut plan,.Edit)
+    plan.effects=[]
+    let values:Vec<str> = ["2","3","80","60"]
+    crop_reduce(mut plan,.Enter {coordinate:true,composing:true,repeat:false,values:values.clone()})
+    assert !plan.handled && plan.effects.is_empty()
+    crop_reduce(mut plan,.Enter {coordinate:false,composing:false,repeat:true,values:[]})
+    assert plan.handled && plan.effects.is_empty()
+    plan.handled=false
+    crop_reduce(mut plan,.Enter {coordinate:true,composing:false,repeat:false,values})
+    assert plan.handled && plan.state.selection.rect.left==2 && !plan.state.workspace.dirty
+    let box=crop_box(plan.state.source)
+    let point=PointerSample {pointerId:3,clientX:10.0,clientY:20.0,type:.pointerdown,isPrimary:true,button:0}
+    crop_reduce(mut plan,.Grab {point,hits:[],box})
+    plan.effects=[]
+    plan.handled=false
+    crop_reduce(mut plan,.Cancel)
+    assert plan.handled && plan.effects[0] is .Release {id:3}
     assert plan.state.drag.is_none()
 }
