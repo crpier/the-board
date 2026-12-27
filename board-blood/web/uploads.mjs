@@ -458,55 +458,67 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     fileList.selectedIndex = 0;
   };
 
-  let sending = false;
+  const reduce = (operation, input) => board.plan(operation, JSON.stringify(input));
+  let current = { state: limits.session };
 
-  function status() {
+  function status(event = "Inspect") {
     const { busy, warn } = writing();
+    const input = { state: current.state, event, busy, warn, entries: entries.size };
+    current = reduce("queue-session", input);
 
-    return board.plan("upload-status", sending, busy, handoff, entries.size, warn);
+    return current;
   }
 
-  function plan(rows, retry = "") {
-    // Keep each Wasm call bounded, but freeze every chunk before the first POST.
-    const transfers = [],
-      adjustable = [];
+  // Reads may stop on disposal; publishing and local deletion still owe a
+  // completion, even if the user has left this screen.
+  function perform(event, step, handlers) {
+    return runEffects(step(event), handlers, ({ effect, cancellable }, outcome, value) => {
+      if (cancellable && signal.aborted) return { effect: "" };
 
+      if (outcome === "error") return step({ Failure: { message: value?.message ?? "" } });
+
+      return step({ [effect]: { value } });
+    });
+  }
+
+  function plan(rows, bulk) {
+    // Freeze every bounded chunk before the first POST. No native handles
+    // cross the bridge and subsequent receipts don't replan the batch.
+    const transfers = [];
     let totals, view;
 
     for (let offset = 0; offset < Math.max(1, rows.length); offset += limits.rows) {
-      const chunk = rows.slice(offset, offset + limits.rows);
+      const chunk = rows.slice(offset, offset + limits.rows).map(({ state, select, title }) => ({
+        state,
+        choice: select?.value ?? "",
+        invalid: title?.ariaInvalid === "true",
+        title: title?.value.slice(0, limits.titleUnits).toWellFormed() ?? "",
+      }));
 
-      const part = board.plan(
-        "batch",
-        retry,
-        JSON.stringify(totals) ?? "",
-        handoff,
-        items.childElementCount,
-        ...chunk.flatMap((row) => [
-          row.select?.value ?? "",
-          row.title?.value.slice(0, limits.titleUnits).toWellFormed() ?? "",
-          row.submission,
-          JSON.stringify(row.state),
-        ]),
-      );
-
+      const session = current.state;
+      const cards = items.childElementCount;
+      const part = reduce("batch", { session, totals, cards, rows: chunk, bulk });
       ({ totals, view } = part);
       transfers.push(...part.transfers);
-      adjustable.push(...part.adjustable);
+
+      for (const index of part.choices) rows[index].select.value = bulk;
+
+      for (const index of part.frozen)
+        rows[index].title.disabled = rows[index].select.disabled = true;
 
       for (const { index, text } of part.issues) {
         rows[index].error.textContent = text;
-        rows[index].error.hidden = false;
-        rows[index].title.ariaInvalid = "true";
+        rows[index].error.hidden = !text;
+        rows[index].title.ariaInvalid = text ? "true" : null;
       }
     }
 
-    return { transfers, adjustable, view };
+    return { transfers, view };
   }
 
-  function refresh() {
-    if (sending) return;
-    const { view } = plan([...entries]);
+  function refresh(audience) {
+    if (current.sending) return;
+    const { view } = plan([...entries], audience);
 
     for (const button of bulk.querySelectorAll("button"))
       button.ariaPressed = String(view.pressed === button.value);
@@ -528,9 +540,21 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     if (count.textContent !== view.text) count.innerHTML = view.html;
   }
 
+  // Only pointer samples survive removal, never a File or detached node.
+  let previous = null;
+  queue.onpointercancel = () => {
+    previous = null;
+  };
+
   const command = bindCommands({
+    Remember({ hit }) {
+      previous = hit;
+    },
+    Refocus({ selector }, { card }) {
+      card.querySelector(selector).focus({ preventScroll: true });
+    },
     Accept({ html, mark }, row) {
-      if (mark) markAccepted(row.id);
+      if (mark) markAccepted(row.state.id);
       releasePreview(row.card);
       row.file = row.title = row.select = row.error = null;
       receipt.show(row.card, html);
@@ -549,7 +573,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       }
     },
     Restore({ message, frozen }, row) {
-      disable(row.card, sending);
+      disable(row.card, current.sending);
 
       if (frozen) row.title.disabled = row.select.disabled = true;
       const note = row.card.querySelector("[role=status]");
@@ -562,46 +586,40 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     },
     Cleanup({ html }, row) {
       const node = row.card.querySelector(".upload-receipt");
-      let retry = node.querySelector("[data-cleanup]");
 
-      if (html) {
-        if (!retry) node.querySelector("a").insertAdjacentHTML("beforebegin", html);
-        retry = node.querySelector("[data-cleanup]");
-        retry.disabled = false;
-        retry.onclick = () => runRow(row, "cleanup");
-      } else if (retry) {
-        retry.remove();
-        node.querySelector(".cleanup-warning").remove();
-        node.querySelector("[data-cleaned]").hidden = false;
-      }
+      if (!node.querySelector("[data-cleanup]"))
+        node.querySelector("a").insertAdjacentHTML("beforebegin", html);
+      const retry = node.querySelector("[data-cleanup]");
+      retry.disabled = false;
+      retry.onclick = () => runRow(row, "Cleanup");
+    },
+    Cleaned({ selector }, { card }) {
+      for (const node of card.querySelectorAll(selector)) node.remove();
+      const message = card.querySelector("[data-cleaned]");
+
+      if (message) message.hidden = false;
     },
     Lock({ disabled }, { card }) {
       disable(card, disabled);
     },
   });
 
-  function runRow(row, event, metadata, update) {
-    const { card, id } = row;
+  function runRow(row, event, update) {
+    const { card, name } = row;
+    const { id } = row.active;
     const focused = card.contains(document.activeElement);
     const neighbor = card.nextElementSibling || card.previousElementSibling;
 
-    function step(action, value = "") {
-      const plan = board.plan(
-        "queue-event",
-        action,
-        JSON.stringify(row.state),
-        id ?? "",
-        row.name,
-        value,
-      );
-
-      row.state = plan.state;
+    function step(action) {
+      const input = { state: row.state, event: action, name, sending: current.sending };
+      const plan = reduce("queue-event", input);
+      ({ state: row.state, active: row.active } = plan);
 
       for (const change of plan.commands) command(change, row);
 
       if (plan.done) entries.delete(row);
 
-      if (plan.commands.length && event !== "absent") refresh();
+      if (plan.refresh) refresh();
 
       if (plan.focus && focused && document.activeElement === document.body) {
         const target = card.isConnected ? card : neighbor;
@@ -611,59 +629,23 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       return plan;
     }
 
-    return runUpload(
-      step(event, JSON.stringify(metadata)),
-      {
-        verify: async () => Boolean(await stillPending(board, id, mode, receiptId)),
-        publish: ({ state }) => post(publish, row.file, state.stage.Publishing.fields, update),
-        forget: () => forgetShare(id),
-      },
-      step,
-      signal,
-    );
-  }
-
-  // Keep only pointer samples, never a removed File or detached node.
-  let lastRemove = "";
-  queue.onpointercancel = () => {
-    lastRemove = "";
-  };
-
-  function remove(row, event) {
-    const hit = JSON.stringify({
-      pointer: event.pointerType ?? "",
-      x: event.clientX,
-      y: event.clientY,
-      at: event.timeStamp,
-      submission: row.submission,
+    return perform(event, step, {
+      verify: () => stillPending(board, id, mode, receiptId),
+      publish: ({ state }) => post(publish, row.file, state.stage.Publishing.fields, update),
+      forget: () => forgetShare(id),
     });
-
-    if (board("queue-event", "remove-gesture", lastRemove, hit) !== "remove") {
-      row.card.querySelector("h3").focus({ preventScroll: true });
-
-      return;
-    }
-
-    lastRemove = hit;
-    void runRow(row, "remove");
   }
 
-  items.oninput = ({ target }) => {
-    if (target.matches("input")) {
-      target.ariaInvalid = null;
-      target.closest("article").querySelector("[data-title-error]").hidden = true;
-    }
+  items.oninput = () => refresh();
 
-    refresh();
-  };
-
-  function add(file, id, name = file.name) {
-    const { html, state } = board.plan(
+  function add(file, id = "", name = file.name) {
+    const { html, state, active } = board.plan(
       "queue-item",
       name,
       file?.type ?? "",
       file?.size ?? "unavailable",
       crypto.randomUUID(),
+      id,
     );
 
     items.insertAdjacentHTML("beforeend", html);
@@ -673,23 +655,29 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     const row = {
       file,
       state,
-      id,
+      active,
       card,
       select: card.querySelector("select"),
       title: card.querySelector("input"),
       error: card.querySelector("[data-title-error]"),
       name,
-      submission: id || crypto.randomUUID(),
     };
 
     entries.add(row);
 
     if (media) media.src = URL.createObjectURL(file);
 
-    card.querySelector("button").onclick = (event) => remove(row, event);
+    card.querySelector("button").onclick = (event) => {
+      const { pointerType: pointer, clientX: x, clientY: y, timeStamp: at } = event;
+      const hit = { pointer, x, y, at, submission: state.submission };
+
+      return runRow(row, { Remove: { hit, previous } });
+    };
+
     card.querySelector("[data-retry]").onclick = () => {
-      if (row.error && !row.error.hidden) return reveal(row.title);
-      void send(row.submission);
+      const retry = { submission: state.submission, invalid: row.error?.hidden === false };
+
+      return send({ Retry: retry }, row.title);
     };
   }
 
@@ -706,17 +694,15 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   bulk.onclick = (event) => {
     const button = event.target.closest("button");
 
-    if (!button) return;
-
-    const rows = [...entries];
-
-    for (const index of plan(rows).adjustable) rows[index].select.value = button.value;
-    refresh();
+    if (button) refresh(button.value);
   };
 
-  async function send(retry = "") {
-    if (!status().allow) return;
-    sending = true;
+  async function send(event, title) {
+    const decision = status(event);
+
+    if (decision.focusTitle) return reveal(title);
+
+    if (!decision.start) return;
     const source = document.activeElement.closest("#items article");
     const track = queue.contains(document.activeElement);
 
@@ -724,16 +710,14 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
     if (track && !source) count.focus({ preventScroll: true });
 
-    const controls = main.querySelectorAll(
-      '#draft [value="publish"], #queue :is(input,button,select)',
-    );
+    const controls = main.querySelectorAll(limits.lock);
 
     for (const control of controls) control.disabled = true;
 
     try {
       const rows = [...entries];
 
-      const { transfers, view } = plan(rows, retry);
+      const { transfers, view } = plan(rows);
       queue.dataset.sending = view.sending;
 
       for (const [position, { index, fields }] of transfers.entries()) {
@@ -743,16 +727,14 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
         const update = transfer(board, note, count, position, transfers.length);
 
         if (track && progress === note) note.focus({ preventScroll: true });
-        await runRow(row, "send", fields, update);
+        await runRow(row, { Send: { fields } }, update);
       }
     } finally {
-      sending = false;
+      status("Finish");
       delete queue.dataset.sending;
 
       for (const control of controls) control.disabled = false;
 
-      for (const row of entries)
-        if (row.state.audience) row.title.disabled = row.select.disabled = true;
       const focused = track && document.activeElement === progress;
       refresh();
 
@@ -767,7 +749,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     }
   }
 
-  submit.onclick = () => send();
+  submit.onclick = () => send("Submit");
 
   window.addEventListener(
     "beforeunload",
@@ -815,65 +797,59 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     link.href = url.href;
   }
 
-  async function resume(files = []) {
+  const pending = main.querySelector("#pending");
+
+  function resume(files = []) {
     receipt.resume();
 
     if (handoff) updateLink(main.querySelector("#manual-link"));
     queue.querySelector("[data-removed]").textContent = "";
-    const version = ++generation;
-    const stale = () => signal.aborted || !queue.isConnected || version !== generation;
 
     if (files.length) addFiles(files);
+    const version = ++generation;
     const rows = [...entries];
-
-    cleanupError.hidden = true;
-    shareError.hidden = true;
-    queue.inert = handoff;
     let snapshot;
 
-    try {
-      snapshot = await pendingShares(
-        board,
-        mode,
-        receiptId,
-        rows.map((row) => ({ id: row.id ?? "", accepted: row.state.accepted })),
-      );
-    } catch {
-      if (!stale()) {
-        shareError.hidden = false;
-        main.querySelector("#pending").hidden = true;
+    function step(event) {
+      if (!queue.isConnected || version !== generation) return { effect: "" };
+      const plan = status(event);
+      queue.inert = plan.inert;
+      shareError.hidden = !plan.readFailed;
+      cleanupError.hidden = !plan.cleanupFailed;
+
+      if (plan.readFailed) pending.hidden = true;
+
+      if (plan.merge === "Phone") {
+        for (const index of snapshot.plan.remove) void runRow(rows[index], "Absent");
+
+        for (const { file, id, name } of snapshot.received) add(file, id, name);
+        refresh();
       }
 
-      return;
+      if (plan.merge === "Manual") {
+        pending.replaceChildren(pending.querySelector("h2"));
+        pending.hidden = !snapshot.plan.pending;
+        pending.insertAdjacentHTML("beforeend", snapshot.plan.pending);
+
+        for (const link of pending.querySelectorAll("a")) updateLink(link);
+      }
+
+      return plan;
     }
 
-    if (stale()) return;
-    const { plan, received } = snapshot;
+    return perform("Resume", step, {
+      async read() {
+        const active = rows.map((row) => row.active);
+        snapshot = await pendingShares(board, mode, receiptId, active);
 
-    if (plan.cleanup.length) {
-      const results = await Promise.allSettled(plan.cleanup.map(forgetShare));
+        return snapshot.plan.cleanup.length;
+      },
+      async clean() {
+        const results = await Promise.allSettled(snapshot.plan.cleanup.map(forgetShare));
 
-      if (stale()) return;
-      cleanupError.hidden = results.every((result) => result.status === "fulfilled");
-    }
-
-    queue.inert = false;
-
-    if (handoff) {
-      for (const index of plan.remove) void runRow(rows[index], "absent");
-
-      for (const { file, id, name } of received) add(file, id, name);
-      refresh();
-
-      return;
-    }
-
-    const pending = main.querySelector("#pending");
-    pending.replaceChildren(pending.querySelector("h2"));
-    pending.hidden = !plan.pending;
-    pending.insertAdjacentHTML("beforeend", plan.pending);
-
-    for (const link of pending.querySelectorAll("a")) updateLink(link);
+        return results.some((result) => result.status === "rejected");
+      },
+    });
   }
 
   void resume();

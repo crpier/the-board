@@ -4,12 +4,12 @@ namespace board_blood
 // participates in bulk choices; an accepted receipt does not.
 @derive(Copy,std.Json)
 priv struct QueueTotals {
-    priv rows:u64,
-    priv ready:u64,
-    priv hidden:u64,
-    priv accepted:u64,
-    priv adjustable:u64,
-    priv privateChoices:u64,
+    priv rows:u64=0,
+    priv ready:u64=0,
+    priv hidden:u64=0,
+    priv accepted:u64=0,
+    priv adjustable:u64=0,
+    priv privateChoices:u64=0,
 }
 
 @derive(Copy,std.Json)
@@ -123,11 +123,13 @@ priv enum UploadNode { pick, link, manual, heading }
 // unit is enough to detect overflow without copying unbounded input.
 @derive(std.Json)
 priv struct UploadMount {
+    priv session:QueueSession,
     priv rows:u64=batch_rows,
     priv titleUnits:u64,
     priv chipUnits:u64=chip_units,
     priv fallback:str,
     priv focusError:str,
+    priv lock:str=r#"#draft [value="publish"], #queue :is(input,button,select)"#,
     priv settle:CardMotion,
     priv highlight:CardMotion,
     priv controls:Vec<blood_web.Control<UploadNode>>,
@@ -146,6 +148,7 @@ priv fn batch_limits(handoff:bool) -> str {
     let highlight=CardMotion {index:1,frames:CardFrames {color:["var(--mint)","var(--ink)"]},options:MotionOptions {duration:360,easing:"ease-out"}}
     std.json.encode(UploadMount {
         settle,highlight,
+        session:QueueSession {handoff},
         controls,titleUnits:title_bytes+1,
         fallback:if handoff {"#manual-link"} else {"#pick input"},
         focusError:r#"[data-phase="error"] a, [data-retry]:not([hidden]), [data-cleanup]"#,
@@ -181,4 +184,157 @@ test "phone mounts and jump options use card positions, including prior receipts
     assert first.contains("Choose from 129 files") && first.contains("1 · &lt;first&gt;")
     let last=jump_files(["jump-files","128","129","final"])
     assert last.contains("129 · final") && !last.contains("Choose")
+}
+
+// A retained queue can be remounted during publication. Reading the inbox
+// and sending the frozen batch are independent; neither releases the other.
+@derive(Copy,std.Json)
+priv enum InboxPhase { Ready, Reading, Cleaning, Unreadable }
+
+@derive(std.Json)
+priv enum QueuePhase { Review, Publish, Retry {submission:str} }
+
+@derive(std.Json)
+priv struct QueueSession {
+    priv handoff:bool,
+    priv inbox:InboxPhase = .Ready,
+    priv phase:QueuePhase = .Review,
+}
+
+@derive(std.Json)
+priv enum QueueEvent {
+    Inspect,
+    Submit,
+    Retry {submission:str, invalid:bool},
+    Finish,
+    Resume,
+    read {value:u64},
+    clean {value:bool},
+    Failure {message:str},
+}
+
+@derive(std.Json)
+priv struct QueueInput {
+    priv state:QueueSession,
+    priv event:QueueEvent,
+    priv entries:u64,
+    priv busy:bool,
+    priv warn:bool,
+}
+
+@derive(Copy,std.Json)
+priv enum MergeCommand { Phone, Manual }
+
+@derive(std.Json)
+priv struct QueueUpdate {
+    priv state:QueueSession,
+    priv busy:bool,
+    priv allow:bool,
+    priv warn:bool,
+    priv focusTitle:bool=false,
+    priv cancellable:bool=true,
+    priv start:bool=false,
+    priv merge:Option<MergeCommand> = .None,
+    priv sending:bool=false,
+    priv inert:bool=false,
+    priv readFailed:bool=false,
+    priv cleanupFailed:bool=false,
+    priv effect:str="",
+}
+
+priv fn QueueUpdate.merge_snapshot(mut plan:QueueUpdate,failed:bool) {
+    plan.state.inbox=.Ready
+    plan.merge=if plan.state.handoff {.Some(.Phone)} else {.Some(.Manual)}
+    plan.cleanupFailed=failed
+}
+
+priv fn queue_update(input:QueueInput) -> QueueUpdate {
+    let state=input.state
+    let plan=QueueUpdate {state:state.clone(),busy:false,allow:false,warn:false}
+    let available=state.phase is .Review && !input.busy && (!state.handoff || state.inbox is .Ready)
+    match input.event {
+        .Inspect=>(),
+        .Submit if available=>{
+            plan.start=true
+            plan.state.phase=.Publish
+        },
+        .Retry {invalid:true,..} if available=>plan.focusTitle=true,
+        .Retry {submission,..} if available && submission!=""=>{
+            plan.start=true
+            plan.state.phase=.Retry {submission:submission.clone()}
+        },
+        .Finish=>plan.state.phase=.Review,
+        .Resume=>{
+            plan.state.inbox=.Reading
+            plan.effect="read"
+        },
+        .Failure {..} if state.inbox is .Reading=>{
+            plan.state.inbox=.Unreadable
+            plan.readFailed=true
+        },
+        .read {value:cleanup} if state.inbox is .Reading=>{
+            if cleanup==0 {plan.merge_snapshot(false)} else {
+                plan.state.inbox=.Cleaning
+                plan.effect="clean"
+            }
+        },
+        .clean {value:failed} if state.inbox is .Cleaning=>plan.merge_snapshot(failed),
+        .Failure {..} if state.inbox is .Cleaning=>plan.merge_snapshot(true),
+        _=>(),
+    }
+    let sending=!(plan.state.phase is .Review)
+    plan.sending=sending
+    plan.inert=state.handoff && !(plan.state.inbox is .Ready)
+    plan.busy=sending || input.busy
+    plan.allow=!plan.busy
+    plan.warn=sending || input.warn || !state.handoff && input.entries>0
+    plan
+}
+
+priv fn queue_session(raw:str) -> str {
+    let input:QueueInput=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(queue_update(input))
+}
+
+test "phone reads fail closed and wait for cleanup without unlocking a running retry" {
+    let input=QueueInput {state:QueueSession {handoff:true},event:.Resume,busy:false,warn:false,entries:1}
+    let submit:QueueEvent=.Retry {submission:"one",invalid:false}
+    input.state=queue_update(input).state
+    input.event=.Failure {message:"unavailable"}
+    let failure=queue_update(input)
+    assert failure.readFailed && failure.inert && !failure.warn
+    input.state=failure.state
+    input.event=submit.clone()
+    assert !queue_update(input).start
+    input.event=.Resume
+    input.state=queue_update(input).state
+    input.event=.read {value:2}
+    let cleanup=queue_update(input)
+    assert cleanup.effect=="clean" && cleanup.merge.is_none()
+    input.state=cleanup.state
+    input.event=.clean {value:true}
+    let merged=queue_update(input)
+    assert merged.merge is .Some(.Phone) && merged.cleanupFailed && !merged.inert
+    input.state=merged.state
+    input.event=submit
+    let sending=queue_update(input)
+    assert sending.start && sending.busy && sending.warn
+    input.state=sending.state
+    assert !queue_update(input).start
+    input.event=.Resume
+    assert queue_update(input).busy
+    input.event=.Finish
+    assert !queue_update(input).warn
+}
+
+test "manual picks warn while idle and keep the draft lock across inbox reads" {
+    let input=QueueInput {state:QueueSession {handoff:false},event:.Resume,busy:true,warn:false,entries:1}
+    input.state=queue_update(input).state
+    input.event=.Submit
+    let locked=queue_update(input)
+    assert locked.busy && locked.warn && !locked.start
+    input.busy=false
+    assert queue_update(input).start
+    input.event=.read {value:0}
+    assert queue_update(input).merge is .Some(.Manual)
 }
