@@ -196,6 +196,7 @@ export function rememberPosition(board, app, pages, preferred) {
 
   if (preferred) cards.unshift(preferred);
   const key = history.state?.place ?? crypto.randomUUID();
+
   const place = board.plan(
     "reading-anchor",
     JSON.stringify({

@@ -391,6 +391,7 @@ function activity() {
 
 async function load(initial = [], background = false, published) {
   const signal = reading.start();
+
   const start = board.plan(
     "start-page",
     JSON.stringify(state),
@@ -398,6 +399,7 @@ async function load(initial = [], background = false, published) {
     background,
     Boolean(composition),
   );
+
   state = start.state;
   const { visit, generation } = start.ticket;
   const ticket = JSON.stringify(start.ticket);
@@ -680,6 +682,7 @@ async function mountPage({
           found: Boolean(cardAt(app, position.anchor)),
           cursor: more?.dataset.id ?? null,
         });
+
         if (cursor === null) break;
 
         try {
@@ -1383,6 +1386,7 @@ async function refresh() {
 
       if (!response.ok) throw Error("Viewer unavailable");
       const { viewer, admin } = await response.json();
+
       if (!signal.aborted)
         reconcile(viewer, admin, { visit, generation: version, activity: activity() });
     }
