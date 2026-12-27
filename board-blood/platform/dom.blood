@@ -23,6 +23,9 @@ pub struct Control<T> {
     @std.Json(omit_empty) pub ariaLabel:Option<str> = .None,
     @std.Json(omit_empty) pub tabIndex:Option<i64> = .None,
     @std.Json(omit_empty) pub scrollTop:Option<i64> = .None,
+    @std.Json(omit_empty) pub customValidity:Option<str> = .None,
+    @std.Json(omit_empty) pub ariaExpanded:Option<bool> = .None,
+    @std.Json(omit_empty) pub blur:Option<bool> = .None,
     @std.Json(omit_empty) pub focus:Option<bool> = .None,
     @std.Json(omit_empty) pub preventScroll:Option<bool> = .None,
 }

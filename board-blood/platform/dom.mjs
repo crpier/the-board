@@ -9,12 +9,11 @@ const properties = [
   "required",
   "title",
   "ariaLabel",
-  "tabIndex",
   "value",
   "scrollTop",
 ];
 
-const flags = ["ariaDisabled", "ariaHidden", "ariaPressed", "ariaBusy"];
+const flags = ["ariaDisabled", "ariaHidden", "ariaPressed", "ariaBusy", "ariaExpanded"];
 
 export function applyControls(nodes, changes) {
   for (const change of changes) {
@@ -35,6 +34,13 @@ export function applyControls(nodes, changes) {
     if (change.ariaInvalid != null) node.ariaInvalid = change.ariaInvalid ? "true" : null;
 
     if (text != null && node.textContent !== text) node.textContent = text;
+
+    // An implicit -1 on a heading isn't focusable until the attribute exists.
+    if (change.tabIndex != null) node.tabIndex = change.tabIndex;
+
+    if (change.customValidity != null) node.setCustomValidity(change.customValidity);
+
+    if (change.blur) node.blur();
 
     if (focus) node.focus({ preventScroll });
   }
