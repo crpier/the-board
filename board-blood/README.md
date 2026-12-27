@@ -1102,10 +1102,13 @@ rollback automation. A local conversion cannot authorize a cutover.
 
 From `board-blood/`, run `node smoke-worker.mjs --staging` after building
 and authenticating Wrangler to the staging account. This starts a loopback
-probe with a remote service binding. Only the seven fixture GET requests in
-`stage-probe.mjs` are forwarded. The check compares deployed browser Wasm
-and public WebP bytes to the local build, checks guest search, hidden post
-and media visibility, and verifies preview markup. It does not import data,
+probe with a remote service binding. Only exact asset and fixture GET paths in
+`stage-probe.mjs` are forwarded, without caller cookies or credentials.
+The check compares every deployed asset against `dist/` (including nested
+modules), checks public WebP bytes, guest search, hidden content and preview
+markup, and requests the opening view with a fixed `X-Board-View: feed-v1`
+header. Keep the allowlist aligned with a clean build; `verify-stage.mjs`
+compares the two. It does not import data,
 run maintenance, or deploy the probe. Never expose the probe publicly.
 
 Keep all staging configurations in the ignored `.wrangler/stage/` directory.
@@ -1153,7 +1156,8 @@ pnpm dlx wrangler@4.118.0 dev -c .wrangler/stage/browser.json --ip 127.0.0.1 --p
 ```
 
 Open `http://127.0.0.1:8913` on the same machine. The bridge forwards only
-Board cookies and selected request headers, rejects cross-origin writes and
+Board cookies and selected request headers (including `feed-v1` for the feed),
+rejects cross-origin writes and
 leaves OAuth redirects to the browser. The hosted app needs `APP_ORIGIN` set
 to this exact origin. The Google web client redirect is
 `http://127.0.0.1:8913/callback`. Use a separate staging client. Do not sign
