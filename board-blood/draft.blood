@@ -1,13 +1,10 @@
 namespace board_blood
 
 @derive(Copy,std.Json)
-priv enum DraftNode { fieldset, reload, cleanup, form, next, hint, message }
+priv enum DraftNode { fieldset, reload, cleanup, form, next, hint, message, manual, output, tokens, picker, discard }
 
 @derive(Copy,std.Json)
-priv enum DraftField { file, tags, title }
-
-@derive(std.Json)
-priv struct DraftIssue { priv field:DraftField, priv text:str }
+priv enum DraftField { file, tags, title, visibility }
 
 // A retry after acceptance can only clear the stored revision, never post it.
 @derive(std.Json)
@@ -41,13 +38,15 @@ priv struct DraftPlan {
     priv state:DraftState,
     priv busy:bool=false,
     priv warn:bool=false,
-    priv effect:str="",
+    priv effect:Option<DraftEffect> = .None,
     priv controls:Vec<blood_web.Control<DraftNode>> = [],
     priv phase:Option<str> = .None,
-    priv issue:Option<DraftIssue> = .None,
+    priv commands:Vec<DraftCommand> = [],
+    priv prevent:bool=false,
+    priv cancelable:bool=false,
     priv fields:Option<MemeFields> = .None,
     priv html:str="",
-    priv focus:str="",
+    priv focus:Option<DraftFocus> = .None,
     priv prompt:str="",
 }
 
@@ -69,41 +68,42 @@ priv struct DraftCheck {
     priv revision:str,
     priv stored:str,
     priv saved:DraftMetadata,
-    priv current:DraftMetadata,
+    priv current:DraftEditor,
     priv filename:Option<str>,
 }
 
-priv fn DraftPlan.verify(mut plan:DraftPlan,raw:str) {
+priv fn DraftPlan.verify(mut plan:DraftPlan,check:DraftCheck) {
     plan.state.stage=.Editing
-    let check:DraftCheck=std.json.decode(raw) ?? return plan.block("Invalid draft.")
     if check.revision=="" || check.revision!=check.stored {
         return plan.block("The draft changed. Reload before publishing.")
     }
     let .Some(filename)=check.filename else {return plan.block("Saved file unavailable. Reload the draft.")}
-    let current=check.current
+    let current=check.current.metadata()
     let saved=check.saved
     if current.title!=saved.title || current.tagsText!=saved.tagsText || current.visibility!=saved.visibility {
         return plan.announce("error","Draft has unsaved changes. Edit the draft and try again.","File saved locally")
     }
     let visibility=match saved.visibility {.hidden=>"hidden",.public=>"public"}
     let fields=MemeFields {title:saved.title.clone(),tags:saved.tagsText.clone(),visibility,submission:check.revision.clone()}
-    let error=prepare_meme(mut fields)
+    let error=normalize_meme(mut fields)
     let field:DraftField=match error {
-        "ok"=>{
-            plan.state.stage=.Publishing {filename,audience:fields.visibility.clone()}
+        .Valid=>{
+            plan.state.stage=.Publishing {filename:filename.clone(),audience:fields.visibility.clone()}
             plan.fields=.Some(move fields)
-            plan.effect="publish"
+            plan.effect=.Some(.publish)
             return
         },
-        "Title is too long."=>.title,
-        "Tags are too long." | "Close quoted tags before saving."=>.tags,
-        _=>return plan.announce("error",error,"File saved locally"),
+        .TitleLength=>.title,
+        .TagLength | .Quoting=>.tags,
+        .Submission | .Audience=>return plan.announce("error",validation_message(error),"File saved locally"),
     }
-    plan.issue=.Some(DraftIssue {field,text:error})
+    plan.issue(field,validation_message(error))
     plan.announce("","","File saved locally")
 }
 
-priv fn DraftPlan.finish(mut plan:DraftPlan) {
+priv fn DraftPlan.finish(mut plan:DraftPlan,focus:Option<DraftOrigin>) {
+    if plan.state.followReceipt && (focus is .Some(.message) || focus is .Some(.body)) {plan.focus=.Some(DraftFocus {selector:"[role=status] a"})}
+    plan.state.followReceipt=false
     let .Some(receipt)=plan.state.receipt else {return}
     plan.state.stage=.Editing
     let retry=plan.state.failed
@@ -114,90 +114,135 @@ priv fn DraftPlan.finish(mut plan:DraftPlan) {
     if !retry {plan.state.receipt=.None}
 }
 
+@derive(Copy,Eq,std.Json)
+priv enum DraftEffect { restore, confirmReload, confirmDiscard, discarded, flush, read, publish, clear }
+
+@derive(std.Json)
+priv enum DraftEvent {
+    Load
+    Invalid
+    Restored {saved:DraftRestore,visit:DraftVisit}
+    New
+    Reload
+    Discard
+    Confirmed {effect:DraftEffect,yes:bool}
+    Input {editor:DraftEditor,field:DraftField,composing:bool,selected:Option<BlobInfo>}
+    Enter {editor:DraftEditor,composing:bool}
+    Remove {editor:DraftEditor,index:u64}
+    Reset {editor:DraftEditor}
+    Written {error:Option<str>}
+    Submit {allow:bool,file:bool}
+    Flushed
+    Read {check:DraftCheck}
+    Published {raw:str}
+    Retry
+    Cleared {effect:DraftEffect}
+    Fault {effect:DraftEffect,text:str}
+}
+
+@derive(std.Json)
+priv struct DraftInput {
+    priv state:Option<DraftState>,
+    priv event:DraftEvent,
+    priv focus:Option<DraftOrigin>,
+}
+
+priv fn DraftPlan.publication(mut plan:DraftPlan,result:Option<AcceptedUpload>,error:str,follow:bool) {
+    let .Publishing {filename,audience}=plan.state.stage else {return}
+    if result is .Some(receipt) {
+        plan.state.followReceipt=follow
+        plan.state.receipt=.Some(DraftReceipt {result:receipt.clone(),filename:filename.clone(),audience:audience.clone()})
+        plan.state.stage=.Cleaning
+        plan.effect=.Some(.clear)
+    } else {
+        plan.state.stage=.Editing
+        plan.phase=.Some("error")
+        plan.html=transfer_error_html(error)
+    }
+}
+
 // Writes can settle while submit is waiting. The host passes the *latest*
 // state, not the snapshot that started the effect. Never post after a failed
 // write, or overwrite its error with a later completion announcement.
-priv fn draft_event(args:Vec<str>) -> str {
-    if args.len()<5 {return "invalid"}
-    let event=args[1]
-    let state:DraftState=if event=="loading" || event=="restore" {DraftState {}}
-        else {std.json.decode(args[2]) ?? return "invalid"}
-    let plan=DraftPlan {state}
-    let value=args[4]
-    let focus=if args.len()>5 {args[5].clone()} else {""}
+priv fn draft_step(move state:DraftState,event:DraftEvent,focus:Option<DraftOrigin>) -> DraftPlan {
+    let plan=DraftPlan {state:move state}
+    let follow=focus is .Some(.message)
     match event {
-        "loading"=>{plan.state.stage=.Loading;plan.effect="restore"},
-        "restore-error"=>{plan.state.stage=.Editing;plan.block(value)},
-        "restore"=>plan.announce("","",value),
-        "new"=>{
+        .Invalid=>{plan.state.stage=.Editing;plan.block("Invalid draft.")},
+        .Load=>{plan.state.stage=.Loading;plan.effect=.Some(.restore)},
+        .Restored {saved,visit}=>plan.restore(saved,visit,focus),
+        .New=>{
             plan.controls.push(blood_web.Control {target:.form,hidden:.Some(false)})
             plan.controls.push(blood_web.Control {target:.next,hidden:.Some(true)})
             plan.announce("","","")
-            plan.focus="file"
+            plan.focus=.Some(DraftFocus {selector:"[name=file]"})
         },
-        "reload"=>{plan.prompt="Drop unsaved edits and reload";plan.effect="confirmReload"},
-        "discard"=>{plan.prompt="Discard draft";plan.effect="confirmDiscard"},
-        "confirmReload" if value=="true"=>{plan.state.stage=.Loading;plan.effect="restore"},
-        "confirmDiscard" if value=="true"=>plan.effect="discarded",
-        "discarded"=>{
+        .Reload=>{plan.prompt="Drop unsaved edits and reload";plan.effect=.Some(.confirmReload)},
+        .Discard=>{plan.prompt="Discard draft";plan.effect=.Some(.confirmDiscard)},
+        .Confirmed {effect,yes} if yes=>match effect {
+            .confirmReload=>{plan.state.stage=.Loading;plan.effect=.Some(.restore)},
+            .confirmDiscard=>plan.effect=.Some(.discarded),
+            _=>(),
+        },
+        .Cleared {effect:.discarded}=>{
             if !plan.state.failed && plan.state.writes==0 && plan.state.stage is .Editing {
                 plan.announce("discarded","Draft discarded","")
             }
-            if !plan.state.failed && focus=="discard" {plan.focus="discard"}
+            if !plan.state.failed && focus is .Some(.discard) {plan.focus=.Some(DraftFocus {selector:"[name=file]",block:.center})}
         },
-        "failed"=>plan.block(value),
-        "enqueue"=>{
-            plan.state.writes+=1
-            if !(plan.state.stage is .Cleaning) {plan.announce("ok","Saving draft…","Saving locally…")}
+        .Input {editor,field,composing,selected}=>plan.edit(editor,field,composing,selected),
+        .Enter {editor,composing} if !composing=>{
+            plan.prevent=true
+            plan.commit(editor.metadata().tagsText,editor.count,editor.focused)
         },
-        "written"=>{
-            if plan.state.writes==0 {return "invalid"}
+        .Remove {editor,index} if index<editor.count=>{
+            let edited=editor.clone()
+            edited.committed=remove_chip(editor.committed,index)
+            plan.commands.push(.Remove {text:edited.committed.clone(),index,animate:index+1<editor.count})
+            plan.issue(.tags,"")
+            plan.focus=.Some(DraftFocus {selector:"[name=tags]"})
+            plan.enqueue(edited.metadata())
+        },
+        .Reset {editor}=>{
+            for field in [DraftField.file,.title,.tags] {plan.issue(field,"")}
+            plan.commands.push(.Preview {view:draft_preview("")})
+            plan.enqueue(editor.metadata())
+        },
+        .Written {error} if plan.state.writes>0=>{
             plan.state.writes-=1
+            if error is .Some(text) {plan.block(text)}
             if plan.state.writes==0 && !plan.state.failed && !(plan.state.stage is .Cleaning) {
                 plan.announce("saved","Draft saved","File saved locally")
             }
         },
-        "submit" if plan.state.stage is .Editing && !plan.state.failed && value=="true"=>{
-            if args[3]!="true" {plan.issue=.Some(DraftIssue {field:.file,text:"Choose a file."})}
-            else {plan.state.stage=.Flushing;plan.effect="flush"}
+        .Submit {allow,file} if plan.state.stage is .Editing && !plan.state.failed && allow=>{
+            if !file {plan.issue(.file,"Choose a file.")}
+            else {plan.state.stage=.Flushing;plan.effect=.Some(.flush)}
         },
-        "flush" if plan.state.stage is .Flushing=>{
+        .Flushed if plan.state.stage is .Flushing=>{
             if plan.state.failed {plan.state.stage=.Editing}
-            else if plan.state.writes>0 {plan.effect="flush"}
-            else {plan.state.stage=.Reading;plan.effect="read"}
+            else if plan.state.writes>0 {plan.effect=.Some(.flush)}
+            else {plan.state.stage=.Reading;plan.effect=.Some(.read)}
         },
-        "read" if plan.state.stage is .Reading=>plan.verify(value),
-        "read-error"=>{plan.state.stage=.Editing;plan.block(value)},
-        "publish-error" | "publish"=>{
-            if plan.state.stage is .Publishing {filename,audience} {
-                let result:Option<AcceptedUpload> = if event=="publish" {confirmed_upload(value)} else {.None}
-                if result is .Some(receipt) {
-                    plan.state.followReceipt=focus=="message"
-                    plan.state.receipt=.Some(DraftReceipt {result:receipt.clone(),filename:filename.clone(),audience:audience.clone()})
-                    plan.state.stage=.Cleaning
-                    plan.effect="clear"
-                } else {
-                    plan.state.stage=.Editing
-                    plan.phase=.Some("error")
-                    plan.html=transfer_error_html(if event=="publish" {unconfirmed_upload} else {value})
-                }
-            }
-        },
-        "retry" if !(plan.state.stage is .Cleaning) && plan.state.receipt.is_some()=>{
+        .Read {check} if plan.state.stage is .Reading=>plan.verify(check),
+        .Published {raw}=>plan.publication(confirmed_upload(raw),unconfirmed_upload,follow),
+        .Retry if !(plan.state.stage is .Cleaning) && plan.state.receipt.is_some()=>{
             plan.state.failed=false
-            plan.state.followReceipt=focus=="message"
+            plan.state.followReceipt=follow
             plan.state.stage=.Cleaning
-            plan.effect="clear"
+            plan.effect=.Some(.clear)
         },
-        "clear" if plan.state.stage is .Cleaning=>plan.finish(),
-        "clear-error"=>{plan.state.failed=true;plan.finish()},
+        .Cleared {effect:.clear} if plan.state.stage is .Cleaning=>plan.finish(focus),
+        .Fault {effect,text}=>match effect {
+            .restore | .read | .flush=>{plan.state.stage=.Editing;plan.block(text)},
+            .publish=>plan.publication(.None,text,follow),
+            .clear=>{plan.state.failed=true;plan.finish(focus)},
+            _=>(),
+        },
         _=>(),
     }
-    if event=="clear" || event=="clear-error" {
-        if plan.state.followReceipt && (focus=="message" || focus=="body") {plan.focus="receipt"}
-        plan.state.followReceipt=false
-    }
     // A pending draft read locks only the detailed form, not the quick queue.
+    plan.cancelable=plan.effect is .Some(.read) || plan.effect is .Some(.flush) || plan.effect is .Some(.restore)
     plan.busy=!(plan.state.stage is .Editing || plan.state.stage is .Loading)
     plan.warn=plan.busy || plan.state.failed || plan.state.writes>0
     let retry=plan.state.receipt.is_some()
@@ -205,41 +250,52 @@ priv fn draft_event(args:Vec<str>) -> str {
     plan.controls.push(blood_web.Control {target:.fieldset,disabled:.Some(locked || plan.state.failed)})
     plan.controls.push(blood_web.Control {target:.reload,hidden:.Some(!plan.state.failed || retry),disabled:.Some(locked)})
     plan.controls.push(blood_web.Control {target:.cleanup,hidden:.Some(!retry || plan.state.stage is .Cleaning),disabled:.Some(locked)})
-    std.json.encode(plan)
+    plan
+}
+
+priv fn draft_event(raw:str) -> str {
+    let input:DraftInput=std.json.decode(raw) ?? return "invalid"
+    let state=input.state ?? DraftState {}
+    std.json.encode(draft_step(move state,input.event,input.focus))
 }
 
 test "draft publication checks revision, live audience and field errors before POST" {
     let saved=DraftMetadata {title:"  Saved ",tagsText:"a, A",visibility:.hidden}
-    let check=DraftCheck {revision:"rev",stored:"rev",saved:saved.clone(),current:saved,filename:.Some("sample")}
+    let check=DraftCheck {revision:"rev",stored:"rev",saved:saved.clone(),current:DraftEditor {title:saved.title.clone(),committed:"",tags:saved.tagsText.clone(),visibility:.hidden,count:0,focused:false},filename:.Some("sample")}
     let plan=DraftPlan {state:DraftState {stage:.Reading}}
-    plan.verify(std.json.encode(check))
+    plan.verify(check)
     let .Some(fields)=plan.fields else {assert false;return}
     assert fields.title=="Saved" && fields.tags=="a" && fields.visibility=="hidden" && fields.submission=="rev"
     check.current.visibility=.public
     plan=DraftPlan {state:DraftState {stage:.Reading}}
-    plan.verify(std.json.encode(check))
-    assert plan.effect=="" && plan.state.stage is .Editing && !plan.state.failed && plan.fields.is_none()
+    plan.verify(check)
+    assert plan.effect.is_none() && plan.state.stage is .Editing && !plan.state.failed && plan.fields.is_none()
     check.current.visibility=.hidden
     check.saved.tagsText="\"open"
-    check.current.tagsText="\"open"
-    plan.verify(std.json.encode(check))
-    assert plan.issue.is_some() && plan.effect==""
+    check.current.tags="\"open"
+    plan.verify(check)
+    assert !plan.commands.is_empty() && plan.effect.is_none()
     check.stored="newer"
-    plan.verify(std.json.encode(check))
+    plan.verify(check)
     assert plan.state.failed
     check.stored="rev"
     check.filename=.None
     plan=DraftPlan {state:DraftState {stage:.Reading}}
-    plan.verify(std.json.encode(check))
-    assert plan.state.failed && plan.effect==""
+    plan.verify(check)
+    assert plan.state.failed && plan.effect.is_none()
+}
+
+priv fn draft_sample() -> DraftEditor {
+    DraftEditor {title:"",committed:"",tags:"",visibility:.hidden,count:0,focused:false}
 }
 
 test "failed writes block queued publication and discard announcements" {
     let state=DraftState {}
-    for event in ["enqueue","submit","failed","written","flush","discarded"] {
-        let plan:DraftPlan=std.json.decode(draft_event(["draft-event",event.clone(),std.json.encode(state),"true","true"]))?
-        if event=="submit" {assert plan.effect=="flush"}
-        if event=="flush" || event=="discarded" {assert plan.warn && plan.effect=="" && plan.phase.is_none()}
+    let events:Vec<DraftEvent> = [.Reset {editor:draft_sample()},.Submit {allow:true,file:true},.Written {error:.Some("failed")},.Flushed,.Cleared {effect:.discarded}]
+    for event in events {
+        let plan=draft_step(move state,event,.None)
+        if event is .Submit {allow:_,file:_} {assert plan.effect is .Some(.flush)}
+        if event is .Flushed || event is .Cleared {effect:.discarded} {assert plan.warn && plan.effect.is_none() && plan.phase.is_none()}
         state=plan.state
     }
 }
@@ -247,11 +303,15 @@ test "failed writes block queued publication and discard announcements" {
 test "failed draft cleanup only permits retrying cleanup with the original receipt" {
     let state=DraftState {stage:.Publishing {filename:"<sample>",audience:"hidden"}}
     let accepted=r#"{"id":"post","processing":false}"#
-    for event in ["publish","enqueue","failed","written","clear","submit","retry","enqueue","written","clear"] {
-        let plan:DraftPlan=std.json.decode(draft_event(["draft-event",event.clone(),std.json.encode(state),"true",accepted.clone()]))?
-        if event=="publish" || event=="retry" {assert plan.effect=="clear" && plan.busy}
-        if event=="submit" {assert plan.warn && !plan.busy && plan.effect==""}
-        if event=="clear" {
+    let events:Vec<DraftEvent> = [
+        .Published {raw:accepted},.Reset {editor:draft_sample()},.Written {error:.Some("failed")},.Cleared {effect:.clear},
+        .Submit {allow:true,file:true},.Retry,.Reset {editor:draft_sample()},.Written {error:.None},.Cleared {effect:.clear},
+    ]
+    for event in events {
+        let plan=draft_step(move state,event,.None)
+        if event is .Published {raw:_} || event is .Retry {assert plan.effect is .Some(.clear) && plan.busy}
+        if event is .Submit {allow:_,file:_} {assert plan.warn && !plan.busy && plan.effect.is_none()}
+        if event is .Cleared {effect:.clear} {
             assert plan.html.contains("/meme/post")
             assert plan.html.contains("cleanup failed")==plan.warn
         }
@@ -261,23 +321,23 @@ test "failed draft cleanup only permits retrying cleanup with the original recei
 }
 
 test "only a confirmed reload blocks the form while reading" {
-    let state=std.json.encode(DraftState {failed:true})
-    let args:Vec<str> = ["draft-event","confirmReload",state,"true","false"]
-    let cancel:DraftPlan=std.json.decode(draft_event(args))?
-    assert cancel.effect=="" && cancel.warn
-    args[4]="true"
-    let reload:DraftPlan=std.json.decode(draft_event(args))?
-    assert reload.effect=="restore" && reload.state.failed
-    args[1]="restore"
-    let restored:DraftPlan=std.json.decode(draft_event(args))?
+    let state=DraftState {failed:true}
+    let cancel=draft_step(state.clone(),.Confirmed {effect:.confirmReload,yes:false},.None)
+    assert cancel.effect.is_none() && cancel.warn
+    let reload=draft_step(move state,.Confirmed {effect:.confirmReload,yes:true},.None)
+    assert reload.effect is .Some(.restore) && reload.state.failed
+    let saved=DraftRestore {metadata:draft_sample().metadata(),open:true,hint:"",file:.None}
+    let visit=DraftVisit {open:false,reload:true,same:true,top:true,focused:false}
+    let restored=draft_step(move reload.state,.Restored {saved,visit},.Some(.body))
     assert !restored.warn && !restored.state.failed
+    assert restored.focus is .Some(DraftFocus {selector:"summary",block:.start})
 }
 
 test "an unconfirmed draft reply cannot clear the file or enable cleanup retry" {
     let state=DraftState {stage:.Publishing {filename:"photo",audience:"public"}}
     for reply in ["", "{}", r#"{"id":"../other","processing":false}"#] {
-        let plan:DraftPlan=std.json.decode(draft_event(["draft-event","publish",std.json.encode(state),"true",reply.clone()]))?
-        assert !plan.busy && plan.state.receipt.is_none() && plan.effect==""
+        let plan=draft_step(state.clone(),.Published {raw:reply.clone()},.None)
+        assert !plan.busy && plan.state.receipt.is_none() && plan.effect.is_none()
         assert plan.html.contains("Publication not confirmed") && plan.html.contains("Check my posts")
     }
 }
@@ -315,8 +375,7 @@ priv fn draft_snapshot(args:Vec<str>) -> str {
     let body:Option<BlobInfo> = std.json.decode(args[2]) ?? return missing
     if row.file is .Some(file) {
         if !matches_blob(body,file.type,file.size) {return missing}
-        let check=file_error(file.type,"${file.size}")
-        if check!="ok" {return check}
+        if upload_file_issue(file.type,file.size) is .Some(error) {return error}
     } else {
         // Option decodes an absent field as None. A valid deletion explicitly
         // stores null; don't accept a truncated record as a deletion.
@@ -357,8 +416,7 @@ priv fn draft_write(raw:str) -> str {
             BlobWrite.delete
         },
         .Some(info) => {
-            let check=file_error(info.type,"${info.size}")
-            if check!="ok" {return check}
+            if upload_file_issue(info.type,info.size) is .Some(error) {return error}
             if edit.unchanged && expected!="" {.keep} else {.put}
         },
     }
@@ -410,4 +468,174 @@ test "metadata edits keep the blob, discard retains a revision and stale writes 
     edit.unchanged=true
     let initial:DraftCommit=std.json.decode(draft_write(std.json.encode(edit)))?
     assert initial.action is .put
+}
+
+// Keep raw CSV independent from the normalized chip labels. Even incomplete
+// input is a revision; Enter is presentation only, removal is a real edit.
+@derive(std.Json)
+priv struct DraftEditor {
+    priv title:str,
+    priv committed:str,
+    priv tags:str,
+    priv visibility:DraftAudience,
+    priv count:u64,
+    priv focused:bool,
+}
+
+priv fn DraftEditor.metadata(editor:DraftEditor) -> DraftMetadata {
+    let text=if editor.committed=="" {editor.tags.clone()}
+        else if editor.tags=="" {editor.committed.clone()}
+        else {"${editor.committed}, ${editor.tags}"}
+    DraftMetadata {title:editor.title.clone(),tagsText:text,visibility:editor.visibility}
+}
+
+@derive(Copy,std.Json)
+priv enum DraftOrigin { message, body, discard }
+// Bind only once per detailed upload. The receipt link is deliberately not
+// cached: every successful publish replaces the contents of the live region.
+@derive(std.Json)
+priv struct DraftBinding {
+    priv target:DraftNode,
+    priv selector:str,
+    priv click:Option<DraftEvent> = .None,
+    priv origin:Option<DraftOrigin> = .None,
+}
+
+priv fn draft_bindings() -> Vec<DraftBinding> {
+    [
+        DraftBinding {target:.manual,selector:"#manual"},
+        DraftBinding {target:.form,selector:"#draft"},
+        DraftBinding {target:.fieldset,selector:"#draft fieldset"},
+        DraftBinding {target:.output,selector:"#draft output"},
+        DraftBinding {target:.tokens,selector:"#draft .tokens"},
+        DraftBinding {target:.picker,selector:"#draft .file-button span"},
+        DraftBinding {target:.hint,selector:"#draft-file small"},
+        DraftBinding {target:.message,selector:"#manual [role=status]",origin:.Some(.message)},
+        DraftBinding {target:.cleanup,selector:"#retry-cleanup",origin:.Some(.message),click:.Some(.Retry)},
+        DraftBinding {target:.discard,selector:"#discard",origin:.Some(.discard),click:.Some(.Discard)},
+        DraftBinding {target:.next,selector:"#new-draft",click:.Some(.New)},
+        DraftBinding {target:.reload,selector:"#reload-draft",click:.Some(.Reload)},
+    ]
+}
+
+@derive(Copy,std.Json)
+priv enum DraftAlign { nearest, center, start }
+@derive(std.Json)
+priv struct DraftFocus { priv selector:str, priv block:DraftAlign = .nearest }
+
+@derive(std.Json)
+priv struct DraftRestore { priv metadata:DraftMetadata, priv open:bool, priv hint:str, priv file:Option<str> }
+
+@derive(std.Json)
+priv enum DraftCommand {
+    Save {data:DraftMetadata}
+    Restore {metadata:DraftMetadata,open:bool}
+    Preview {view:DraftPreview}
+    Commit {text:str,html:str}
+    Remove {text:str,index:u64,animate:bool}
+    Issue {field:DraftField,text:str,reject:bool}
+}
+
+@derive(Copy,std.Json)
+priv struct DraftVisit {
+    priv open:bool,
+    priv reload:bool,
+    priv same:bool,
+    priv top:bool,
+    priv focused:bool,
+}
+
+priv fn DraftPlan.commit(mut plan:DraftPlan,text:str,count:u64,focused:bool) {
+    let .Some(html)=tag_chips(text,count,focused) else {return}
+    plan.commands.push(.Commit {text:text.clone(),html})
+    if focused {plan.focus=.Some(DraftFocus {selector:"[name=tags]"})}
+}
+
+priv fn DraftPlan.enqueue(mut plan:DraftPlan,move data:DraftMetadata) {
+    plan.commands.push(.Save {data:move data})
+    plan.state.writes+=1
+    if !(plan.state.stage is .Cleaning) {plan.announce("ok","Saving draft…","Saving locally…")}
+}
+
+priv fn DraftPlan.edit(mut plan:DraftPlan,editor:DraftEditor,field:DraftField,composing:bool,selected:Option<BlobInfo>) {
+    let data=editor.metadata()
+    match field {
+        .file=>{
+            let .Some(file)=selected else {return plan.issue(.file,"")}
+            // Reject only the picker selection. Keep the existing File, its
+            // URL, and the saved revision available for subsequent edits.
+            if upload_file_issue(file.type,file.size) is .Some(error) {
+                plan.commands.push(.Issue {field:.file,text:error,reject:true})
+                return
+            }
+            plan.commands.push(.Preview {view:draft_preview(file.type)})
+        },
+        .tags if !composing && editor.tags.ends_with(",")=>plan.commit(data.tagsText,editor.count,editor.focused),
+        _=>(),
+    }
+    if !(field is .visibility) {plan.issue(field,"")}
+    plan.enqueue(move data)
+}
+
+priv fn DraftPlan.restore(mut plan:DraftPlan,saved:DraftRestore,visit:DraftVisit,origin:Option<DraftOrigin>) {
+    plan.state=DraftState {}
+    plan.commands.push(.Restore {metadata:saved.metadata.clone(),open:saved.open})
+    plan.commit(saved.metadata.tagsText,0,visit.focused)
+    let mime=saved.file.clone() ?? ""
+    plan.commands.push(.Preview {view:draft_preview(mime)})
+    if (visit.open || saved.open) && visit.reload && visit.same && visit.top && origin is .Some(.body) {
+        plan.focus=.Some(DraftFocus {selector:"summary",block:.start})
+    }
+    plan.announce("","",saved.hint)
+}
+
+priv fn DraftPlan.issue(mut plan:DraftPlan,field:DraftField,text:str) {
+    plan.commands.push(.Issue {field,text:text.clone(),reject:false})
+}
+
+test "draft input saves exact partial CSV while composition and Enter only affect presentation" {
+    let editor=draft_sample()
+    editor.committed="cat, CAT"
+    editor.count=1
+    editor.tags="\"two, three\","
+    editor.focused=true
+    let input=DraftInput {state:.None,focus:.None,event:.Input {editor:editor.clone(),field:.tags,composing:true,selected:.None}}
+    let composing:DraftPlan=std.json.decode(draft_event(std.json.encode(input)))?
+    assert composing.state.writes==1 && composing.commands.len()==2
+    let .Save {data}=composing.commands[1] else {assert false;return}
+    assert data.tagsText=="cat, CAT, \"two, three\"," && data.visibility is .hidden
+    let enter=draft_step(move composing.state,.Enter {editor:editor.clone(),composing:false},.None)
+    assert enter.prevent && enter.state.writes==1 && enter.commands.len()==1
+    let .Commit {text,html}=enter.commands[0] else {assert false;return}
+    assert text==data.tagsText && html.contains("Remove tag two, three") && !html.contains("cat")
+    editor.tags="\"unfinished,"
+    let partial=draft_step(move enter.state,.Input {editor:editor.clone(),field:.tags,composing:false,selected:.None},.None)
+    assert partial.commands.len()==2 && partial.state.writes==2
+    let removed=draft_step(move partial.state,.Remove {editor,index:0},.None)
+    let .Save {data:edited}=removed.commands[2] else {assert false;return}
+    assert edited.tagsText=="\"unfinished," && removed.state.writes==3
+}
+
+test "draft selection rejects only the new picker contents and never queues a replacement" {
+    let editor=draft_sample()
+    let invalid=BlobInfo {type:"text/plain",size:32}
+    let rejected=draft_step(DraftState {},.Input {editor:editor.clone(),field:.file,composing:false,selected:.Some(invalid)},.None)
+    assert rejected.state.writes==0 && rejected.commands.len()==1
+    assert rejected.commands[0] is .Issue {field:.file,text:"Unsupported media format.",reject:true}
+    let valid=BlobInfo {type:"video/webm",size:32}
+    let accepted=draft_step(move rejected.state,.Input {editor,field:.file,composing:false,selected:.Some(valid)},.None)
+    assert accepted.state.writes==1 && accepted.warn
+    let .Preview {view}=accepted.commands[0] else {assert false;return}
+    assert view.html.contains("playsinline") && view.label=="Replace file"
+}
+
+test "draft publishing drains every queued revision before starting one cancelable read" {
+    let submit=draft_step(DraftState {writes:2},.Submit {allow:true,file:true},.None)
+    assert submit.busy && submit.cancelable && submit.effect is .Some(.flush)
+    let first=draft_step(move submit.state,.Written {error:.None},.None)
+    let wait=draft_step(move first.state,.Flushed,.None)
+    assert wait.state.writes==1 && wait.effect is .Some(.flush)
+    let last=draft_step(move wait.state,.Written {error:.None},.None)
+    let read=draft_step(move last.state,.Flushed,.None)
+    assert read.state.writes==0 && read.cancelable && read.effect is .Some(.read)
 }

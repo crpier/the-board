@@ -12,18 +12,43 @@ priv struct MemeFields {
     priv submission: str,
 }
 
-priv fn prepare_meme(mut fields:MemeFields) -> str {
-    if fields.submission=="" || !valid_submission(fields.submission) {return "Missing submission ID."}
-    if fields.visibility!="public" && fields.visibility!="hidden" {return "Choose an audience."}
+// Keep field routing independent of the wording shared by creator, draft
+// and server validation. Only their text protocols need the rendered result.
+@derive(Copy)
+priv enum MemeValidation { Valid, Submission, Audience, Quoting, TitleLength, TagLength }
+
+priv fn validation_message(result:MemeValidation) -> str {
+    match result {
+        .Valid=>"ok",
+        .Submission=>"Missing submission ID.",
+        .Audience=>"Choose an audience.",
+        .Quoting=>"Close quoted tags before saving.",
+        .TitleLength=>"Title is too long.",
+        .TagLength=>"Tags are too long.",
+    }
+}
+
+priv fn normalize_meme(mut fields:MemeFields) -> MemeValidation {
+    if fields.submission=="" || !valid_submission(fields.submission) {return .Submission}
+    if fields.visibility!="public" && fields.visibility!="hidden" {return .Audience}
     fields.title=fields.title.trim()
-    fields.tags=std.json.decode(display_tags(fields.tags)) ?? return "Close quoted tags before saving."
-    validate_metadata(fields.title,fields.tags)
+    let values=parse_upload_tags(fields.tags) ?? return .Quoting
+    fields.tags=csv_tags(values)
+    metadata_limits(fields.title,fields.tags)
+}
+
+priv fn metadata_limits(title:str,tags:str) -> MemeValidation {
+    if title.len()>title_bytes {return .TitleLength}
+    if tags.len()>1000 {return .TagLength}
+    .Valid
+}
+
+priv fn prepare_meme(mut fields:MemeFields) -> str {
+    validation_message(normalize_meme(mut fields))
 }
 
 priv fn validate_metadata(title:str,tags:str) -> str {
-    if title.len() > title_bytes { return "Title is too long." }
-    if tags.len() > 1000 { return "Tags are too long." }
-    "ok"
+    validation_message(metadata_limits(title,tags))
 }
 
 // A failed transfer owns the original submission, including a deliberately
@@ -502,18 +527,21 @@ test "batch skips invalid files and keeps separate settings in pick order" {
 
 priv const still_megabytes:u64=10
 
-priv fn file_error(mime: str, size: str) -> str {
-    let bytes = std.num.parse_u64(size) ?? 0
+priv fn file_error(mime:str,size:str) -> str {
+    upload_file_issue(mime,std.num.parse_u64(size) ?? 0) ?? "ok"
+}
+
+priv fn upload_file_issue(mime:str,bytes:u64) -> Option<str> {
     let megabytes: u64 = match mime {
         "image/jpeg" | "image/png" | "image/webp" => still_megabytes,
         "image/gif" => 25,
         "video/mp4" | "video/quicktime" | "video/webm" => 100,
         _ => 0,
     }
-    if bytes == 0 { return "The file is empty." }
-    if megabytes == 0 { return "Unsupported media format." }
-    if bytes > megabytes * 1048576 { return "This format is limited to $megabytes MB." }
-    "ok"
+    if bytes == 0 { return .Some("The file is empty.") }
+    if megabytes == 0 { return .Some("Unsupported media format.") }
+    if bytes > megabytes * 1048576 { return .Some("This format is limited to $megabytes MB.") }
+    .None
 }
 
 @derive(Copy)
@@ -793,13 +821,12 @@ priv fn preview_media(mime:str,name:str) -> str {
     upload_html(v)
 }
 
-priv fn draft_preview(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
-    if args[2]=="" {return r#"{"label":"Choose draft file","html":""}"#}
-    let error=file_error(args[1],args[2])
-    if error!="ok" {return "{\"error\":${std.json.encode(error)}}"}
-    let html=std.json.encode(preview_media(args[1],""))
-    "{\"label\":\"Replace file\",\"html\":$html}"
+@derive(std.Json)
+priv struct DraftPreview { priv label:str="Choose draft file", priv html:str="" }
+
+priv fn draft_preview(mime:str) -> DraftPreview {
+    if mime=="" {return DraftPreview {}}
+    DraftPreview {label:"Replace file",html:preview_media(mime,"")}
 }
 
 priv fn queue_row(valid:bool,id:str,uuid:str) -> QueueRow {
@@ -844,7 +871,12 @@ priv fn queue_item(args: Vec<str>) -> str {
     std.json.encode(QueueItem {html:upload_html(v),active:state.active(),state})
 }
 
-priv fn canonical_tags(text: str) -> str {
+priv fn canonical_tags(text:str) -> str {
+    let tags=parse_upload_tags(text) ?? return "invalid"
+    std.json.encode(tags)
+}
+
+priv fn parse_upload_tags(text:str) -> Option<Vec<str>> {
     let tags: Vec<str> = []
     let i: u64 = 0
     while i < text.len() {
@@ -863,7 +895,7 @@ priv fn canonical_tags(text: str) -> str {
                 field.push_byte(b)
             }
             while i < text.len() && separator(text.byte(i)) { i += 1 }
-            if !closed || (i < text.len() && text.byte(i) != 44) { return "invalid" }
+            if !closed || (i < text.len() && text.byte(i) != 44) { return .None }
         } else {
             while i < text.len() && text.byte(i) != 44 {
                 field.push_byte(text.byte(i))
@@ -875,7 +907,7 @@ priv fn canonical_tags(text: str) -> str {
         if value == "" || tags.contains(value) { continue }
         tags.push(move value)
     }
-    std.json.encode(tags)
+    .Some(move tags)
 }
 
 test "quoted CSV values and upload size thresholds" {
@@ -888,42 +920,50 @@ test "quoted CSV values and upload size thresholds" {
 
 // A commit only appends to the exact draft CSV, so the existing chips are
 // a stable prefix. Only an explicit deletion rewrites the committed text.
-priv fn tag_chips(args:Vec<str>) -> str {
-    if args.len()<3 {return "null"}
-    let values:Vec<str> = std.json.decode(canonical_tags(args[1])) ?? return "null"
-    let index=std.num.parse_u64(args[2]) ?? return "null"
-    if args.len()==3 {
-        let keep:Vec<str> = []
-        for i in 0..values.len() {if i!=index {keep.push(values[i].clone())}}
-        return std.json.encode(csv_tags(keep))
+priv fn remove_chip(text:str,index:u64) -> str {
+    let values=parse_upload_tags(text) ?? return text.clone()
+    let keep:Vec<str> = []
+    for i in 0..values.len() {if i!=index {keep.push(values[i].clone())}}
+    csv_tags(keep)
+}
+
+priv fn tag_chips(text:str,index:u64,focused:bool) -> Option<str> {
+    // Match the native input's UTF-16 length, bounding parsing even for a paste.
+    if text.len()>chip_units {
+        let units:u64=0
+        for c in text.chars() {
+            units+=if c>65535 {2} else {1}
+            if units>chip_units {return .None}
+        }
     }
+    let values=parse_upload_tags(text) ?? return .None
     let v=web.View.new<u32>()
     for i in index..values.len() {
         let value=values[i]
         v.button { v =>
             v.type_attr("button")
-            v.bool_attr("data-new",args[3]=="true")
+            v.bool_attr("data-new",focused)
             v.aria_label("Remove tag $value")
             v.text("#$value ×")
         }
     }
     // Limit markup expansion for dense pastes. Leave the raw CSV editable.
-    let result=std.json.encode(upload_html(v))
-    if result.len()>8192+8*args[1].len() {return "null"}
-    result
+    let result=upload_html(v)
+    if std.json.encode(result).len()>8192+8*text.len() {return .None}
+    .Some(move result)
 }
 
 test "draft chips append only new escaped tags and delete by normalized position" {
-    let html:str=std.json.decode(tag_chips(["chips","cat, CAT, \"a,b\", <tag>&","1","true"]))?
+    let .Some(html)=tag_chips("cat, CAT, \"a,b\", <tag>&",1,true) else {assert false;return}
     assert !html.contains("cat") && html.contains("data-new") && html.contains("Remove tag a,b")
     assert html.contains("&lt;tag&gt;&amp;") && !html.contains("<tag>")
-    assert tag_chips(["chips","cat, CAT, \"a,b\"","0"])==std.json.encode("\"a,b\"")
-    assert tag_chips(["chips","cat","0"])==std.json.encode("")
-    assert tag_chips(["chips","cat, CAT","1","true"])==std.json.encode("")
-    assert tag_chips(["chips","\"open","0","false"])=="null"
+    assert remove_chip("cat, CAT, \"a,b\"",0)=="\"a,b\""
+    assert remove_chip("cat",0)==""
+    assert tag_chips("cat, CAT",1,true) is .Some("")
+    assert tag_chips("\"open",0,false).is_none()
     let dense=""
     for i in 0..300 {dense.push("$i,")}
-    assert tag_chips(["chips",dense,"0","true"])=="null"
+    assert tag_chips(dense,0,true).is_none()
 }
 
 test "queue markup, eligibility and detailed previews agree on file validation" {
@@ -936,8 +976,8 @@ test "queue markup, eligibility and detailed previews agree on file validation" 
     assert preview_media("video/mp4","")==r#"<video controls playsinline preload="metadata"></video>"#
     let missing:QueueItem=std.json.decode(queue_item(["queue-item","file","","unavailable","sample",""]))?
     assert missing.state.stage is .Unsupported && !missing.html.contains("<input")
-    assert draft_preview(["draft-preview","","1"]).contains("Unsupported media format.")
-    assert draft_preview(["draft-preview","",""]).contains("Choose draft file")
+    assert file_error("","1")=="Unsupported media format."
+    assert draft_preview("").label=="Choose draft file"
 }
 
 test "only quick picks allow multiple files and the saved draft starts locked" {

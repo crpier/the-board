@@ -404,61 +404,81 @@ test "a handoff cannot pull in a different batch or a standalone receipt with th
 
 // A missed read leaves its link pending. Never retry publication or overlap
 // batches: even a partially failed batch returns to the normal wait interval.
-@derive(std.Json)
+@derive(Copy,std.Json)
+priv enum ReceiptEffect { wait, batch }
+
+@derive(Copy,std.Json)
+priv enum ReceiptEvent { Watch, Completed {effect:ReceiptEffect,ok:bool} }
+
+@derive(Copy,std.Json)
+priv struct ReceiptObservation {
+    priv event:ReceiptEvent,
+    priv count:u64,
+    priv connected:bool,
+    priv hidden:bool,
+}
+
+@derive(Copy,std.Json)
 priv struct ReceiptPoll {
-    priv effect:str="",
+    priv effect:Option<ReceiptEffect> = .None,
     priv ms:u64=0,
     priv take:u64=0,
     priv timeoutMs:u64=0,
 }
 
-priv fn receipt_poll(args:Vec<str>) -> str {
+priv fn receipt_step(observation:ReceiptObservation) -> ReceiptPoll {
     let stop=ReceiptPoll {}
-    if args.len()!=6 || args[4]!="true" {return std.json.encode(stop)}
-    let count=std.num.parse_u64(args[3]) ?? 0
-    if count==0 {return std.json.encode(stop)}
-    let wait=ReceiptPoll {effect:"wait",ms:3000}
-    let plan=match args[1] {
-        "" | "batch" => wait,
-        "wait" if args[2]=="ok" => if args[5]=="false" {
-            ReceiptPoll {effect:"batch",take:std.num.min(count,4),timeoutMs:10000}
-        } else {wait},
-        _ => stop,
+    if !observation.connected || observation.count==0 {return stop}
+    let wait=ReceiptPoll {effect:.Some(.wait),ms:3000}
+    match observation.event {
+        .Watch | .Completed {effect:.batch,ok:_}=>wait,
+        .Completed {effect:.wait,ok:false}=>stop,
+        .Completed {effect:.wait,ok:true}=>{
+            if observation.hidden {return wait}
+            // Bound each rotation by its initial size. Even a reinserted
+            // pending link can be visited only once per batch.
+            ReceiptPoll {effect:.Some(.batch),take:std.num.min(observation.count,4),timeoutMs:10000}
+        },
     }
-    std.json.encode(plan)
+}
+
+priv fn receipt_poll(raw:str) -> str {
+    let observation:ReceiptObservation=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(receipt_step(observation))
 }
 
 test "receipt polling limits rotation to live links, pauses when hidden and stops on drain" {
-    let args:Vec<str> = ["receipt-poll","","ok","5","true","false"]
-    let wait=receipt_poll(args)
-    assert wait.contains("wait")
-    args[1]="wait"
-    let batch:ReceiptPoll=std.json.decode(receipt_poll(args))?
-    assert batch.take==4 && batch.timeoutMs==10000 && batch.effect=="batch"
-    args[3]="1"
-    let last:ReceiptPoll=std.json.decode(receipt_poll(args))?
-    assert last.take==1
-    args[5]="true"
-    assert receipt_poll(args)==wait
-    args[2]="error"
-    let stop=std.json.encode(ReceiptPoll {})
-    assert receipt_poll(args)==stop
-    args[1]="batch"
-    assert receipt_poll(args)==wait
-    args[2]="ok"
-    assert receipt_poll(args)==wait
-    args[4]="false"
-    assert receipt_poll(args)==stop
-    args[4]="true"
-    args[3]="0"
-    assert receipt_poll(args)==stop
+    let observation=ReceiptObservation {event:.Watch,count:5,connected:true,hidden:false}
+    assert receipt_step(observation).ms==3000
+    observation.event=.Completed {effect:.wait,ok:true}
+    let batch:ReceiptPoll=std.json.decode(receipt_poll(std.json.encode(observation)))?
+    assert batch.take==4 && batch.timeoutMs==10000 && batch.effect is .Some(.batch)
+    observation.count=1
+    assert receipt_step(observation).take==1
+    observation.hidden=true
+    assert receipt_step(observation).ms==3000
+    observation.event=.Completed {effect:.wait,ok:false}
+    assert receipt_step(observation).effect.is_none()
+    for ok in [true,false] {
+        observation.event=.Completed {effect:.batch,ok}
+        assert receipt_step(observation).ms==3000
+    }
+    observation.connected=false
+    assert receipt_step(observation).effect.is_none()
+    observation.connected=true
+    observation.count=0
+    assert receipt_step(observation).effect.is_none()
 }
 
 // Keep filenames and local cleanup controls intact while processing changes.
+@derive(Copy,std.Json)
+priv enum ReceiptStatus { ready, failed, processing }
 @derive(std.Json)
-priv struct UploadProgress { priv viewer:str, priv rows:Vec<Progress> }
+priv struct ReceiptRow { priv id:str, priv status:ReceiptStatus }
 @derive(std.Json)
-priv struct ReceiptUpdate { priv status:str, priv label:str, priv path:str, priv failed:bool }
+priv struct UploadProgress { priv viewer:str, priv rows:Vec<ReceiptRow> }
+@derive(std.Json)
+priv struct ReceiptUpdate { priv status:str, priv label:str, priv path:str, priv failed:bool, priv watchOnResume:bool=false }
 
 priv fn upload_progress(args:Vec<str>) -> str {
     if args.len()!=4 || args[1]=="" || args[2]=="" || !valid_submission(args[2]) {return "null"}
@@ -466,9 +486,9 @@ priv fn upload_progress(args:Vec<str>) -> str {
     let id=args[2]
     if reply.viewer!=args[1] || reply.rows.len()!=1 || reply.rows[0].id!=id {return "null"}
     match reply.rows[0].status {
-        "ready"=>std.json.encode(ReceiptUpdate {status:"Published",label:"View meme",path:"/meme/$id",failed:false}),
-        "failed"=>std.json.encode(ReceiptUpdate {status:"Processing failed",label:"Review and retry",path:"/progress/$id",failed:true}),
-        _=>"null",
+        .ready=>std.json.encode(ReceiptUpdate {status:"Published",label:"View meme",path:"/meme/$id",failed:false}),
+        .failed=>std.json.encode(ReceiptUpdate {status:"Processing failed",label:"Review and retry",path:"/progress/$id",failed:true,watchOnResume:true}),
+        .processing=>"null",
     }
 }
 
