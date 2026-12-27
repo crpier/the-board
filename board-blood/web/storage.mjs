@@ -41,12 +41,19 @@ async function transaction(board, operation, payload, files = []) {
           record = records.get(key);
         },
         Scan: ({ markers }) =>
-          read(records.getAll(), (rows) => ({
-            rows,
-            now: Date.now(),
-            markers: markers ? rows.filter(({ id }) => marked(id)).map(({ id }) => id) : [],
-          })),
-        Revision: ({ key }) => read(records.get(key), (row) => row?.revision ?? null),
+          read(records.getAll(), (rows) => {
+            const scan = { payload, rows, now: Date.now() };
+
+            if (markers) scan.markers = rows.filter(({ id }) => marked(id)).map(({ id }) => id);
+
+            return storagePlan(board.page, snapshot({ [operation]: scan }));
+          }),
+        Revision: ({ key }) =>
+          read(records.get(key), (row) => {
+            const revision = snapshot(row?.revision ?? null);
+
+            return storagePlan(board, "local-resume", intent, snapshot(payload), revision);
+          }),
         ReadFile: ({ key, index }) => bodies.push({ index, request: blobs.get(key) }),
         Insert({ entry, index }) {
           records.add(entry);
@@ -58,19 +65,16 @@ async function transaction(board, operation, payload, files = []) {
         DeleteFile: ({ key }) => blobs.delete(key),
       });
 
-      function read(request, facts) {
+      function read(request, resume) {
         record = request;
-        request.onsuccess = () => execute(facts);
+        request.onsuccess = () => execute(resume);
       }
 
       // Resume synchronously while IndexedDB still permits requests. Even a
       // synchronous File clone failure must abort earlier metadata writes.
-      function execute(facts) {
+      function execute(resume) {
         try {
-          if (facts) {
-            const value = snapshot(facts(record.result));
-            plan = storagePlan(board, "local-resume", intent, snapshot(payload), value);
-          }
+          if (resume) plan = resume(record.result);
 
           for (const command of plan?.commands ?? commands) issue(command);
         } catch (error) {
@@ -93,7 +97,7 @@ function snapshot(value) {
 export function storagePlan(board, ...args) {
   const raw = board(...args);
 
-  if (!raw.startsWith("{")) throw Error(raw);
+  if (!raw.startsWith("{") && !raw.startsWith("[")) throw Error(raw);
 
   return JSON.parse(raw);
 }
@@ -137,7 +141,10 @@ export function markAccepted(id) {
 export async function stillPending(board, id, mode, receiptId) {
   const { record } = await transaction(board, { Verify: { id } });
 
-  return board.plan("pending-share", mode, receiptId, snapshot(record.result), marked(id));
+  const row = record.result;
+  const key = row && { id: row.id, batchId: row.batchId };
+
+  return board.plan("pending-share", mode, receiptId, snapshot(key), marked(id));
 }
 
 function blobInfo(value) {
@@ -156,7 +163,7 @@ export async function pendingShares(board, mode, receiptId, active) {
     blob: blobInfo(bodies[index].request.result),
   }));
 
-  const available = board.plan("stored-blobs", snapshot(facts));
+  const available = storagePlan(board.page, snapshot({ Bodies: { bodies: facts } }));
 
   const received = entries.map(({ id, name, type }, index) => ({
     id,

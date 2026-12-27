@@ -11,20 +11,22 @@ export function instantiate(module, imports = () => ({})) {
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const read = (ptr, len) => decoder.decode(new Uint8Array(memory.buffer, ptr >>> 0, len));
   let reply;
-  let active = false;
+  let active;
 
   const instance = new WebAssembly.Instance(module, {
     env: {
       ...imports(read),
       // Blood lends the result only until this synchronous import returns.
       web_reply(ptr, len) {
-        if (active && len > 0 && len <= 16 * 1024 * 1024) reply = read(ptr, len);
+        if (!active || len <= 0 || len > 16 * 1024 * 1024) return;
+        const part = read(ptr, len);
+        reply = active === web_snapshot && reply ? reply + part : part;
       },
     },
   });
 
   instance.exports.__wasm_call_ctors?.();
-  const { blood_alloc, blood_free, memory, web_dispatch } = instance.exports;
+  const { blood_alloc, blood_free, memory, web_dispatch, web_snapshot } = instance.exports;
 
   function withBytes(bytes, use) {
     const ptr = blood_alloc(bytes.length, 16) >>> 0;
@@ -40,22 +42,22 @@ export function instantiate(module, imports = () => ({})) {
     }
   }
 
-  function dispatch(json, limit) {
+  function dispatch(json, limit, entry = web_dispatch) {
     if (active) throw Error("Reentrant Blood dispatch");
     const bytes = new TextEncoder().encode(json);
 
     if (bytes.length > limit) throw Error("Blood input too large");
 
-    active = true;
+    active = entry;
 
     try {
-      withBytes(bytes, web_dispatch);
+      withBytes(bytes, entry);
 
       if (!reply) throw Error("Unknown operation or output too large");
 
       return reply;
     } finally {
-      active = false;
+      active = undefined;
       reply = undefined;
     }
   }
@@ -66,6 +68,10 @@ export function instantiate(module, imports = () => ({})) {
   // control characters can require six ASCII bytes per input byte.
   call.page = (json) => {
     if (!scalar(json).startsWith("{")) throw TypeError("Expected page record");
+
+    // A module may opt into a dedicated whole-snapshot reader. Its input
+    // is one Wasm32 slice; it can reply in multiple bounded UTF-8 slices.
+    if (web_snapshot) return dispatch(json, 0xffff_ffff, web_snapshot);
 
     return dispatch(json, 6 * 1024 * 1024);
   };

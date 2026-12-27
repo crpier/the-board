@@ -21,6 +21,10 @@ priv struct ShareBody {
 
 priv fn stored_blobs(raw:str) -> str {
     let bodies:Vec<ShareBody> = std.json.decode(raw) ?? return unreadable_share
+    body_availability(bodies)
+}
+
+priv fn body_availability(bodies:Vec<ShareBody>) -> str {
     let available:Vec<bool> = Vec.with_capacity(bodies.len())
     for body in bodies {
         available.push(matches_blob(body.blob,body.type,body.size) && upload_file_issue(body.type,body.size).is_none())
@@ -130,6 +134,40 @@ priv struct ReviewShare { priv mode:str, priv receiptId:str, priv active:Vec<Act
 @derive(std.Json)
 priv struct ShareScan { priv rows:Vec<ShareEntry>, priv markers:Vec<str>, priv now:u64 }
 
+// A single IndexedDB snapshot can cover arbitrarily many receipts. Never
+// split membership, duplicate-position detection or quota across pages.
+@derive(std.Json)
+priv enum InboxSnapshot {
+    Receive {payload:IncomingShare, rows:Vec<ShareEntry>, now:u64}
+    Review {payload:ReviewShare, rows:Vec<ShareEntry>, markers:Vec<str>}
+    Bodies {bodies:Vec<ShareBody>}
+}
+
+pub fn inbox_snapshot(input:[u8]) -> str {
+    let root=std.json.Cursor.new(input)
+    let snapshot:InboxSnapshot=root.decode() ?? return invalid_snapshot(root)
+    match move snapshot {
+        .Receive {payload,rows,now} => receive_plan(move rows,payload,now),
+        .Review {payload,rows,markers} => review_inbox(receipt(payload.mode,payload.receiptId),rows,payload.active,move markers),
+        .Bodies {bodies} => body_availability(bodies),
+    }
+}
+
+// Distinguish a malformed multipart selection from damaged local records.
+priv fn invalid_snapshot(root:std.json.Cursor) -> str {
+    let incoming=root.field("Receive") ?? return unreadable_share
+    let payload=incoming.field("payload") ?? return unreadable_share
+    let _files:IncomingShare=payload.decode() ?? return "Only files can be shared."
+    unreadable_share
+}
+
+priv fn receive_plan(move rows:Vec<ShareEntry>,incoming:IncomingShare,now:u64) -> str {
+    match plan_share(move rows,incoming.batch,incoming.files,now) {
+        .Ok(receipt) => std.json.encode(share_commit(move receipt)),
+        .Err(reason) => reason,
+    }
+}
+
 priv fn local_resume(args:Vec<str>) -> str {
     if args.len()!=4 {return "Invalid storage operation."}
     let operation:LocalOperation=std.json.decode(args[1]) ?? return "Invalid storage operation."
@@ -139,10 +177,7 @@ priv fn local_resume(args:Vec<str>) -> str {
         .Receive => {
             let incoming:IncomingShare=std.json.decode(payload) ?? return "Only files can be shared."
             let scan:ShareScan=std.json.decode(snapshot) ?? return unreadable_share
-            match plan_share(move scan.rows,incoming.batch,incoming.files,scan.now) {
-                .Ok(receipt) => std.json.encode(share_commit(move receipt)),
-                .Err(reason) => reason,
-            }
+            receive_plan(move scan.rows,incoming,scan.now)
         },
         .Review => {
             let review:ReviewShare=std.json.decode(payload) ?? return unreadable_share
@@ -205,4 +240,11 @@ test "storage receiver binds native files in order and rejects mixed forms befor
     }
     args[2]=r#"{"batch":"pair","files":[null]}"#
     assert local_resume(args)=="Only files can be shared."
+}
+
+test "inbox snapshots distinguish invalid parts from invalid stored metadata" {
+    let mixed=r#"{"Receive":{"payload":{"batch":"pair","files":[null]},"rows":[],"now":123}}"#
+    let corrupt=r#"{"Receive":{"payload":{"batch":"pair","files":[]},"rows":[null],"now":123}}"#
+    assert inbox_snapshot(mixed)=="Only files can be shared."
+    assert inbox_snapshot(corrupt)==unreadable_share
 }
