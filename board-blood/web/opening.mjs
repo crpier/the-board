@@ -2,22 +2,15 @@
 // module graph. Only this document's first unfiltered visit can consume it.
 const path = "/api/feed?id=&q=&cursor=";
 const app = document.querySelector("#app");
+const status = document.querySelector("#status");
 let pending;
-let controls = [];
-const deferred = new Map();
-
-// Native lazy loading may fetch several screenfuls ahead. Give the first
-// picture and the controls that bandwidth until the reader starts scrolling.
-function releaseImages() {
-  window.removeEventListener("scroll", releaseImages);
-
-  for (const [image, src] of deferred) image.src = src;
-  deferred.clear();
-}
 
 async function open(signal) {
+  // A traversal needs the rows, but only the restoration pass may paint them.
+  const returning = performance.getEntriesByType("navigation")[0]?.type === "back_forward";
+
   const response = await fetch(path, {
-    headers: { "X-Board-View": "feed-v1" },
+    headers: returning ? {} : { "X-Board-View": "feed-v1" },
     mode: "same-origin",
     redirect: "error",
     priority: "high",
@@ -26,9 +19,20 @@ async function open(signal) {
 
   const body = response.ok ? await response.json() : null;
   signal.throwIfAborted();
-  const view = body?.view;
+  const view = !returning && body?.view;
+
+  let activate;
 
   if (view) {
+    const deferred = new Map();
+
+    // Native lazy loading may fetch several screenfuls ahead. Give the first
+    // picture and the controls that bandwidth until the reader starts scrolling.
+    function releaseImages() {
+      for (const [image, src] of deferred) image.src = src;
+      deferred.clear();
+    }
+
     // Only the Worker supplies markup, from the same authorized rows. Parse
     // off-document so no unbound action can submit or start a media race.
     delete body.view;
@@ -48,58 +52,86 @@ async function open(signal) {
       image.removeAttribute("src");
     }
 
-    window.addEventListener("scroll", releaseImages, { once: true, passive: true });
+    window.addEventListener("scroll", releaseImages, { once: true, passive: true, signal });
 
     for (const video of fragment.querySelectorAll("video")) {
       if (video !== first) video.preload = "none";
     }
 
     // Native links and GET search work while the interaction code downloads.
-    controls = fragment.querySelectorAll(
+    const controls = fragment.querySelectorAll(
       'form:not([role="search"]):not([inert]), button:not([inert]), .player:not([inert])',
     );
 
     for (const control of controls) control.inert = true;
     app.setAttribute("aria-busy", "true");
     app.replaceChildren(fragment);
-    document.querySelector("#status").replaceChildren();
+    status.replaceChildren();
+    activate = () => {
+      releaseImages();
+
+      for (const control of controls) control.inert = false;
+
+      for (const video of app.querySelectorAll('video[preload="none"]')) video.preload = "metadata";
+      app.removeAttribute("aria-busy");
+    };
   }
 
-  return { status: response.status, body, mounted: Boolean(view) };
+  return { status: response.status, body, activate };
+}
+
+export function loading(placeholder) {
+  if (placeholder) {
+    status.replaceChildren();
+    app.innerHTML = placeholder;
+  } else if (location.pathname === "/") {
+    app.replaceChildren(document.querySelector("#feed-loading").content.cloneNode(true));
+    status.textContent = "Loading latest memes…";
+  } else {
+    app.replaceChildren();
+    status.textContent = "Loading The Board…";
+  }
 }
 
 if (location.pathname === "/" && !location.search) {
-  app.append(document.querySelector("#feed-loading").content.cloneNode(true));
-  document.querySelector("#status").textContent = "Loading latest memes…";
+  loading();
   const scope = new AbortController();
-  const result = open(AbortSignal.any([scope.signal, AbortSignal.timeout(15000)]));
+  const { signal } = scope;
+
+  // The account may have changed in another tab before Wasm can bind refresh.
+  // Revoke both completed and in-flight reads. Never unlock a discarded view.
+  const invalidate = () => {
+    scope.abort();
+    pending = undefined;
+    app.removeAttribute("aria-busy");
+    loading();
+  };
+
+  window.addEventListener("focus", invalidate, { signal });
+  document.addEventListener("visibilitychange", invalidate, { signal });
+
   // Compilation may finish after a rejected fetch.
-  result.catch(() => {});
-  pending = { scope, result };
+  const result = open(AbortSignal.any([signal, AbortSignal.timeout(15000)])).catch((error) => ({
+    error,
+  }));
+
+  pending = { scope, result, invalidate };
 }
 
-export function takeOpening(request, signal) {
+export async function takeOpening(request, signal) {
   if (!pending) return;
-  const { scope, result } = pending;
+  const { scope, result, invalidate } = pending;
   pending = undefined;
 
-  if (request === path) {
-    signal.addEventListener("abort", () => scope.abort(), { once: true });
+  if (request !== path) return invalidate();
+  signal.addEventListener("abort", invalidate, { signal: scope.signal });
 
-    return result;
-  }
+  const response = await result;
 
+  if (scope.signal.aborted) return;
   scope.abort();
-  finishOpening();
-  app.replaceChildren();
-}
 
-export function finishOpening() {
-  releaseImages();
+  if (response.error) throw response.error;
 
-  for (const control of controls) control.inert = false;
-  controls = [];
-
-  for (const video of app.querySelectorAll('video[preload="none"]')) video.preload = "metadata";
-  app.removeAttribute("aria-busy");
+  return response;
 }

@@ -178,7 +178,7 @@ pub fn browser(input:[u8]) -> str {
         "suggestion-flow" => suggestion_flow(args),
         "search-space" => search_space(args[1]),
         "search-submit" => search_submission(args[1]),
-        "search-bindings" => std.json.encode(search_bindings(args[1])),
+        "search-bindings" => activate_search(args),
         "combobox-key" => std.json.encode(combobox_key(args)),
         "drag-feedback" => drag_feedback(args),
         "drag-marker" => drag_marker(args),

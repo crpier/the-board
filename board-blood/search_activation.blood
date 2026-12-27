@@ -1,0 +1,36 @@
+namespace board_blood
+
+// The native GET form can already have focus when the interactive editor
+// attaches. Replay only the current intent: focus on an untouched field, or
+// the latest edit (including a selection or a deletion back to empty).
+priv fn activate_search(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let editor:SuggestionEditor=std.json.decode(args[2]) ?? return "invalid"
+    let bindings=search_bindings(args[1])
+    if editor.focused {
+        editor.state=bindings.state
+        editor.event=if editor.unchanged {.focus} else {.input}
+        let edit=suggestion_edit(editor,args[3],args[4])
+        bindings.state=edit.state
+        for command in move edit.commands {bindings.initial.push(move command)}
+    }
+    std.json.encode(bindings)
+}
+
+test "activation adopts empty focus and preloaded edits but ignores a blurred search" {
+    let editor=SuggestionEditor {start:0,end:0,units:0,unchanged:true,composing:false,focused:true,valid:true}
+    let empty:SearchBindings=std.json.decode(activate_search(["search-bindings","",std.json.encode(editor),"",""]))?
+    assert empty.initial[0] is .Start {plan:.Rows {..}} && empty.state.cursor is .Some(0)
+    editor.unchanged=false
+    editor.units=6
+    editor.start=6
+    editor.end=6
+    let typed:SearchBindings=std.json.decode(activate_search(["search-bindings","",std.json.encode(editor),"tag:sa",""]))?
+    assert typed.initial[0] is .Start {plan:.Remote {..}}
+    editor.start=0
+    let selected:SearchBindings=std.json.decode(activate_search(["search-bindings","",std.json.encode(editor),"","tag:sa"]))?
+    assert selected.initial[0] is .Dismiss
+    editor.focused=false
+    let blurred:SearchBindings=std.json.decode(activate_search(["search-bindings","",std.json.encode(editor),"","tag:sa"]))?
+    assert blurred.initial.is_empty() && blurred.state.cursor.is_none()
+}

@@ -68,21 +68,28 @@ try {
     cold.setDefaultTimeout(5000);
     cold.on("pageerror", (error) => errors.push(error.message));
     const assets = [];
+
     // A cold read paints the real authorized card while Wasm is held. The
     // same input, focus, scroll and decoded image must survive activation.
-    const startup = Promise.withResolvers();
+    async function holdActivation() {
+      const gate = Promise.withResolvers();
+      await cold.route(
+        "**/board.wasm",
+        async (route) => {
+          await gate.promise;
+          await route.continue();
+        },
+        { times: 1 },
+      );
+
+      return gate;
+    }
+
+    const startup = await holdActivation();
     let feedReads = 0;
     cold.on("request", (request) => {
       if (new URL(request.url()).pathname === "/api/feed") feedReads++;
     });
-    await cold.route(
-      "**/board.wasm",
-      async (route) => {
-        await startup.promise;
-        await route.continue();
-      },
-      { times: 1 },
-    );
     const release = Promise.withResolvers();
     cold.on("request", (request) => {
       const path = new URL(request.url()).pathname;
@@ -183,6 +190,51 @@ try {
       assets.sort((a, b) => a.localeCompare(b)),
       ["/blood-dom.mjs", "/islands.wasm"],
     );
+    // Focus alone, before the editor subscribes, must open the empty palette.
+    const palette = await holdActivation();
+    await cold.goto(root, { waitUntil: "commit" });
+    await cold.locator("#app[aria-busy] article").first().waitFor();
+    await editor.focus();
+    palette.resolve();
+    await cold.getByRole("option").first().waitFor();
+    assert.equal(await editor.inputValue(), "");
+    await editor.blur();
+
+    // A cross-document Back can read early but must not show the top of
+    // the stream before the saved position is available.
+    await cold.evaluate(() => scrollTo(0, 360));
+    await cold.goto(`${root}/about`);
+    const back = await holdActivation();
+    const response = cold.waitForResponse("**/api/feed?*");
+    await cold.goBack({ waitUntil: "commit" });
+    await (await response).finished();
+    await cold.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await cold.locator("article").count(), 0);
+    back.resolve();
+    await cold.waitForFunction(() => scrollY > 300);
+
+    // A focus or visibility change can hide a sign-out in another tab.
+    // Never enable the discarded controls, even briefly during replacement.
+    for (const event of ["focus", "visibilitychange"]) {
+      const gate = await holdActivation();
+      const before = feedReads;
+      await cold.goto(`${root}/login?return=/`, { waitUntil: "commit" });
+      const old = await cold.locator('#app[aria-busy] [value="share"]').first().elementHandle();
+      assert.equal(await cold.locator('a[href="/settings"]').count(), 1);
+      assert.ok(
+        (await cold.request.post(`${root}/api/logout`, { headers: { origin: root } })).ok(),
+      );
+      await cold.evaluate((type) => {
+        const target = type === "focus" ? window : document;
+        target.dispatchEvent(new Event(type));
+      }, event);
+      gate.resolve();
+      await cold.locator("#app:not([aria-busy]) article").first().waitFor();
+      assert.equal(feedReads - before, 2);
+      assert.equal(await cold.locator('a[href="/settings"]').count(), 0);
+      assert.ok(await old.evaluate((button) => !button.isConnected && button.inert));
+    }
+
     await cold.close();
     page.on("pageerror", (error) => errors.push(error.message));
     const loading = Promise.withResolvers();

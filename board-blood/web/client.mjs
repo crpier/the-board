@@ -29,31 +29,15 @@ import {
   restorePosition,
   searchOrigin,
 } from "./navigation.mjs";
-import { finishOpening, takeOpening } from "./opening.mjs";
+import { loading, takeOpening } from "./opening.mjs";
 import { initializeRuntime } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
 const app = document.querySelector("#app");
 const status = document.querySelector("#status");
 
-function loading(placeholder) {
-  if (placeholder) {
-    status.replaceChildren();
-    app.innerHTML = placeholder;
-
-    return;
-  }
-
-  app.replaceChildren();
-  status.textContent = "Loading The Board…";
-
-  if (location.pathname !== "/") return;
-  app.append(document.querySelector("#feed-loading").content.cloneNode(true));
-  status.textContent = "Loading latest memes…";
-}
-
 function retryPage(retryLoad = () => location.reload()) {
-  finishOpening();
+  app.removeAttribute("aria-busy");
   app.replaceChildren();
   const retry = document.createElement("button");
   retry.textContent = "Retry loading page";
@@ -77,7 +61,7 @@ if (!app.hasChildNodes()) loading();
 const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
   .then(bridge)
   .catch((error) => {
-    takeOpening();
+    void takeOpening();
     retryPage();
     throw error;
   });
@@ -387,7 +371,7 @@ async function load({ initial = [], background = false, published, append, openi
   assets?.catch(() => {});
   const refreshed = [];
   let payload;
-  let mounted = false;
+  let activate;
 
   const execute = bindCommands({
     Append() {
@@ -404,7 +388,7 @@ async function load({ initial = [], background = false, published, append, openi
         published,
         payload,
         refreshed,
-        mounted,
+        activate,
         assets,
       }),
     Recover: ({ page }) => recoveryPage(page),
@@ -419,12 +403,12 @@ async function load({ initial = [], background = false, published, append, openi
   });
 
   async function read({ path, decode, window, cursor }) {
-    const early = opening?.(path, signal);
+    const early = opening && (await opening(path, signal));
     opening = undefined;
-    const response = await (early ?? fetch(path, { signal: readSignal(signal) }));
+    const response = early ?? (await fetch(path, { signal: readSignal(signal) }));
     const { status } = response;
     const body = early ? response.body : decode.includes(status) ? await response.json() : null;
-    mounted = response.mounted ?? false;
+    activate = early?.activate;
 
     signal.throwIfAborted();
     const { viewer, admin, rows, error } = body ?? {};
@@ -523,7 +507,7 @@ async function mountPage({
   published,
   payload,
   refreshed,
-  mounted,
+  activate,
   assets,
 }) {
   const { viewer, admin, rows, people = [] } = payload;
@@ -579,7 +563,7 @@ async function mountPage({
     aborted: signal.aborted,
     retrying: Boolean(status.querySelector("button[aria-busy=true]")),
     receipt: Boolean(document.activeElement?.closest(".upload-stage")),
-    busy: !mounted && app.hasAttribute("aria-busy"),
+    busy: !activate && app.hasAttribute("aria-busy"),
     restoring: Boolean(position),
   });
 
@@ -594,7 +578,7 @@ async function mountPage({
   browsing?.release();
   closeSuggestions?.();
 
-  const markup = mounted
+  const markup = activate
     ? null
     : board(
         "view",
@@ -621,7 +605,7 @@ async function mountPage({
     }
   }
 
-  if (mounted) finishOpening();
+  if (activate) activate();
   else app.innerHTML = markup;
 
   if (settings) showSettings(settings);

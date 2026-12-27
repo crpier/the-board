@@ -14,9 +14,6 @@ export function attachSuggestions(app, board) {
   const { input, list, note } = nodes;
   const viewport = window.visualViewport;
   const invalid = app.querySelector("[data-search-error]");
-  const bindings = board.plan("search-bindings", invalid?.dataset.searchError ?? "");
-  const { scrollTolerance } = bindings;
-  let state = bindings.state;
   const request = readScope();
   let island;
   let snapshot;
@@ -29,6 +26,18 @@ export function attachSuggestions(app, board) {
       delete list.dataset.pointer;
     },
   });
+
+  const initial = caretSnapshot(input);
+
+  const bindings = board.plan(
+    "search-bindings",
+    invalid?.dataset.searchError ?? "",
+    sample(),
+    ...initial.parts,
+  );
+
+  const { scrollTolerance } = bindings;
+  let state = bindings.state;
 
   function edges() {
     const { scrollTop, scrollHeight, clientHeight } = list;
@@ -101,11 +110,10 @@ export function attachSuggestions(app, board) {
     Dismiss: replace,
   });
 
-  function edit(event = {}) {
+  function sample(event = {}, state) {
     const source = event.relatedTarget?.dataset;
-    const caret = caretSnapshot(input);
 
-    const editor = {
+    return JSON.stringify({
       event: event.type,
       detail: event.detail,
       start: input.selectionStart,
@@ -119,9 +127,12 @@ export function attachSuggestions(app, board) {
       unchanged: input.value === input.defaultValue,
       prefix: source?.prefix?.length,
       filter: source?.filter?.length,
-    };
+    });
+  }
 
-    const next = board.plan("suggestion-flow", JSON.stringify(editor), ...caret.parts);
+  function edit(event) {
+    const caret = caretSnapshot(input);
+    const next = board.plan("suggestion-flow", sample(event, state), ...caret.parts);
     state = next.state;
 
     if (next.prevent) event.preventDefault();
@@ -129,10 +140,7 @@ export function attachSuggestions(app, board) {
     for (const step of next.commands) command(step, caret);
   }
 
-  for (const step of bindings.initial) command(step);
-
-  // A native search may already be in progress when the feed becomes interactive.
-  if (document.activeElement === input && input.value !== input.defaultValue) edit();
+  for (const step of bindings.initial) command(step, initial);
 
   const dispose = subscribe(nodes, bindings.events, {
     edit,
