@@ -232,8 +232,9 @@ The browser, creator, upload, server and converter targets import `env.web_reply
 input slice. Scalar argument arrays are limited to 2 MiB. Worker opening,
 browser mount and append use direct JSON page objects (up to 6 MiB for a
 full page after escaping) rather than re-escaping a serialized row set.
-Blood lends the actual reply bytes to the host
-for the duration of a synchronous call. The bridge reads at most 16 MiB,
+The upload module also exposes a dedicated `web_snapshot` entry for the
+phone inbox. Blood lends reply bytes to the host for the duration of a
+synchronous call. The bridge reads at most 16 MiB per callback,
 refreshes its memory view on each callback and retains no Wasm pointers.
 An empty reply is an unknown operation, not a successful empty string.
 `verify.mjs` checks the exact import set on the compiled modules. Rebuild and
@@ -743,7 +744,12 @@ File drag cues distinguish guest sign-in, phone handoffs and busy transfers.
 Guest drags request copy delivery for the sign-in notice without reading files.
 Blood builds ordered phone receipts and opaque redirect URLs inside the
 pending-byte transaction. A single Blood call checks existing bytes and
-receipt IDs before accepting a new group. Blood uses ordered tree sets for
+receipt IDs before accepting a new group. Receive, review and stored-file
+checks pass typed metadata directly to `web_snapshot`, not through the
+scalar argument limit. The snapshot spans the entire transaction so a batch
+cannot bypass membership or byte checks at a chunk boundary. Replies may
+span multiple UTF-8 slices. As with IndexedDB `getAll()`, available browser
+and Wasm memory still limit very large inboxes. Blood uses ordered tree sets for
 receipt membership, avoiding unseeded hashes in freestanding Wasm. Review
 order still comes from the saved positions. Duplicate positions block only
 the affected review. Gaps after partial cleanup and distinct per-file

@@ -28,8 +28,11 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
    strings and returns text. `call.plan(...)` also parses the reply as JSON.
    Encode records explicitly. Scalar argument arrays are limited to 2 MiB.
    `call.page(json)` sends a serialized page object directly (up to 6 MiB)
-   to modules that accept it. Replies are limited to 16 MiB. The exported `web_dispatch` must call `env.web_reply` once with a
-   nonempty UTF-8 slice. Calls are synchronous and cannot nest on an instance.
+   to `web_dispatch` unless the module exports `web_snapshot`. The default
+   `web_dispatch` must call `env.web_reply` once with a nonempty UTF-8 slice
+   of at most 16 MiB. An optional `web_snapshot` receives the entire record
+   as one Wasm32 slice subject to available memory and may reply with several
+   such UTF-8 slices; the host joins them in order. Calls are synchronous and cannot nest on an instance.
    An optional imports factory receives `read(ptr, length)` and returns extra
    `env` functions. Decode borrowed bytes during the callback; never retain
    pointers. `withBytes(bytes, use)` lends a buffer to a synchronous export.
