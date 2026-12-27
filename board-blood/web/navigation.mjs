@@ -176,8 +176,14 @@ function places() {
   }
 }
 
+// Traversals have no link click. Use the outgoing entry's existing key:
+// replaceState during a navigate event would interrupt the traversal itself.
+function placeKey() {
+  return history.state?.place ?? nav?.currentEntry?.key;
+}
+
 export function savedPosition(board) {
-  const key = history.state?.place;
+  const key = placeKey();
 
   return key ? board.plan("saved-place", places(), key) : null;
 }
@@ -185,7 +191,7 @@ export function savedPosition(board) {
 const articles = (app) => [...app.querySelectorAll("article[data-post]")];
 
 export function rememberPosition(board, app, pages, preferred) {
-  const key = history.state?.place;
+  const key = placeKey();
 
   const sample = {
     header: app.querySelector("nav")?.getBoundingClientRect().bottom ?? 0,

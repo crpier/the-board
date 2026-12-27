@@ -397,7 +397,10 @@ The product should let guests browse public content immediately, let authenticat
   feed. A profile retains its own ordering throughout the journey. Same-tab
   return uses the originating browser-history entry, including after Next actions.
   In the installed app and browser, Back and the same-tab return link restore
-  the reading position in the feed, Search or profile. Scrolling through indexed
+  the reading position in the feed, Search or profile. Submitting a search
+  also saves the current reading position. Back and Forward remember the latest
+  position independently for each stream, even without a card click.
+  Scrolling through indexed
   content on a detail page doesn't change that saved position. Keep the same
   card at the same height in the viewport when possible, even if posts appeared
   above it. The first visible feed should already be at that position, not at

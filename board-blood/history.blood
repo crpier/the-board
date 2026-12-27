@@ -54,6 +54,7 @@ priv enum EntryEvent {
     Open {destination:VisitDestination},
     Session {effect:ViewerEffect},
     Link {opener:bool},
+    SavePlace,
     Depart,
     Hide,
     Show {persisted:bool},
@@ -120,6 +121,7 @@ priv fn entry_plan(s:EntrySnapshot) -> HistoryPlan {
             if opener {plan.effects.push(.returnLink)}
             if can_save {plan.effects.push(.bookmark)}
         },
+        .SavePlace=>if can_save {plan.effects.push(.save)},
         .Depart=>plan.effects=[.suspend,.renew,.abortReads,.navigate,.releaseView,.detach,.currentPage],
         .Hide=>{
             plan.effects=[.dismissUndo,.suspend,.releaseView,.cancelStep,.abortReads]
@@ -207,6 +209,11 @@ test "history entries bookmark only fully mounted uninterrupted streams" {
     assert entry_plan(s).effects==[.returnLink,.bookmark]
     s.restoring=true
     assert entry_plan(s).effects==[.returnLink]
+    s.event=.SavePlace
+    assert entry_plan(s).effects.is_empty()
+    s.restoring=false
+    assert entry_plan(s).effects==[.save]
+    s.restoring=true
     s.event=.Hide
     assert !entry_plan(s).effects.contains(.save)
     s.restoring=false

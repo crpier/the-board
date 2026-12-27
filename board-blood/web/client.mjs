@@ -259,12 +259,14 @@ function intercept(event) {
 
   if (mode === "Cancel") return event.preventDefault();
 
-  if (mode.Intercept)
+  if (mode.Intercept) {
+    if (event.navigationType === "traverse") entry("SavePlace");
     event.intercept({
       scroll: "manual",
       focusReset: "manual",
       handler: () => navigate([], mode.Intercept.direction).catch(showError),
     });
+  }
 }
 
 {
@@ -1025,7 +1027,12 @@ async function submit(event) {
 
   const command = board.plan("form", JSON.stringify(intent));
 
-  if (command === "native") return;
+  if (command === "native") {
+    if (!event.defaultPrevented) entry("SavePlace");
+
+    return;
+  }
+
   event.preventDefault();
 
   return runSubmit(command, event);

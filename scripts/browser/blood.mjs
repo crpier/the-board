@@ -235,6 +235,34 @@ try {
       assert.ok(await old.evaluate((button) => !button.isConnected && button.inert));
     }
 
+    // A native GET search has no card link. Both history entries still
+    // need independent positions, including a later change before Forward.
+    await cold.setViewportSize({ width: 900, height: 480 });
+    await cold.goto(root);
+    await cold.locator("#app:not([aria-busy]) article").first().waitFor();
+    await cold.evaluate(() => scrollTo(0, 330));
+    await editor.fill("example");
+    await editor.press("Enter");
+    await cold.waitForURL("**/search?*");
+    await cold.locator(".search-heading").waitFor();
+    await cold.evaluate(() => scrollTo(0, 180));
+    assert.equal(await cold.evaluate(() => scrollY), 180);
+    await cold.evaluate(async () => {
+      await navigation.back().finished;
+    });
+    assert.equal(await cold.evaluate(() => scrollY), 330);
+    await cold.mouse.wheel(0, -120);
+    await cold.waitForFunction(() => scrollY < 320);
+    const revised = await cold.evaluate(() => scrollY);
+    await cold.evaluate(async () => {
+      await navigation.forward().finished;
+    });
+    assert.equal(await cold.evaluate(() => scrollY), 180);
+    await cold.evaluate(async () => {
+      await navigation.back().finished;
+    });
+    assert.equal(await cold.evaluate(() => scrollY), revised);
+
     await cold.close();
     page.on("pageerror", (error) => errors.push(error.message));
     const loading = Promise.withResolvers();
