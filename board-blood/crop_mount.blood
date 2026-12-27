@@ -1,0 +1,74 @@
+namespace board_blood
+
+// Closed handles scoped to this dialog. The browser owns the actual nodes,
+// including the two canvases and the live pointer capture targets.
+@derive(Copy,std.Json)
+priv enum CropHandle {
+    save, adjust, cancel, trigger, apply, zoom, out, fit, pan, reset, review,
+    heading, caption, message, post, editor, proofPanel, proof, ratio, settings, help, bounds,
+    viewport, surface, overlay, display, preview, map, marker, cropMarker, scale,
+}
+
+@derive(std.Json)
+priv struct CropBinding { priv node:CropHandle, priv selector:str }
+
+@derive(Copy,std.Json)
+priv enum CropListener { dialog, editor, overlay, viewport, window, reduced }
+
+@derive(Copy,std.Json)
+priv enum CropHandler { settle, updateMap, grab, pointer, blur, input, key, press, click, cancel, pan }
+
+@derive(std.Json)
+priv struct CropMount {
+    priv html:str, priv bindings:Vec<CropBinding>, priv events:Vec<blood_web.Subscription<CropListener,CropHandler>>,
+    priv canvas:CropCanvas, priv initial:CropUpdate, priv compact:str, priv keyboard:Vec<str>,
+}
+
+priv fn crop_mount(args:Vec<str>) -> str {
+    let source:Rect=std.json.decode(args[1]) ?? return "invalid"
+    if source.width==0 || source.height==0 || source.width>100000 || source.height>100000 {return "invalid"}
+    let bindings:Vec<CropBinding> = [
+        CropBinding {node:.caption,selector:"#crop-title span"},
+        CropBinding {node:.heading,selector:"#crop-title"},
+        CropBinding {node:.message,selector:"#crop-status"},
+        CropBinding {node:.post,selector:".crop-check"},
+        CropBinding {node:.editor,selector:"section"},
+        CropBinding {node:.proofPanel,selector:"section[hidden]"},
+        CropBinding {node:.proof,selector:"strong"},
+        CropBinding {node:.ratio,selector:"select"},
+        CropBinding {node:.settings,selector:"details"},
+        CropBinding {node:.bounds,selector:"#bounds"},
+        CropBinding {node:.help,selector:"#crop-help"},
+        CropBinding {node:.viewport,selector:"#viewport"},
+        CropBinding {node:.surface,selector:"#surface"},
+        CropBinding {node:.display,selector:"#surface canvas"},
+        CropBinding {node:.overlay,selector:"#selection"},
+        CropBinding {node:.preview,selector:".crop-proof canvas"},
+        CropBinding {node:.map,selector:"#crop-map"},
+        CropBinding {node:.marker,selector:"#crop-map i"},
+        CropBinding {node:.cropMarker,selector:"#crop-map b"},
+        CropBinding {node:.scale,selector:"output"},
+    ]
+    // Interrupt FLIP before sampling hit boxes, not after a new capture.
+    let events:Vec<blood_web.Subscription<CropListener,CropHandler>> = [
+        blood_web.Subscription {target:.reduced,event:.change,action:.settle},
+        blood_web.Subscription {target:.dialog,event:.pointerdown,action:.settle,capture:true},
+        blood_web.Subscription {target:.dialog,event:.keydown,action:.settle,capture:true},
+        blood_web.Subscription {target:.viewport,event:.wheel,action:.settle,passive:true},
+        blood_web.Subscription {target:.viewport,event:.scroll,action:.updateMap},
+        blood_web.Subscription {target:.viewport,event:.pointerdown,action:.pan},
+        blood_web.Subscription {target:.overlay,event:.pointerdown,action:.grab},
+        blood_web.Subscription {target:.window,event:.blur,action:.blur},
+        blood_web.Subscription {target:.editor,event:.input,action:.input},
+        blood_web.Subscription {target:.dialog,event:.keydown,action:.key},
+        blood_web.Subscription {target:.dialog,event:.mousedown,action:.press},
+        blood_web.Subscription {target:.dialog,event:.click,action:.click},
+        blood_web.Subscription {target:.dialog,event:.cancel,action:.cancel},
+    ]
+    let samples:Vec<blood_web.EventKind> = [.pointermove,.pointerup,.pointercancel,.lostpointercapture]
+    for event in samples {events.push(blood_web.Subscription {target:.viewport,event,action:.pointer})}
+    std.json.encode(CropMount {html:crop_dialog(),bindings,events,initial:start_crop(source),
+        canvas:crop_display(source.width.to_f64(),source.height.to_f64()),
+        keyboard:["key","shiftKey","ctrlKey","altKey","metaKey","isComposing","repeat"],
+        compact:"(max-width: 800px) and (max-height: 700px)"})
+}

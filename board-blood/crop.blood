@@ -1,7 +1,13 @@
 namespace board_blood
 
-@derive(Copy,std.Json)
-priv enum CropNode { save, adjust, cancel, message }
+// Only the pending write and its unconfirmed outcome own a retry ticket.
+// An encoder result cannot be mistaken for an upload receipt.
+@derive(std.Json)
+priv enum CropPhase {
+    edit, checking, review, encoding, uploading, timeout, canceled, stale
+    saving {ticket:CropTicket, retry:bool}
+    uncertain {ticket:CropTicket}
+}
 
 @derive(std.Json)
 priv struct CropTicket { priv submission:str }
@@ -31,17 +37,17 @@ priv enum CropAction {
 // Only an uncertain replacement may reuse a ticket. Adjusting the preview
 // after a definitive rejection must always stage fresh bytes.
 priv fn crop_action(state:CropSession,button:CropButton,repeated:bool) -> CropAction {
-    if state.phase=="saving" {return .Ignore}
+    if state.phase is .saving {..} {return .Ignore}
     // The second click of a double-click must not save a new preview
     // or dismiss it after cancelling an in-flight upload.
     if repeated && (button is .save || button is .cancel || button is .adjust) {return .Ignore}
     if button is .cancel {
         if state.drag.is_some() {return .Interrupt}
-        return if state.phase=="uploading" {.Abort} else {.Close}
+        return if state.phase is .encoding || state.phase is .uploading {.Abort} else {.Close}
     }
     if state.drag.is_some() {return .Ignore}
     match state.phase {
-        "edit"=>match button {
+        .edit=>match button {
             .reset=>.Reset,
             .apply if state.workspace.dirty && !state.invalid=>.Apply,
             .pan=>.Pan,
@@ -51,96 +57,87 @@ priv fn crop_action(state:CropSession,button:CropButton,repeated:bool) -> CropAc
             .review if crop_ready(state.workspace,state.selection.rect)=>.Review,
             _=>.Ignore,
         },
-        "review" | "timeout" | "canceled"=>match button {
+        .review | .timeout | .canceled=>match button {
             .adjust=>.Adjust, .save=>.Upload, _=>.Ignore,
         },
-        "uncertain" if button is .save && state.submission!="" && valid_submission(state.submission)=>.Retry,
+        .uncertain {ticket} if button is .save && ticket.submission!="" && valid_submission(ticket.submission)=>.Retry,
         _=>.Ignore,
     }
 }
 
 test "only a confirmed crop ticket permits retry without staging" {
     let state=start_crop(Rect {left:0,top:0,width:20,height:30}).state
-    state.phase="uncertain"
+    state.phase=.uncertain {ticket:CropTicket {submission:""}}
     for raw in ["null","{}",r#"{"submission":3}"#,r#"{"submission":"a/b"}"#] {
         assert crop_ticket(raw).starts_with("Crop upload not confirmed")
     }
     assert crop_action(state,.save,false) is .Ignore
     let ticket:CropTicket=std.json.decode(crop_ticket(r#"{"submission":"ticket-1"}"#))?
-    state.submission=ticket.submission
+    state.phase=.uncertain {ticket:ticket.clone()}
     assert crop_action(state,.save,false) is .Retry
     assert crop_action(state,.adjust,false) is .Ignore
-    state.phase="review"
+    state.phase=.review
     assert crop_action(state,.save,false) is .Upload
     assert crop_action(state,.save,true) is .Ignore
-    state.phase="canceled"
+    state.phase=.canceled
     assert crop_action(state,.adjust,true) is .Ignore
     assert crop_action(state,.adjust,false) is .Adjust
-    state.phase="uploading"
+    state.phase=.uploading
     assert crop_action(state,.cancel,false) is .Abort
-    state.phase="saving"
+    state.phase=.saving {ticket,retry:false}
     assert crop_action(state,.cancel,false) is .Ignore
-    state.phase="stale"
+    state.phase=.stale
     assert crop_action(state,.cancel,false) is .Close
 }
 
-@derive(std.Json)
-priv struct CropSave {
-    priv phase: str,
-    priv heading: str,
-    priv recovery: bool,
-    priv status: str,
-    priv focus: str,
-    priv delayed: bool,
-    priv controls: Vec<blood_web.Control<CropNode>>,
-    priv lock: bool,
-    priv message: str,
-}
+priv const crop_progress:str="Uploading crop…"
 
-priv fn crop_save(phase:str,reason:str) -> str {
-    std.json.encode(crop_save_view(phase,reason))
-}
-
-priv fn crop_save_view(phase:str,reason:str) -> CropSave {
-    let upload=phase=="uploading"
-    let uncertain=phase=="uncertain"
-    let retrying=phase=="retrying"
-    let saving=phase=="saving" || retrying
-    let stale=phase=="stale"
-    let message=match phase {
-        "uploading"=>"Uploading crop…",
-        "saving"=>"Upload complete. Replacing image…",
-        "retrying"=>"Confirming replacement…",
-        "canceled"=>"Upload canceled. Your post is unchanged.",
-        "timeout"=>"Upload timed out. Try again.",
-        "uncertain"=>"View the post. If it looks right, close here.",
-        "stale"=>"Post changed or is no longer available. Close and reload before editing.",
-        _=>reason.clone(),
+// A retry locks the same controls as the first write, but keeps recovery
+// visible. Derive both presentation and departure guard from the same phase.
+priv fn crop_phase(mut plan:CropUpdate,phase:CropPhase,reason:str) {
+    let upload=phase is .encoding || phase is .uploading
+    let uncertain=phase is .uncertain {..}
+    let retrying=phase is .saving {retry:true,..}
+    let saving=phase is .saving {..}
+    let stale=phase is .stale
+    let (status,message)=match phase {
+        .encoding | .uploading=>("uploading",""),
+        .saving {retry,..}=>("saving",if retry {"Confirming replacement…"} else {"Upload complete. Replacing image…"}),
+        .canceled=>("canceled","Upload canceled. Your post is unchanged."),
+        .timeout=>("timeout","Upload timed out. Try again."),
+        .uncertain {..}=>("uncertain","View the post. If it looks right, close here."),
+        .stale=>("stale","Post changed or is no longer available. Close and reload before editing."),
+        .edit=>("edit",""),
+        .checking=>("loading","Checking source image…"),
+        .review=>(if reason!="" {"error"} else {"review"},reason.clone()),
     }
-    // Lock retries like any other write, without flashing first-save labels.
+    let heading=match phase {
+        .uncertain {..}=>"Save not confirmed",
+        .saving {retry:true,..}=>"Confirming save…",
+        .stale=>"Can’t save this crop",
+        .edit | .checking=>"Edit image",
+        _=>"Review crop",
+    }
     let lock=upload || saving || stale
     let save=if uncertain {"Retry save"} else if retrying {"Retrying…"} else if upload || saving {"Saving…"} else {"Save crop"}
     let cancel=if upload {"Cancel upload"} else if uncertain || retrying || stale {"Close"} else {"Cancel"}
-    let controls:Vec<blood_web.Control<CropNode>> = [
+    let focus:Option<CropHandle> = if upload || saving {.Some(.heading)} else if stale {.Some(.cancel)}
+        else if uncertain {.Some(.post)} else if message!="" {.Some(.save)} else {.None}
+    let changes:Vec<blood_web.Control<CropHandle>> = [
         blood_web.Control {target:.save,disabled:.Some(lock),text:.Some(save)},
         blood_web.Control {target:.adjust,disabled:.Some(lock || uncertain)},
         blood_web.Control {target:.cancel,disabled:.Some(saving),text:.Some(cancel)},
-        blood_web.Control {target:.message,text:.Some(if upload {""} else {message.clone()})},
+        blood_web.Control {target:.message,text:.Some(message)},
+        blood_web.Control {target:.caption,text:.Some(heading)},
+        blood_web.Control {target:.post,inert:.Some(lock)},
     ]
-    CropSave {phase:if saving {"saving"} else {phase.clone()},
-        recovery:uncertain || retrying,
-        status:if saving {"saving"} else if phase=="review" && reason!="" {"error"} else {phase.clone()},
-        focus:if upload || saving {"heading"} else if stale {"cancel"} else if uncertain {"post"}
-            else if message!="" {"save"} else {""},
-        delayed:upload,controls,
-        heading:match phase {
-            "uncertain"=>"Save not confirmed",
-            "retrying"=>"Confirming save…",
-            "stale"=>"Can’t save this crop",
-            "edit"=>"Edit image",
-            _=>"Review crop",
-        },
-        lock,message}
+    if stale {changes.push(blood_web.Control {target:.trigger,disabled:.Some(true)})}
+    let delay=if upload {editor_timeout("progress")} else {0}
+    let prefix=if stale {"Preview · "} else {""}
+    plan.state.phase=phase.clone()
+    plan.effects.push(.Controls {changes})
+    plan.effects.push(.Phase {status,recovery:uncertain || retrying,prefix,delay})
+    if focus is .Some(target) {plan.effects.push(.Focus {target,preventScroll:target is .heading})}
 }
 
 @derive(Copy,std.Json)
@@ -226,24 +223,4 @@ test "reset leaves pan and zoom" {
     let zoom=crop_step(step.state,.Zoom,false,r)
     let overview=crop_step(zoom.state,.Out,false,r)
     assert !zoom.outDisabled && overview.state.zoom==1
-}
-
-test "pending crop retries keep their labels while protecting a submitted write" {
-    let uncertain:CropSave=std.json.decode(crop_save("uncertain",""))?
-    let retry:CropSave=std.json.decode(crop_save("retrying",""))?
-    let rejected:CropSave=std.json.decode(crop_save("review",""))?
-    assert rejected.heading=="Review crop" && !(rejected.controls[1].disabled ?? true)
-    assert retry.phase=="saving" && retry.lock && (retry.controls[1].disabled ?? false)
-    assert uncertain.heading=="Save not confirmed" && (uncertain.controls[0].text ?? "")=="Retry save"
-    assert uncertain.recovery && retry.recovery && !rejected.recovery
-    assert (retry.controls[0].text ?? "")=="Retrying…" && (retry.controls[2].text ?? "")=="Close"
-}
-
-test "failed crop delays upload feedback only" {
-    let rejected:CropSave=std.json.decode(crop_save("review","Try again"))?
-    assert rejected.status=="error" && rejected.focus=="save" && rejected.message=="Try again"
-    let upload:CropSave=std.json.decode(crop_save("uploading",""))?
-    assert upload.delayed && upload.focus=="heading" && !(upload.controls[2].disabled ?? true) && (upload.controls[3].text ?? "missing")==""
-    let write:CropSave=std.json.decode(crop_save("retrying",""))?
-    assert !write.delayed && (write.controls[2].disabled ?? false) && write.status=="saving"
 }
