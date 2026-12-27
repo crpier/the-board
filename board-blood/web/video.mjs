@@ -13,7 +13,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
   const note = player.querySelector(".player-note");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const bindings = board.plan("video-bindings", "");
-  const nodes = { player, toggle, sound, screen, retry, video, reduced, document };
+  const nodes = { player, toggle, sound, screen, retry, video, seek, reduced, document };
   const ranges = { seek, volume };
 
   const timers = {},

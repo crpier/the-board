@@ -1,7 +1,7 @@
 namespace board_blood
 
 @derive(Copy,std.Json)
-priv enum VideoNode { toggle, sound, screen, retry, video, player, document, reduced, input, window }
+priv enum VideoNode { toggle, sound, screen, retry, video, player, document, reduced, seek, input, window }
 
 @derive(Copy,std.Json,std.Eq)
 priv enum RangeTarget { seek, volume }
@@ -30,6 +30,9 @@ priv fn video_bindings() -> VideoBindings {
             blood_web.Subscription {target:.video,event:.error,action:.error},
             blood_web.Subscription {target:.video,event:.waiting,action:.waiting},
             blood_web.Subscription {target:.video,event:.timeupdate,action:.timeupdate},
+            // Native arrow steps use the input value, which can trail playback
+            // by several steps between timeupdates. Refresh before default handling.
+            blood_web.Subscription {target:.seek,event:.keydown,action:.timeupdate},
             blood_web.Subscription {target:.video,event:.durationchange,action:.durationchange},
             blood_web.Subscription {target:.video,event:.seeked,action:.seeked},
             blood_web.Subscription {target:.video,event:.volumechange,action:.volumechange},
@@ -57,4 +60,12 @@ priv fn drag_events(touch:bool) -> Vec<blood_web.Subscription<VideoNode,VideoEve
     ]
     if touch {events.push(blood_web.Subscription {target:.input,event:.pointermove,action:.moveRange})}
     events
+}
+
+test "keyboard seeking samples playback before the native range steps" {
+    let bound=false
+    for binding in video_bindings().events {
+        if binding.target is .seek && binding.event is .keydown {bound=binding.action==.timeupdate}
+    }
+    assert bound
 }
