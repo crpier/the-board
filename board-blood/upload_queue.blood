@@ -13,15 +13,84 @@ priv struct QueueTotals {
 }
 
 @derive(Copy,std.Json)
-priv enum QueueNode { bulk, mixed, jump, submit }
+priv enum QueueNode {
+    window, queue, items, count, removed, pick, picker, link, manual, heading,
+    bulk, mixed, everyone, restricted, jump, fileList, submit,
+    shareError, cleanupError, retryRead, retryClean, pending,
+}
+
+@derive(Copy,std.Json)
+priv enum QueueAction { Warn, CancelTap, Review, Public, SignedIn, Jump, Pick, Resume }
+
+@derive(std.Json)
+priv struct QueueBinding<T> { priv target:T, priv selector:str }
+
+// Resolve handles once per card. Acceptance replaces the complete editor
+// with a receipt and releases these references together with the local File.
+priv fn row_bindings() -> Vec<QueueBinding<RowNode>> {
+    [
+        QueueBinding {target:.title,selector:"input"},
+        QueueBinding {target:.select,selector:"select"},
+        QueueBinding {target:.error,selector:"[data-title-error]"},
+        QueueBinding {target:.retry,selector:"[data-retry]"},
+        QueueBinding {target:.remove,selector:"button"},
+        QueueBinding {target:.note,selector:"[role=status]"},
+        QueueBinding {target:.media,selector:"img,video"},
+        QueueBinding {target:.heading,selector:"h3"},
+    ]
+}
+
+priv fn queue_bindings() -> Vec<QueueBinding<QueueNode>> {
+    [
+        QueueBinding {target:.queue,selector:"#queue"},
+        QueueBinding {target:.items,selector:"#items"},
+        QueueBinding {target:.count,selector:"#batch-summary"},
+        QueueBinding {target:.removed,selector:"[data-removed]"},
+        QueueBinding {target:.pick,selector:"#pick"},
+        QueueBinding {target:.picker,selector:"#pick input"},
+        QueueBinding {target:.link,selector:"#manual-link"},
+        QueueBinding {target:.manual,selector:"#manual"},
+        QueueBinding {target:.heading,selector:"h1"},
+        QueueBinding {target:.bulk,selector:"#queue fieldset"},
+        QueueBinding {target:.mixed,selector:"#queue legend span"},
+        QueueBinding {target:.everyone,selector:"#queue fieldset [value=public]"},
+        QueueBinding {target:.restricted,selector:"#queue fieldset [value=hidden]"},
+        QueueBinding {target:.jump,selector:"#jump-file"},
+        QueueBinding {target:.fileList,selector:"#jump-file select"},
+        QueueBinding {target:.submit,selector:"#submit-queue"},
+        QueueBinding {target:.shareError,selector:"#share-error"},
+        QueueBinding {target:.cleanupError,selector:"#share-cleanup"},
+        QueueBinding {target:.retryRead,selector:"#share-error button"},
+        QueueBinding {target:.retryClean,selector:"#share-cleanup button"},
+        QueueBinding {target:.pending,selector:"#pending"},
+    ]
+}
+
+priv fn queue_subscriptions(handoff:bool) -> Vec<blood_web.Subscription<QueueNode,QueueAction>> {
+    let events:Vec<blood_web.Subscription<QueueNode,QueueAction>> = [
+        blood_web.Subscription {target:.window,event:.beforeunload,action:.Warn},
+        blood_web.Subscription {target:.queue,event:.pointercancel,action:.CancelTap},
+        blood_web.Subscription {target:.items,event:.input,action:.Review},
+        blood_web.Subscription {target:.everyone,event:.click,action:.Public},
+        blood_web.Subscription {target:.restricted,event:.click,action:.SignedIn},
+        blood_web.Subscription {target:.fileList,event:.change,action:.Jump},
+        blood_web.Subscription {target:.retryRead,event:.click,action:.Resume},
+        blood_web.Subscription {target:.retryClean,event:.click,action:.Resume},
+    ]
+    if !handoff {events.push(blood_web.Subscription {target:.picker,event:.change,action:.Pick})}
+    events
+}
+
+@derive(Copy,std.Json)
+priv enum SendingMode { batch, single }
 
 @derive(std.Json)
 priv struct QueueView {
     priv text:str,
     priv html:str,
-    priv pressed:str,
+    priv rebuild:bool,
     priv controls:Vec<blood_web.Control<QueueNode>> = [],
-    priv sending:str,
+    priv sending:SendingMode,
 }
 
 // Keep each count with its label when a narrow summary wraps. Only computed
@@ -37,21 +106,21 @@ priv fn queue_phrase(mut view:QueueView,label:str,attention:bool) {
     view.html.push("<span$style>$label</span>")
 }
 
-priv fn queue_view(total:QueueTotals,handoff:bool,cards:u64) -> QueueView {
+priv fn queue_view(total:QueueTotals,handoff:bool,cards:u64,options:u64) -> QueueView {
     let ready=total.ready
     let blocked=total.rows-ready
     let view=QueueView {
-        text:"",html:"",pressed:"",
-        sending:if ready>1 {"batch"} else {"single"},
+        text:"",html:"",rebuild:total.rows>=3 && (options==0 || options-1!=cards),
+        sending:if ready>1 {.batch} else {.single},
     }
-    if total.adjustable>0 {
-        if total.privateChoices==total.adjustable {view.pressed="hidden"}
-        else if total.privateChoices==0 {view.pressed="public"}
-    }
+    let restricted=total.adjustable>0 && total.privateChoices==total.adjustable
+    let everyone=total.adjustable>0 && total.privateChoices==0
     let publish=if total.rows>1 {"Publish $ready"} else {"Publish"}
     view.controls=[
         blood_web.Control {target:.bulk,hidden:.Some(total.adjustable==0 || total.rows<2)},
-        blood_web.Control {target:.mixed,hidden:.Some(view.pressed!="")},
+        blood_web.Control {target:.mixed,hidden:.Some(restricted || everyone)},
+        blood_web.Control {target:.everyone,ariaPressed:.Some(everyone)},
+        blood_web.Control {target:.restricted,ariaPressed:.Some(restricted)},
         blood_web.Control {target:.jump,hidden:.Some(total.rows<3)},
         blood_web.Control {target:.submit,hidden:.Some(ready==0),text:.Some(publish)},
     ]
@@ -73,12 +142,12 @@ priv fn queue_view(total:QueueTotals,handoff:bool,cards:u64) -> QueueView {
 
 test "empty handoffs distinguish no files from visible receipts" {
     let total=QueueTotals {rows:0,ready:0,hidden:0,accepted:0,adjustable:0,privateChoices:0}
-    assert queue_view(total,true,0).text.starts_with("No pending files")
-    assert queue_view(total,true,1).text==""
-    assert queue_view(total,false,0).text==""
+    assert queue_view(total,true,0,0).text.starts_with("No pending files")
+    assert queue_view(total,true,1,0).text==""
+    assert queue_view(total,false,0,0).text==""
     total.rows=1
     total.accepted=1
-    let cleanup=queue_view(total,true,1)
+    let cleanup=queue_view(total,true,1,0)
     assert cleanup.text=="Local cleanup pending"
     for node in cleanup.controls {
         if node.target is .bulk || node.target is .submit {assert node.hidden is .Some(true)}
@@ -95,8 +164,11 @@ priv fn transfer_view(args:Vec<str>) -> str {
     let percent=std.num.parse_u64(args[1]) ?? 0
     let label=if percent==0 {"Uploading…"} else if percent>=100 {"Confirming…"} else {"Uploading $percent%"}
     let summary=if args[3]=="" || (percent!=0 && percent<100) {""} else {
-        let event=if percent==0 {"send"} else {"confirm"}
-        transfer_progress(["transfer-progress",args[2].clone(),args[3].clone(),event])
+        let index=std.num.parse_u64(args[2]) ?? 0
+        let total=std.num.parse_u64(args[3]) ?? 0
+        if index>=total {"Uploading…"}
+        else if percent==0 {"Uploading ${index+1} of $total…"}
+        else {"Confirming ${index+1} of $total…"}
     }
     std.json.encode(TransferView {label,summary})
 }
@@ -112,12 +184,11 @@ test "transfer feedback distinguishes a draft from a batch awaiting confirmation
     args[1]="50"
     let progress:TransferView=std.json.decode(transfer_view(args))?
     assert progress.label=="Uploading 50%" && progress.summary==""
+    let chunk:TransferView=std.json.decode(transfer_view(["transfer-view","0","128","257"]))?
+    assert chunk.summary=="Uploading 129 of 257…"
     assert draft_preview("video/webm").html.contains("playsinline")
     assert preview_media("image/png","<name>").contains("&lt;name&gt;")
 }
-
-@derive(Copy,std.Json)
-priv enum UploadNode { pick, link, manual, heading }
 
 // Each UTF-16 code unit contributes at least one UTF-8 byte. One extra
 // unit is enough to detect overflow without copying unbounded input.
@@ -128,15 +199,17 @@ priv struct UploadMount {
     priv titleUnits:u64,
     priv bindings:Option<DraftMount>,
     priv fallback:str,
-    priv focusError:str,
-    priv lock:str=r#"#draft [value="publish"], #queue :is(input,button,select)"#,
+    priv nodes:Vec<QueueBinding<QueueNode>>,
+    priv editor:Vec<QueueBinding<RowNode>>,
+    priv subscriptions:Vec<blood_web.Subscription<QueueNode,QueueAction>>,
+    priv shareKeys:Vec<str> = ["share","shared"],
     priv settle:CardMotion,
     priv highlight:CardMotion,
-    priv controls:Vec<blood_web.Control<UploadNode>>,
+    priv controls:Vec<blood_web.Control<QueueNode>>,
 }
 
 priv fn batch_limits(handoff:bool) -> str {
-    let controls:Vec<blood_web.Control<UploadNode>> = [
+    let controls:Vec<blood_web.Control<QueueNode>> = [
         blood_web.Control {target:.pick,hidden:.Some(handoff)},
         blood_web.Control {target:.manual,hidden:.Some(handoff)},
         blood_web.Control {target:.link,hidden:.Some(!handoff)},
@@ -152,7 +225,7 @@ priv fn batch_limits(handoff:bool) -> str {
         bindings:if handoff {.None} else {.Some(draft_bindings())},
         controls,titleUnits:title_bytes+1,
         fallback:if handoff {"#manual-link"} else {"#pick input"},
-        focusError:r#"[data-phase="error"] a, [data-retry]:not([hidden]), [data-cleanup]"#,
+        nodes:queue_bindings(),editor:row_bindings(),subscriptions:queue_subscriptions(handoff),
     })
 }
 
@@ -181,6 +254,10 @@ priv fn jump_files(args:Vec<str>) -> str {
 test "phone mounts and jump options use card positions, including prior receipts" {
     let mount:UploadMount=std.json.decode(batch_limits(true))?
     assert mount.fallback=="#manual-link" && mount.rows==batch_rows && mount.titleUnits==301
+    for event in mount.subscriptions {assert !(event.action is .Pick)}
+    let total=QueueTotals {rows:3}
+    assert !queue_view(total,true,4,5).rebuild
+    assert queue_view(total,true,4,4).rebuild
     let first=jump_files(["jump-files","0","129","<first>"])
     assert first.contains("Choose from 129 files") && first.contains("1 · &lt;first&gt;")
     let last=jump_files(["jump-files","128","129","final"])
@@ -200,6 +277,7 @@ priv struct QueueSession {
     priv handoff:bool,
     priv inbox:InboxPhase = .Ready,
     priv phase:QueuePhase = .Review,
+    priv tracking:bool=false,
 }
 
 @derive(std.Json)
@@ -207,7 +285,7 @@ priv enum QueueEvent {
     Inspect,
     Submit,
     Retry {submission:str, invalid:bool},
-    Finish,
+    Finish {restore:bool},
     Resume,
     read {value:u64},
     clean {value:bool},
@@ -221,10 +299,25 @@ priv struct QueueInput {
     priv entries:u64,
     priv busy:bool,
     priv warn:bool,
+    priv focus:QueueFocus = QueueFocus {},
 }
 
 @derive(Copy,std.Json)
-priv enum MergeCommand { Phone, Manual }
+priv struct QueueFocus { priv inside:bool=false, priv card:bool=false }
+
+@derive(Copy,std.Json)
+priv enum QueueEffect { read, clean }
+
+@derive(std.Json)
+priv enum QueueCommand {
+    Watch {manualLink:bool},
+    Phone,
+    Manual,
+    Refresh,
+    FocusTitle,
+    Unlock,
+    Reveal {source:str,failed:str,receipt:str},
+}
 
 @derive(std.Json)
 priv struct QueueUpdate {
@@ -232,21 +325,51 @@ priv struct QueueUpdate {
     priv busy:bool,
     priv allow:bool,
     priv warn:bool,
-    priv focusTitle:bool=false,
     priv cancellable:bool=true,
-    priv start:bool=false,
-    priv merge:Option<MergeCommand> = .None,
     priv sending:bool=false,
-    priv inert:bool=false,
-    priv readFailed:bool=false,
-    priv cleanupFailed:bool=false,
-    priv effect:str="",
+    priv lock:Option<str> = .None,
+    priv controls:Vec<blood_web.Control<QueueNode>> = [],
+    priv commands:Vec<QueueCommand> = [],
+    priv effect:Option<QueueEffect> = .None,
+}
+
+priv fn QueueUpdate.inbox_controls(mut plan:QueueUpdate,failed:bool) {
+    let unreadable=plan.state.inbox is .Unreadable
+    let inert=plan.state.handoff && !(plan.state.inbox is .Ready)
+    plan.controls=[
+        blood_web.Control {target:.queue,inert:.Some(inert)},
+        blood_web.Control {target:.shareError,hidden:.Some(!unreadable)},
+        blood_web.Control {target:.cleanupError,hidden:.Some(!failed)},
+    ]
+    if unreadable {plan.controls.push(blood_web.Control {target:.pending,hidden:.Some(true)})}
 }
 
 priv fn QueueUpdate.merge_snapshot(mut plan:QueueUpdate,failed:bool) {
     plan.state.inbox=.Ready
-    plan.merge=if plan.state.handoff {.Some(.Phone)} else {.Some(.Manual)}
-    plan.cleanupFailed=failed
+    plan.inbox_controls(failed)
+    if plan.state.handoff {
+        plan.commands.push(.Phone)
+        if plan.state.phase is .Review {plan.commands.push(.Refresh)}
+    } else {plan.commands.push(.Manual)}
+}
+
+// Move focus off the submit button before taking its native disabled lock.
+// A retry uses its own live region and must not steal focus on completion.
+priv fn QueueUpdate.start(mut plan:QueueUpdate,phase:QueuePhase,focus:QueueFocus) {
+    plan.state.phase=phase.clone()
+    plan.state.tracking=focus.inside
+    plan.lock=.Some(r#"#draft [value="publish"], #queue :is(input,button,select)"#)
+    if focus.inside && !focus.card {plan.controls.push(blood_web.Control {target:.count,focus:.Some(true)})}
+}
+
+priv fn QueueUpdate.finish(mut plan:QueueUpdate,restore:bool) {
+    plan.state.phase=.Review
+    plan.commands=[.Unlock,.Refresh]
+    if restore && plan.state.tracking {
+        let failed=r#"[data-phase="error"] a, [data-retry]:not([hidden]), [data-cleanup]"#
+        plan.commands.push(.Reveal {source:"$failed, a",failed,receipt:"a"})
+    }
+    plan.state.tracking=false
 }
 
 priv fn queue_update(input:QueueInput) -> QueueUpdate {
@@ -255,28 +378,27 @@ priv fn queue_update(input:QueueInput) -> QueueUpdate {
     let available=state.phase is .Review && !input.busy && (!state.handoff || state.inbox is .Ready)
     match input.event {
         .Inspect=>(),
-        .Submit if available=>{
-            plan.start=true
-            plan.state.phase=.Publish
-        },
-        .Retry {invalid:true,..} if available=>plan.focusTitle=true,
+        .Submit if available=>plan.start(.Publish,input.focus),
+        .Retry {invalid:true,..} if available=>plan.commands.push(.FocusTitle),
         .Retry {submission,..} if available && submission!=""=>{
-            plan.start=true
-            plan.state.phase=.Retry {submission:submission.clone()}
+            plan.start(.Retry {submission:submission.clone()},input.focus)
         },
-        .Finish=>plan.state.phase=.Review,
+        .Finish {restore} if !(state.phase is .Review)=>plan.finish(restore),
         .Resume=>{
             plan.state.inbox=.Reading
-            plan.effect="read"
+            plan.inbox_controls(false)
+            plan.controls.push(blood_web.Control {target:.removed,text:.Some("")})
+            plan.commands.push(.Watch {manualLink:state.handoff})
+            plan.effect=.Some(.read)
         },
         .Failure {..} if state.inbox is .Reading=>{
             plan.state.inbox=.Unreadable
-            plan.readFailed=true
+            plan.inbox_controls(false)
         },
         .read {value:cleanup} if state.inbox is .Reading=>{
             if cleanup==0 {plan.merge_snapshot(false)} else {
                 plan.state.inbox=.Cleaning
-                plan.effect="clean"
+                plan.effect=.Some(.clean)
             }
         },
         .clean {value:failed} if state.inbox is .Cleaning=>plan.merge_snapshot(failed),
@@ -285,7 +407,6 @@ priv fn queue_update(input:QueueInput) -> QueueUpdate {
     }
     let sending=!(plan.state.phase is .Review)
     plan.sending=sending
-    plan.inert=state.handoff && !(plan.state.inbox is .Ready)
     plan.busy=sending || input.busy
     plan.allow=!plan.busy
     plan.warn=sending || input.warn || !state.handoff && input.entries>0
@@ -303,29 +424,40 @@ test "phone reads fail closed and wait for cleanup without unlocking a running r
     input.state=queue_update(input).state
     input.event=.Failure {message:"unavailable"}
     let failure=queue_update(input)
-    assert failure.readFailed && failure.inert && !failure.warn
+    assert failure.state.inbox is .Unreadable && !failure.warn
+    assert failure.controls[0].inert is .Some(true) && failure.controls[3].hidden is .Some(true)
     input.state=failure.state
     input.event=submit.clone()
-    assert !queue_update(input).start
+    assert queue_update(input).lock.is_none()
     input.event=.Resume
     input.state=queue_update(input).state
     input.event=.read {value:2}
     let cleanup=queue_update(input)
-    assert cleanup.effect=="clean" && cleanup.merge.is_none()
+    assert cleanup.effect is .Some(.clean) && cleanup.commands.is_empty()
     input.state=cleanup.state
     input.event=.clean {value:true}
     let merged=queue_update(input)
-    assert merged.merge is .Some(.Phone) && merged.cleanupFailed && !merged.inert
+    assert merged.commands[0] is .Phone && merged.commands[1] is .Refresh
+    assert merged.controls[2].hidden is .Some(false) && merged.controls[0].inert is .Some(false)
     input.state=merged.state
     input.event=submit
+    input.focus=QueueFocus {inside:true,card:true}
     let sending=queue_update(input)
-    assert sending.start && sending.busy && sending.warn
+    assert sending.lock.is_some() && sending.busy && sending.warn && sending.controls.is_empty()
     input.state=sending.state
-    assert !queue_update(input).start
+    assert queue_update(input).lock.is_none()
     input.event=.Resume
-    assert queue_update(input).busy
-    input.event=.Finish
-    assert !queue_update(input).warn
+    let remount=queue_update(input)
+    assert remount.busy
+    input.state=remount.state
+    input.event=.read {value:0}
+    let receipt=queue_update(input)
+    assert receipt.commands.len()==1 && receipt.commands[0] is .Phone
+    input.state=receipt.state
+    input.event=.Finish {restore:true}
+    let finished=queue_update(input)
+    assert !finished.warn && finished.commands[0] is .Unlock
+    assert finished.commands[1] is .Refresh && finished.commands[2] is .Reveal
 }
 
 test "manual picks warn while idle and keep the draft lock across inbox reads" {
@@ -333,9 +465,17 @@ test "manual picks warn while idle and keep the draft lock across inbox reads" {
     input.state=queue_update(input).state
     input.event=.Submit
     let locked=queue_update(input)
-    assert locked.busy && locked.warn && !locked.start
+    assert locked.busy && locked.warn && locked.lock.is_none()
     input.busy=false
-    assert queue_update(input).start
+    input.focus.inside=true
+    let sending=queue_update(input)
+    assert sending.lock.is_some() && sending.controls[0].focus is .Some(true)
     input.event=.read {value:0}
-    assert queue_update(input).merge is .Some(.Manual)
+    assert queue_update(input).commands[0] is .Manual
+    input.state=sending.state
+    input.event=.Finish {restore:false}
+    let moved=queue_update(input)
+    assert moved.commands.len()==2 && moved.commands[1] is .Refresh
+    input.state=moved.state
+    assert queue_update(input).commands.is_empty()
 }
