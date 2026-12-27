@@ -129,10 +129,15 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
   }
 
   function audio(action, level = video.volume) {
-    const muted = action === "init" ? preference("audio") !== "on" : video.muted;
-
     const plan = JSON.parse(
-      board("sound", action, String(level), String(muted), preference("video-volume") ?? ""),
+      board(
+        "sound",
+        action,
+        String(level),
+        String(video.muted),
+        preference("video-volume") ?? "",
+        preference("audio") ?? "",
+      ),
     );
 
     label(sound, plan);
@@ -177,6 +182,8 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
       player.append(cue);
     }
 
+    // Apply sound inside the gesture, before play() spends the activation.
+    if (video.paused) audio("play");
     togglePlayback();
     progress();
   };

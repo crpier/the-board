@@ -636,7 +636,10 @@ APIs drive playback. `playback.blood` tracks the owner and attempt number
 for each mounted list. Keyboard selection (including a still image) or
 explicit playback holds priority until scrolling. An audible autoplay
 rejection can retry muted once; a later pause, owner change or page exit
-invalidates that retry. Explicit Play preserves the selected sound setting.
+invalidates that retry. Pause never changes sound. Play on the picture or
+transport enables session audio before playback unless the viewer explicitly
+muted or set volume to zero. Reload clears an active sound grant without
+turning default muted autoplay into an explicit mute.
 Appending results binds only the new cards. Existing players keep their
 playback position, pending play attempt and explicit pause through pagination.
 Blood selects the clipboard operation and checks the current media identity

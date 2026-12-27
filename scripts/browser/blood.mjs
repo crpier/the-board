@@ -2227,6 +2227,15 @@ try {
     );
     const video = page.locator("video");
     await page.waitForFunction(() => document.querySelector("video")?.paused === false);
+    const playbackState = (player) => player.evaluate((v) => [v.paused, v.muted]);
+    assert.deepEqual(await playbackState(video), [false, true]);
+    await video.click();
+    assert.deepEqual(await playbackState(video), [true, true]);
+    await video.click();
+    assert.deepEqual(await playbackState(video), [false, false]);
+    await page.getByRole("button", { name: "Mute", exact: true }).click();
+    await video.dblclick();
+    assert.deepEqual(await playbackState(video), [false, true]);
     await page.getByRole("button", { name: "Pause", exact: true }).click();
     const seek = page.getByRole("slider", { name: "Seek" });
     await page.waitForFunction(() => {
@@ -2316,6 +2325,8 @@ try {
     );
     await page.goto(`${root}/`);
     const levels = page.getByRole("slider", { name: "Volume" });
+    await page.waitForFunction(() => document.querySelector("video")?.paused === false);
+    assert.deepEqual(await playbackState(video.first()), [false, false]);
     await levels.first().focus();
     const playButtons = page.locator('.transport [value="play"]');
     assert.equal(await playButtons.last().getAttribute("aria-description"), "Two blue birds");
@@ -2415,6 +2426,7 @@ try {
       .nth(1)
       .evaluate((video) => video.scrollIntoView({ block: "center" }));
     await onlyPlaying(1);
+    assert.deepEqual(await playbackState(video.nth(1)), [false, false]);
     await page.goto(`${root}/upload`);
     await page.locator("#pick input").setInputFiles("public/pwa-192.png");
     await page.getByText("1 ready · 1 public").waitFor();

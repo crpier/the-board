@@ -16,4 +16,9 @@ export function preference(key, value) {
   }
 }
 
-if (performance.getEntriesByType("navigation")[0]?.type === "reload") preference("audio", "off");
+// Reload drops audible autoplay permission, not a deliberate mute.
+if (
+  performance.getEntriesByType("navigation")[0]?.type === "reload" &&
+  preference("audio") === "on"
+)
+  preference("audio", "");

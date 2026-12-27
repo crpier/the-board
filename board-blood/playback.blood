@@ -251,19 +251,22 @@ priv struct Sound {
     priv icon: str,
 }
 
-priv fn sound_plan(action:str, raw:str, muted:bool, saved:str) -> Sound {
+priv fn sound_plan(action:str, raw:str, muted:bool, saved:str, session:str) -> Sound {
     let remembered=std.num.parse_f64(saved) ?? 0.75
     if !(remembered>=0.0 && remembered<=1.0) {remembered=0.75}
     let level=if action=="init" {remembered} else {std.num.parse_f64(raw) ?? remembered}
     if !(level>=0.0 && level<=1.0) {level=remembered}
-    let silent=muted || level==0.0
+    let silent=level==0.0 || (if action=="init" {session!="on"} else {muted})
+    // Muted autoplay is not a request for silence. Explicit mute and zero volume are.
+    let activate=action=="play" && muted && level>0.0 && session!="off"
+    if activate {silent=false}
     if action=="toggle" {
         if level==0.0 {level=0.75}
         silent= !silent
     } else if action=="volume" {silent=level==0.0}
     // The browser also emits volumechange after programmatic mute changes.
     // Only explicit input changes session consent; propagate a new level once.
-    let explicit=action=="toggle" || action=="volume"
+    let explicit=activate || action=="toggle" || action=="volume"
     let percent=(level*100.0+0.5).to_u64()
     Sound {level,muted:silent,apply:explicit || action=="init",share:action!="preview" && level!=remembered,
         preference:if !explicit {""} else if silent {"off"} else {"on"},
@@ -272,18 +275,29 @@ priv fn sound_plan(action:str, raw:str, muted:bool, saved:str) -> Sound {
         label:if silent {"Unmute"} else {"Mute"},icon:if silent {"muted"} else if level<=0.5 {"quiet"} else {"loud"}}
 }
 
+test "Play enables sound after muted autoplay but respects a deliberate mute or zero volume" {
+    let start=sound_plan("init","1",true,"0.4","")
+    assert start.muted && start.preference==""
+    let play=sound_plan("play","0.4",true,"0.4","")
+    assert play.apply && !play.muted && play.preference=="on" && play.level==0.4
+    assert !sound_plan("init","1",true,"0.4",play.preference).muted
+    assert !sound_plan("play","0.4",true,"0.4","off").apply
+    assert !sound_plan("play","0",true,"0","").apply
+    assert sound_plan("play","0.4",true,"0.4","on").apply
+}
+
 test "zero volume restores the session default; a positive slider enables audio" {
-    let preview=sound_plan("preview","0.5",true,"0.75")
+    let preview=sound_plan("preview","0.5",true,"0.75","")
     assert !preview.apply && !preview.share && preview.preference=="" && preview.feedback=="Release to unmute · 50%"
-    let restored=sound_plan("toggle","0",true,"0")
+    let restored=sound_plan("toggle","0",true,"0","")
     assert restored.level==0.75 && !restored.muted && restored.preference=="on" && restored.share
-    assert sound_plan("volume","0.1",true,"").label=="Mute"
-    assert sound_plan("toggle","0.1",false,"").muted
-    let init=sound_plan("init","1",true,"0.4")
+    assert sound_plan("volume","0.1",true,"","").label=="Mute"
+    assert sound_plan("toggle","0.1",false,"","").muted
+    let init=sound_plan("init","1",true,"0.4","")
     assert init.apply && !init.share && init.level==0.4 && init.preference==""
-    let echo=sound_plan("sync","0.4",true,"0.4")
+    let echo=sound_plan("sync","0.4",true,"0.4","")
     assert !echo.apply && !echo.share && echo.preference==""
-    let external=sound_plan("sync","0.2",false,"0.4")
+    let external=sound_plan("sync","0.2",false,"0.4","")
     assert !external.apply && external.share && external.preference==""
 }
 
