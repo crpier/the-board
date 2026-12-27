@@ -3,15 +3,14 @@ import boundary from "./server/boundary.json" with { type: "json" };
 
 const fail = (status) => new Response(null, { status });
 
-const json = (data) => Response.json(data, { headers: { "Cache-Control": "private, no-store" } });
-
-class SearchError extends Error {}
-
 export function statement(db, board, action, values) {
   const raw = board("statement", action, values.q ?? "", values.tags ?? "", values.ai_tags ?? "");
 
-  if (!raw.startsWith("{")) throw new SearchError(raw);
-  const { sql, slots, ...plan } = JSON.parse(raw);
+  if (!raw.startsWith("{")) throw Error(raw);
+  return bind(db, JSON.parse(raw), values);
+}
+
+function bind(db, { sql, slots, ...plan }, values) {
   const bindings = { submission: null, ...values, ...plan, boundary };
 
   if (plan.action === "template") bindings.digest ??= null;
@@ -72,100 +71,70 @@ export async function handle(request, env, board, user, context) {
   const query = (action, data) =>
     statement(env.DB, board, action, { ...data, viewer, now: Date.now() });
 
-  const route = board("resource", request.method, pathname, searchParams.has("v"));
-
-  if (route === "missing") return fail(404);
-  const resource = JSON.parse(route);
-  const action = resource.key;
-
-  if (resource.operation === "meme" || resource.operation === "preview-head") {
-    const headers = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" };
-    const app = URL.parse(env.APP_ORIGIN ?? "")?.origin ?? "";
-    const target = board("preview-target", origin, env.LEGACY_SHARE_ORIGIN ?? "", app);
-
-    if (target === "invalid") return fail(503);
-
-    if (resource.operation === "preview-head") return new Response(null, { headers });
-    const id = resource.key;
-
+  const route = board.plan(
+    "http",
+    JSON.stringify({
+      method: request.method,
+      path: pathname,
+      viewer,
+      admin,
+      origin,
+      legacy: env.LEGACY_SHARE_ORIGIN ?? "",
+      app: URL.parse(env.APP_ORIGIN ?? "")?.origin ?? "",
+      optimized: Boolean(env.OPTIMIZER),
+      length: request.headers.get("Content-Length") ?? "",
+      versioned: searchParams.has("v"),
+      q: searchParams.get("q") ?? "",
+      format: searchParams.get("type") ?? "",
+      cursor: searchParams.get("cursor") ?? "",
+      id: searchParams.get("id") ?? "",
+    }),
+  );
+  if (!route.effect) return fail(route.status);
+  if (route.effect === "media") return media(request, env, query, board, route.resource);
+  if (route.effect === "preview") {
+    const { id, target, headers } = route;
+    if (route.head) return new Response(null, { headers });
     const [row, html] = await Promise.all([
       id ? query("unfurl", { id }).first() : null,
       target === "shell" ? env.ASSETS.fetch(new URL("/", request.url).href) : null,
     ]);
-
     const meta = board(
       "unfurl",
       row?.title || "",
       row?.kind || "",
-      target === "shell" ? origin : app,
+      route.origin,
       id,
       row?.revision ?? "",
       target,
     );
-
-    if (!html) return new Response(meta, { headers });
-    const body = (await html.text()).replace("<title>The Board</title>", () => meta);
-
+    const body = html ? (await html.text()).replace("<title>The Board</title>", () => meta) : meta;
     return new Response(body, { headers });
   }
-
-  if (resource.operation !== "api") return media(request, env, query, board, resource);
-  const policy = board("policy", request.method, action, viewer, admin);
-
-  if (/^4\d\d$/.test(policy)) return fail(Number(policy));
-
-  if (policy === "static")
-    return json({
-      viewer,
-      admin,
-      rows: [],
-      draftScope: action === "upload" ? env.DRAFT_SCOPE : undefined,
-    });
-
-  if (policy === "read") {
-    const { secondary, ...requestData } = board.plan(
-      "read-plan",
-      action,
-      ...["q", "type", "cursor", "id"].map((name) => searchParams.get(name) || ""),
+  if (route.effect === "read") {
+    const { status, headers, error, params, draft, group } = route;
+    if (error) return Response.json({ viewer, admin, error }, { status, headers });
+    const statements = route.statements.map((plan) =>
+      bind(env.DB, plan, { ...params, viewer, now: Date.now() }),
     );
-
-    try {
-      const primary = query(action, requestData);
-
-      if (secondary) {
-        const [posts, creators] = await env.DB.batch([primary, query(secondary, requestData)]);
-
-        const people =
-          secondary === "people"
-            ? board.plan("search-people", JSON.stringify(creators.results))
-            : creators.results;
-
-        return json({ viewer, admin, rows: posts.results, people });
-      }
-
-      const { results } = await primary.all();
-
-      return json({ viewer, admin, rows: results });
-    } catch (error) {
-      if (error instanceof SearchError)
-        return Response.json(
-          { viewer, admin, error: error.message },
-          { status: 400, headers: { "Cache-Control": "private, no-store" } },
-        );
-      throw error;
-    }
+    const [posts, creators] =
+      statements.length > 1 ? await env.DB.batch(statements) : [await statements[0]?.all()];
+    const people = group
+      ? board.plan("search-people", JSON.stringify(creators.results))
+      : creators?.results;
+    return Response.json(
+      {
+        viewer,
+        admin,
+        rows: posts?.results ?? [],
+        people,
+        draftScope: draft ? env.DRAFT_SCOPE : undefined,
+      },
+      { status, headers },
+    );
   }
 
-  const rawPlan = board(
-    "write-plan",
-    action,
-    policy,
-    Boolean(env.OPTIMIZER),
-    request.headers.get("Content-Length") ?? "",
-  );
-
-  if (rawPlan === "413") return fail(413);
-  const plan = JSON.parse(rawPlan);
+  const { action, policy, plan } = route;
   let form;
 
   try {
@@ -194,7 +163,7 @@ export async function handle(request, env, board, user, context) {
 
   let command = board.plan(
     "prepare-write",
-    rawPlan,
+    JSON.stringify(plan),
     action,
     viewer,
     policy,

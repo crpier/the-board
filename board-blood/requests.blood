@@ -7,7 +7,10 @@ priv fn worker_route(args:Vec<str>) -> str {
     // A share that reached the server missed the device's receiver.
     // Never open the body, authenticate the sender or redirect to a form.
     if path=="/share-target" {
-        return r#"{"status":503,"message":"Share not saved. Open The Board once in Chrome, then share again. No files were published."}"#
+        let message=if method=="HEAD" {"null"} else {
+            std.json.encode("Share not saved. Open The Board once in Chrome, then share again. No files were published.")
+        }
+        return r#"{"status":503,"message":@message,"headers":{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}}"#.replace("@message",message)
     }
     if method=="POST" && args[3]!="true" {return "403"}
     if path=="/login" || path=="/callback" {return if method=="GET" {"google"} else {"405"}}
@@ -125,16 +128,19 @@ priv struct ReadPlan { priv q: str, priv secondary: str, priv id: str, priv curs
 
 priv fn read_plan(args:Vec<str>) -> str {
     if args.len()!=6 {return "invalid"}
-    let q=args[2].clone()
-    if args[1]=="search" && args[3]!="" {
+    std.json.encode(read_parameters(args[1],args[2],args[3],args[4],args[5]))
+}
+
+priv fn read_parameters(action:str,term:str,format:str,cursor:str,id:str) -> ReadPlan {
+    let q=term.clone()
+    if action=="search" && format!="" {
         if q!="" {q.push(" ")}
-        q.push("type:${args[3]}")
+        q.push("type:${format}")
     }
     let secondary=""
-    if args[1]=="profile" && args[4]=="" {secondary="profile-header"}
-    if args[1]=="search" && args[4]=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
-    let id=args[5].clone()
-    std.json.encode(ReadPlan {q,secondary,id,cursor:args[4].clone()})
+    if action=="profile" && cursor=="" {secondary="profile-header"}
+    if action=="search" && cursor=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
+    ReadPlan {q,secondary,id:id.clone(),cursor:cursor.clone()}
 }
 
 priv fn display_tags(raw:str) -> str {
@@ -298,12 +304,9 @@ test "write plans preserve crop identity and only stage ordinary posts" {
 }
 
 // Host callbacks only run after the operation is selected from this closed list.
-priv fn request_policy(args: Vec<str>) -> str {
-    if args.len() != 5 { return "404" }
-    let action = args[2]
-    let guest = args[3] == ""
-    let moderator = args[4] == "1"
-    if args[1] == "GET" || args[1] == "HEAD" {
+priv fn request_policy(method:str,action:str,viewer:str,moderator:bool) -> str {
+    let guest=viewer==""
+    if method == "GET" || method == "HEAD" {
         return match action {
             "about" | "viewer" => "static",
             "upload" => if guest { "401" } else { "static" },
@@ -314,7 +317,7 @@ priv fn request_policy(args: Vec<str>) -> str {
             _ => "404",
         }
     }
-    if args[1] != "POST" { return "405" }
+    if method != "POST" { return "405" }
     if guest { return "401" }
     match action {
         "publish" => "publish",
@@ -344,8 +347,6 @@ priv fn validate_fields(action:str,fields:WriteFields) -> str {
 
 test "internal SQL operations are never exposed over HTTP" {
     for action in ["source", "limit-edit", "people", "media", "base"] {
-        let payload = "[\"policy\",\"GET\",\"$action\",\"user\",\"1\"]"
-        let args: Vec<str> = std.json.decode(payload)?
-        assert request_policy(args) == "404"
+        assert request_policy("GET",action,"user",true) == "404"
     }
 }

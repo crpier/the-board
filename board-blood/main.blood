@@ -19,18 +19,16 @@ pub fn server(input:[u8]) -> str {
     let args: Vec<str> = std.json.decode(text) ?? []
     if args.len() < 2 { return "" }
     match args[0] {
-        "preview-target" => preview_target(args),
+        "http" => http_plan(args[1]),
         "still-policy" => std.json.encode(still_policy()),
         "unfurl" => if args.len()==7 { unfurl(args) } else { "" },
         "query" => query(args[1]),
         "statement" => if args.len()==5 {statement_plan(args[1],args[2],if args[1]=="correct" {args[4].clone()} else {args[3].clone()})} else {""},
-        "policy" => request_policy(args),
         "worker" => worker_route(args),
         "login-destination" => login_destination(args[1]),
         "registration" => registration(args),
         "cookies" => if args[1]=="session" {session_cookie} else {cookie_plan(args[1])},
         "sign-in" => sign_in(args[1]),
-        "resource" => resource(args),
         "storage-delivery" => storage_delivery(args),
         "search-people" => search_people(args[1]) ?? "invalid",
         "comparison-writes" => comparison_writes(args),
@@ -40,7 +38,6 @@ pub fn server(input:[u8]) -> str {
         "media-read" => media_read(args),
         "requested-bytes" => if args.len()==3 {std.json.encode(requested_bytes(std.num.parse_u64(args[1]) ?? 0,args[2]))} else {"invalid"},
         "read-plan" => read_plan(args),
-        "write-plan" => write_plan(args),
         "stored-bytes" => stored_bytes(args),
         "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
         "index-fields" => if args.len()==3 {index_fields(args[1],args[2])} else {"invalid"},

@@ -25,16 +25,8 @@ export default {
     );
 
     if (operation.startsWith("{")) {
-      const { status, message } = JSON.parse(operation);
-
-      return new Response(request.method === "HEAD" ? null : message, {
-        status,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-        },
-      });
+      const { message, ...init } = JSON.parse(operation);
+      return new Response(message, init);
     }
 
     if (operation === "google") return google(request, env, board);

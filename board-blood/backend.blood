@@ -47,17 +47,24 @@ priv struct StatementPlan {
 }
 
 priv fn statement_plan(action:str,q:str,tags:str) -> str {
+    match plan_statement(action,q,tags) {
+        .Ok(plan)=>std.json.encode(plan),
+        .Err(reason)=>reason,
+    }
+}
+
+priv fn plan_statement(action:str,q:str,tags:str) -> Result<StatementPlan,str> {
     let plan=StatementPlan {action:action.clone(),terms:"",names:"",tag_values:"",format_filter:""}
     match action {
         "authors"=>{
             let prefix=if q.starts_with("@") {q[1..q.len()].clone()} else {q.clone()}
             plan.names=parse_terms(prefix.replace(":"," ").replace("\""," "),true)
-            if !plan.names.starts_with("[") {return plan.names}
+            if !plan.names.starts_with("[") {return .Err(plan.names)}
         },
         "publish" | "edit" | "stage" | "resume-publish" | "resume-stage" | "index-success" | "correct" => {plan.tag_values=canonical_tags(tags)},
         "search" | "people" => {
             plan.names=parse_terms(q,true)
-            if !plan.names.starts_with("[") {return plan.names}
+            if !plan.names.starts_with("[") {return .Err(plan.names)}
             if action=="search" {
                 plan.format_filter=only_format(plan.names)
                 if plan.format_filter!="" {
@@ -65,7 +72,7 @@ priv fn statement_plan(action:str,q:str,tags:str) -> str {
                     return prepare_statement(move plan)
                 }
                 plan.terms=parse_search(q)
-                if !plan.terms.starts_with("[") {return plan.terms}
+                if !plan.terms.starts_with("[") {return .Err(plan.terms)}
                 if plan.terms=="[]" {plan.action="feed"}
             }
         },
@@ -74,13 +81,13 @@ priv fn statement_plan(action:str,q:str,tags:str) -> str {
     prepare_statement(move plan)
 }
 
-priv fn prepare_statement(move plan:StatementPlan) -> str {
+priv fn prepare_statement(move plan:StatementPlan) -> Result<StatementPlan,str> {
     let source=query(plan.action)
-    if source.is_empty() {return ""}
+    if source.is_empty() {return .Err("")}
     let template=blood_web.d1_template(source)
     plan.sql=std.mem.take(mut template.sql)
     plan.slots=std.mem.take(mut template.slots)
-    std.json.encode(plan)
+    .Ok(plan)
 }
 
 test "D1 binding order follows the resolved query, never search text" {

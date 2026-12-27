@@ -3,28 +3,25 @@ namespace board_blood
 @derive(std.Json)
 priv struct Resource { priv operation: str, priv key: str, priv versioned: bool }
 
-priv fn resource(args:Vec<str>) -> str {
-    if args.len()!=4 {return "missing"}
-    let path=args[2]
-    if path.starts_with("/api/") {return std.json.encode(Resource {operation:"api",key:path[5..].clone(),versioned:false})}
-    if args[1]!="GET" && args[1]!="HEAD" {return "missing"}
-    let version=args[3]=="true"
+priv fn resource(method:str,path:str,version:bool) -> Option<Resource> {
+    if path.starts_with("/api/") {return .Some(Resource {operation:"api",key:path[5..].clone(),versioned:false})}
+    if method!="GET" && method!="HEAD" {return .None}
     if path.starts_with("/media/post/") && version {
-        return std.json.encode(Resource {operation:"source",key:path[12..].clone(),versioned:true})
+        return .Some(Resource {operation:"source",key:path[12..].clone(),versioned:true})
     }
     if path.starts_with("/meme/") {
         let id=path[6..]
         let key=if valid_submission(id) {id.clone()} else {""}
-        let operation=if args[1]=="HEAD" {"preview-head"} else {"meme"}
-        return std.json.encode(Resource {operation,key,versioned:false})
+        let operation=if method=="HEAD" {"preview-head"} else {"meme"}
+        return .Some(Resource {operation,key,versioned:false})
     }
     for operation in ["media","source","base"] {
         let prefix="/$operation/"
         if path.starts_with(prefix) {
-            return std.json.encode(Resource {operation:operation.clone(),key:path[prefix.len()..].clone(),versioned:operation=="source" && version})
+            return .Some(Resource {operation:operation.clone(),key:path[prefix.len()..].clone(),versioned:operation=="source" && version})
         }
     }
-    "missing"
+    .None
 }
 
 @derive(std.Json)

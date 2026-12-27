@@ -1,0 +1,106 @@
+namespace board_blood
+
+// Only parsed URL components, trusted identity and binding capabilities cross
+// this boundary. In particular a denied route never asks for multipart bytes.
+@derive(std.Json)
+priv struct HttpRequest {
+    priv method:str,
+    priv path:str,
+    priv viewer:str,
+    priv admin:u64,
+    priv origin:str,
+    priv legacy:str,
+    priv app:str,
+    priv optimized:bool,
+    priv length:str,
+    priv versioned:bool,
+    priv q:str,
+    priv format:str,
+    priv cursor:str,
+    priv id:str,
+}
+
+@derive(std.Json)
+priv struct PreviewResponse {
+    priv effect:str="preview",
+    priv id:str,
+    priv origin:str,
+    priv target:str,
+    priv head:bool,
+    priv headers:Vec<Vec<str>>,
+}
+
+priv fn preview_response(request:HttpRequest,id:str) -> str {
+    let target=preview_target(["preview-target",request.origin.clone(),request.legacy.clone(),request.app.clone()])
+    if target=="invalid" {return "{\"status\":503}"}
+    let origin=if target=="shell" {request.origin.clone()} else {request.app.clone()}
+    std.json.encode(PreviewResponse {id:id.clone(),origin,target,head:request.method=="HEAD",
+        headers:[["Content-Type","text/html; charset=utf-8"],["Cache-Control","no-store"]]})
+}
+
+// Keep result sets in D1's host: post text can exceed the Wasm input bound.
+// Compile the whole batch before the first database call so an invalid search
+// cannot issue a partial read. Empty/static replies need no statements.
+@derive(std.Json)
+priv struct ApiRead {
+    priv effect:str="read",
+    priv status:u64=200,
+    priv headers:Vec<Vec<str>>,
+    priv draft:bool,
+    priv error:str="",
+    priv params:ReadPlan,
+    priv statements:Vec<StatementPlan> = [],
+    priv group:bool=false,
+}
+
+priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> ApiRead {
+    let params=read_parameters(action,request.q,request.format,request.cursor,request.id)
+    let plan=ApiRead {headers:[["Cache-Control","private, no-store"]],draft:action=="upload",params:params.clone()}
+    if !lookup {return plan}
+    for key in [action.clone(),params.secondary.clone()] {
+        if key=="" {continue}
+        match plan_statement(key,params.q,"") {
+            .Err(reason)=>{
+                plan.statements.clear()
+                plan.status=400
+                plan.error=reason
+                return plan
+            },
+            .Ok(statement)=>plan.statements.push(statement),
+        }
+    }
+    plan.group=params.secondary=="people"
+    plan
+}
+
+priv fn http_plan(raw:str) -> str {
+    let req:HttpRequest=std.json.decode(raw) ?? return "invalid"
+    let route=resource(req.method,req.path,req.versioned) ?? return "{\"status\":404}"
+    let action=route.key
+    match route.operation {
+        "meme" | "preview-head"=>return preview_response(req,action),
+        "api"=>(),
+        _=>return "{\"effect\":\"media\",\"resource\":${std.json.encode(route)}}",
+    }
+    let policy=request_policy(req.method,action,req.viewer,req.admin==1)
+    if policy.starts_with("4") {return "{\"status\":$policy}"}
+    if policy=="static" || policy=="read" {return std.json.encode(api_read(req,action,policy=="read"))}
+    let write=write_plan(["write-plan",action.clone(),policy.clone(),"${req.optimized}",req.length.clone()])
+    if write=="413" {return "{\"status\":413}"}
+    "{\"effect\":\"write\",\"action\":${std.json.encode(action)},\"policy\":${std.json.encode(policy)},\"plan\":$write}"
+}
+
+test "HTTP plans gate writes and fully validate search before requesting D1" {
+    let req=HttpRequest {method:"GET",path:"/api/search",viewer:"",admin:0,origin:"",app:"",legacy:"",
+        optimized:false,length:"",versioned:false,q:"blue",format:"",cursor:"",id:""}
+    let first:ApiRead=std.json.decode(http_plan(std.json.encode(req)))?
+    assert first.group && first.statements.len()==2 && first.statements[1].action=="people"
+    req.q="bad:field"
+    let bad:ApiRead=std.json.decode(http_plan(std.json.encode(req)))?
+    assert bad.status==400 && bad.statements.is_empty() && bad.error=="Unknown search field."
+    req.method="POST"
+    req.path="/api/publish"
+    assert http_plan(std.json.encode(req))=="{\"status\":401}"
+    req.viewer="user"
+    assert http_plan(std.json.encode(req))=="{\"status\":413}"
+}
