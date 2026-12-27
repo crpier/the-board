@@ -400,18 +400,23 @@ priv fn normalized_hit(lower:str,term:Clause) -> Hit {
 // Highlight the first match of each applicable clause, merging overlaps
 // before escaping so markup can never split an entity or a UTF-8 character.
 priv fn marked_transcript(source:str,q:str) -> str {
-    let terms: Vec<Clause> = std.json.decode(parse_search(q)) ?? return escape(source)
+    let terms: Vec<Clause> = std.json.decode(parse_search(q)) ?? []
     marked_source(source,terms,"transcript")
 }
 
 priv fn marked_source(source:str,terms:Vec<Clause>,field:str) -> str {
+    let v=web.View.new<u32>()
+    highlight(mut v,source,terms,field)
+    v.render_html(.Static)
+}
+
+priv fn highlight(mut v:web.View<u32>,source:str,terms:Vec<Clause>,field:str) {
     let hits: Vec<Hit> = []
     for term in terms {
         if term.field!="" && term.field!=field {continue}
         let hit=hit_range(source,term)
         if hit.end>0 {hits.push(hit)}
     }
-    let html=""
     let cursor:u64=0
     while cursor<source.len() {
         let start=source.len()
@@ -419,7 +424,7 @@ priv fn marked_source(source:str,terms:Vec<Clause>,field:str) -> str {
         for hit in hits {
             if hit.end>cursor && hit.start<start {start=hit.start;end=hit.end}
         }
-        if start>cursor {html.push(escape(source[cursor..start].clone()))}
+        if start>cursor {v.text(source[cursor..start].clone())}
         if start==source.len() {break}
         for i in 0..hits.len() {
             let before=end
@@ -428,10 +433,9 @@ priv fn marked_source(source:str,terms:Vec<Clause>,field:str) -> str {
             }
             if before==end {break}
         }
-        html.push("<mark>${escape(source[start..end].clone())}</mark>")
+        v.mark { v => v.text(source[start..end].clone()) }
         cursor=end
     }
-    html
 }
 
 test "transcript retains surrounding wording, punctuation and safe markup" {
@@ -461,8 +465,15 @@ priv fn excerpt(label:str,field:str,source:str,term:Clause,terms:Vec<Clause>) ->
     }
     let before = if left > 0 { "…" } else { "" }
     let after = if right < source.len() && (field!="ocr" || (source.byte(right)!=10 && source.byte(right)!=13)) { "…" } else { "" }
-    let marked=marked_source(source[left..right].clone(),terms,field)
-    "<p class=\"match\"><strong>$label:</strong> $before$marked$after</p>"
+    let v=web.View.new<u32>()
+    v.p { v =>
+        v.class("match")
+        v.strong { v => v.text("$label:") }
+        v.text(" $before")
+        highlight(mut v,source[left..right].clone(),terms,field)
+        if after!="" {v.text(after)}
+    }
+    v.render_html(.Static)
 }
 
 priv struct CardContext { priv heading:str, priv content:str, priv transcript:bool }
@@ -492,7 +503,12 @@ priv fn match_context(post: Post, terms: Vec<Clause>) -> CardContext {
         if field == "type" || field == "author" { continue }
         let context = ""
         if (field == "" || field == "title") && hit_range(post.title,term).end!=0 {
-            return CardContext {heading:marked_source(post.title,terms,"title"),content:r#"<p class="match"><strong>Matched in title</strong></p>"#,transcript:false}
+            let v=web.View.new<u32>()
+            v.p { v =>
+                v.class("match")
+                v.strong { v => v.text("Matched in title") }
+            }
+            return CardContext {heading:marked_source(post.title,terms,"title"),content:v.render_html(.Static),transcript:false}
         }
         if context == "" && (field == "" || field == "tag") {
             context = tag_excerpt("Tag",post.tags,term,terms)
@@ -715,52 +731,83 @@ priv fn without_filters(query:str,filters:Vec<Hit>) -> str {
 }
 
 priv fn format_links(current:str) -> str {
-    let html=r#"<span class="search-formats">"#
-    for kind in ["image","gif","video"] {
-        let label=format_name(kind)
-        if kind==current {
-            html.push("<span aria-current=\"true\">$label</span>")
-            continue
+    let v=web.View.new<u32>()
+    format_choices(mut v,current)
+    v.render_html(.Static)
+}
+
+priv fn format_choices(mut v:web.View<u32>,current:str) {
+    v.span { v =>
+        v.class("search-formats")
+        for kind in ["image","gif","video"] {
+            let label=format_name(kind)
+            if kind==current {
+                v.span { v => v.aria("current","true"); v.text(label) }
+            } else {
+                v.a("/search?q=type%3A$kind") { v => v.text(label) }
+            }
         }
-        html.push("<a href=\"/search?q=type%3A$kind\">$label</a>")
     }
-    html.push("</span>")
-    html
 }
 
 priv fn search_empty(query:str,terms:Vec<Clause>,filters:Vec<Hit>) -> str {
-    let html=r#"<section class="search-state"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="13" cy="13" r="9"/><path d="m20 20 8 8M9 13h8"/></svg>"#
-    let format_only= !filters.is_empty() && without_filters(query,filters).is_empty()
-    if format_only {
-        let label=format_plural(terms[0].value)
-        html.push("<h1>No matching $label</h1><p>Try another format</p>")
-    } else if query.trim()=="" {html.push("<h1>No results</h1>")}
-    else {
-        html.push(r#"<h1 aria-describedby="empty-query">No results</h1>"#)
-        let style=if std.text.char_count(query)>48 {" class=\"long-query\""} else {""}
-        html.push("<p id=\"empty-query\"$style><bdi>${escape(query)}</bdi></p>")
-    }
-    let edit=""
+    let other=without_filters(query,filters)
+    let format_only= !filters.is_empty() && other.is_empty()
+    let kind=""
     for term in terms {
-        if term.field!="type" || filters.is_empty() {continue}
-        let first=filters[0]
-        let prefix=escape(query[0..first.start].clone())
-        let token=escape(query[first.start..first.end].clone())
-        edit=" data-prefix=\"$prefix\" data-filter=\"$token\""
-        html.push("<p class=\"search-tip\">")
-        if format_only { html.push(format_links(term.value)) }
-        else {
-            let label=format_plural(term.value)
-            let other=escape(without_filters(query,filters))
-            let format=match term.value {"gif"=>"GIF",_=>term.value.clone()}
-            html.push("No matching $label. <a href=\"/search\" data-unfiltered=\"$other\">Remove $format filter</a>")
-        }
-        html.push("</p>")
-        break
+        if term.field=="type" && !filters.is_empty() {kind=term.value.clone();break}
     }
-    if filters.is_empty() {html.push(r#"<p class="search-tip">Check the spelling or try another term.</p>"#)}
-    html.push("<form><button name=\"action\" value=\"focus-search\"$edit>Edit search</button><a href=\"/\" title=\"Show all posts\">Browse latest memes</a></form></section>")
-    html
+    let v=web.View.new<u32>()
+    v.section { v =>
+        v.class("search-state")
+        v.svg("0 0 32 32") { v =>
+            v.aria_hidden()
+            v.svg_circle { v => v.attr("cx","13"); v.attr("cy","13"); v.attr("r","9") }
+            v.svg_path("m20 20 8 8M9 13h8")
+        }
+        if format_only {
+            v.h1 { v => v.text("No matching ${format_plural(terms[0].value)}") }
+            v.p { v => v.text("Try another format") }
+        } else if query.trim()=="" {
+            v.h1 { v => v.text("No results") }
+        } else {
+            v.h1 { v => v.aria("describedby","empty-query"); v.text("No results") }
+            v.p { v =>
+                v.id("empty-query")
+                if std.text.char_count(query)>48 {v.class("long-query")}
+                v.el("bdi") { v => v.text(query) }
+            }
+        }
+        if kind!="" || filters.is_empty() {
+            v.p { v =>
+                v.class("search-tip")
+                if filters.is_empty() {v.text("Check the spelling or try another term.")}
+                else if format_only {format_choices(mut v,kind)}
+                else {
+                    v.text("No matching ${format_plural(kind)}. ")
+                    v.a("/search") { v =>
+                        v.data("unfiltered",other)
+                        let format=if kind=="gif" {"GIF"} else {kind.clone()}
+                        v.text("Remove $format filter")
+                    }
+                }
+            }
+        }
+        v.form { v =>
+            v.button { v =>
+                v.name_attr("action")
+                v.attr("value","focus-search")
+                if kind!="" {
+                    let first=filters[0]
+                    v.data("prefix",query[0..first.start].clone())
+                    v.data("filter",query[first.start..first.end].clone())
+                }
+                v.text("Edit search")
+            }
+            v.a("/") { v => v.title_attr("Show all posts"); v.text("Browse latest memes") }
+        }
+    }
+    v.render_html(.Static)
 }
 
 priv fn format_plural(kind:str) -> str {
@@ -781,41 +828,72 @@ priv fn refinement_label(raw:str) -> str {
     if value.starts_with(prefix) {value} else {"$prefix$value"}
 }
 
+priv struct SearchChip { priv label:str, priv other:str }
+
 // Keep a primary query in the heading. A removal drops only the selected
 // original clause, except repeated type filters which form a single choice.
 priv fn search_heading(query:str,terms:Vec<Clause>,parts:QueryParts,show_count:bool) -> str {
-    if query.trim()=="" {return "<h1>Latest memes</h1>"}
+    let v=web.View.new<u32>()
+    if query.trim()=="" {
+        v.h1 { v => v.text("Latest memes") }
+        return v.render_html(.Static)
+    }
     let title=without_filters(query,parts.refinements)
-    let chips=""
+    if title=="" && parts.filters.len()==parts.refinements.len() {
+        v.h1 { v =>
+            v.class("search-heading")
+            v.text("Browse ${format_plural(terms[0].value)}")
+        }
+        return v.render_html(.Static)
+    }
+    let chips:Vec<SearchChip> = []
     let format=""
     for term in terms {
         if term.field=="type" {format=format_name(term.value);break}
     }
-    let only_refinements=title==""
-    if only_refinements && parts.filters.len()==parts.refinements.len() {
-        return "<h1 class=\"search-heading\">Browse ${format_plural(terms[0].value)}</h1>"
+    for range in parts.refinements {
+        let raw=query[range.start..range.end].clone()
+        let media=std.text.ascii_lower_str(raw).starts_with("type:")
+        if media && range.start!=parts.filters[0].start {continue}
+        if !media && title=="" {title=raw.clone();continue}
+        let label=if media {format.clone()} else {refinement_label(raw)}
+        let other=if media {without_filters(query,parts.filters)} else {without_filters(query,[range])}
+        chips.push(SearchChip {label,other})
     }
-    else {
-        for range in parts.refinements {
-            let raw=query[range.start..range.end].clone()
-            let media=std.text.ascii_lower_str(raw).starts_with("type:")
-            if media && range.start!=parts.filters[0].start {continue}
-            if !media && title=="" {title=raw.clone();continue}
-            let label=if media {format.clone()} else {escape(refinement_label(raw))}
-            let other=if media {without_filters(query,parts.filters)} else {without_filters(query,[range])}
-            chips.push("<a href=\"/search\" data-unfiltered=\"${escape(other)}\" aria-label=\"Remove $label filter\"><bdi>$label</bdi>")
-            chips.push(r#"<svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></a>"#)
+    let summary=show_count || !chips.is_empty()
+    v.h1 { v =>
+        v.class("search-heading")
+        if summary {v.aria("describedby","result-summary")}
+        v.span { v => v.text("Results for") }
+        v.text(" ")
+        v.el("bdi") { v => v.text(title) }
+    }
+    if summary {
+        v.div { v =>
+            v.id("result-summary")
+            v.class("search-filters")
+            if show_count {
+                v.p { v =>
+                    v.class("result-count")
+                    v.text("Posts ")
+                    v.span { v => v.id("post-count") }
+                }
+            }
+            for chip in chips {
+                v.a("/search") { v =>
+                    v.data("unfiltered",chip.other)
+                    v.aria_label("Remove ${chip.label} filter")
+                    v.el("bdi") { v => v.text(chip.label) }
+                    v.svg_el("svg") { v =>
+                        v.aria_hidden()
+                        v.attr("viewBox","0 0 16 16")
+                        v.svg_path("m4 4 8 8m0-8-8 8")
+                    }
+                }
+            }
         }
     }
-    let summary=show_count || chips!=""
-    let description=if summary {r#" aria-describedby="result-summary""#} else {""}
-    let html="<h1 class=\"search-heading\"$description><span>Results for</span> <bdi>${escape(title)}</bdi></h1>"
-    if summary {
-        html.push(r#"<div id="result-summary" class="search-filters">"#)
-        if show_count {html.push(r#"<p class="result-count">Posts <span id="post-count"></span></p>"#)}
-        html.push("$chips</div>")
-    }
-    html
+    v.render_html(.Static)
 }
 
 test "search headings preserve literal queries and scope empty guidance to format filters" {
@@ -859,4 +937,14 @@ test "filter chips preserve primary wording, quoted filters and repeated media c
     assert html.contains("data-unfiltered=\"author:&quot;Moon &amp; lake&quot; 🌲\"")
     assert html.contains("data-unfiltered=\"Type:gif  🌲 type:gif\"")
     assert html.split("Remove GIFs filter").len()==2
+}
+
+test "empty search keeps exact editable tokens and a native action" {
+    let query=r#"title:"A & B"  TYPE:"gif"  sky"#
+    let parts=QueryParts {filters:[],refinements:[]}
+    let terms:Vec<Clause> = std.json.decode(parse_with_parts(query,false,mut parts))?
+    let html=search_empty(query,terms,parts.filters)
+    assert html.contains(r#"<button name="action" value="focus-search" data-prefix="title:&quot;A &amp; B&quot;  " data-filter="TYPE:&quot;gif&quot;">Edit search</button>"#)
+    assert html.contains(r#"No matching GIFs. <a href="/search" data-unfiltered="title:&quot;A &amp; B&quot;    sky">Remove GIF filter</a>"#)
+    assert !html.contains("data-b=") && !html.contains("data-bw-")
 }

@@ -13,12 +13,35 @@ priv struct VisitPlan {
     priv overlay:bool,
 }
 
+priv fn visit_status(mut v:web.View<u32>,detail:bool,cancellable:bool) {
+    if cancellable {
+        v.button { v =>
+            v.type_attr("button")
+            v.class("cancel-visit")
+            v.text("Back")
+        }
+    }
+    v.p { v =>
+        v.role("status")
+        v.text(if detail {"Loading meme…"} else {"Loading…"})
+    }
+}
+
 priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
-    let back=if cancellable {r#"<button type="button" class="cancel-visit">Back</button>"#} else {""}
-    let message=if detail {"Loading meme…"} else {"Loading…"}
-    let status="$back<p role=\"status\">$message</p>"
-    if overlay {return "<div class=\"opening\">$status</div>"}
-    "<main aria-busy=\"true\">$status<div class=\"placeholder\" aria-hidden=\"true\"></div></main>"
+    let v=web.View.new<u32>()
+    if overlay {
+        v.div { v =>
+            v.class("opening")
+            visit_status(mut v,detail,cancellable)
+        }
+    } else {
+        v.main_el { v =>
+            v.aria("busy","true")
+            visit_status(mut v,detail,cancellable)
+            v.div { v => v.class("placeholder"); v.aria_hidden() }
+        }
+    }
+    v.render_html(.Static)
 }
 
 priv fn visit_plan(args:Vec<str>) -> str {
@@ -27,7 +50,9 @@ priv fn visit_plan(args:Vec<str>) -> str {
     let label=if queue!="" {"Loading $queue…"} else {"Loading…"}
     let tabs=args[2]=="true"
     let blocked=if tabs {":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])"} else {""}
-    let heading="<h1 data-loading-queue>${escape(label)}</h1>"
+    let v=web.View.new<u32>()
+    v.h1 { v => v.bool_attr("data-loading-queue",true); v.text(label) }
+    let heading=v.render_html(.Static)
     let overlay=args[3]=="true"
     let shell=visit_shell(args[4]=="true",overlay,args[5]=="true")
     std.json.encode(VisitPlan {label,blocked,heading,shell,overlay,depart:if overlay {""} else {"article:has(>h1)"}})
@@ -55,7 +80,7 @@ priv fn discovery_step(args:Vec<str>) -> str {
 test "pending queue headings escape visible text and focus returns only to a declared opener" {
     let pending:VisitPlan=std.json.decode(visit_plan(["visit-plan","<queue>","true","false","false","true"]))?
     assert pending.heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
-    assert pending.shell.contains("cancel-visit") && pending.shell.contains("placeholder")
+    assert pending.shell==r#"<main aria-busy="true"><button type="button" class="cancel-visit">Back</button><p role="status">Loading…</p><div class="placeholder" aria-hidden="true"></div></main>"#
     let overlay=visit_shell(true,true,false)
     assert overlay.contains("Loading meme…") && !overlay.contains("placeholder") && !overlay.contains("cancel-visit")
     let order:Vec<str> = std.json.decode(focus_order(true))?
@@ -74,17 +99,36 @@ priv struct RecoveryPage {
     priv reset:bool=false,
 }
 
+priv fn unavailable_page() -> str {
+    let v=web.View.new<u32>()
+    v.main_el { v =>
+        v.class("unavailable")
+        v.text("\n        ")
+        v.section { v =>
+            v.class("empty")
+            v.text("\n          ")
+            v.span { v =>
+                v.class("board-mark")
+                v.aria_hidden()
+                for i in 0..4 {v.el("i") { _ => () }}
+            }
+            v.text("\n          ")
+            v.h1 { v => v.tabindex("-1"); v.text("Page unavailable.") }
+            v.text("\n          ")
+            v.p { v => v.text("This page may have moved or you may not have access.") }
+            v.text("\n          ")
+            v.a("/") { v => v.text("Browse latest memes") }
+            v.text("\n        ")
+        }
+        v.text("\n      ")
+    }
+    v.render_html(.Static)
+}
+
 priv fn recovery_page(args:Vec<str>) -> str {
     if args.len()!=8 {return "invalid"}
     match args[1] {
-        "missing"=>std.json.encode(RecoveryPage {browse:false,focus:"h1",title:"The Board",html:r#"<main class="unavailable">
-        <section class="empty">
-          <span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-          <h1 tabindex="-1">Page unavailable.</h1>
-          <p>This page may have moved or you may not have access.</p>
-          <a href="/">Browse latest memes</a>
-        </section>
-      </main>"#}),
+        "missing"=>std.json.encode(RecoveryPage {browse:false,focus:"h1",title:"The Board",html:unavailable_page()}),
         "signin"=>std.json.encode(RecoveryPage {reset:true,login:login_destination(args[3]),
             html:render(["view","signin","","0","[]",args[2].clone()])}),
         "invalid-search"=>std.json.encode(RecoveryPage {focus:"input[type=search]",
