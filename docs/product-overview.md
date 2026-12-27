@@ -10,23 +10,32 @@ record historical choices. The following interaction rules apply:
    dismisses suggestions before leaving the field without erasing the query.
    Phones get a full-width editor. Invalid input stays editable, a failed
    suggestion request does not prevent submission, and removing a format
-   filter preserves the rest of the query. A mixed-result page links directly
+   filter preserves the rest of the query. Quoted tag and creator prefixes
+   still offer matches after the closing quote. Moving the caret alone must
+   not clear a syntax error unless a completion replaces it.
+   A mixed-result page links directly
    to the first group of content matches and shows its count.
 2. Quick upload distinguishes ready files from files needing attention and
    supports mixed audiences. With three or more selections the chooser offers
    direct jumps. A detailed receipt identifies the file and published audience;
    **New upload** starts a separate draft. Failed local cleanup never reposts.
 3. Edit details supports in-place read retry and compares the latest version
-   with the proposed changes before resolving conflicts. Crop zoom centers the
-   selection then preserves the viewed point. Fit exits pan, Reset clears zoom
+   with the proposed changes before resolving conflicts. Check title and tag
+   byte limits after trimming and normalizing, mark the invalid field and
+   block Save (including Enter) until corrected. Crop zoom centers the
+   selection then preserves the viewed point when the workspace resizes or
+   the coordinate panel folds. Dragging between handles on an outline resizes
+   that edge. Fit exits pan, Reset clears zoom
    and pan, Enter applies coordinate fields, and Escape, pointer cancellation
    or window blur during a drag restore the previous rectangle.
 4. Creator captions independently scale from 50% to 150%. Layer navigation,
-   one-pixel arrow nudges (ten with Shift) and keyboard resizing complement
-   pointer manipulation. Cancelling a gesture restores the starting placement.
+   one-pixel arrow nudges and keyboard resizing with plus/minus complement
+   pointer manipulation. Shift changes the step to ten pixels, including
+   when Shift+Minus produces an underscore. Cancelling a gesture restores the starting placement.
    **Review & publish** opens the same composition used for export.
 5. Settings identifies the account and links to the profile. A nonblank
-   display name is required and the field counts up to 80 characters.
+   display name is required and the field counts up to 80 characters. Show
+   the full name when clipped, updating the preview on resize as well as edits.
    Reports, Safety, Duplicates, Failures and Users share administration
    navigation. Decisions show contextual errors and a way to refresh stale
    review items. Role and report confirmations identify the action completed.
@@ -212,7 +221,9 @@ The product should let guests browse public content immediately, let authenticat
   viewport space for navigation, title, controls, and actions and retain a usable
   minimum media height. Playback, progress, time, sound, volume, and fullscreen
   controls remain in a persistent bar below the video instead of overlaying its
-  content. Fullscreen reserves a bottom row for that control bar and pins the
+  content. Keyboard seeks step from the current playback time. A touch volume
+  drag previews the change, but the sound icon reflects actual playback until
+  release. Fullscreen reserves a bottom row for that control bar and pins the
   video element to both dimensions of the remaining viewport so portrait media
   cannot retain a width-derived overflow height; the whole video remains visible
   without cropping. The fullscreen toggle clearly switches to an Exit fullscreen
@@ -430,7 +441,11 @@ The product should let guests browse public content immediately, let authenticat
   feeds these focus the card title and align the entire card below the measured
   sticky navbar plus a 12px gap (rather than centering the title); in detail they
   navigate the session. Overview focus stays at the first/last loaded card at
-  boundaries. H/J/K/L also work with a focused button, link, media player or
+  boundaries. Stepping dismisses the previous card’s open action menu.
+  After manual scrolling, side arrows use the card at the viewport center,
+  retaining the previous origin across gaps and respecting stream boundaries.
+  This does not select a post for action shortcuts.
+  H/J/K/L also work with a focused button, link, media player or
   non-text control; overview navigation starts from that control's containing
   card rather than restarting at the first card. Session letter navigation is
   captured before focused controls can stop propagation, without firing twice.
@@ -484,7 +499,8 @@ The product should let guests browse public content immediately, let authenticat
   My posts links directly to the viewer's profile. Narrower
   layouts may wrap navigation rather than overflow the page. The disclosure uses
   native popover dismissal with Escape/outside interaction and ordinary
-  keyboard-accessible links, not a custom ARIA menu.
+  keyboard-accessible links, not a custom ARIA menu. Moving keyboard focus
+  outside both the menu and its toggle closes the menu.
 
 ### Sharing
 
@@ -1122,7 +1138,10 @@ count and audience breakdown before submission. Each file becomes a separate
 meme without tags. Unsupported files stay listed with an explanation and do
 not block valid files. Transfers are sequential with per-file progress. Retry
 a failed file with its original title and visibility locked, without resending
-successes. Keep the page open during transfer; optimization can finish later.
+successes. When focus stays in the transfer, reveal a problem in the current
+batch first, otherwise its receipt, not a past batch. Retrying one file follows
+that file’s result without stealing focus if the reader moved elsewhere.
+Keep the page open during transfer; optimization can finish later.
 
 The manual upload list and each pending phone share's review settings stay in
 tab memory while the same account browses. Sign-out, account change, reload

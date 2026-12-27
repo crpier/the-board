@@ -1709,6 +1709,7 @@ try {
     await retryFile.click();
     await page.getByText("View meme").nth(1).waitFor();
     await page.getByText("1 ready · 1 public").waitFor();
+    await page.locator("#items article").first().locator(".upload-receipt a:focus").waitFor();
     await page.locator("#items button:visible").click();
     assert.deepEqual(sent, [
       [true, true],
@@ -1952,6 +1953,15 @@ try {
     await page.locator('#items a[href="/meme/queued1"]').filter({ hasText: "View meme" }).waitFor();
     assert.equal(submissions, 2);
     await page.unroute("**/api/progress?*", checkQueue);
+    // Adding a batch must not take the reader back to an earlier receipt.
+    await page.route(
+      "**/api/publish",
+      (r) => r.fulfill({ json: { id: "fresh", processing: false } }),
+      { times: 1 },
+    );
+    await page.locator("#pick input").setInputFiles("public/pwa-192.png");
+    await page.locator("#submit-queue").press("Enter");
+    await page.locator('#items a[href="/meme/fresh"]:focus').waitFor();
     const stages = ["processing", "offline", "failed", "processing", "ready"];
     await page.route(
       "**/api/progress?*",
@@ -3037,6 +3047,19 @@ try {
     // then clear its error on the next valid edit without a server write.
     await page.goto(`${root}/settings`);
     const displayName = page.locator("#display-name");
+    await page.setViewportSize({ width: 360, height: 720 });
+    await menu.press("Enter");
+    await page.keyboard.press("Tab");
+    await page.locator("#menu button").focus();
+    await page.keyboard.press("Tab");
+    await page.locator(".account-id:focus").waitFor();
+    assert.ok(await page.locator("#menu").isHidden());
+    await page.setViewportSize({ width: 500, height: 600 });
+    await displayName.fill("Coffee Break with Alex Parker");
+    await page.setViewportSize({ width: 320, height: 600 });
+    await page.locator(".name-preview:not([hidden]) strong").waitFor();
+    await page.setViewportSize(viewport);
+    await page.locator(".name-preview").waitFor({ state: "hidden" });
     await displayName.fill("   ");
     await page.locator('.account-settings [value="rename"]').click();
     await page.locator('#name-hint [role="alert"]').waitFor();

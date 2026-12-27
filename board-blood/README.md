@@ -137,7 +137,8 @@ service worker. Do not mix markup and rows from different reads, including
 in test fixtures. Other routes, refreshes, history traversals and pagination
 use rows alone. Back and Forward avoid painting before position restoration.
 Focus and visibility changes before handoff revoke the opening response;
-activation then requests fresh data. An already focused search opens the
+activation then requests fresh data. Only the same viewer can recover the
+interrupted search text and selection. An already focused search opens the
 palette even if nothing has been typed.
 
 The lead image gets priority. Scrolling or activating the application starts
@@ -944,6 +945,9 @@ displays the same unavailable page as an unknown route. Navigation cancels
 outstanding page and suggestion reads.
 Blood selects native navigation, cancellation or interception to preserve
 in-memory drafts. It retains the last 100 reading positions per tab in session storage.
+Native form submissions and intercepted traversals save the outgoing position
+without waiting for a link click. Prefer an existing history state key, then
+the Navigation API entry key; never replace state during a traversal.
 Blood checks the history key, anchor ID, page count and scroll coordinates
 before restoring a position. Invalid records fall back to ordinary navigation.
 Blood also selects the allowed parent route at each return link and clears
