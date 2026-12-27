@@ -1,0 +1,10 @@
+Package {
+    name: "weather"
+    entry: "weather.dispatch"
+    deps: [Dep { name: "blood_web" }]
+    caps: []
+    ffi: Ffi {
+        symbols: ["web_dispatch", "web_reply"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

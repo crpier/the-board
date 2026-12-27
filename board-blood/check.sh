@@ -14,5 +14,6 @@ check_package() {
 )
 check_package
 sh build.sh
+sh ../scripts/verify-web/check.sh
 node --test verify*.mjs
 node smoke-worker.mjs
