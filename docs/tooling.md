@@ -6,6 +6,13 @@ builds the native executable. `pnpm preview` serves the current build without
 rebuilding. `pnpm test:lint` verifies the lint rules on synthetic snippets.
 Vite+ supplies formatting and linting, not the web application runtime.
 
+## Commit checks
+
+A normal `pnpm install` runs Husky via `prepare`. Before commit, lint-staged
+checks formatting on staged files and lints staged JavaScript and TypeScript.
+These checks do not build Blood or run tests. Use `pnpm validate:merge` before
+merging, including when install scripts or hooks are disabled.
+
 ## Strict lint policy
 
 Oxlint's correctness category is enabled at error severity, alongside the existing

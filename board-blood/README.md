@@ -41,8 +41,9 @@ Create start public editor downloads in parallel with the route read. Only a
 current, authorized visit can mount the editor. A saved manual draft reopens
 its disclosure; phone-share receipts stay separate from the manual form.
 
-The preview binds only to loopback on
-port 8911. Its login selects a synthetic admin. It uses SQLite in memory and
+The preview binds only to loopback. `pnpm dev` and `pnpm preview` from the
+root default to port 5000; direct `node preview.mjs` defaults to 8911.
+Set `BOARD_PREVIEW_PORT` to override either default. Its login selects a synthetic admin. It uses SQLite in memory and
 discards posts on exit. Never deploy the preview. The Worker has separate
 Google sign-in and requires `APP_ORIGIN`, `GOOGLE_CLIENT_ID` and
 `GOOGLE_CLIENT_SECRET`. No OAuth client is needed for local tests.
@@ -175,7 +176,7 @@ late completions from a previous visit are ignored. Missing pages retain
 the identity used to compare cached editors against the next viewer.
 Upload and creator transfers bind to the account that started them.
 
-### Runtime boundaries
+### Host responsibilities
 
 Keep decisions that can be tested with plain records in Blood. The host
 executes those decisions and owns the resources for each operation:
@@ -194,10 +195,9 @@ executes those decisions and owns the resources for each operation:
    streaming hashes, media detection and SQLite transactions. The native
    Blood codec calls ImageMagick and FFmpeg for media processing.
 
-The original client and Convex code remain available for local comparison.
-The replacement runs independently. Local checks cover synthetic workflows;
-full [product parity](../docs/product-overview.md), physical Android delivery
-and hosted performance remain unverified.
+Local checks use synthetic workflows. They do not certify physical Android
+share delivery or hosted performance. Follow the [device checklist](../docs/pwa-sharing.md#device-verification)
+for installation and sharing checks.
 
 The most recent undoable deletion shows one dismissible notice for eight
 seconds across internal routes where the Navigation API is available.
@@ -383,6 +383,8 @@ available and never sends the file again. Local cleanup controls are separate
 from the processing result. A missing page leaves
 tab-local files detached until a fresh read confirms their owner.
 
+### Storage maintenance
+
 Storage maintenance checks up to 32 retired keys per invocation. Failed
 deletes retry after one hour without extending upload tickets. An optional
 `MEDIA_SCAN=dedicated` also lists up to 256 objects per invocation, resumes
@@ -391,6 +393,8 @@ this unset for shared buckets or incomplete imports**: unclaimed objects
 older than one hour enter the retirement queue. The next invocation
 rechecks delivery, original, template, undo and upload claims before deletion.
 Local tests use synthetic listings only.
+
+### Processing and optional indexing
 
 `processing.blood` checks the processor response against the original media
 kind before storage and directs retirement, storage, signature verification
@@ -410,7 +414,7 @@ rerun from the start to retry failures. The update checks the revision,
 media key and ready status. It queues comparison without touching the AI
 index. The normal scheduler never starts a backfill.
 
-The optional `GEMINI` adapter in `provider.mjs` is not bound in staging.
+The optional `GEMINI` adapter in `provider.mjs` is not bound in production or staging.
 Google sign-in is independent of AI indexing.
 Blood limits forwarding to that model and Files operations, and only allows
 resumable transfer headers on the upload endpoint. The adapter

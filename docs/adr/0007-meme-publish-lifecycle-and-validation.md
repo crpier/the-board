@@ -53,7 +53,7 @@ before the generic `image/` prefix so GIFs get the 25 MB ceiling, not the image
 that inserts the meme as `status: "processing"` and, in the same transaction,
 schedules the lifecycle flip. Insert and schedule share one transaction so a meme
 is never persisted without its finalize step queued. Tags are canonicalized on
-this write path (ADR-aligned with `docs/glossary.md`).
+this write path (ADR-aligned with [the glossary](../../GLOSSARY.md)).
 
 ### The lifecycle flip is a self-guarding stub
 

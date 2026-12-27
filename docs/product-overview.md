@@ -562,8 +562,7 @@ The product should let guests browse public content immediately, let authenticat
   OCR text, literal description, transcript, and AI Tags inline; search updates
   atomically. The Safety Flag and provider/model provenance are read-only.
 - Authenticated users can delete their own memes. Delete asks for confirmation
-  through a native in-app modal, never a browser `confirm()`. In the legacy app,
-  confirmation dialogs initially focus Confirm. In Blood, confirmations open
+  through a native in-app modal, never a browser `confirm()`. Confirmations open
   on Cancel so an accidental Enter is safe. Tab to the affirmative action and
   press Enter to commit; Escape cancels. The background is inert. Closing
   returns focus to the trigger when present, or to the available Undo action. Held/repeated Enter, IME composition and
@@ -708,24 +707,18 @@ The product should let guests browse public content immediately, let authenticat
   Exact-media membership and audience representatives update atomically, while
   immutable upload provenance remains intact. The historical duplicate warning
   only appears while both posts still have matching hashes. Old indexed content,
-  AI tags and Safety Flags clear immediately and indexing restarts for the new
-  image; stale indexing successes/failures cannot overwrite it. The post stays
-  ready/visible while re-indexing, under its unchanged audience rules. This
+  AI tags, Safety Flags and the previous fingerprint clear immediately. Stale
+  indexing jobs cannot overwrite the new revision. The post stays ready under
+  its existing audience rules. Production does not run AI re-indexing. This
   replacement uses the existing per-owner edit rate limit (ADR 0066). If the
   save is acknowledged before the live image updates, the card shows that it is
   refreshing and prevents opening another crop on the stale source.
-- Media storage cleanup is eventually consistent: a background sweep runs
-  every few hours and removes any stored media object that no longer belongs
-  to a live meme or a live template (including one reclaimed past its undo
-  window), catching cases where the normal reclaim step failed to finish.
-  Memes and templates share one media store, so the sweep keeps any object
-  still claimed by a live meme or template and only reclaims true orphans.
-  The server also checks newly issued upload keys after the URL expires and a
-  grace period has passed. This catches unclaimed bytes even if a canceled or
-  lost PUT response prevented metadata sync. Cleanup is invisible to users and
-  does not change when a deleted item's undo window closes.
-- Users can edit their profile display name from the settings page; other
-  profile fields (email, avatar) stay managed by the auth provider.
+- Scheduled maintenance checks retired media against current post, template,
+  undo and upload claims before deletion. Failed deletions can be retried.
+  Production does not scan the whole bucket for orphans. See the
+  [storage maintenance rules](../board-blood/README.md#storage-maintenance).
+- Users can edit their profile display name in settings. Google supplies the
+  profile picture at sign-in; the board does not store an email address.
 
 ### Meme creator and templates
 
@@ -801,8 +794,7 @@ The product should let guests browse public content immediately, let authenticat
   reports success or failure for each separately. If the meme was accepted and
   the Template failed, retry or skip the Template without editing or resubmitting
   the meme. If the Template was saved but the meme failed, retrying does not
-  resave the Template. If the meme file upload fails before submission, the
-  legacy app returns to the editable draft. Blood keeps the draft editable in
+  resave the Template. If the meme file upload fails before submission, the draft stays editable in
   review with **Retry publish** and **Back to composition**. Once a submission may have reached the board, retry
   first reuses the staged file and its metadata, and resolves to the original
   record if accepted. If the board confirms the staged file is missing, retry
@@ -890,27 +882,23 @@ The product should let guests browse public content immediately, let authenticat
 
 ## Duplicate detection
 
-- Exact duplicate detection compares SHA-256 of original uploaded bytes and is
-  flag-not-block: publishing succeeds and the Meme Index is copied from the
-  original instead of calling a model again. The backend streams fresh R2
-  objects through SHA-256 before publishing, so the hash is authoritative even
-  when a custom client omits or lies about its browser-computed checksum.
-- Exact duplicate warnings are visible only to the uploader and admins and link
-  to the original. They never automatically hide a meme.
+- Exact duplicate detection compares verified SHA-256 digests of the source
+  bytes. A match does not block publishing or require AI inference. A crop
+  changes which bytes determine group membership.
+- The author and admins can see a duplicate warning linking to the earliest
+  visible ready match. The warning never automatically hides a post.
 - Posts with the same verified bytes belong to one durable Exact-media group.
   The board-wide feed, Random, and horizontal feed continuation
   show only the earliest ready representative available to that audience.
   Public and signed-in representatives are independent, so a Hidden original
   never suppresses a Public copy for guests. Search collapses matching posts to
   one result while retaining the best-ranked matching post as its presentation.
-- Older ungrouped development posts must be upgraded with the internal
-  Exact-media group backfill before appearing in board-wide discovery. The
-  upgrade preserves post identity without restoring retired votes; author profiles
-  remain post-specific. New uploads create their group metadata at publication.
+- The board groups posts by digest at read time. Posts without a digest
+  remain individually discoverable; there is no separate group backfill.
 - Grouped cards link to the post detail's paginated alternate-post attribution. Alternate posts retain their own author, metadata, visibility,
   lifecycle, direct URL, reporting, and moderation controls. Creator profiles remain post-specific so each creator's authorship
   is not erased.
-- When perceptual matching is enabled, the admin review queue suggests visually
+- Perceptual matching uses fingerprints to suggest visually
   similar newly optimized posts. Still images are compared to still images;
   GIFs and videos can match across formats when several frames match in order
   and durations are comparable. When both indexes have caption text and the
@@ -929,18 +917,10 @@ The product should let guests browse public content immediately, let authenticat
 
 - The web SPA, including its Android/Chromium PWA share receiver, is the supported
   client. The native Android application and its build/test/release pipeline are
-  retired (#291, ADR 0073); there is no maintained APK replacement or native fallback.
-- Production browser registration and the user-reported phone handoff passed
-  before retirement. Earlier temporary-origin physical tests cover Google sign-in,
-  previews and saved drafts; they are not a full production device/media matrix or
-  proof of successful upload/publication. The subsequent PWA navigation fixes in
-  #294 were deployed and user-confirmed on a phone; that bounded confirmation is
-  not a full device/media matrix or publication test.
-- Existing native installations and previously distributed APKs are unsupported.
-  Repository removal does not uninstall them, revoke their sessions or delete
-  local drafts. Preserve needed originals before uninstalling; there is no automatic
-  native-draft migration into browser storage. No credentials or release artifacts
-  are revoked/deleted as part of source retirement.
+  retired ([ADR 0073](adr/0073-retire-native-android.md)). See the
+  [existing installation guidance](android-retirement.md) before uninstalling.
+- Browser tests do not certify Android installation or share-sheet handoff.
+  Follow the [device checklist](pwa-sharing.md#device-verification).
 - Google sign-in uses the HTTPS app callback, not a native return scheme.
 
 ## Development operations
@@ -987,16 +967,13 @@ The product should let guests browse public content immediately, let authenticat
   WebM. Video clips may be up to three minutes. The optimizer preserves GIF
   animation and video audio; compatible video can be repackaged without a full
   re-encode. The upload form rejects unsupported formats before transfer.
-- The operator's existing backup corpus is already optimized. Its one-time bulk
-  import preserves bytes exactly, skips transcoding, and validates actual
-  SHA-256, detected MIME type, SQLite media type, and normal size ceilings.
-  Imported memes are public, owned by the first production admin, retain every
-  useful source-index/provenance field, and attach derived data idempotently by
-  hash without calling a model.
-- Recommended thresholds for implementation are:
-- images up to 10 MB input
-- GIFs up to 25 MB input
-- videos up to 100 MB input, compressed toward roughly 25 MB output when practical
+- The [offline corpus importer](../board-blood/README.md#offline-backup-corpus)
+  validates already-optimized files and preserves their bytes. It creates Public
+  posts for the earliest joined current admin. This is not a general restore:
+  the [snapshot converter](../board-blood/README.md#offline-conversion) preserves
+  authorship and audience.
+- Input limits are 10 MiB for still images, 25 MiB for GIFs and 100 MiB for
+  videos. The video optimizer targets roughly 25 MiB when practical.
 
 ## Permissions
 
@@ -1049,10 +1026,6 @@ The product should let guests browse public content immediately, let authenticat
 - No comments, reposts, bookmarks, or social-graph features as core requirements.
 - No managed video streaming service as part of the core product.
 - No groups or community segmentation requirements.
-
-## Open product questions
-
-- When should duplicate detection expand from exact matching into perceptual and AI-assisted analysis?
 
 ## Resolved product questions
 

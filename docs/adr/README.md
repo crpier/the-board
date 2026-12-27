@@ -1,5 +1,11 @@
 # Architecture Decision Records
 
+Start with [ADR 0078: Blood on Cloudflare](0078-blood-runtime.md) and the
+[current product rules](../product-overview.md). Earlier decisions preserve
+context, including superseded runtimes and removed features. Issue numbers in
+historical records refer to the original project, not this repository's tracker.
+Use the [deployment guide](../deployment.md) for current operations.
+
 One file per decision. Numbered sequentially; supersede rather than rewrite past records.
 
 - [0001 - Caller-Optimized Public Feed Data Interface](0001-caller-optimized-public-feed-data-interface.md)
