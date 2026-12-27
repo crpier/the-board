@@ -581,8 +581,23 @@ async function mountPage({
     host = adapter;
   }
 
+  const mount = board.plan(
+    "page-mount",
+    JSON.stringify({
+      route,
+      id,
+      viewer,
+      first: rows[0]?.id ?? null,
+      published: published ?? null,
+      composing: Boolean(composition),
+      random: page.random,
+      reports: page.reports,
+    }),
+  );
   const settings =
-    route === "settings" ? await prepareSettings(rows[0]?.name ?? "", readSignal(signal)) : null;
+    mount.editor === "settings"
+      ? await prepareSettings(rows[0]?.name ?? "", readSignal(signal))
+      : null;
 
   if (signal.aborted || version !== state.generation) {
     settings?.close();
@@ -596,11 +611,7 @@ async function mountPage({
   tails = [];
   dispatch("render", viewer, admin);
 
-  if (route === "random" && rows.length) {
-    location.replace(board("random-destination", rows[0].id));
-
-    return;
-  }
+  if (mount.redirect) return location.replace(mount.redirect);
 
   browsing?.release();
   closeSuggestions?.();
@@ -614,7 +625,7 @@ async function mountPage({
     admin,
     JSON.stringify(rows),
     q,
-    route === "meme" ? searchOrigin(board) : JSON.stringify(people),
+    mount.transcript ? searchOrigin(board) : JSON.stringify(people),
   );
 
   if (retrying) {
@@ -627,7 +638,7 @@ async function mountPage({
       image.src = first.src;
       await Promise.race([
         image.decode().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 85)),
+        new Promise((resolve) => setTimeout(resolve, mount.decode_ms)),
       ]);
 
       if (signal.aborted || version !== state.generation) return;
@@ -642,14 +653,7 @@ async function mountPage({
   if (followingReceipt)
     app.querySelector(".upload-stage :is(a,button)")?.focus({ preventScroll: true });
 
-  // Only the initiating creator visit can supply this hint. The authorized
-  // response still supplies the media; no preview pixels cross the handoff.
-  const aspect =
-    published && published.owner === viewer && published.id === id && route === "meme"
-      ? published.aspect
-      : undefined;
-
-  sizeCards(app, aspect);
+  sizeCards(app, mount.aspect ?? undefined);
 
   if (app.hasAttribute("aria-busy") && !position) scrollTo(0, 0);
   const restoring = restore;
@@ -702,18 +706,7 @@ async function mountPage({
 
   if (restoreError) showError(restoreError);
   else status.replaceChildren();
-  const intents = page.reports;
-  let intent = "ignore";
-
-  if (intents.length) {
-    intent = board(
-      "report-intent",
-      route,
-      id,
-      viewer,
-      JSON.stringify(intents),
-      discovery && Boolean(app.querySelector('[value="next"]')),
-    );
+  if (page.reports.length) {
     page.reports = [];
     url.searchParams.delete("report");
     history.replaceState(history.state, "", url);
@@ -729,13 +722,8 @@ async function mountPage({
     setTimeout(() => restoring.abort(), page.correction_ms);
   }
 
-  if (intent !== "ignore") {
-    const { target, fallback } = JSON.parse(intent);
-
-    const card = [...app.querySelectorAll("article[data-post]")].find(
-      (node) => node.dataset.post === target,
-    );
-
+  if (mount.report) {
+    const card = app.querySelector(mount.report.card);
     const report = card?.querySelector("[data-report]");
 
     if (report) {
@@ -745,20 +733,14 @@ async function mountPage({
       if (commands?.popover) commands.showPopover();
       report.open = true;
       report.querySelector("select").focus();
-    } else if (!card && fallback) {
-      const link = document.createElement("a");
-      link.href = fallback;
-      link.textContent = "Open post to report";
-      status.replaceChildren(link);
+    } else if (!card && discovery && app.querySelector('[value="next"]')) {
+      status.innerHTML = mount.report.fallback;
     }
   }
 
   closeSuggestions = attachSuggestions(app, board);
-
-  if (route === "meme" && rows.length) {
-    if (page.random) app.querySelector("#return").after(" · Random");
-    warmNext(board, id, page.random);
-  }
+  if (mount.suffix) app.querySelector("#return").after(mount.suffix);
+  if (mount.warm) warmNext(board, id, page.random);
 
   const poll = app.querySelector("[data-poll-ms]");
 
@@ -773,22 +755,14 @@ async function mountPage({
 
   document.title = app.querySelector("h1")?.textContent || "The Board";
 
-  if (route === "create") {
-    if (composition) {
-      app.querySelector("#creator").replaceWith(composition);
-      void creator.loadTemplate();
-
-      return;
-    }
-
-    if (version !== state.generation) return;
+  if (version !== state.generation) return;
+  if (mount.editor === "resume") {
+    app.querySelector("#creator").replaceWith(composition);
+    void creator.loadTemplate();
+  } else if (mount.editor === "create") {
     creator = host.setupCanvas(creatorModule, board);
     composition = app.querySelector("#creator");
-  }
-
-  if (route === "upload") {
-    if (version !== state.generation) return;
-
+  } else if (mount.editor === "upload") {
     const { selection } = page;
     const { key } = selection;
 

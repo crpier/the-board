@@ -280,29 +280,6 @@ test "random aliases require a single mode and previous follows only a recorded 
     assert !previous_post(history)
 }
 
-// A sign-in return can outlive the card that opened it. Only a single,
-// valid intent can open a report or offer a link to a later page.
-priv fn report_intent(args:Vec<str>) -> str {
-    if args.len()!=6 || args[3]=="" {return "ignore"}
-    let intents: Vec<str> = std.json.decode(args[4]) ?? return "ignore"
-    if intents.len()!=1 {return "ignore"}
-    let target=if args[1]=="meme" && intents[0]=="1" {args[2].clone()} else {intents[0].clone()}
-    if target=="" || !valid_submission(target) {return "ignore"}
-    let fallback=if args[5]=="true" {"/meme/$target?report=1"} else {""}
-    "{\"target\":\"$target\",\"fallback\":\"$fallback\"}"
-}
-
-test "report return ignores ambiguous requests and preserves an off-page target" {
-    let args: Vec<str> = std.json.decode(r#"["report-intent","meme","post","user","[\"1\"]","false"]"#)?
-    assert report_intent(args)==r#"{"target":"post","fallback":""}"#
-    args[1]="feed"
-    args[4]=r#"["other"]"#
-    args[5]="true"
-    assert report_intent(args).contains("/meme/other?report=1")
-    args[4]=r#"["other","second"]"#
-    assert report_intent(args)=="ignore"
-}
-
 priv fn continuation(origin: str, random: bool, q:str, kind:str) -> str {
     if random { return "random" }
     if origin=="/search" {

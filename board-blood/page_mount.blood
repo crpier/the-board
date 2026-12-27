@@ -1,0 +1,118 @@
+namespace board_blood
+
+// A publication may supply layout information, never pixels or access. The
+// replacement view still comes entirely from its own authenticated read.
+@derive(std.Json)
+priv struct PublishedLayout {
+    priv owner:str,
+    priv id:str,
+    priv aspect:str,
+}
+
+@derive(std.Json)
+priv struct MountSnapshot {
+    priv route:str,
+    priv id:str,
+    priv viewer:str,
+    priv first:Option<str> = .None,
+    priv published:Option<PublishedLayout> = .None,
+    priv composing:bool = false,
+    priv random:bool = false,
+    priv reports:Vec<str> = [],
+}
+
+@derive(Copy,std.Json)
+priv enum PageEditor { none, settings, create, resume, upload }
+
+@derive(std.Json)
+priv struct ReportIntent {
+    priv card:str,
+    priv fallback:str,
+}
+
+@derive(std.Json)
+priv struct MountPlan {
+    priv editor:PageEditor = .none,
+    priv redirect:str = "",
+    priv aspect:Option<str> = .None,
+    priv transcript:bool = false,
+    priv warm:bool = false,
+    priv suffix:str = "",
+    priv report:Option<ReportIntent> = .None,
+    priv decode_ms:u64 = 85,
+}
+
+// A sign-in return can outlive the card that opened it. Only a single,
+// valid intent can open a report or offer a link to a later page.
+priv fn report_intent(s:MountSnapshot) -> Option<ReportIntent> {
+    if s.viewer == "" || s.reports.len() != 1 {return .None}
+    let target = if s.route == "meme" && s.reports[0] == "1" {s.id.clone()} else {s.reports[0].clone()}
+    // The target enters a selector as well as a path segment.
+    if target == "" || !valid_submission(target) {return .None}
+    let v = web.View.new<u32>()
+    v.a("/meme/$target?report=1") { v => v.text("Open post to report") }
+    .Some(ReportIntent {card:"article[data-post=\"$target\"]",fallback:v.render_html(.Static)})
+}
+
+priv fn plan_mount(s:MountSnapshot) -> MountPlan {
+    let plan = MountPlan {report:report_intent(s)}
+    match s.route {
+        "settings" => {plan.editor = .settings},
+        "create" => {plan.editor = if s.composing {.resume} else {.create}},
+        "upload" => {plan.editor = .upload},
+        "random" => {
+            if s.first is .Some(id) {plan.redirect = random_destination(id)}
+        },
+        "meme" => {
+            plan.transcript = true
+            plan.warm = s.first.is_some()
+            if plan.warm && s.random {plan.suffix = " · Random"}
+            if s.published is .Some(layout) {
+                if layout.owner == s.viewer && layout.id == s.id && s.viewer != "" {
+                    plan.aspect = .Some(layout.aspect.clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    plan
+}
+
+priv fn page_mount(raw:str) -> str {
+    let snapshot:MountSnapshot = std.json.decode(raw) ?? return "invalid"
+    std.json.encode(plan_mount(snapshot))
+}
+
+test "report returns reject ambiguous requests and unsafe targets" {
+    let snapshot = MountSnapshot {route:"meme",id:"post",viewer:"user",reports:["1"]}
+    let .Some(detail) = report_intent(snapshot) else {assert false;return}
+    assert detail.card == "article[data-post=\"post\"]"
+    snapshot.route = "feed"
+    snapshot.reports = ["other"]
+    let .Some(other) = report_intent(snapshot) else {assert false;return}
+    assert other.fallback.contains("/meme/other?report=1")
+    snapshot.reports.push("second")
+    assert report_intent(snapshot) is .None
+    snapshot.reports = ["bad\"]"]
+    assert report_intent(snapshot) is .None
+    snapshot.reports = ["post"]
+    snapshot.viewer = ""
+    assert report_intent(snapshot) is .None
+}
+
+test "only the matching creator handoff may pre-size a detail view" {
+    let snapshot = MountSnapshot {route:"meme",id:"post",viewer:"owner",first:.Some("post"),
+        published:.Some(PublishedLayout {owner:"owner",id:"post",aspect:"3 / 2"})}
+    assert plan_mount(snapshot).aspect.is_some()
+    snapshot.viewer = "other"
+    assert plan_mount(snapshot).aspect.is_none()
+    snapshot.viewer = "owner"
+    snapshot.route = "create"
+    snapshot.composing = true
+    let plan = plan_mount(snapshot)
+    assert plan.aspect.is_none() && plan.editor is .resume
+    snapshot.route = "random"
+    assert plan_mount(snapshot).redirect == "/meme/post?mode=random"
+    snapshot.first = .None
+    assert plan_mount(snapshot).redirect == ""
+}
