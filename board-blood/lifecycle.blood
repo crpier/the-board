@@ -55,29 +55,40 @@ priv fn reading_places(args:Vec<str>) -> str {
     std.json.encode(result)
 }
 
-priv fn session_transition(args:Vec<str>) -> str {
-    if args.len()!=6 {return "ignore"}
-    let mounting=args[5]=="mount"
-    if !mounting && args[5]!="secondary" {return "ignore"}
-    if args[1]!=args[3] {
-        if mounting && args[1]=="" {return "keep"}
-        return "reset"
+@derive(Copy)
+priv enum SessionSource { Mount, Secondary }
+
+@derive(Copy)
+priv enum SessionChange { Keep, Reset, Remount }
+
+priv fn session_transition(state:Application,viewer:str,admin:u64,source:SessionSource) -> SessionChange {
+    if state.account!=viewer {
+        if source is .Mount && state.account=="" {return .Keep}
+        return .Reset
     }
     // A foreground read already contains the new permissions. A secondary
     // read must replace the mounted controls without dropping tab resources.
-    if !mounting && args[2]!=args[4] {return "remount"}
-    "keep"
+    if source is .Secondary && state.role!=admin {return .Remount}
+    .Keep
+}
+
+priv fn secondary_session(state:Application,viewer:str,admin:u64) -> str {
+    match session_transition(state,viewer,admin,.Secondary) {
+        .Keep=>"keep",
+        .Remount=>"remount",
+        .Reset=>"reset",
+    }
 }
 
 test "role changes invalidate a mounted view even when viewer identity is stable" {
-    let args: Vec<str> = std.json.decode(r#"["session","owner","1","owner","0","secondary"]"#)?
-    assert session_transition(args)=="remount"
-    args[5]="mount"
-    assert session_transition(args)=="keep"
-    args[3]="other"
-    assert session_transition(args)=="reset"
-    args[5]="stale"
-    assert session_transition(args)=="ignore"
+    let state=initial_application()
+    assert session_transition(state,"owner",1,.Mount) is .Keep
+    assert session_transition(state,"owner",1,.Secondary) is .Reset
+    state.account="owner"
+    state.role=1
+    assert session_transition(state,"owner",0,.Secondary) is .Remount
+    assert session_transition(state,"owner",0,.Mount) is .Keep
+    assert session_transition(state,"other",1,.Mount) is .Reset
 }
 
 // Content refresh must not replace an active form, the playback element

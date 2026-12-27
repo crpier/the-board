@@ -37,7 +37,8 @@ priv enum TabEvent {
     Restore {owner:str, transferring:bool}
     Written {visit:u64}
     Refresh {activity:Activity}
-    Viewer {visit:u64, generation:u64, activity:Activity}
+    Secondary {viewer:str, admin:u64}
+    Viewer {visit:u64, generation:u64, activity:Activity, viewer:str, admin:u64}
     Refreshed {visit:u64, generation:u64, failed:bool}
 }
 
@@ -110,11 +111,12 @@ priv fn update_tab(mut state:Application,event:TabEvent) -> str {
             if mode != "wait" {state.checking = true}
             return mode
         },
-        .Viewer {visit,generation,activity} => {
+        .Secondary {viewer,admin} => return secondary_session(state,viewer,admin),
+        .Viewer {visit,generation,activity,viewer,admin} => {
             if !current_read(state,visit,generation) || refresh_mode(state,activity) == "wait" {
                 return "ignore"
             }
-            return "secondary"
+            return secondary_session(state,viewer,admin)
         },
         .Refreshed {visit,generation,failed} => {
             if state.visit != visit {return "ignore"}

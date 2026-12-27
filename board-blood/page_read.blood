@@ -66,11 +66,11 @@ priv fn receive_page(state:Application,ticket:ReadTicket,result:PageResult,activ
             next.reason = reason.clone()
         },
         .Content {viewer,admin,ids} => {
-            let source = if ticket.background {"secondary"} else {"mount"}
-            let session = session_transition(["session",state.account.clone(),"${state.role}",viewer.clone(),"$admin",source])
-            next.reset = session == "reset"
+            let source:SessionSource = if ticket.background {.Secondary} else {.Mount}
+            let session = session_transition(state,viewer,admin,source)
+            next.reset = session is .Reset
             if !ticket.background {next.effect = "mount"}
-            else if session != "keep" {next.effect = "remount"}
+            else if !(session is .Keep) {next.effect = "remount"}
             else {replay_page(mut next,ticket,1,ids,activity)}
         },
         .Appended {depth,ids} => {

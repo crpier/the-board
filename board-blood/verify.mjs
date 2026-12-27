@@ -271,16 +271,40 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   assert.equal(state.loaded, true);
   assert.equal(send({ Refresh: { activity: editing } }), "identity");
   assert.equal(
-    send({ Viewer: { visit: state.visit, generation: 1, activity: editing } }),
+    send({
+      Viewer: {
+        viewer: "viewer",
+        admin: state.role,
+        visit: state.visit,
+        generation: 1,
+        activity: editing,
+      },
+    }),
     "ignore",
   );
   assert.equal(
-    send({ Viewer: { visit: state.visit, generation: 2, activity: editing } }),
-    "secondary",
+    send({
+      Viewer: {
+        viewer: "viewer",
+        admin: state.role,
+        visit: state.visit,
+        generation: 2,
+        activity: editing,
+      },
+    }),
+    "keep",
   );
   send("write");
   assert.equal(
-    send({ Viewer: { visit: state.visit, generation: 2, activity: editing } }),
+    send({
+      Viewer: {
+        viewer: "viewer",
+        admin: state.role,
+        visit: state.visit,
+        generation: 2,
+        activity: editing,
+      },
+    }),
     "ignore",
   );
   send({ Written: { visit: state.visit } });
@@ -289,10 +313,7 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   send({ Refreshed: { visit: state.visit, generation: 2, failed: false } });
   assert.equal(receive(404, "", false), "missing");
   assert.equal(state.account, "viewer");
-  assert.equal(
-    browser("session", state.account, String(state.role), "other", "0", "mount"),
-    "reset",
-  );
+  assert.equal(send({ Secondary: { viewer: "other", admin: 0 } }), "reset");
   assert.equal(receive(401, editing), "signin");
   assert.equal(state.account, "");
   assert.equal(state.loaded, false);

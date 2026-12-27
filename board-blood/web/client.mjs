@@ -119,12 +119,14 @@ dispatch("init");
 
 templateActions(app);
 
-function reconcile(viewer, admin, source = "secondary") {
-  const effect = board("session", state.account, state.role, viewer, admin, source);
+function reconcile(viewer, admin, check) {
+  const effect = dispatch(
+    check ? { Viewer: { ...check, viewer, admin } } : { Secondary: { viewer, admin } },
+  );
 
   if (effect === "reset") clearEditors();
 
-  if (effect === "keep" || effect === "ignore" || source === "mount") return effect;
+  if (effect === "keep" || effect === "ignore") return effect;
   document.querySelector("#crop")?.close();
   void navigate().catch(showError);
 
@@ -1378,9 +1380,8 @@ async function refresh() {
 
       if (!response.ok) throw Error("Viewer unavailable");
       const { viewer, admin } = await response.json();
-      const source = dispatch({ Viewer: { visit, generation: version, activity: activity() } });
-
-      if (!signal.aborted && source !== "ignore") reconcile(viewer, admin, source);
+      if (!signal.aborted)
+        reconcile(viewer, admin, { visit, generation: version, activity: activity() });
     }
   } catch {
     outcome = "error";
