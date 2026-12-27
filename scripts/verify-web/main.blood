@@ -31,6 +31,16 @@ priv fn plan(input:[u8]) -> str {
             ]
             std.json.encode(changes)
         },
+        // A city stays in the native form. Only the validity snapshot crosses
+        // into Blood; a successful edit gets a fixed unit and endpoint.
+        "save" => {
+            if args.len()!=2 {return ""}
+            let city:blood_web.TextField=std.json.decode(args[1]) ?? return ""
+            if !city.valid || !city.changed {return "null"}
+            let fields:Map<str,str> = Map.new()
+            fields.insert("unit","celsius")
+            std.json.encode(blood_web.PostForm {endpoint:"saveCity",fields,decode:.json,timeout:1000})
+        },
         "query" => std.json.encode(blood_web.d1_template("SELECT forecast FROM cities WHERE city=:city")),
         _ => "",
     }

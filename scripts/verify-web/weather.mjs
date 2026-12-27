@@ -4,8 +4,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { bindD1 } from "./platform/cloudflare.mjs";
-import { applyControls, subscribe } from "./platform/dom.mjs";
-import { getJson } from "./platform/effects.mjs";
+import { applyControls, subscribe, textField } from "./platform/dom.mjs";
+import { getJson, postForm } from "./platform/effects.mjs";
 import { instantiate } from "./platform/runtime.mjs";
 
 const module = new WebAssembly.Module(readFileSync("weather.wasm"));
@@ -66,4 +66,34 @@ await test("a mounted weather widget fetches a forecast and detaches cleanly", a
 
   nodes.button.dispatchEvent(new Event("click"));
   assert.equal(requests, 1);
+});
+
+await test("Blood validates the city and supplies metadata without reading the submitted value", async () => {
+  const city = {
+    value: "",
+    defaultValue: "",
+    validity: { valid: false },
+    scrollWidth: 80,
+    clientWidth: 80,
+    maxLength: 64,
+  };
+
+  const save = () => call.plan("save", JSON.stringify(textField(city, "edit")));
+  assert.equal(save(), null);
+  city.value = "A & B";
+  city.validity.valid = true;
+  const form = new FormData();
+  form.set("city", city.value);
+
+  const send = async (path, { method, body }) => {
+    assert.equal(path, "/cities");
+    assert.equal(method, "POST");
+    assert.equal(body.get("unit"), "celsius");
+    assert.equal(body.get("city"), city.value);
+
+    return Response.json({ saved: true });
+  };
+
+  const { value } = await postForm({ saveCity: "/cities" }, save(), form, { send });
+  assert.deepEqual(value, { saved: true });
 });
