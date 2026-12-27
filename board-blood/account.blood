@@ -1,0 +1,33 @@
+namespace board_blood
+
+// A fresh authorized queue is the only source of destinations. After
+// moderation, prefer the row occupying the old position, then its predecessor.
+// A refresh can instead follow the same report when the queue has shifted.
+@derive(std.Json)
+priv struct ReviewLanding { priv index:i64, priv target:str, priv result:str }
+
+priv fn review_landing(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let mode=args[1]
+    let position=std.num.parse_i64(args[2]) ?? -1
+    let count=std.num.parse_i64(args[3]) ?? 0
+    let match_index=std.num.parse_i64(args[4]) ?? -1
+    let same=mode=="refresh" && match_index>=0 && match_index<count
+    let index=if same {match_index} else if count<=0 || position<0 {-1} else {std.num.min(position,count-1)}
+    let target=match mode {"field"=>"input","comparison"=>"h3 a",_=>"a,button"}
+    let result=if mode!="refresh" {""} else if same {"same"} else {"replaced"}
+    std.json.encode(ReviewLanding {index,target,result})
+}
+
+test "review focus follows a refreshed report but clamps after removal" {
+    let args:Vec<str> = ["review-landing","refresh","5","4","1"]
+    let same:ReviewLanding=std.json.decode(review_landing(args))?
+    assert same.index==1 && same.result=="same"
+    args[4]="-1"
+    let replacement:ReviewLanding=std.json.decode(review_landing(args))?
+    assert replacement.index==3 && replacement.result=="replaced"
+    args[1]="comparison"
+    args[3]="0"
+    let empty:ReviewLanding=std.json.decode(review_landing(args))?
+    assert empty.index== -1 && empty.target=="h3 a"
+}

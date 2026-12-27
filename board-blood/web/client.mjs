@@ -1,3 +1,4 @@
+import { beginAccountWrite, reviewLanding } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
 import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
@@ -1242,6 +1243,7 @@ async function submit(event) {
   if (effect === "append") {
     if (dispatch("page-start") === "ignore") return;
     const { generation, visit } = state;
+    const finish = beginAccountWrite(button);
     button.disabled = true;
 
     try {
@@ -1255,6 +1257,7 @@ async function submit(event) {
     } finally {
       dispatch("page-end", generation, "", visit);
       button.disabled = false;
+      finish?.();
     }
 
     return;
@@ -1294,8 +1297,7 @@ async function submit(event) {
     const pairs = app.querySelectorAll(".comparison");
 
     const target =
-      pairs[Math.min(index, pairs.length - 1)]?.querySelector("h3 a") ??
-      app.querySelector(".review-head h1");
+      reviewLanding("comparison", pairs, index).target ?? app.querySelector(".review-head h1");
 
     target?.focus();
   }
@@ -1313,6 +1315,7 @@ async function commitForm(form, button, action, effect) {
     return;
   const label = button.textContent;
   const { sending, retry } = button.dataset;
+  const finish = beginAccountWrite(button);
 
   if (sending) {
     button.ariaBusy = "true";
@@ -1391,6 +1394,7 @@ async function commitForm(form, button, action, effect) {
         retry && form.querySelector("[data-write-error]:not([hidden])") ? retry : label;
     } else if (form.hasAttribute("data-account-action")) button.removeAttribute("aria-disabled");
     else button.disabled = false;
+    finish?.();
   }
 }
 

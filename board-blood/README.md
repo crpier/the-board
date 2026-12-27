@@ -199,6 +199,10 @@ Local checks use synthetic workflows. They do not certify physical Android
 share delivery or hosted performance. Follow the [device checklist](../docs/pwa-sharing.md#device-verification)
 for installation and sharing checks.
 
+`account.blood` selects focus after queue changes and distinguishes a
+refreshed report from a replacement. The browser applies pending state only
+when submission begins and restores focus after the dialog closes.
+
 `notice.blood` tracks overlapping focus, hover and press holds against the
 monotonic browser clock. The host schedules the deadline and drives the
 progress animation. Blood supplies report and retry labels, the drop effect

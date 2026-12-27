@@ -1,3 +1,5 @@
+import { runtime } from "./runtime.mjs";
+
 // DOM continuity only. The client owns requests, confirmation and remounts;
 // Blood supplies constraints, available actions and all feedback text.
 const app = document.querySelector("#app");
@@ -54,96 +56,80 @@ function land(target) {
     });
 }
 
-// Track the initiating button even when a server refresh detaches its form.
-// A canceled confirmation never disables it and needs no focus correction.
-app.addEventListener(
-  "submit",
-  ({ target: form, submitter }) => {
-    const more = submitter?.value === "next" && app.querySelector(".review-head");
+export function reviewLanding(mode, rows, position, match = -1) {
+  const { index, target, result } = JSON.parse(
+    runtime()("review-landing", mode, String(position), String(rows.length), String(match)),
+  );
 
-    if (!submitter || (!more && !form.matches(actions))) return;
+  const row = rows[index];
 
-    if (submitter.ariaDisabled === "true") return;
-    const entry = globalThis.navigation?.currentEntry;
-    const url = location.href;
+  return { row, target: row?.querySelector(target), result };
+}
 
-    // The paging form is replaced inline by the next batch. On media queues
-    // start at the title, not a Retry button below the post or a prior item.
-    const previous = more && form.previousElementSibling;
-    const index = [...app.querySelectorAll(actions)].indexOf(form);
+// Begin only after confirmation, not on speculative submit. Track the entry
+// across a remount; a later navigation or deliberate focus change wins.
+export function beginAccountWrite(button) {
+  const form = button.form;
+  const more = button.value === "next" && app.querySelector(".review-head");
 
-    const field = form.querySelector("#display-name");
-    const fromField = document.activeElement === field;
-    const label = submitter.textContent;
-    const siblings = [...form.querySelectorAll("button:enabled")].filter((b) => b !== submitter);
+  if (!more && !form.matches(actions)) return;
+  const entry = globalThis.navigation?.currentEntry;
+  const url = location.href;
+  const previous = more && form.previousElementSibling;
+  const index = [...app.querySelectorAll(actions)].indexOf(form);
+  const field = form.querySelector("#display-name");
+  const fromField = document.activeElement === field;
+  const label = button.textContent;
+  const siblings = [...form.querySelectorAll("button:enabled")].filter((b) => b !== button);
+  const output = form.querySelector("output");
 
-    function restore() {
-      if (location.href !== url || entry !== globalThis.navigation?.currentEntry) return;
+  if (output) {
+    output.hidden = true;
+    output.textContent = "";
+    delete output.dataset.confirmed;
+  }
 
-      if (document.activeElement !== document.body && !form.contains(document.activeElement))
-        return;
+  function pending(busy) {
+    for (const other of siblings) other.disabled = busy;
 
-      if (form.isConnected) {
-        (field ?? submitter).focus({ preventScroll: true });
-        // In report rows the recovery control follows the message. Keep both in view.
-        const feedback = form.querySelector("output:not([hidden])");
+    if (field) field.readOnly = busy;
 
-        if (feedback)
-          (form.querySelector(".review-report .review-refresh") ?? feedback).scrollIntoView({
-            block: "nearest",
-          });
+    if (button.dataset.pending) button.textContent = busy ? button.dataset.pending : label;
+  }
 
-        return;
-      }
+  function restore() {
+    if (location.href !== url || entry !== globalThis.navigation?.currentEntry) return;
 
-      const rows = app.querySelectorAll(actions);
-      const row = more ? previous?.nextElementSibling : rows[Math.min(index, rows.length - 1)];
-      const next = row?.querySelector(fromField ? "input" : "a,button");
-      land(next ?? app.querySelector(".review-empty") ?? app.querySelector(".review-head h1"));
+    if (document.activeElement !== document.body && !form.contains(document.activeElement)) return;
+
+    if (form.isConnected) {
+      (field ?? button).focus({ preventScroll: true });
+
+      if (output && !output.hidden)
+        (form.querySelector(".review-report .review-refresh") ?? output).scrollIntoView({
+          block: "nearest",
+        });
+
+      return;
     }
 
-    const observer = new MutationObserver(() => {
-      const pending = submitter.disabled || submitter.ariaDisabled === "true";
+    const next = more
+      ? previous?.nextElementSibling?.querySelector("a,button")
+      : reviewLanding(fromField ? "field" : "write", app.querySelectorAll(actions), index).target;
 
-      for (const button of siblings) button.disabled = pending;
+    land(next ?? app.querySelector(".review-empty") ?? app.querySelector(".review-head h1"));
+  }
 
-      if (field) field.readOnly = pending;
+  pending(true);
 
-      if (submitter.dataset.pending)
-        submitter.textContent = pending ? submitter.dataset.pending : label;
+  return () => {
+    pending(false);
+    const dialog = document.querySelector("dialog[data-confirmation][open]");
 
-      if (pending) {
-        const output = form.querySelector("output");
-
-        if (output) {
-          output.hidden = true;
-          // Hidden text still contributes to an explicitly referenced description.
-          output.textContent = "";
-          delete output.dataset.confirmed;
-        }
-
-        return;
-      }
-
-      observer.disconnect();
-      const dialog = document.querySelector("dialog[data-confirmation][open]");
-
-      if (dialog) dialog.addEventListener("close", restore, { once: true });
-      else restore();
-    });
-
-    observer.observe(submitter, {
-      attributes: true,
-      attributeFilter: ["disabled", "aria-disabled"],
-    });
-    requestAnimationFrame(() => {
-      document
-        .querySelector("dialog[data-confirmation][open]")
-        ?.addEventListener("close", () => observer.disconnect(), { once: true });
-    });
-  },
-  true,
-);
+    if (dialog) dialog.addEventListener("close", restore, { once: true });
+    else restore();
+  };
+}
 
 // Only retain a presentation key, never a DOM node or a stale queue snapshot.
 const origins = new WeakMap();
@@ -213,18 +199,18 @@ globalThis.navigation?.addEventListener("navigate", (event) => {
       () => {
         const rows = [...app.querySelectorAll(actions)];
 
-        const same = rows.find((item) => item.querySelector("button").dataset.id === key);
-        const current = same ?? rows.at(Math.min(index, rows.length - 1));
+        const match = rows.findIndex((item) => item.querySelector("button").dataset.id === key);
+        const { row: current, target, result } = reviewLanding("refresh", rows, index, match);
         const note = current?.querySelector("output[data-checked]");
 
         if (note) {
           note.hidden = false;
-          note.dataset.confirmed = same ? "same" : "replaced";
-          note.textContent = same ? note.dataset.checked : note.dataset.replaced;
+          note.dataset.confirmed = result;
+          note.textContent = result === "same" ? note.dataset.checked : note.dataset.replaced;
         }
 
         if (current) scrollBy(0, current.getBoundingClientRect().top - top);
-        returnToLink(current?.querySelector("a,button") ?? app.querySelector(".review-empty"));
+        returnToLink(target ?? app.querySelector(".review-empty"));
       },
       { once: true, signal: event.signal },
     );
