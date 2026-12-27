@@ -6,7 +6,7 @@ uses separate synthetic data and has no public route.
 
 ## Run locally
 
-Use Blood 0.0.23, Clang and `wasm-ld` 23, Node 26 and pnpm. Set
+Use Blood 0.0.25, Clang and `wasm-ld` 23, Node 26 and pnpm. Set
 `BLOOD_WASM_LD` if the matching linker is outside `PATH`. Build the native
 [codec](../board-codec/README.md) before the media test. With the codec prerequisites and root dependencies
 installed, `pnpm test:blood` from the repository root runs the compiler checks,
@@ -20,8 +20,8 @@ serve the runtime, DOM and effects modules under `/platform/`; include nested
 files when verifying the release. The Cloudflare adapter stays server-side.
 
 `board-blood/workspace.blood` pins all four targets. If the compiler is missing, run
-`blood toolchain install 0.0.23`. Run `blood --version` in this directory
-to check the active compiler. Blood 0.0.23 keeps the compiler store in the
+`blood toolchain install 0.0.25`. Run `blood --version` in this directory
+to check the active compiler. Blood 0.0.25 keeps the compiler store in the
 user cache; warnings about ignoring an older local `.blood/` store are
 expected. Run these commands from `board-blood/`:
 

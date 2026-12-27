@@ -1,6 +1,6 @@
 # Native Blood media processor
 
-`package.blood` pins Blood 0.0.23. If needed, run `blood toolchain install 0.0.23`.
+`package.blood` pins Blood 0.0.25. If needed, run `blood toolchain install 0.0.25`.
 From `board-codec/`, with Clang, ImageMagick 7, FFmpeg
 (including libx264) and ffprobe on PATH:
 

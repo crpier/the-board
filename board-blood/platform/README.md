@@ -1,6 +1,6 @@
 # blood_web
 
-A local Blood 0.0.23 package plus small ES modules. No application dependency,
+A local Blood 0.0.25 package plus small ES modules. No application dependency,
 DOM singleton, HTTP server or Cloudflare SDK is required. The application owns
 policy and plan transitions. The host supplies only the named capabilities
 that a particular mount or request may use.

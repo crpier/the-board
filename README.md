@@ -6,7 +6,7 @@ the web app, including its Android share target.
 
 ## Run with synthetic data
 
-Install Node 26, pnpm 12, Blood 0.0.23, Clang and `wasm-ld` 23. Set
+Install Node 26, pnpm 12, Blood 0.0.25, Clang and `wasm-ld` 23. Set
 `BLOOD_WASM_LD` to the linker path if necessary. From the repository root:
 
 ```sh
