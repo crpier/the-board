@@ -311,17 +311,6 @@ test "a selected image takes precedence over a playing video" {
     assert card_action("report",true,-1,3,false).disclose
 }
 
-// The string card renderer supplies already-escaped values.
-priv fn player(url:str,alt:str) -> str {
-    let v=web.View.new<u32>()
-    player_view(mut v,player_input(url),player_input(alt))
-    v.render_html(.Static)
-}
-
-priv fn player_input(value:str) -> str {
-    value.replace("&lt;","<").replace("&gt;",">").replace("&quot;","\"").replace("&amp;","&")
-}
-
 priv fn player_view(mut v:web.View<u32>,url:str,alt:str) {
     v.div { v =>
         v.class("player")

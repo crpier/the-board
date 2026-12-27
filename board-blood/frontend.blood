@@ -261,7 +261,7 @@ priv fn card_media(mut v:web.View<u32>,post:Post,title:str,url:str,detail:bool,q
     let source=post_media(post.id,post.revision)
     let alt=accessible_text(post,title)
     if post.kind=="video" {
-        v.raw_html(web.SafeHtml.raw_trusted(player(escape(source),escape(alt))))
+        player_view(mut v,source,alt)
         if detail {
             v.section { v =>
                 v.aria("labelledby","video-transcript")
