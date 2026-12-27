@@ -633,9 +633,7 @@ await test("real loopback codec: unpublished failure, retry, separate delivery, 
     const workspace = mkdtempSync(join(tmpdir(), "board-video-"));
 
     try {
-      const fixture = fileURLToPath(
-        new URL("../scripts/browser/fixtures/keyboard-video.mp4", import.meta.url),
-      );
+      const fixture = fileURLToPath(new URL("./fixtures/keyboard-video.mp4", import.meta.url));
 
       const clips = [];
 

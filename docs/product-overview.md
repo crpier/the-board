@@ -1028,7 +1028,7 @@ The product should let guests browse public content immediately, let authenticat
 
 ## Design principles
 
-- Match the tone and information density of `mockups/index-mockup.html` closely.
+- Keep posts visually dominant. Use a single feed column and compact controls.
 - Keep the interface bold, high-contrast, and slightly cyberpunk while staying usable.
 - Shared muted text meets 4.5:1 contrast on page and panel backgrounds. Post
   management and sharing controls have at least 44px targets and visible keyboard

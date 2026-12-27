@@ -903,7 +903,7 @@ Start without cron, credentials or external processors. Use synthetic data only.
 `node smoke-worker.mjs --fixture` writes `.wrangler/stage/import.sql` once.
 After confirming the account and all three staging resource names, use
 Wrangler 4.118.0 to import this file into the empty staging DB and upload
-`../scripts/browser/fixtures/ceramics-cat.webp` as `image/webp` to both
+`./fixtures/ceramics-cat.webp` as `image/webp` to both
 `images/0` and `images/1` in the staging bucket. For an authorized staging
 release, inspect `pnpm dlx wrangler@4.118.0 deploy --dry-run -c .wrangler/stage/wrangler.json`
 before running the same command without `--dry-run`. Only the Worker is

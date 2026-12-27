@@ -11,12 +11,10 @@ export default defineConfig({
       builtin: true,
     },
     ignorePatterns: [
-      ".output/**",
       ".playwright-mcp/**",
       "node_modules/**",
       ".agents/**",
       ".claude/**",
-      ".opencode/**",
       ".pi/**",
       "tools/oxlint/anti-slop/**",
     ],
@@ -211,12 +209,6 @@ export default defineConfig({
     },
     sortPackageJson: { sortScripts: true },
     overrides: [{ files: ["**/*.md"], options: { printWidth: 80 } }],
-    ignorePatterns: [
-      ".agents/**",
-      ".claude/**",
-      ".opencode/**",
-      ".pi/**",
-      "tools/oxlint/anti-slop/**",
-    ],
+    ignorePatterns: [".agents/**", ".claude/**", ".pi/**", "tools/oxlint/anti-slop/**"],
   },
 });
