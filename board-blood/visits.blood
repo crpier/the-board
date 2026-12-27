@@ -8,21 +8,30 @@ priv struct VisitSnapshot {
     priv tabs:bool=false,
     priv heading:bool=false,
     priv focused:bool=false,
-    priv shared:bool=false,
+    priv transition:ScreenTransition,
     priv detail:bool=false,
     priv back:bool=false,
+    priv reduced:bool=false,
+}
+
+// A delayed mount is one transaction: an overlay alone needs teardown,
+// and only a queue mount is allowed to insert a sibling of the live tabs.
+@derive(std.Json)
+priv enum VisitMount {
+    Overlay {html:str},
+    Queue {heading:str, html:str},
+    Replace {html:str},
 }
 
 @derive(std.Json)
 priv struct VisitPlan {
     priv delay:u64=160,
-    priv shell:str,
     priv label:str="",
     priv blocked:str="",
-    priv heading:str="",
     priv depart:str="",
+    priv animations:Vec<CardMotion> = [],
     priv focus:bool=false,
-    priv mount:str,
+    priv mount:VisitMount,
     priv scroll:bool,
 }
 
@@ -62,14 +71,25 @@ priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
 }
 
 priv fn pending_visit(s:VisitSnapshot) -> VisitPlan {
-    let mount=if s.shared {"overlay"} else if s.tabs {"queue"} else {"replace"}
-    let shell=if mount=="queue" {visit_back(s.back)} else {visit_shell(s.detail,s.shared,s.back)}
-    let plan=VisitPlan {mount,shell,scroll:!s.shared,focus:s.focused && !s.tabs}
-    if !s.shared {plan.depart="article:has(>h1)"}
+    let shared=s.transition.shared.is_some()
+    let label=if s.queue!="" {"Loading ${s.queue}…"} else {"Loading…"}
+    let mount:VisitMount=if shared {
+        .Overlay {html:visit_shell(s.detail,true,s.back)}
+    } else if s.tabs {
+        let heading=if s.heading {""} else {"<h1 data-loading-queue>${escape(label)}</h1>"}
+        .Queue {heading,html:visit_back(s.back)}
+    } else {
+        .Replace {html:visit_shell(s.detail,false,s.back)}
+    }
+    let plan=VisitPlan {mount,scroll:!shared,focus:s.focused && !s.tabs}
+    if !shared && !s.reduced {
+        plan.depart="article:has(>h1)"
+        let frames=CardFrames {translate:["0 0","${pixels(-s.transition.direction*12.0)} 0"],opacity:["1","0.7"]}
+        plan.animations.push(CardMotion {index:0,frames,options:MotionOptions {duration:135,fill:"forwards",easing:"ease-out"}})
+    }
     if s.tabs {
         plan.blocked=":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])"
-        plan.label=if s.queue!="" {"Loading ${s.queue}…"} else {"Loading…"}
-        if !s.heading && !s.shared {plan.heading="<h1 data-loading-queue>${escape(plan.label)}</h1>"}
+        plan.label=label
     }
     plan
 }
@@ -107,25 +127,33 @@ test "focus prefers the precise card, revealing a return link only when declared
 }
 
 test "pending queue headings escape visible text and preserve focused tabs across visits" {
-    let s=VisitSnapshot {queue:"<queue>",tabs:true,back:true,focused:true}
+    let s=VisitSnapshot {transition:ScreenTransition {direction:0.0},queue:"<queue>",tabs:true,back:true,focused:true}
     let pending=pending_visit(s)
-    assert pending.heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
-    assert pending.mount=="queue" && pending.shell.contains("cancel-visit") && !pending.shell.contains("placeholder")
+    let .Queue {heading,html}=pending.mount else {assert false; return}
+    assert heading.contains("Loading &lt;queue&gt;…") && pending.blocked.contains(".review-tabs")
+    assert html.contains("cancel-visit") && !html.contains("placeholder")
     assert !pending.focus && pending.scroll
     s.heading=true
     s.back=false
     let repeated=pending_visit(s)
-    assert repeated.heading=="" && repeated.shell=="" && repeated.label=="Loading <queue>…"
+    let .Queue {heading:next,html:back}=repeated.mount else {assert false; return}
+    assert next=="" && back=="" && repeated.label=="Loading <queue>…"
 }
 
-test "only a shared opening keeps the outgoing layout and avoids departure motion" {
-    let s=VisitSnapshot {shared:true,detail:true,focused:true}
+test "shared openings keep the outgoing layout and reduced motion skips departure" {
+    let shared=SharedMedia {source:"post",top:20.0}
+    let s=VisitSnapshot {transition:ScreenTransition {direction:1.0,shared:.Some(shared)},detail:true,focused:true}
     let overlay=pending_visit(s)
-    assert overlay.mount=="overlay" && overlay.focus && !overlay.scroll && overlay.depart==""
-    assert overlay.shell.contains("Loading meme…") && !overlay.shell.contains("placeholder") && !overlay.shell.contains("cancel-visit")
-    s.shared=false
+    let .Overlay {html}=overlay.mount else {assert false; return}
+    assert overlay.focus && !overlay.scroll && overlay.animations.is_empty()
+    assert html.contains("Loading meme…") && !html.contains("placeholder") && !html.contains("cancel-visit")
+    s.transition.shared=.None
     let shell=pending_visit(s)
-    assert shell.mount=="replace" && shell.scroll && shell.shell.contains("placeholder") && shell.depart!=""
+    let .Replace {html:replacement}=shell.mount else {assert false; return}
+    assert shell.scroll && replacement.contains("placeholder") && shell.depart!=""
+    assert shell.animations[0].frames.translate[1]=="-12.0px 0"
+    s.reduced=true
+    assert pending_visit(s).animations.is_empty()
 }
 
 // A missing page says nothing about the identity behind retained drafts.

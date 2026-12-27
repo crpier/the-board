@@ -94,8 +94,7 @@ priv fn media_feedback(args:Vec<str>) -> str {
             let status:FrameStatus=if !complete {.Pending} else if width==0 {.Failed} else {.Ready}
             let plan=media_status(event,kind,status)
             if event==.load && kind==.image && !hidden && retryHidden && !reduced {
-                let frames:Map<str,Vec<str>> = Map.new()
-                frames.insert("opacity",["0.42","1"])
+                let frames=CardFrames {opacity:["0.42","1"]}
                 plan.fade=.Some(CardMotion {index:0,frames,options:MotionOptions {duration:125,easing:"ease-out"}})
             }
             plan

@@ -1,34 +1,42 @@
-import { focusTarget } from "../platform/dom.mjs";
+import { focusTarget, subscribe } from "../platform/dom.mjs";
 import { browser } from "./runtime.mjs";
 
 // Presentation only. Never reuse post data or imagery across reads. Retain
 // bounded geometry hints to reserve space for media already seen in this tab.
 const sizes = new Map();
+let presentation;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-export function rememberSize(image) {
-  if (!image.naturalWidth || !image.naturalHeight) return;
+export function rememberSize({ naturalWidth: width, naturalHeight: height, src }) {
+  if (!width || !height) return;
 
-  if (sizes.size >= 80) sizes.delete(sizes.keys().next().value);
-  sizes.set(image.src, `${image.naturalWidth} / ${image.naturalHeight}`);
+  if (sizes.size >= presentation.capacity) sizes.delete(sizes.keys().next().value);
+  sizes.set(src, { width, height });
 }
 
-export function sizeCards(root, detailAspect) {
-  for (const image of root.querySelectorAll("article:is([data-kind=image],[data-kind=gif]) img")) {
-    const size = sizes.get(image.src);
-    image.style.aspectRatio = `auto ${size ?? detailAspect ?? "4 / 3"}`;
+export function sizeCards(root, detailAspect = "") {
+  const images = [...root.querySelectorAll(presentation.images)];
+
+  if (!images.length) return;
+
+  const hints = images.map((image) => {
+    const hint = sizes.get(image.src);
 
     if (image.complete) rememberSize(image);
     else image.addEventListener("load", () => rememberSize(image), { once: true });
-  }
+
+    return hint;
+  });
+
+  const ratios = browser.plan("card-sizes", JSON.stringify(hints), detailAspect);
+
+  for (const [index, image] of images.entries()) image.style.aspectRatio = ratios[index];
 }
 
 // Keep the outgoing screen still while fast reads run. A slow visit replaces
 // content with a cancellable shell, without removing the site header.
-export function pendingVisit(app, placeholder, signal, shared, direction) {
+export function pendingVisit(app, placeholder, signal, transition) {
   const outgoing = app.querySelector("main");
-
-  if (!outgoing) return () => {};
 
   const nav = app.querySelector("nav");
   nav?.classList.remove("away");
@@ -47,7 +55,8 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
       tabs: Boolean(tabs),
       heading: Boolean(heading),
       focused: outgoing.contains(document.activeElement),
-      shared: Boolean(shared),
+      transition,
+      reduced: reduced.matches,
       detail: Boolean(placeholder),
       back: globalThis.navigation?.canGoBack,
     }),
@@ -55,7 +64,7 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
 
   const detail = plan.depart && outgoing.querySelector(plan.depart);
 
-  if (detail) animate([detail], "departure", { direction });
+  if (detail) play([detail], plan.animations);
 
   if (heading) heading.textContent = plan.label;
 
@@ -74,15 +83,17 @@ export function pendingVisit(app, placeholder, signal, shared, direction) {
   const timer = setTimeout(() => {
     if (!outgoing.isConnected || signal.aborted) return;
 
-    if (plan.mount === "overlay") {
-      nav.insertAdjacentHTML("afterend", plan.shell);
+    const { Overlay, Queue, Replace } = plan.mount;
+
+    if (Overlay) {
+      nav.insertAdjacentHTML("afterend", Overlay.html);
       wait = nav.nextElementSibling;
-    } else if (plan.mount === "queue") {
+    } else if (Queue) {
       for (const node of blocked) node.remove();
       outgoing.setAttribute("aria-busy", "true");
-      tabs.insertAdjacentHTML("afterend", plan.heading);
-      outgoing.insertAdjacentHTML("beforeend", plan.shell);
-    } else outgoing.outerHTML = plan.shell;
+      tabs.insertAdjacentHTML("afterend", Queue.heading);
+      outgoing.insertAdjacentHTML("beforeend", Queue.html);
+    } else outgoing.outerHTML = Replace.html;
     const back = app.querySelector(".cancel-visit");
 
     if (back) back.onclick = () => history.back();
@@ -134,27 +145,28 @@ export function sharedMedia(app, page) {
   const source = page.shared ?? history.state?.opener;
   const media = source && cardAt(app, source)?.querySelector("img");
 
-  if (!media) return;
-  const { top, bottom } = media.getBoundingClientRect();
-
-  return browser.plan("shared-media", source, top, bottom, innerHeight);
+  return {
+    source: media ? source : undefined,
+    viewport: innerHeight,
+    media: media ? bounds(media) : undefined,
+    before: app.querySelector("article:has(>h1)")?.offsetHeight,
+  };
 }
 
-function animate(elements, kind, measurements, active) {
+function animate(elements, event, active) {
   if (reduced.matches) return;
+  play(elements, browser.plan("motion-plan", innerHeight, JSON.stringify(event)), active);
+}
 
-  const plan = browser.plan(
-    "motion-plan",
-    kind,
-    JSON.stringify({ viewport: innerHeight, ...measurements }),
-  );
+function cancelNamed(element, id) {
+  for (const old of element.getAnimations()) if (old.id === id) old.cancel();
+}
 
+function play(elements, plan, active) {
   for (const { index, frames, options, replace } of plan) {
     const element = elements[index];
 
-    if (replace) {
-      for (const old of element.getAnimations()) if (old.id === options.id) old.cancel();
-    }
+    if (replace) cancelNamed(element, options.id);
 
     const animation = element.animate(frames, options);
 
@@ -165,22 +177,21 @@ function animate(elements, kind, measurements, active) {
   }
 }
 
-export function arrive(app, direction, shared, previousHeight) {
+export function arrive(app, transition) {
   if (reduced.matches) return;
-
+  const { shared } = transition;
   const card = shared && app.querySelector(`article[data-post="${CSS.escape(shared.source)}"]`);
-  const media = card?.querySelector("img");
   const detail = app.querySelector("article[data-post]:has(>h1)");
   const heading = app.querySelector("main > h1");
-  animate([card, detail, heading], "arrive", {
-    direction,
-    shared,
-    detail: Boolean(detail),
+
+  const sample = {
+    transition,
+    detail: detail?.offsetHeight,
     heading: Boolean(heading),
-    media_top: media?.getBoundingClientRect().top,
-    before: previousHeight,
-    after: detail?.offsetHeight,
-  });
+    media_top: card?.querySelector("img")?.getBoundingClientRect().top,
+  };
+
+  animate([card, detail, heading], { Arrive: { sample } });
 }
 
 function bounds(card) {
@@ -201,9 +212,9 @@ export function stepMotion(cards, signal) {
 
   let held = [];
 
-  function control({ type, pointerId }) {
+  function control({ type: event, pointerId: pointer }) {
     if (!animations.size && !held.length) return;
-    const plan = browser.plan("travel-event", JSON.stringify(held), type, pointerId);
+    const plan = browser.plan("travel-event", JSON.stringify({ held, event, pointer }));
     held = plan.held;
 
     if (plan.action === "cancel") return cancel();
@@ -219,12 +230,8 @@ export function stepMotion(cards, signal) {
     }
   }
 
-  for (const type of ["pointerdown", "pointerup", "pointercancel", "blur", "wheel", "resize"])
-    window.addEventListener(type, control, {
-      signal,
-      passive: true,
-      capture: type.startsWith("pointer"),
-    });
+  for (const { event, capture } of presentation.travel)
+    window.addEventListener(event, control, { signal, passive: true, capture });
   signal.addEventListener("abort", cancel, { once: true });
 
   return (card, offset, gesture) => {
@@ -234,7 +241,7 @@ export function stepMotion(cards, signal) {
     const dragged =
       gesture &&
       cards.find((node) =>
-        node.getAnimations().some((animation) => animation.id === "return-drag"),
+        node.getAnimations().some((animation) => animation.id === presentation.release),
       );
 
     const translate = dragged ? getComputedStyle(dragged).translate : "";
@@ -243,19 +250,17 @@ export function stepMotion(cards, signal) {
     window.scrollBy({ top: card.getBoundingClientRect().top - offset, behavior: "instant" });
 
     if (reduced.matches) return;
-    animate(
-      cards,
-      "step",
-      {
-        before,
-        after: card.getBoundingClientRect().top,
-        interrupted,
-        dragged: cards.indexOf(dragged),
-        translate,
-        cards: cards.map(bounds),
-      },
-      animations,
-    );
+
+    const sample = {
+      before,
+      after: card.getBoundingClientRect().top,
+      interrupted,
+      dragged: cards.indexOf(dragged),
+      translate,
+      cards: cards.map(bounds),
+    };
+
+    animate(cards, { Step: { sample } }, animations);
   };
 }
 
@@ -265,12 +270,12 @@ export function cardBounds(card) {
 
 export function reflow(app) {
   const articles = () => [...app.querySelectorAll("article[data-post]")];
-  const before = innerHeight;
-  const prior = articles().map(cardBounds);
+  const prior = { viewport: innerHeight, cards: articles().map(cardBounds) };
 
   return () => {
+    if (reduced.matches) return;
     const cards = articles();
-    animate(cards, "reflow", { before, prior, cards: cards.map(cardBounds) });
+    animate(cards, { Reflow: { prior, cards: cards.map(cardBounds) } });
   };
 }
 
@@ -294,45 +299,28 @@ export function releaseCard(card) {
   card.removeAttribute("data-commit");
   card.style.removeProperty("--drag-y");
 
-  animate([card], "release", { translate });
+  animate([card], { Release: { translate } });
 }
 
-// <details> changes height synchronously. Keep the viewport-facing edge of
-// its native popover anchored, including when it opens above the trigger.
-export function animateDisclosure(menu) {
-  const report = menu.querySelector("[data-report]");
-
-  if (!report) return;
-  report.querySelector("summary").onclick = (event) => {
-    if (reduced.matches || !menu.matches(":popover-open")) return;
-    event.preventDefault();
-    const start = menu.offsetHeight;
-
-    for (const animation of menu.getAnimations())
-      if (animation.id === "expand-report") animation.cancel();
-    report.open = !report.open;
-    animate([menu], "disclosure", { before: start, after: menu.offsetHeight });
-  };
-}
-
-// Popovers keep their draft while closed. Let native focus restoration and
-// Escape work normally, but direct the next open to the last form control.
+// Delegate to the mount, including reports on newly appended cards. Native
+// summary clicks cover pointer and keyboard activation alike.
 export function templateActions(app) {
-  app.addEventListener(
-    "beforetoggle",
-    (event) => {
-      const menu = event.target;
-
-      if (event.newState !== "open" || !menu.matches(".template-menu")) return;
-      animateDisclosure(menu);
+  presentation = browser.plan("presentation", "");
+  subscribe({ app }, presentation.events, {
+    disclose(event) {
+      if (reduced.matches || !event.target.matches(presentation.summary)) return;
+      event.preventDefault();
+      const report = event.target.parentElement;
+      const menu = report.closest(":popover-open");
+      const before = menu.offsetHeight;
+      cancelNamed(menu, presentation.disclosure);
+      report.open = !report.open;
+      animate([menu], { Disclosure: { before, after: menu.offsetHeight } });
     },
-    true,
-  );
-  app.addEventListener("focusin", ({ target }) => {
-    const menu = target.closest(".template-menu");
-
-    if (!menu || !target.matches("input,select,summary")) return;
-    menu.querySelector("[autofocus]")?.removeAttribute("autofocus");
-    target.autofocus = true;
+    remember({ target }) {
+      if (!target.matches(presentation.remember)) return;
+      target.closest(presentation.menu).querySelector("[autofocus]")?.removeAttribute("autofocus");
+      target.autofocus = true;
+    },
   });
 }

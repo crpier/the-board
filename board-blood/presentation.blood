@@ -1,0 +1,72 @@
+namespace board_blood
+
+// Compile delegation once, not once per card or focus change. The native
+// popover keeps its draft, focus restoration and Escape behavior.
+@derive(Copy,std.Json)
+priv enum ReportEvent { click, focusin }
+
+@derive(Copy,std.Json)
+priv enum ReportAction { disclose, remember }
+
+@derive(std.Json)
+priv struct ReportBinding {
+    priv event:ReportEvent,
+    priv action:ReportAction,
+    priv target:str="app",
+}
+
+@derive(std.Json)
+priv struct Presentation {
+    priv events:Vec<ReportBinding>,
+    priv travel:Vec<TravelBinding>,
+    priv release:str=release_animation,
+    priv menu:str=".template-menu",
+    priv remember:str=".template-menu :is(input,select,summary)",
+    priv summary:str=":is(.template-menu,.commands):popover-open [data-report] > summary",
+    priv disclosure:str=report_animation,
+    priv images:str="article:is([data-kind=image],[data-kind=gif]) img",
+    priv capacity:u64=80,
+}
+
+priv fn presentation() -> Presentation {
+    Presentation {travel:travel_bindings(),events:[
+        ReportBinding {event:.click,action:.disclose},
+        ReportBinding {event:.focusin,action:.remember},
+    ]}
+}
+
+// A mount sends just the cached dimensions in image order. URLs never cross
+// the bridge, and image-load notifications never require a Wasm dispatch.
+@derive(Copy,std.Json)
+priv struct IntrinsicSize {priv width:u64, priv height:u64}
+
+priv fn card_sizes(raw:str,detail:str) -> str {
+    let hints:Vec<Option<IntrinsicSize>> = std.json.decode(raw) ?? return "[]"
+    let fallback=if detail.is_empty() {"auto 4 / 3"} else {"auto $detail"}
+    let ratios:Vec<str> = Vec.with_capacity(hints.len())
+    for hint in hints {
+        if hint is .Some(size) {
+            if size.width>0 && size.height>0 {
+                ratios.push("auto ${size.width} / ${size.height}")
+                continue
+            }
+        }
+        ratios.push(fallback.clone())
+    }
+    std.json.encode(ratios)
+}
+
+test "known dimensions beat a publication hint and absent dimensions reserve a default" {
+    let ratios:Vec<str> = std.json.decode(card_sizes(r#"[null,{"width":30,"height":20},{"width":0,"height":42}]"#,"9 / 16"))?
+    assert ratios[0]=="auto 9 / 16" && ratios[1]=="auto 30 / 20" && ratios[2]==ratios[0]
+    assert card_sizes("[null]","")==r#"["auto 4 / 3"]"#
+}
+
+test "disclosure replaces only its own animation and emits only size properties" {
+    let raw=motion_plan(["motion-plan","600",r#"{"Disclosure":{"before":86,"after":31}}"#])
+    let plans:Vec<CardMotion> = std.json.decode(raw)?
+    assert plans[0].options.id==presentation().disclosure
+    assert plans[0].frames.height[0]=="86.0px" && plans[0].frames.height[1]=="31.0px"
+    assert !raw.contains("translate") && !raw.contains("opacity")
+    assert motion_plan(["motion-plan","600",r#"{"Disclosure":{"before":86}}"#])=="[]"
+}
