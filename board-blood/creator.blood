@@ -874,83 +874,406 @@ test "keyboard movement and scaling respect image bounds" {
     assert layer.x==0
 }
 
+// Build the nested controls in one static tree. Whitespace nodes preserve the
+// form’s existing text boundaries, including the split review label.
 priv fn composition_form() -> str {
-    r#"<form id="creator">
-      <label class="picker">
-        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>
-        <strong>Start with an image</strong><small>Paste from your clipboard or pick a JPG, PNG or WebP</small>
-        <span>Choose image</span><span class="replace-image">Replace</span><input aria-label="Base image" name="base" type="file" accept="image/png,image/webp,image/jpeg"></label>
-      <div class="studio-notice" role="status"></div>
-      <fieldset hidden id="composition">
-        <legend class="sr-only">Composition</legend>
-        <div class="inspector">
-          <div class="tools add">
-            <button type="button" value="caption"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 8V4h16v4M12 4v16m-4 0h8"/></svg>Add caption</button>
-            <button type="button" value="pair"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 8h8m-8 8h8"/></svg>Add top + bottom</button>
-            <label class="file-button"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 4H6Q3 4 3 7v11q0 3 3 3h11q3 0 3-3v-5M3 17l6-6 4 4 2-2 5 5M18 2v8m-4-4h8"/></svg>Add image<input name="insert" type="file" accept="image/png,image/webp,image/jpeg"></label>
-          </div>
-          <div class="layer-intro">
-            <svg aria-hidden="true" viewBox="0 0 40 40"><path d="M3 13 20 4l17 9-17 9zM3 20l17 9 17-9M3 27l17 9 17-9"/></svg>
-            <strong>Build your layers</strong><span>Add text or paste an image, then drag it into place.</span>
-          </div>
-          <fieldset id="selected" hidden>
-            <legend class="sr-only">Selected layer</legend>
-            <div class="strip">
-              <button type="button" value="previous" aria-label="Previous layer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
-              <div class="layers" data-keys="layers" role="group" aria-label="Layers"></div>
-              <button type="button" value="next" aria-label="Next layer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-            </div>
-            <div class="typography">
-              <label>Caption<textarea name="caption" maxlength="2000" placeholder="Write your caption…"></textarea></label>
-              <label class="scale">Type size<input type="range" id="studio-scale" name="scale" min="50" max="150" value="100"><span aria-hidden="true">100%</span></label>
-              <label>Text color<input type="color" name="fill"></label>
-              <label>Outline<input type="color" name="stroke"></label>
-              <label>Alignment<select name="align"><option>left</option><option>center</option><option>right</option></select></label>
-              <label>Uppercase<input type="checkbox" name="uppercase"></label>
-            </div>
-            <div class="coordinates" data-keys="number"><label>Left<input name="x" type="number" min="0"></label>
-            <label>Top<input name="y" type="number" min="0"></label>
-            <label>Width<input name="width" type="number" min="1"></label></div>
-            <div class="tools arrange"><button type="button" value="center">Center horizontally</button>
-            <button type="button" value="duplicate">Duplicate</button>
-            <button type="button" value="remove">Remove layer</button></div>
-          </fieldset>
-        </div>
-        <div class="artboard">
-          <div class="stage">
-            <div class="workspace" data-keys="canvas" tabindex="0" role="group" aria-label="Meme canvas" aria-describedby="move-help">
-              <canvas></canvas><div class="outline" hidden><span title="Drag horizontally to resize"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 8-4 4 4 4m6-8 4 4-4 4"/></svg></span></div>
-            </div>
-            <div class="loupe" hidden aria-hidden="true">Layer detail<canvas></canvas></div>
-          </div>
-          <div class="readout"><span></span>
-            <label class="layer-picker" hidden><strong aria-hidden="true"></strong><select name="layer" aria-label="Choose layer"></select></label>
-            <div class="layer-notice" role="status"></div><span id="move-help">Arrows move · + / − resize · 1 px or Shift for 10 px</span></div>
-          <div class="tools export">
-            <button type="button" value="discard">Discard</button>
-            <button type="button" value="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 16q-1-1-1-3V6q0-3 3-3h7q2 0 3 1"/></svg>Copy image</button>
-            <button type="button" value="download"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2"/></svg>Download PNG</button>
-            <button type="button" value="details" aria-label="Review &amp; publish">Review<span>&amp; publish</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
-          </div>
-        </div>
-      </fieldset>
-      <fieldset id="publish-details" hidden><legend class="sr-only">Publish meme</legend>
-        <div class="stage"><img alt="Finished meme"></div>
-        <div class="inspector">
-          <h2>Review &amp; publish</h2>
-          <label>Title<input name="title" placeholder="Title"></label>
-          <div class="metadata">
-            <label>Tags<textarea name="tags" rows="2" placeholder="cats, pottery"></textarea></label>
-            <label>Meme audience<select name="visibility"><option value="public">Public</option><option value="hidden">Signed-in only</option></select></label>
-          </div>
-          <div id="contribute"><label><input type="checkbox" name="contribute"><span>Save this image as a template <strong>(public)</strong></span></label>
-            <p>If saved as a template, the original is public. Captions and added images are excluded.</p>
-            <label hidden>Template name (required)<input name="templateName" data-hint="Enter a name for your public template." maxlength="120"></label></div>
-          <p id="review-status" role="status" tabindex="-1"></p>
-          <div class="tools"><button type="button" value="back">Back to composition</button><button value="publish">Publish meme</button>
-          <button value="skip" hidden aria-label="View meme without retrying the template">View meme</button>
-          <button type="button" value="discard" hidden>Discard local draft</button></div>
-        </div>
-      </fieldset>
-    </form>"#
+    let v=web.View.new<u32>()
+    v.form { v =>
+        v.id("creator")
+        v.text("\n      ")
+        v.label { v =>
+            v.class("picker")
+            v.text("\n        ")
+            v.svg("0 0 24 24") { v =>
+                v.aria_hidden()
+                image_frame(mut v)
+                v.svg_circle { v => v.attr("cx","9"); v.attr("cy","9"); v.attr("r","2") }
+                v.svg_path("m4 18 5-5 3 3 4-5 5 6")
+            }
+            v.text("\n        ")
+            v.strong { v => v.text("Start with an image") }
+            v.small { v => v.text("Paste from your clipboard or pick a JPG, PNG or WebP") }
+            v.text("\n        ")
+            v.span { v => v.text("Choose image") }
+            v.span { v => v.class("replace-image"); v.text("Replace") }
+            image_input(mut v,"base")
+        }
+        v.text("\n      ")
+        v.div { v => v.class("studio-notice"); v.role("status") }
+        v.text("\n      ")
+        v.fieldset { v =>
+            v.hidden(true)
+            v.id("composition")
+            v.text("\n        ")
+            studio_legend(mut v,"Composition")
+            v.text("\n        ")
+            layer_inspector(mut v)
+            v.text("\n        ")
+            artboard(mut v)
+            v.text("\n      ")
+        }
+        v.text("\n      ")
+        publish_details(mut v)
+        v.text("\n    ")
+    }
+    v.render_html(.Static)
+}
+
+priv fn studio_legend(mut v:web.View<u32>,label:str) {
+    v.legend { v => v.class("sr-only"); v.text(label) }
+}
+
+priv fn image_input(mut v:web.View<u32>,name:str) {
+    v.input { v =>
+        if name=="base" {v.aria_label("Base image")}
+        v.name_attr(name)
+        v.type_attr("file")
+        v.attr("accept","image/png,image/webp,image/jpeg")
+    }
+}
+
+priv fn image_frame(mut v:web.View<u32>) {
+    v.svg_rect { v =>
+        v.attr("x","3"); v.attr("y","3")
+        v.width_attr("18"); v.height_attr("18"); v.attr("rx","3")
+    }
+}
+
+priv fn studio_icon(mut v:web.View<u32>,path:str) {
+    v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path(path) }
+}
+
+// Only publish and skip submit the form. Editing commands use their button value.
+priv fn studio_button(mut v:web.View<u32>,action:str,label:str) {
+    v.button { v => v.type_attr("button"); v.attr("value",action); v.text(label) }
+}
+
+priv fn layer_inspector(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("inspector")
+        v.text("\n          ")
+        v.div { v =>
+            v.class("tools add")
+            v.text("\n            ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","caption")
+                studio_icon(mut v,"M4 8V4h16v4M12 4v16m-4 0h8")
+                v.text("Add caption")
+            }
+            v.text("\n            ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","pair")
+                v.svg("0 0 24 24") { v =>
+                    v.aria_hidden()
+                    image_frame(mut v)
+                    v.svg_path("M8 8h8m-8 8h8")
+                }
+                v.text("Add top + bottom")
+            }
+            v.text("\n            ")
+            v.label { v =>
+                v.class("file-button")
+                studio_icon(mut v,"M11 4H6Q3 4 3 7v11q0 3 3 3h11q3 0 3-3v-5M3 17l6-6 4 4 2-2 5 5M18 2v8m-4-4h8")
+                v.text("Add image")
+                image_input(mut v,"insert")
+            }
+            v.text("\n          ")
+        }
+        v.text("\n          ")
+        v.div { v =>
+            v.class("layer-intro")
+            v.text("\n            ")
+            v.svg("0 0 40 40") { v =>
+                v.aria_hidden()
+                v.svg_path("M3 13 20 4l17 9-17 9zM3 20l17 9 17-9M3 27l17 9 17-9")
+            }
+            v.text("\n            ")
+            v.strong { v => v.text("Build your layers") }
+            v.span { v => v.text("Add text or paste an image, then drag it into place.") }
+            v.text("\n          ")
+        }
+        v.text("\n          ")
+        selected_layer(mut v)
+        v.text("\n        ")
+    }
+}
+
+priv fn selected_layer(mut v:web.View<u32>) {
+    v.fieldset { v =>
+        v.id("selected"); v.hidden(true)
+        v.text("\n            ")
+        studio_legend(mut v,"Selected layer")
+        v.text("\n            ")
+        v.div { v =>
+            v.class("strip")
+            v.text("\n              ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","previous"); v.aria_label("Previous layer")
+                studio_icon(mut v,"m15 6-6 6 6 6")
+            }
+            v.text("\n              ")
+            v.div { v => v.class("layers"); v.data("keys","layers"); v.role("group"); v.aria_label("Layers") }
+            v.text("\n              ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","next"); v.aria_label("Next layer")
+                studio_icon(mut v,"m9 6 6 6-6 6")
+            }
+            v.text("\n            ")
+        }
+        v.text("\n            ")
+        caption_controls(mut v)
+        v.text("\n            ")
+        v.div { v =>
+            v.class("coordinates"); v.data("keys","number")
+            coordinate_input(mut v,"Left","x","0")
+            v.text("\n            ")
+            coordinate_input(mut v,"Top","y","0")
+            v.text("\n            ")
+            coordinate_input(mut v,"Width","width","1")
+        }
+        v.text("\n            ")
+        v.div { v =>
+            v.class("tools arrange")
+            studio_button(mut v,"center","Center horizontally")
+            v.text("\n            ")
+            studio_button(mut v,"duplicate","Duplicate")
+            v.text("\n            ")
+            studio_button(mut v,"remove","Remove layer")
+        }
+        v.text("\n          ")
+    }
+}
+
+priv fn coordinate_input(mut v:web.View<u32>,label:str,name:str,min:str) {
+    v.label { v =>
+        v.text(label)
+        v.input { v => v.name_attr(name); v.type_attr("number"); v.attr("min",min) }
+    }
+}
+
+priv fn caption_controls(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("typography")
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Caption")
+            v.textarea { v => v.name_attr("caption"); v.attr("maxlength","2000"); v.placeholder("Write your caption…") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.class("scale"); v.text("Type size")
+            v.input { v =>
+                v.type_attr("range"); v.id("studio-scale"); v.name_attr("scale")
+                v.attr("min","50"); v.attr("max","150"); v.attr("value","100")
+            }
+            v.span { v => v.aria_hidden(); v.text("100%") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Text color")
+            v.input { v => v.type_attr("color"); v.name_attr("fill") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Outline")
+            v.input { v => v.type_attr("color"); v.name_attr("stroke") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Alignment")
+            v.select { v =>
+                v.name_attr("align")
+                for align in ["left","center","right"] {v.option { v => v.text(align) }}
+            }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Uppercase")
+            v.input { v => v.type_attr("checkbox"); v.name_attr("uppercase") }
+        }
+        v.text("\n            ")
+    }
+}
+
+priv fn artboard(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("artboard")
+        v.text("\n          ")
+        v.div { v =>
+            v.class("stage")
+            v.text("\n            ")
+            v.div { v =>
+                v.class("workspace"); v.data("keys","canvas"); v.tabindex("0")
+                v.role("group"); v.aria_label("Meme canvas"); v.aria("describedby","move-help")
+                v.text("\n              ")
+                v.canvas { _ => () }
+                v.div { v =>
+                    v.class("outline"); v.hidden(true)
+                    v.span { v =>
+                        v.title_attr("Drag horizontally to resize")
+                        studio_icon(mut v,"m9 8-4 4 4 4m6-8 4 4-4 4")
+                    }
+                }
+                v.text("\n            ")
+            }
+            v.text("\n            ")
+            v.div { v =>
+                v.class("loupe"); v.hidden(true); v.aria_hidden()
+                v.text("Layer detail")
+                v.canvas { _ => () }
+            }
+            v.text("\n          ")
+        }
+        v.text("\n          ")
+        v.div { v =>
+            v.class("readout")
+            v.span { _ => () }
+            v.text("\n            ")
+            v.label { v =>
+                v.class("layer-picker"); v.hidden(true)
+                v.strong { v => v.aria_hidden() }
+                v.select { v => v.name_attr("layer"); v.aria_label("Choose layer") }
+            }
+            v.text("\n            ")
+            v.div { v => v.class("layer-notice"); v.role("status") }
+            v.span { v => v.id("move-help"); v.text("Arrows move · + / − resize · 1 px or Shift for 10 px") }
+        }
+        v.text("\n          ")
+        export_controls(mut v)
+        v.text("\n        ")
+    }
+}
+
+priv fn export_controls(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("tools export")
+        v.text("\n            ")
+        studio_button(mut v,"discard","Discard")
+        v.text("\n            ")
+        v.button { v =>
+            v.type_attr("button"); v.attr("value","copy")
+            v.svg("0 0 24 24") { v =>
+                v.aria_hidden()
+                v.svg_rect { v =>
+                    v.attr("x","8"); v.attr("y","8")
+                    v.width_attr("13"); v.height_attr("13"); v.attr("rx","3")
+                }
+                v.svg_path("M4 16q-1-1-1-3V6q0-3 3-3h7q2 0 3 1")
+            }
+            v.text("Copy image")
+        }
+        v.text("\n            ")
+        v.button { v =>
+            v.type_attr("button"); v.attr("value","download")
+            studio_icon(mut v,"M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2")
+            v.text("Download PNG")
+        }
+        v.text("\n            ")
+        v.button { v =>
+            v.type_attr("button"); v.attr("value","details"); v.aria_label("Review & publish")
+            v.text("Review")
+            v.span { v => v.text("& publish") }
+            studio_icon(mut v,"M4 12h16m-7-7 7 7-7 7")
+        }
+        v.text("\n          ")
+    }
+}
+
+priv fn publish_details(mut v:web.View<u32>) {
+    v.fieldset { v =>
+        v.id("publish-details"); v.hidden(true)
+        studio_legend(mut v,"Publish meme")
+        v.text("\n        ")
+        v.div { v =>
+            v.class("stage")
+            v.el("img") { v => v.alt("Finished meme") }
+        }
+        v.text("\n        ")
+        v.div { v =>
+            v.class("inspector")
+            v.text("\n          ")
+            v.h2 { v => v.text("Review & publish") }
+            v.text("\n          ")
+            v.label { v =>
+                v.text("Title")
+                v.input { v => v.name_attr("title"); v.placeholder("Title") }
+            }
+            v.text("\n          ")
+            v.div { v =>
+                v.class("metadata")
+                v.text("\n            ")
+                v.label { v =>
+                    v.text("Tags")
+                    v.textarea { v => v.name_attr("tags"); v.attr("rows","2"); v.placeholder("cats, pottery") }
+                }
+                v.text("\n            ")
+                v.label { v =>
+                    v.text("Meme audience")
+                    v.select { v =>
+                        v.name_attr("visibility")
+                        v.option { v => v.attr("value","public"); v.text("Public") }
+                        v.option { v => v.attr("value","hidden"); v.text("Signed-in only") }
+                    }
+                }
+                v.text("\n          ")
+            }
+            v.text("\n          ")
+            template_controls(mut v)
+            v.text("\n          ")
+            v.p { v => v.id("review-status"); v.role("status"); v.tabindex("-1") }
+            v.text("\n          ")
+            v.div { v =>
+                v.class("tools")
+                studio_button(mut v,"back","Back to composition")
+                v.button { v => v.attr("value","publish"); v.text("Publish meme") }
+                v.text("\n          ")
+                v.button { v =>
+                    v.attr("value","skip"); v.hidden(true)
+                    v.aria_label("View meme without retrying the template")
+                    v.text("View meme")
+                }
+                v.text("\n          ")
+                v.button { v =>
+                    v.type_attr("button"); v.attr("value","discard"); v.hidden(true)
+                    v.text("Discard local draft")
+                }
+            }
+            v.text("\n        ")
+        }
+        v.text("\n      ")
+    }
+}
+
+priv fn template_controls(mut v:web.View<u32>) {
+    v.div { v =>
+        v.id("contribute")
+        v.label { v =>
+            v.input { v => v.type_attr("checkbox"); v.name_attr("contribute") }
+            v.span { v =>
+                v.text("Save this image as a template ")
+                v.strong { v => v.text("(public)") }
+            }
+        }
+        v.text("\n            ")
+        v.p { v => v.text("If saved as a template, the original is public. Captions and added images are excluded.") }
+        v.text("\n            ")
+        v.label { v =>
+            v.hidden(true); v.text("Template name (required)")
+            v.input { v =>
+                v.name_attr("templateName")
+                v.data("hint","Enter a name for your public template.")
+                v.attr("maxlength","120")
+            }
+        }
+    }
+}
+
+test "creator keeps editing commands separate from native review submission" {
+    let html=composition_form()
+    assert html.contains(r#"<button type="button" value="details" aria-label="Review &amp; publish">Review<span>&amp; publish</span>"#)
+    assert html.contains(r#"<button value="publish">Publish meme</button>"#)
+    assert html.contains(r#"<button value="skip" hidden"#)
+    assert html.contains(r#"<button type="button" value="discard" hidden>Discard local draft</button>"#)
+    assert html.contains(r#"data-keys="canvas" tabindex="0" role="group" aria-label="Meme canvas" aria-describedby="move-help""#)
+    assert !html.contains("data-b=") && !html.contains("data-bw-")
 }
