@@ -1,4 +1,4 @@
-import { applyControls, subscribe, textField } from "../platform/dom.mjs";
+import { textField } from "../platform/dom.mjs";
 import { browser } from "./runtime.mjs";
 
 // DOM continuity only. The client owns requests, confirmation and remounts;
@@ -7,42 +7,61 @@ const app = document.querySelector("#app");
 const actions = "form[data-account-action]";
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-function nameHint(input, event) {
-  const hint = input.form.querySelector("#name-hint");
-  const preview = input.form.querySelector(".name-preview");
-  const field = textField(input, event);
-  input.form.toggleAttribute("data-edited", field.changed);
-  const plan = browser.plan("name-hint", JSON.stringify(field));
+// Mount off-document: never replace an input someone has already started
+// editing. Only the compiled module is reusable, not an account's instance.
+let settingsModule;
+let activeSettings;
 
-  applyControls(
-    {
-      saved: hint.firstElementChild,
-      dirty: hint.querySelector("[data-dirty]"),
-      alert: hint.querySelector("[role=alert]"),
-      count: hint.querySelector("small"),
-      preview,
-      output: hint.querySelector("output"),
-    },
-    plan.controls,
-  );
-  input.ariaInvalid = String(plan.invalid);
-  preview.querySelector("strong").textContent = preview.hidden ? "" : input.value;
+export async function prepareSettings(name, signal) {
+  const [{ mountWasm }, module] = await Promise.all([
+    import("/blood-dom.mjs"),
+    settingsModule ?? WebAssembly.compileStreaming(fetch("/settings.wasm", { signal })),
+  ]);
+
+  signal.throwIfAborted();
+  settingsModule = module;
+  const root = document.createElement("div");
+
+  const island = await mountWasm(module, root, {
+    state: JSON.stringify({ name, units: name.length }),
+  });
+
+  const input = root.querySelector("#display-name");
+
+  if (!input || signal.aborted) {
+    island.close();
+    signal.throwIfAborted();
+    throw Error("Settings unavailable.");
+  }
+
+  const preview = root.querySelector(".name-preview");
+
+  function update(event) {
+    const rejected = event.type === "invalid";
+
+    if (rejected) event.preventDefault();
+    // HOST_CUSTOM carries only native validity and geometry, not the draft.
+    island.notify(
+      15,
+      Number(rejected),
+      JSON.stringify(textField(input, rejected ? "reject" : "edit")),
+    );
+    preview.querySelector("strong").textContent = preview.hidden ? "" : input.value;
+
+    if (rejected) input.focus();
+    else root.querySelector("output").hidden = true;
+  }
+
+  input.addEventListener("input", update);
+  input.addEventListener("invalid", update);
+
+  return { root, close: island.close };
 }
 
-// The app root lives for the whole document, including client navigations.
-export function attachNameEvents() {
-  subscribe({ app }, browser.plan("name-events", ""), {
-    reject(event) {
-      if (event.target.id !== "display-name") return;
-      event.preventDefault();
-      nameHint(event.target, "reject");
-      event.target.focus();
-    },
-    edit({ target }) {
-      if (target.id !== "display-name") return;
-      nameHint(target, "edit");
-    },
-  });
+export function showSettings(next) {
+  activeSettings?.close();
+  activeSettings = next;
+  app.querySelector(".account-panel").append(next.root);
 }
 
 function returnToLink(target) {
@@ -274,11 +293,12 @@ globalThis.navigation?.addEventListener("navigatesuccess", () => {
 let initial = true;
 
 function mounted() {
-  const input = app.querySelector("#display-name");
+  if (activeSettings && !activeSettings.root.isConnected) {
+    activeSettings.close();
+    activeSettings = undefined;
+  }
 
-  if (input) {
-    nameHint(input, "mount");
-
+  if (activeSettings) {
     if (!app.hasAttribute("aria-busy") && document.activeElement === document.body && initial) {
       app.querySelector(".account-panel h1").focus({ preventScroll: true });
     }

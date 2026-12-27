@@ -2789,7 +2789,7 @@ try {
     await reported.getByText("Report submitted").waitFor();
     await page.keyboard.press("r");
     assert.equal(await reported.locator(".overflow, [data-report]").count(), 0);
-    // The delegated invalid subscription must capture a non-bubbling event,
+    // The island must handle non-bubbling invalid events,
     // then clear its error on the next valid edit without a server write.
     await page.goto(`${root}/settings`);
     const displayName = page.locator("#display-name");
@@ -2803,6 +2803,23 @@ try {
     await displayName.fill("Sample");
     assert.equal(await displayName.getAttribute("aria-invalid"), "false");
     assert.equal(await page.locator("#name-hint small").textContent(), "6 / 80");
+    await displayName.fill("W".repeat(80));
+    await page.locator(".name-preview:not([hidden]) strong").waitFor();
+    assert.equal(await page.locator(".name-preview strong").textContent(), "W".repeat(80));
+    await displayName.fill("Example 🚲");
+    assert.equal(await page.locator("#name-hint small").textContent(), "10 / 80");
+    await page.route("**/api/rename", (r) => r.fulfill({ status: 503 }), { times: 1 });
+    await displayName.press("Enter");
+    await page.locator("#name-hint output:not([hidden])").waitFor();
+    assert.equal(await displayName.inputValue(), "Example 🚲");
+    await page.locator("#display-name:focus").waitFor();
+    await displayName.fill("Example Updated");
+    assert.ok(await page.locator("#name-hint output").isHidden());
+    await displayName.press("Enter");
+    await page.locator(".account-id strong").filter({ hasText: "Example Updated" }).waitFor();
+    await page.locator("#display-name:focus").waitFor();
+    assert.equal(await displayName.evaluate((field) => field.defaultValue), "Example Updated");
+    assert.ok(await page.locator("#name-hint [data-dirty]").isHidden());
     // Sign-out bypasses the normal Worker mutation router but still uses
     // the same browser multipart binding. Check the real form, not a direct POST.
     await page.getByRole("button", { name: "Menu", exact: true }).click();

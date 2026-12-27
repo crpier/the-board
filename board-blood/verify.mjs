@@ -55,13 +55,6 @@ await test("a field shares validity and UTF-16 counts, never either name or the 
     units: 3,
     limit: 80,
   });
-  const plan = browser.plan("name-hint", JSON.stringify(field));
-  assert.equal(plan.invalid, false);
-  const nodes = Object.fromEntries(plan.controls.map(({ target }) => [target, {}]));
-  applyControls(nodes, plan.controls);
-  assert.equal(nodes.preview.hidden, false);
-  assert.equal(nodes.output.hidden, true);
-  assert.equal(nodes.count.textContent, "3 / 80");
 });
 
 await test("control plans preserve native focusability and unchanged live text", () => {

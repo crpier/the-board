@@ -1,5 +1,5 @@
 import { postForm, readScope, runEffects } from "../platform/effects.mjs";
-import { attachNameEvents, beginAccountWrite, reviewLanding } from "./account.mjs";
+import { beginAccountWrite, prepareSettings, reviewLanding, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
 import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
@@ -78,8 +78,6 @@ const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
   });
 
 initializeRuntime(board);
-
-attachNameEvents();
 
 function describe(url) {
   return board.plan(
@@ -592,6 +590,15 @@ async function mountPage({
     host = adapter;
   }
 
+  const settings =
+    route === "settings" ? await prepareSettings(rows[0]?.name ?? "", readSignal(signal)) : null;
+
+  if (signal.aborted || version !== state.generation) {
+    settings?.close();
+
+    return;
+  }
+
   snapshot = value;
   clipboard.abort();
   clipboard = new AbortController();
@@ -638,6 +645,8 @@ async function mountPage({
   }
 
   app.innerHTML = markup;
+
+  if (settings) showSettings(settings);
 
   if (followingReceipt)
     app.querySelector(".upload-stage :is(a,button)")?.focus({ preventScroll: true });

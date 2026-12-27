@@ -10,7 +10,7 @@ Use Blood 0.0.25, Clang and `wasm-ld` 23, Node 26 and pnpm. Set
 `BLOOD_WASM_LD` if the matching linker is outside `PATH`. Build the native
 [codec](../board-codec/README.md) before the media test. With the codec prerequisites and root dependencies
 installed, `pnpm test:blood` from the repository root runs the compiler checks,
-builds the codec and all four Wasm targets, then runs the Node suite and
+builds the codec and all five Wasm targets, then runs the Node suite and
 local Wrangler rehearsal. The Chromium suite below is separate.
 
 The [blood_web package](platform/README.md) provides the shared Wasm host,
@@ -19,7 +19,9 @@ suite also compiles a separate app without the Board package. Browser builds
 serve the runtime, DOM, keyboard and effects modules under `/platform/`; include nested
 files when verifying the release. The Cloudflare adapter stays server-side.
 
-`board-blood/workspace.blood` pins all four targets. If the compiler is missing, run
+The [settings island](../board-settings/README.md) uses Anomaly's `web`
+package in a separate workspace; check its first-build prerequisites before
+running `sh build.sh`. `board-blood/workspace.blood` pins the other four targets. If the compiler is missing, run
 `blood toolchain install 0.0.25`. Run `blood --version` in this directory
 to check the active compiler. Blood 0.0.25 keeps the compiler store in the
 user cache; warnings about ignoring an older local `.blood/` store are
@@ -257,9 +259,9 @@ Use the raw dispatcher for HTML, text and mixed success/error replies.
 Worker requests and separate canvas instances never share browser state.
 
 `platform/dom.blood` describes changes using a separate node enum per screen.
-The account form subscribes at the document's app root so that the invalid
-capture listener and input listener survive panel replacement. Field feedback
-uses native validity and UTF-16 counts; the preview reads the value locally.
+The settings form instead uses Anomaly's `web.View` and `IslandHost`.
+`web/account.mjs` forwards native validity, clipping and UTF-16 counts on
+input and invalid events; the preview reads the value locally.
 Search uses `platform/keyboard.mjs` for active-option tracking and scrolling.
 `combobox.blood` caps keyboard selection at 100 suggestions and distinguishes
 closing the list from blurring a search with no outstanding feedback.
@@ -268,7 +270,7 @@ closing the list from blurring a search with no outstanding feedback.
 null property leaves the element alone; false and empty text clear state.
 Keep `ariaDisabled` separate from `disabled` when a pending action must
 stay focusable. The adapter updates text, not HTML, and skips unchanged
-live text. Account hints, draft recovery, crop saves, creator publication
+live text. Draft recovery, crop saves, creator publication
 and media retries all use this contract.
 
 Keep decisions that can be tested with plain records in Blood. The host

@@ -7,7 +7,10 @@ the web app, including its Android share target.
 ## Run with synthetic data
 
 Install Node 26, pnpm 12, Blood 0.0.25, Clang and `wasm-ld` 23. Set
-`BLOOD_WASM_LD` to the linker path if necessary. From the repository root:
+`BLOOD_WASM_LD` to the linker path if necessary. The first build of the
+[settings form](board-settings/README.md) also needs a configured GitHub CLI
+(`gh`), GNU tar and `sha256sum` to fetch and verify Anomaly's framework.
+From the repository root:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -15,7 +18,7 @@ pnpm dev
 ```
 
 Open `http://127.0.0.1:5000/`. The preview uses local, disposable data; open
-`/login?return=/` for a synthetic account. No cloud credentials are needed.
+`/login?return=/` for a synthetic account. No Cloudflare credentials are needed.
 Restarting clears in-memory changes. Rebuild after source edits. Override the
 port with `BOARD_PREVIEW_PORT`.
 
@@ -23,7 +26,7 @@ port with `BOARD_PREVIEW_PORT`.
 
 1. Install the [codec prerequisites](board-codec/README.md), including
    ImageMagick 7, FFmpeg and ffprobe. `pnpm check` checks formatting and lint,
-   builds both packages and runs the Blood, Node and local Wrangler tests.
+   builds all packages and runs the Blood, Node and local Wrangler tests.
 2. `pnpm test:browser` builds the web app and runs the synthetic Chromium suite
    with hardware WebGL. Use `CHROMIUM` to override `/usr/bin/chromium`.
 3. `pnpm validate:merge` runs both. No production deployment is part of testing.

@@ -1,0 +1,7 @@
+Package {
+    name: "board_settings"
+    entry: "board_settings.root"
+    deps: [Dep { name: "web" }]
+    caps: []
+    ffi: Ffi { symbols: ["bw_open", "bw_close", "bw_mount", "bw_notify", "bw_flush", "bw_root"] }
+}

@@ -103,6 +103,20 @@ async function check(origin) {
     );
   }
 
+  for (const [file, type] of [
+    ["settings.wasm", /application\/wasm/],
+    ["blood-dom.mjs", /javascript/],
+    ["blood-web-license.txt", /text\/plain/],
+  ]) {
+    const asset = await get(`/${file}`);
+    assert.match(asset.headers.get("content-type"), type);
+    const bytes = Buffer.from(await asset.arrayBuffer());
+    assert.deepEqual(bytes, readFileSync(new URL(`dist/${file}`, import.meta.url)));
+
+    if (file === "settings.wasm")
+      assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(bytes)), []);
+  }
+
   if (mode === "--local") {
     const scheduled = await get("/__scheduled");
     assert.equal(scheduled.status, 200);

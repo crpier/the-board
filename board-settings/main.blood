@@ -1,0 +1,101 @@
+namespace board_settings
+
+// Keep the input uncontrolled. Only the original value comes from the server;
+// the live value, selection and IME composition belong to the browser.
+@derive(std.Json)
+priv struct State {
+    priv name:str,
+    priv units:u64,
+    priv changed:bool=false,
+    priv invalid:bool=false,
+    priv preview:bool=false,
+}
+
+@derive(Copy,std.Json)
+priv struct Field {
+    priv units:u64,
+    priv changed:bool,
+    priv valid:bool,
+    priv clipped:bool,
+}
+
+priv fn update(mut s:State, field:Field, rejected:bool) {
+    s.units=field.units
+    s.changed=field.changed
+    s.invalid=!field.valid && (rejected || s.invalid)
+    s.preview=field.changed && field.valid && field.clipped
+}
+
+priv fn draw(s:State, mut v:web.View<u32>) {
+    v.form { v =>
+        v.class("account-settings")
+        v.attr("data-account-action", "")
+        v.bool_attr("data-edited", s.changed)
+        v.label { v =>
+            v.attr("for", "display-name")
+            v.text("Display name")
+        }
+        v.input { v =>
+            v.id("display-name")
+            v.name_attr("name")
+            v.attr("autocomplete", "nickname")
+            v.attr("value", s.name)
+            v.bool_attr("required", true)
+            v.attr("pattern", ".*\\S.*")
+            v.attr("maxlength", "80")
+            v.attr("aria-describedby", "name-hint")
+            v.attr("aria-invalid", if s.invalid {"true"} else {"false"})
+        }
+        v.div { v =>
+            v.id("name-hint")
+            v.span { v =>
+                v.hidden(s.invalid || s.changed)
+                v.text("Visible on your posts.")
+            }
+            v.span { v =>
+                v.attr("data-dirty", "")
+                v.hidden(s.invalid || !s.changed)
+                v.text("Save before leaving.")
+            }
+            v.span { v =>
+                v.attr("role", "alert")
+                v.hidden(!s.invalid)
+                v.text("Use at least one non-space character.")
+            }
+            // The account writer owns pending and error text between renders.
+            v.el("output") { v =>
+                v.attr("data-write-error", "")
+                v.hidden(true)
+            }
+            v.small { v => v.text("${s.units} / 80") }
+        }
+        v.div { v =>
+            v.class("name-preview")
+            v.hidden(!s.preview)
+            v.text("Unsaved name")
+            v.strong { v => v.attr("dir", "auto") }
+        }
+        v.button { v =>
+            v.name_attr("action")
+            v.attr("value", "rename")
+            v.attr("data-pending", "Saving…")
+            v.text("Save")
+        }
+    }
+}
+
+test "invalid feedback persists until correction without exposing a clipped invalid value" {
+    let state=State {name:"Example",units:7}
+    let field=Field {changed:true,valid:false,clipped:true,units:1}
+    update(mut state,field,false)
+    assert !state.invalid && !state.preview
+    update(mut state,field,true)
+    update(mut state,field,false)
+    assert state.invalid && !state.preview
+    field.valid=true
+    update(mut state,field,false)
+    assert !state.invalid && state.preview
+    field.changed=false
+    update(mut state,field,false)
+    assert !state.preview
+}

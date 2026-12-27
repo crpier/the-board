@@ -314,9 +314,7 @@ priv fn settings_page(viewer:str,data:str) -> str {
         let layout=if members[0].name.len()>28 {" account-id-long"} else {""}
         html.push("<a data-account-return=\"profile\" class=\"account-id$layout\" href=\"/profile/${escape(viewer)}\">${avatar(members[0].name,members[0].avatar)}<span><strong>$name</strong>View profile</span>${account_icon("arrow")}</a>")
     }
-    html.push("<form data-account-action class=\"account-settings\"><label for=\"display-name\">Display name</label><input id=\"display-name\" name=\"name\" autocomplete=\"nickname\" value=\"$name\" required pattern=\".*\\S.*\" maxlength=\"80\" aria-describedby=\"name-hint\">")
-    html.push(r#"<div id="name-hint"><span>Visible on your posts.</span><span data-dirty hidden>Save before leaving.</span><span role="alert" hidden>Use at least one non-space character.</span><output data-write-error hidden></output><small></small></div>"#)
-    html.push(r#"<div class="name-preview" hidden>Unsaved name<strong dir="auto"></strong></div><button name="action" value="rename" data-pending="Saving…">Save</button></form></section>"#)
+    html.push("</section>")
     html
 }
 

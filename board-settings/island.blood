@@ -1,0 +1,48 @@
+namespace board_settings
+
+@export("bw_open")
+pub fn open(input:[u8]) -> u64 {
+    let state:State=std.json.decode(std.text.from_utf8_lossy(input)) ?? return 0u64
+    std.hot.box_new(web.IslandHost.new<State,u32>(state))
+}
+
+@export("bw_close")
+pub fn close(handle:u64) -> u32 {
+    if std.hot.try_box_drop<web.IslandHost<State,u32>>(handle) {1u32} else {0u32}
+}
+
+@export("bw_mount")
+pub fn mount(handle:u64,mut out:[u8]) -> u32 {
+    let h=std.hot.try_box_take<web.IslandHost<State,u32>>(handle) ?? return 0u32
+    let v=web.View.new<u32>()
+    draw(h.state,mut v)
+    let n=h.mount(move v,mut out)
+    let _=std.hot.try_box_put<web.IslandHost<State,u32>>(handle,move h)
+    n
+}
+
+// Native invalid does not bubble and input events lack layout metrics in the
+// upstream event format. Both updates arrive as scoped host notifications.
+@export("bw_notify")
+pub fn notify(handle:u64,kind:u32,id:u32,input:[u8],mut out:[u8]) -> u32 {
+    if kind!=web.HOST_CUSTOM.to_u32() || id>1u32 {return 0u32}
+    let field:Field=std.json.decode(std.text.from_utf8_lossy(input)) ?? return 0u32
+    let h=std.hot.try_box_take<web.IslandHost<State,u32>>(handle) ?? return 0u32
+    update(mut h.state,field,id==1u32)
+    let v=web.View.new<u32>()
+    draw(h.state,mut v)
+    let n=h.commit(move v,mut out)
+    let _=std.hot.try_box_put<web.IslandHost<State,u32>>(handle,move h)
+    n
+}
+
+@export("bw_flush")
+pub fn flush(handle:u64,mut out:[u8]) -> u32 {
+    let h=std.hot.try_box_take<web.IslandHost<State,u32>>(handle) ?? return 0u32
+    let n=h.flush(mut out)
+    let _=std.hot.try_box_put<web.IslandHost<State,u32>>(handle,move h)
+    n
+}
+
+@export("bw_root")
+pub fn root() -> u32 { 0x4257_4f50u32 }
