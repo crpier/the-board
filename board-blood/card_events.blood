@@ -1,0 +1,317 @@
+namespace board_blood
+
+// A mount owns one stream. Appending preserves indices; replacement starts
+// over. Focus is a movement origin, never an implicit destructive selection.
+@derive(std.Json)
+priv struct CardStream {
+    priv detail:bool,
+    priv blocked:bool,
+    priv count:i64,
+    priv selected:i64 = -1,
+    priv selected_y:f64 = 0.0,
+    priv last_y:f64,
+    priv header_y:f64,
+    priv until:u64 = 0,
+    priv press:CardPress = CardPress {},
+}
+
+@derive(std.Json)
+priv enum CardEvent {
+    Append {count:i64, more:bool},
+    Focus {index:i64, arrow:bool, pointer_play:bool},
+    Playing {index:i64},
+    Moved {index:i64},
+    Scroll,
+    Frame {mobile:bool, engaged:bool},
+    Header {mobile:bool, hidden:bool},
+    Arrow {direction:str},
+    Key {input:KeyEvent, focused:i64, playing:i64},
+    Touch {input:TouchEvent, index:i64},
+    Drag {pointer:i64, x:i64, y:i64},
+    Editing,
+}
+
+@derive(std.Json)
+priv enum CardEffect {
+    Count {text:str},
+    Arrows {previous:bool, next:bool},
+    Header {hidden:bool},
+    Restore {y:f64},
+    Autoplay {reason:str, index:i64},
+    Focus {index:i64},
+    Move {index:i64, inset:u64, gesture:bool},
+    Click {selector:str},
+    Action {target:CardAction},
+    Drag {index:i64, offset:i64, y:i64, available:bool},
+    Release {index:i64},
+    Consume {gesture:bool},
+    Search {selector:str},
+    Navigate {path:str},
+}
+
+@derive(std.Json)
+priv struct CardUpdate {
+    priv state:CardStream,
+    priv effects:Vec<CardEffect> = [],
+}
+
+priv fn update_arrows(mut plan:CardUpdate) {
+    let state=plan.state
+    let enabled=arrow_state(state.detail,state.count,state.selected,state.blocked)
+    plan.effects.push(.Arrows {
+        previous:enabled=="previous" || enabled=="both",
+        next:enabled=="next" || enabled=="both",
+    })
+}
+
+priv fn card_count(mut plan:CardUpdate,count:i64,more:bool) {
+    plan.state.count=count
+    plan.effects.push(.Count {text:if more {"$count+"} else {"$count"}})
+    update_arrows(mut plan)
+}
+
+priv fn select_card(mut plan:CardUpdate,index:i64,y:f64) {
+    plan.state.selected=index
+    plan.state.selected_y=y
+    update_arrows(mut plan)
+}
+
+// A second scroll may return to the same pixel before the next animation
+// frame. Invalidate synchronously, including on keydown before scroll fires.
+priv fn check_selection(mut plan:CardUpdate,y:f64) {
+    if plan.state.selected>=0 && plan.state.selected_y!=y {select_card(mut plan,-1,y)}
+}
+
+priv fn move_card(mut plan:CardUpdate,direction:str,origin:i64,gesture:bool) {
+    if plan.state.detail {
+        let value=if direction=="next" {"continue"} else {"back"}
+        plan.effects.push(.Click {selector:"[value=\"$value\"]"})
+        return
+    }
+    let index=card_step(direction,plan.state.selected,origin,plan.state.count)
+    if index<0 {return}
+    plan.effects.push(.Header {hidden:false})
+    plan.effects.push(.Focus {index})
+    // The host sends Moved with the actual scroll position after clamping.
+    plan.effects.push(.Move {index,inset:12,gesture})
+}
+
+priv fn card_key(mut plan:CardUpdate,move input:KeyEvent,focused:i64,playing:i64,y:f64) {
+    input.until=plan.state.until
+    let key=keyboard(input)
+    plan.state.until=key.until
+    if key.command=="ignore" {return}
+    plan.effects.push(.Consume {gesture:false})
+    match key.command {
+        "prefix"=>(),
+        "help"=>plan.effects.push(.Click {selector:"#shortcuts"}),
+        "search"=>plan.effects.push(.Search {selector:"nav input"}),
+        "random"=>plan.effects.push(.Click {selector:r#"a[href^="/random"]"#}),
+        "home"=>plan.effects.push(.Navigate {path:"/"}),
+        "previous" | "next"=>{
+            check_selection(mut plan,y)
+            move_card(mut plan,key.command,focused,false)
+        },
+        _=>{
+            check_selection(mut plan,y)
+            let target=card_action(key.command,plan.state.detail,plan.state.selected,playing,input.busy)
+            if target.index>=0 {plan.effects.push(.Action {target})}
+        },
+    }
+}
+
+priv fn release_press(mut plan:CardUpdate) {
+    if plan.state.press.index<0 {return}
+    plan.effects.push(.Release {index:plan.state.press.index})
+    plan.state.press=CardPress {}
+}
+
+priv fn card_touch(mut plan:CardUpdate,input:TouchEvent,index:i64,y:f64) {
+    let direction=touch_event(input,plan.state.press)
+    release_press(mut plan)
+    if direction=="start" {
+        plan.state.press=CardPress {pointer:input.pointer,index,x:input.x,y:input.y}
+    } else if direction=="next" || direction=="previous" {
+        plan.effects.push(.Consume {gesture:true})
+        if !plan.state.detail {
+            select_card(mut plan,index,y)
+            plan.effects.push(.Focus {index})
+        }
+        move_card(mut plan,direction,index,true)
+    }
+}
+
+priv fn card_drag(mut plan:CardUpdate,pointer:i64,x:i64,y:i64) {
+    let press=plan.state.press
+    if press.index<0 || press.pointer!=pointer {return}
+    for n in [x,y,press.x,press.y] {
+        if n< -100000 || n>100000 {return}
+    }
+    let offset=drag_hint(x-press.x,y-press.y)
+    let edge=if x<press.x {plan.state.count-1} else {0}
+    plan.effects.push(.Drag {index:press.index,offset,y,available:!plan.state.detail && press.index!=edge})
+}
+
+priv fn card_update(state:CardStream,event:CardEvent,y:f64) -> CardUpdate {
+    let plan=CardUpdate {state:state.clone()}
+    match event {
+        .Append {count,more}=>card_count(mut plan,count,more),
+        .Focus {index,arrow,pointer_play}=>{
+            if !arrow {
+                select_card(mut plan,index,y)
+                // A pointer click must issue exactly one Play request.
+                if !state.detail && index>=0 && !pointer_play {
+                    plan.effects.push(.Autoplay {reason:"step",index})
+                }
+            }
+        },
+        .Playing {index}=>select_card(mut plan,index,y),
+        .Moved {index}=>{
+            plan.state.last_y=y
+            plan.state.header_y=y
+            select_card(mut plan,index,y)
+            plan.effects.push(.Autoplay {reason:"step",index})
+        },
+        .Scroll=>check_selection(mut plan,y),
+        .Frame {mobile,engaged}=>{
+            if state.last_y!=y {
+                let motion=header_motion(state.header_y,y,mobile,engaged)
+                if motion!="keep" {
+                    plan.state.header_y=y
+                    plan.effects.push(.Header {hidden:motion=="hide"})
+                }
+                plan.state.last_y=y
+                plan.effects.push(.Autoplay {reason:"scroll",index:-1})
+            }
+        },
+        .Header {mobile,hidden}=>{
+            // Chromium can jump to the top before focusin on a transformed header.
+            if hidden {
+                plan.effects.push(.Header {hidden:false})
+                if mobile && y==0.0 && state.last_y>0.0 {plan.effects.push(.Restore {y:state.last_y})}
+            }
+        },
+        .Arrow {direction}=>{
+            check_selection(mut plan,y)
+            move_card(mut plan,direction,0,false)
+        },
+        .Key {input,focused,playing}=>card_key(mut plan,input.clone(),focused,playing,y),
+        .Touch {input,index}=>card_touch(mut plan,input,index,y),
+        .Drag {pointer,x,y:client_y}=>card_drag(mut plan,pointer,x,client_y),
+        .Editing=>release_press(mut plan),
+    }
+    plan
+}
+
+priv fn card_event(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let event:CardEvent=std.json.decode(args[1]) ?? return "invalid"
+    let y=std.num.parse_f64(args[3]) ?? return "invalid"
+    let state:CardStream=std.json.decode(args[2]) ?? return "invalid"
+    std.json.encode(card_update(state,event,y))
+}
+
+// The host supplies same-origin history and localized dates. Bind the
+// selectors once per mount, not on every keystroke or pointer move.
+@derive(std.Json)
+priv struct CardSnapshot {
+    priv route:str,
+    priv post:str,
+    priv kind:str,
+    priv joined:str,
+    priv history:CardHistory,
+    priv y:f64,
+    priv count:i64,
+    priv more:bool,
+}
+
+@derive(std.Json)
+priv struct CardMount {
+    priv initial:CardUpdate,
+    priv image:bool,
+    priv back:bool,
+    priv joined:str,
+    priv exclude:str,
+    priv random:str,
+    priv restore:Vec<str>,
+    priv editing:str,
+    priv control:str,
+    priv occupied:str,
+    priv touch_control:str,
+}
+
+priv fn card_mount(raw:str) -> str {
+    let page:CardSnapshot=std.json.decode(raw) ?? return "invalid"
+    let detail=page.route=="meme"
+    let exclude=if detail {page.post.clone()} else {""}
+    let random=if exclude=="" {"/random"} else {"/random?exclude=$exclude"}
+    let back=previous_post(page.history)
+    let state=CardStream {detail,blocked:!back && page.history.current!="",count:page.count,last_y:page.y,header_y:page.y}
+    let initial=CardUpdate {state}
+    card_count(mut initial,page.count,page.more)
+    std.json.encode(CardMount {
+        initial, image:detail && exclude!="" && page.kind!="video",back,
+        joined:"Joined ${page.joined}",exclude,random,
+        restore:["h2 a","h3 a",".overflow",".gif",".timestamp","a:has(> img)"],
+        editing:"input:not([type=range],[type=checkbox],[type=radio],[type=button],[type=submit],[type=reset]),textarea,select,[role=textbox],[role=dialog],[role=alertdialog]",
+        control:"button,a,input,video,audio",
+        occupied:"details[open] form,details[data-report][open],details[data-editor][open]",
+        touch_control:"button:not(.gif),input,textarea,select,summary,a:not(:has(img))",
+    })
+}
+
+test "mount initializes the stream and detail history before the first event" {
+    let raw=r#"{"route":"meme","post":"second","kind":"image","joined":"","history":{"expected":"entry","key":"entry","path":"/meme/first","current":"second"},"y":2.5,"count":1,"more":false}"#
+    let mount:CardMount=std.json.decode(card_mount(raw))?
+    assert mount.back && mount.image && mount.random=="/random?exclude=second"
+    assert mount.initial.state.last_y==2.5 && mount.initial.effects[0] is .Count {text:"1"}
+    let request:Vec<str> = ["card-event",r#"{"Arrow":{"direction":"previous"}}"#,std.json.encode(mount.initial.state),"2.5"]
+    let plan:CardUpdate=std.json.decode(card_event(request))?
+    assert plan.effects[0] is .Click {selector:"[value=\"back\"]"}
+}
+
+test "one pixel disarms delete before scroll delivery and returning cannot rearm it" {
+    let state=CardStream {detail:false,blocked:false,count:3,last_y:100.0,header_y:100.0}
+    let selected=card_update(state,.Focus {index:1,arrow:false,pointer_play:true},100.0)
+    assert selected.effects.len()==1 && selected.effects[0] is .Arrows {previous:true,next:true}
+    let key:CardEvent=std.json.decode(r#"{"Key":{"input":{"key":"d","now":40,"shift":false,"modified":false,"repeat":false,"composing":false,"editing":false,"control":false,"title":false,"dialog":false,"busy":false,"discovering":false},"focused":1,"playing":2}}"#)?
+    let armed=card_update(selected.state,key,100.0)
+    assert armed.effects[1] is .Action {target:CardAction {index:1,selector:"button[value=\"delete\"]",disclose:false}}
+    let invalidated=card_update(selected.state,key,101.0)
+    assert invalidated.state.selected== -1 && invalidated.effects[1] is .Arrows {previous:false,next:true}
+    let away=card_update(selected.state,.Scroll,101.0)
+    let back=card_update(away.state,key,100.0)
+    assert back.effects.len()==1 && back.effects[0] is .Consume {gesture:false}
+}
+
+test "append unlocks next without losing selection, then step settles at actual scroll" {
+    let state=CardStream {detail:false,blocked:false,count:1,last_y:20.0,header_y:20.0,selected:0,selected_y:20.0}
+    let appended=card_update(state,.Append {count:2,more:false},20.0)
+    assert appended.state.selected==0 && appended.effects[1] is .Arrows {previous:false,next:true}
+    let step=card_update(appended.state,.Arrow {direction:"next"},20.0)
+    assert step.effects[2] is .Move {index:1,inset:12,gesture:false}
+    let landed=card_update(step.state,.Moved {index:1},150.5)
+    assert landed.state.selected==1 && landed.state.header_y==150.5
+    assert landed.effects[1] is .Autoplay {reason:"step",index:1}
+    assert card_update(landed.state,.Frame {mobile:true,engaged:false},150.5).effects.is_empty()
+    let header=card_update(landed.state,.Header {mobile:true,hidden:true},0.0)
+    let .Restore {y}=header.effects[1] else {assert false;return}
+    assert y==150.5
+}
+
+test "editing cancels a held swipe and detail swipes navigate without a collection step" {
+    let state=CardStream {detail:true,blocked:true,count:1,last_y:0.0,header_y:0.0}
+    let touch=TouchEvent {phase:"pointerdown",pointer:1,primary:true,card:true,control:false,dialog:false,busy:false,x:100,y:10}
+    let held=card_update(state,.Touch {input:touch.clone(),index:0},0.0)
+    let drag=card_update(held.state,.Drag {pointer:1,x:46,y:10},0.0)
+    assert drag.effects[0] is .Drag {index:0,offset:-18,y:10,available:false}
+    let canceled=card_update(drag.state,.Editing,0.0)
+    assert canceled.effects[0] is .Release {index:0}
+    touch.phase="pointerup"
+    touch.x=10
+    let release=CardEvent.Touch {input:touch,index:0}
+    assert card_update(canceled.state,release,0.0).effects.is_empty()
+    let swipe=card_update(drag.state,release,0.0)
+    assert swipe.effects[1] is .Consume {gesture:true}
+    assert swipe.effects[2] is .Click {selector:"[value=\"continue\"]"}
+}

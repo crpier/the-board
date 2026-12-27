@@ -261,11 +261,18 @@ priv fn random_destination(id:str) -> str {
     "/meme/$id?mode=random"
 }
 
-priv fn previous_post(args:Vec<str>) -> str {
-    if args.len()!=5 || args[1]=="" || args[1]!=args[2] || !args[3].starts_with("/meme/") {return "disabled"}
-    let prior=args[3][6..]
-    if prior=="" || prior==args[4] || !valid_submission(prior) {return "disabled"}
-    "back"
+@derive(std.Json)
+priv struct CardHistory {
+    priv expected:str,
+    priv key:str,
+    priv path:str,
+    priv current:str,
+}
+
+priv fn previous_post(history:CardHistory) -> bool {
+    if history.expected=="" || history.expected!=history.key || !history.path.starts_with("/meme/") {return false}
+    let prior=history.path[6..]
+    prior!="" && prior!=history.current && valid_submission(prior)
 }
 
 test "random aliases require a single mode and previous follows only a recorded detail step" {
@@ -278,15 +285,15 @@ test "random aliases require a single mode and previous follows only a recorded 
     args[2]=r#"[["mode","random"],["random","1"]]"#
     let ambiguous:Page=std.json.decode(page(args))?
     assert !ambiguous.random
-    let history:Vec<str> = ["previous-post","entry","entry","/meme/first","second"]
-    assert previous_post(history)=="back"
-    history[1]=""
-    assert previous_post(history)=="disabled"
-    history[1]="entry"
-    history[3]="/meme/second"
-    assert previous_post(history)=="disabled"
-    history[3]="/profile/first"
-    assert previous_post(history)=="disabled"
+    let history=CardHistory {expected:"entry",key:"entry",path:"/meme/first",current:"second"}
+    assert previous_post(history)
+    history.expected=""
+    assert !previous_post(history)
+    history.expected="entry"
+    history.path="/meme/second"
+    assert !previous_post(history)
+    history.path="/profile/first"
+    assert !previous_post(history)
 }
 
 // A sign-in return can outlive the card that opened it. Only a single,
@@ -725,20 +732,24 @@ priv struct TouchEvent {
     priv busy: bool,
     priv x: i64,
     priv y: i64,
-    priv active: i64,
-    priv start_x: i64,
-    priv start_y: i64,
 }
 
-priv fn touch_event(raw:str) -> str {
-    let e:TouchEvent=std.json.decode(raw) ?? return "cancel"
+@derive(Copy,std.Json)
+priv struct CardPress {
+    priv pointer:i64 = -1,
+    priv index:i64 = -1,
+    priv x:i64 = 0,
+    priv y:i64 = 0,
+}
+
+priv fn touch_event(e:TouchEvent,press:CardPress) -> str {
     if e.busy || e.dialog || !e.primary || e.phase=="pointercancel" {return "cancel"}
     if e.phase=="pointerdown" {return if e.card && !e.control {"start"} else {"cancel"}}
-    if e.phase!="pointerup" || e.pointer!=e.active || !e.card || e.control {return "cancel"}
-    for n in [e.x,e.y,e.start_x,e.start_y] {
+    if e.phase!="pointerup" || e.pointer!=press.pointer || !e.card || e.control {return "cancel"}
+    for n in [e.x,e.y,press.x,press.y] {
         if n< -100000 || n>100000 {return "cancel"}
     }
-    swipe_direction(e.x-e.start_x,e.y-e.start_y)
+    swipe_direction(e.x-press.x,e.y-press.y)
 }
 
 priv fn swipe_direction(x:i64,y:i64) -> str {
@@ -756,15 +767,16 @@ test "diagonal gestures do not navigate" {
 
 test "a second touch or a control cancels card navigation" {
     let e=TouchEvent {phase:"pointerdown",pointer:1,primary:true,card:true,control:false,
-        dialog:false,busy:false,x:10,y:15,active:1,start_x:100,start_y:10}
-    assert touch_event(std.json.encode(e))=="start"
+        dialog:false,busy:false,x:10,y:15}
+    let press=CardPress {pointer:1,index:0,x:100,y:10}
+    assert touch_event(e,press)=="start"
     e.primary=false
-    assert touch_event(std.json.encode(e))=="cancel"
+    assert touch_event(e,press)=="cancel"
     e.primary=true
     e.phase="pointerup"
-    assert touch_event(std.json.encode(e))=="next"
+    assert touch_event(e,press)=="next"
     e.control=true
-    assert touch_event(std.json.encode(e))=="cancel"
+    assert touch_event(e,press)=="cancel"
 }
 
 priv fn search_literal(value:str) -> str {
@@ -875,21 +887,18 @@ priv fn suggest_sql(action: str) -> str {
 
 // Drag only after directional intent, with resistance beyond the commit point.
 // A released swipe always goes through touch_event, even after visual feedback.
-priv fn drag_hint(args:Vec<str>) -> str {
-    if args.len()!=3 {return "0"}
-    let x=std.num.parse_i64(args[1]) ?? 0
-    let y=std.num.parse_i64(args[2]) ?? 0
-    if x< -100000 || x>100000 || y< -100000 || y>100000 {return "0"}
+priv fn drag_hint(x:i64,y:i64) -> i64 {
+    if x< -100000 || x>100000 || y< -100000 || y>100000 {return 0}
     let dx=if x<0 {-x} else {x}
     let dy=if y<0 {-y} else {y}
-    if dx<6 || dx*5<=dy*8 {return "0"}
+    if dx<6 || dx*5<=dy*8 {return 0}
     let offset=if dx<=55 {dx/3} else {18+(dx-55)*20/(100+dx-55)}
-    if x<0 {"-${offset}"} else {"$offset"}
+    if x<0 {-offset} else {offset}
 }
 
 test "drag feedback is bounded, symmetric and yields to diagonal scroll" {
-    assert drag_hint(["drag-hint","-60","50"])=="0"
-    assert drag_hint(["drag-hint","5","0"])=="0"
-    assert drag_hint(["drag-hint","-54","0"])=="-18"
-    assert drag_hint(["drag-hint","155","0"])=="28"
+    assert drag_hint(-60,50)==0
+    assert drag_hint(5,0)==0
+    assert drag_hint(-54,0)==-18
+    assert drag_hint(155,0)==28
 }

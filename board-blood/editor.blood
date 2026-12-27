@@ -92,8 +92,13 @@ test "unconfirmed edits lock the submitted snapshot but uploads remain adjustabl
     assert editor_failure(args)=="stale"
 }
 
-@derive(Copy,std.Json)
-priv struct ActionMenu { priv height: f64, priv right: f64, priv above: bool, priv offset:f64 }
+@derive(std.Json)
+priv struct ActionMenu {
+    priv maxHeight:str,
+    priv right:str,
+    priv top:str,
+    priv bottom:str,
+}
 
 priv fn action_menu(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
@@ -107,20 +112,24 @@ priv fn action_menu(args:Vec<str>) -> str {
     let anchor=if above {viewport-top+4.0} else {bottom+4.0}
     let offset=std.num.max(8.0,std.num.min(viewport-350.0,anchor))
     let room=viewport-offset-8.0
-    std.json.encode(ActionMenu {above,offset,height:if room<44.0 {44.0} else {room},
-        right:if right<8.0 {8.0} else {right}})
+    std.json.encode(ActionMenu {
+        maxHeight:pixels(std.num.max(room,44.0)),
+        right:pixels(std.num.max(right,8.0)),
+        top:if above {"auto"} else {pixels(offset)},
+        bottom:if above {pixels(offset)} else {"auto"},
+    })
 }
 
 test "post menus open on the roomier side of the trigger" {
     let box:Vec<str> = ["action-menu","600","644","1","700"]
     let above:ActionMenu=std.json.decode(action_menu(box))?
-    assert above.above && above.offset==104.0 && above.height==588.0 && above.right==8.0
+    assert above.top=="auto" && above.bottom==pixels(104.0) && above.maxHeight==pixels(588.0) && above.right==pixels(8.0)
     box[1]="50"
     box[2]="94"
     let below:ActionMenu=std.json.decode(action_menu(box))?
-    assert !below.above && below.offset==98.0 && below.height==594.0
+    assert below.bottom=="auto" && below.top==pixels(98.0) && below.maxHeight==pixels(594.0)
     let landscape:ActionMenu=std.json.decode(action_menu(["action-menu","160","204","10","390"]))?
-    assert landscape.height==342.0 && landscape.offset==40.0
+    assert landscape.maxHeight==pixels(342.0) && landscape.top==pixels(40.0)
 }
 
 priv fn editor_exit(state:str) -> str {
@@ -856,7 +865,7 @@ test "crop exposes all grips and leaves the review link unbound" {
 priv struct KeyEvent {
     priv key: str,
     priv now: u64,
-    priv until: u64,
+    priv until: u64 = 0,
     priv shift: bool,
     priv modified: bool,
     priv repeat: bool,
@@ -872,11 +881,10 @@ priv struct KeyEvent {
 @derive(std.Json)
 priv struct KeyResult { priv command: str, priv until: u64 }
 
-priv fn keyboard(raw:str) -> str {
-    let e:KeyEvent=std.json.decode(raw) ?? return r#"{"command":"ignore","until":0}"#
+priv fn keyboard(e:KeyEvent) -> KeyResult {
     let command=shortcut(e)
     let until=if command=="prefix" && e.now<9007199254740991 {e.now+900} else {0}
-    std.json.encode(KeyResult {command,until})
+    KeyResult {command,until}
 }
 
 priv fn shortcut(e:KeyEvent) -> str {
@@ -931,7 +939,7 @@ test "arrows stay native, incomplete chords cannot delete and discovery permits 
     e.key="g"
     assert shortcut(e)=="ignore"
     e.title=true
-    let start:KeyResult=std.json.decode(keyboard(std.json.encode(e)))?
+    let start=keyboard(e)
     assert start.until==1000
     e.until=start.until
     e.key="d"

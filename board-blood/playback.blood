@@ -21,13 +21,18 @@ priv fn preload(args:Vec<str>) -> str {
 }
 
 @derive(std.Json)
-priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:bool, priv dismiss:u64, priv controls:Vec<blood_web.Control<MediaNode>> = [] }
+priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:Option<CardMotion>, priv dismiss:u64, priv controls:Vec<blood_web.Control<MediaNode>> = [] }
 
 priv fn media_feedback(args:Vec<str>) -> str {
     if args.len()!=5 && args.len()!=7 {return "invalid"}
     let video=args[2]=="video"
     let fade=args.len()==7 && args[1]=="load" && args[2]=="image" && args[5]=="true" && args[6]=="false"
-    let plan=MediaFeedback {message:"Loading media…",retry:false,reload:"",fade,dismiss:0}
+    let plan=MediaFeedback {message:"Loading media…",retry:false,reload:"",fade:.None,dismiss:0}
+    if fade {
+        let frames:Map<str,Vec<str>> = Map.new()
+        frames.insert("opacity",["0.42","1"])
+        plan.fade=.Some(CardMotion {index:0,frames,options:MotionOptions {duration:125,easing:"ease-out"}})
+    }
     if args[1]=="fullscreen" {plan.message="Fullscreen unavailable";plan.dismiss=2500}
     else if args[1]=="waiting" {
         // Waiting can arrive after buffered playback has already recovered.
@@ -82,10 +87,10 @@ test "media retry distinguishes broken images from pending frames and late video
 test "only a pending still fades in, respecting reduced motion" {
     let args:Vec<str> = ["media-feedback","load","image","true","500","true","false"]
     let ready:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert ready.fade
+    assert ready.fade.is_some()
     args[6]="true"
     let reduced:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert !reduced.fade
+    assert reduced.fade.is_none()
 }
 
 test "a queued wait cannot cover a recovered player or duplicate startup feedback" {
@@ -110,78 +115,72 @@ test "preloading requires a distinct post and known media revision" {
 
 // Native animated images don't expose a timeline. Canvas captures the
 // default frame, so describe this as Stop rather than a frame-accurate pause.
+@derive(std.Json)
+priv struct GifControl { priv capture:bool, priv title:str, priv label:str }
+
+priv fn gif_control(init:bool,reduced:bool,stopped:bool,ready:bool,alt:str) -> Option<GifControl> {
+    if init && (!reduced || stopped) {return .None}
+    if !stopped && !ready {return .None}
+    let title=if stopped {"Stop GIF"} else {"Play GIF"}
+    .Some(GifControl {capture:!stopped,label:"$title: $alt",title})
+}
+
 priv fn gif_step(args:Vec<str>) -> str {
-    if args.len()!=5 {return "keep"}
-    if args[1]=="init" && (args[2]!="true" || args[3]=="true") {return "keep"}
-    if args[3]=="true" {return "Stop"}
-    if args[4]=="true" {"Play"} else {"keep"}
+    if args.len()!=6 {return "null"}
+    std.json.encode(gif_control(args[1]=="init",args[2]=="true",args[3]=="true",args[4]=="true",args[5]))
 }
 
 test "reduced motion stops an animated GIF but does not restart a stopped GIF" {
-    assert gif_step(["gif-step","init","true","false","true"])=="Play"
-    assert gif_step(["gif-step","init","true","true","true"])=="keep"
-    assert gif_step(["gif-step","click","true","true","true"])=="Stop"
-    assert gif_step(["gif-step","click","false","false","true"])=="Play"
+    let .Some(init)=gif_control(true,true,false,true,"test") else {assert false;return}
+    assert init.capture && init.label=="Play GIF: test"
+    assert gif_control(true,true,true,true,"test").is_none()
+    let .Some(play)=gif_control(false,true,true,true,"test") else {assert false;return}
+    assert !play.capture && play.title=="Stop GIF"
+    assert gif_control(false,false,false,true,"test").is_some()
+    assert gif_control(false,false,false,false,"test").is_none()
 }
 
 // Keep the movement threshold for the mobile header independent of card
 // selection. Even a one-pixel scroll invalidates a destructive shortcut.
-priv fn header_motion(args:Vec<str>) -> str {
-    if args.len()!=5 || args[3]!="true" || args[4]=="true" {return "show"}
-    let before=std.num.parse_f64(args[1]) ?? return "show"
-    let now=std.num.parse_f64(args[2]) ?? return "show"
-    if now<=100.0 || before-now>=3.0 {return "show"}
+priv fn header_motion(before:f64,now:f64,mobile:bool,engaged:bool) -> str {
+    if !mobile || engaged || now<=100.0 || before-now>=3.0 {return "show"}
     if now-before>=3.0 {return "hide"}
     "keep"
 }
 
 test "mobile header ignores jitter and stays visible near the top and during interaction" {
-    let args: Vec<str> = std.json.decode(r#"["header","110","111","true","false"]"#)?
-    assert header_motion(args)=="keep"
-    args[2]="113"
-    assert header_motion(args)=="hide"
-    args[4]="true"
-    assert header_motion(args)=="show"
-    args[4]="false"
-    args[2]="100"
-    assert header_motion(args)=="show"
+    assert header_motion(110.0,111.0,true,false)=="keep"
+    assert header_motion(110.0,113.0,true,false)=="hide"
+    assert header_motion(110.0,113.0,true,true)=="show"
+    assert header_motion(110.0,100.0,true,false)=="show"
 }
 
-// Focus supplies a starting point for movement only. After scrolling it
-// must never select a target for destructive commands.
 // Unselected arrow navigation starts from the first card. Keyboard stepping
 // still focuses it on the first keystroke, even in a one-card collection.
-priv fn arrow_state(args:Vec<str>) -> str {
-    if args.len()!=5 {return "none"}
-    let count=std.num.parse_u64(args[2]) ?? 0
-    if count==0 {return "none"}
-    if args[1]=="meme" {return if args[4]=="true" {"next"} else {"both"}}
+priv fn arrow_state(detail:bool,count:i64,selected:i64,blocked:bool) -> str {
+    if count<=0 {return "none"}
+    if detail {return if blocked {"next"} else {"both"}}
     if count==1 {return "none"}
-    let selected=std.num.parse_u64(args[3]) ?? 0
-    if selected==0 {return "next"}
+    if selected<=0 {return "next"}
     if selected>=count-1 {return "previous"}
     "both"
 }
 
 test "arrows reflect collection boundaries without limiting detail discovery" {
-    assert arrow_state(["arrows","search","1","-1","false"])=="none"
-    assert arrow_state(["arrows","meme","1","-1","true"])=="next"
-    assert arrow_state(["arrows","feed","3","0","false"])=="next"
-    assert arrow_state(["arrows","feed","3","1","false"])=="both"
-    assert arrow_state(["arrows","feed","3","2","false"])=="previous"
+    assert arrow_state(false,1,-1,false)=="none"
+    assert arrow_state(true,1,-1,true)=="next"
+    assert arrow_state(false,3,0,false)=="next"
+    assert arrow_state(false,3,1,false)=="both"
+    assert arrow_state(false,3,2,false)=="previous"
 }
 
-priv fn card_step(args:Vec<str>) -> str {
-    if args.len()!=7 {return "none"}
-    if args[5]=="meme" {return if args[1]=="next" {"continue"} else {"back"}}
-    let count=std.num.parse_u64(args[4]) ?? 0
-    if count==0 {return "none"}
-    let origin=if args[6]=="arrow" {0} else {std.num.parse_u64(args[3]) ?? count}
-    let start=std.num.parse_u64(args[2]) ?? origin
-    if start>=count {return "0"}
-    if args[1]=="next" && start+1<count {return "${start+1}"}
-    if args[1]=="previous" && start>0 {return "${start-1}"}
-    "$start"
+priv fn card_step(direction:str,selected:i64,origin:i64,count:i64) -> i64 {
+    if count<=0 {return -1}
+    let start=if selected>=0 {selected} else {origin}
+    if start<0 || start>=count {return 0}
+    if direction=="next" && start+1<count {return start+1}
+    if direction=="previous" && start>0 {return start-1}
+    start
 }
 
 @derive(std.Json)
@@ -198,17 +197,10 @@ priv fn control_label(control:str,active:bool) -> str {
 }
 
 test "movement respects focused controls and clamps the last card" {
-    let args: Vec<str> = std.json.decode(r#"["card-step","next","-1","1","3","feed","key"]"#)?
-    assert card_step(args)=="2"
-    args[6]="arrow"
-    assert card_step(args)=="1"
-    args[5]="meme"
-    assert card_step(args)=="continue"
-    args[5]="feed"
-    args[2]="2"
-    assert card_step(args)=="2"
-    args[1]="previous"
-    assert card_step(args)=="1"
+    assert card_step("next",-1,1,3)==2
+    assert card_step("next",-1,0,3)==1
+    assert card_step("next",2,0,3)==2
+    assert card_step("previous",2,0,3)==1
 }
 
 @derive(std.Json)
@@ -293,12 +285,6 @@ priv fn card_action(command:str,detail:bool,selected:i64,playing:i64,busy:bool) 
     plan.disclose=command=="report"
     plan.index=if detail {0} else if selected>=0 {selected} else if command=="mute" {playing} else {-1}
     plan
-}
-
-priv fn action_target(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    std.json.encode(card_action(args[1],args[2]=="true",std.num.parse_i64(args[3]) ?? -1,
-        std.num.parse_i64(args[4]) ?? -1,args[5]=="true"))
 }
 
 test "a selected image takes precedence over a playing video" {
