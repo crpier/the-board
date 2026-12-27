@@ -75,65 +75,29 @@ export async function discover(request, signal) {
   return rows[0] ?? {};
 }
 
-// A warm read can be shared with a click while still in flight. Never
-// reuse the row for rendering; the destination authorizes its own read.
-function readStep(board, id, random, intent) {
-  const step = board.plan("discovery-step", JSON.stringify({ id, random, intent }), addresses());
-
-  if (!step) return;
-
-  if (!step.request) return { ...upcoming, ...step };
-  cancelStep();
-  const signal = pending.start();
-
-  const result = discover(step.request, signal).then(
-    ({ id = "", kind, revision }) => ({ id, kind, revision }),
-    () => null,
-  );
-
-  return { ...step, signal, result };
-}
-
-export async function warmNext(board, id, random) {
-  upcoming = readStep(board, id, random, "Warm");
-  const { signal, result } = upcoming;
-  const row = await result;
-
-  if (signal.aborted) return;
-
-  if (!row) upcoming = null;
-  const preview = board.plan("step-preview", id, JSON.stringify(row));
-
-  if (!preview) return;
-  const media = preview.video ? document.createElement("video") : new Image();
-
-  if (preview.video) media.preload = "metadata";
-  else media.onload = () => rememberSize(media);
-  signal.onabort = () => {
-    media.removeAttribute("src");
-    media.load?.();
-  };
-
-  media.src = preview.source;
-}
-
 const follow = bindCommands({
+  Preload({ tag, source, preload }, signal) {
+    const media = document.createElement(tag);
+
+    if (preload) media.preload = preload;
+    else media.onload = () => rememberSize(media);
+    signal.onabort = () => {
+      media.removeAttribute("src");
+      media.load?.();
+    };
+    media.src = source;
+  },
   Reject({ message }) {
     upcoming = null;
-    throw Error(message);
+    if (message) throw Error(message);
   },
   Assign: ({ path }) => location.assign(path),
   Navigate: ({ path, state, info }) => nav.navigate(path, { state, info }).committed,
 });
 
-export async function nextPost(board, id, random) {
-  const Advance = { busy: discovering(), upcoming: upcoming?.ticket ?? null };
-  const step = readStep(board, id, random, { Advance });
-
-  if (!step) return;
-  const { ticket, signal, result, lock } = step;
+function hold(lock) {
   const controls = document.querySelectorAll(lock.controls);
-  const status = document.querySelector("#status");
+  const status = document.querySelector(lock.status);
 
   const timer = setTimeout(() => {
     status.textContent = lock.label;
@@ -149,29 +113,54 @@ export async function nextPost(board, id, random) {
     if (status.textContent === lock.label) status.replaceChildren();
   }
 
+  for (const button of controls) button.disabled = true;
   movement = release;
 
-  for (const button of controls) button.disabled = true;
+  return release;
+}
+
+async function step(board, id, random, intent) {
+  const input = { id, random, intent, busy: discovering(), upcoming: upcoming?.ticket };
+  const plan = board.plan("discovery-step", JSON.stringify(input), addresses());
+
+  if (!plan) return;
+  const { request, ticket, lock } = plan;
+
+  let result = upcoming?.result;
+
+  if (request) {
+    cancelStep();
+    result = discover(request, pending.start()).then(
+      ({ id, kind, revision }) => ({ id, kind, revision }),
+      () => null,
+    );
+    if (!lock) upcoming = { ticket, result };
+  }
+  const { signal } = pending;
+  const release = lock && hold(lock);
+  const href = location.href;
 
   try {
-    const href = location.href;
     const row = await result;
 
+    if (signal.aborted) return;
     const reply = {
       ticket,
-      candidate: row?.id ?? null,
-      current: !signal.aborted && location.href === href,
+      intent,
+      current: location.href === href,
       dialog: Boolean(document.querySelector("dialog[open]")),
       entry: nav?.currentEntry.key,
     };
+    const command = board.plan("follow", JSON.stringify(reply), JSON.stringify(row));
 
-    const command = board.plan("follow", JSON.stringify(reply));
-
-    if (command) await follow(command);
+    if (command) await follow(command, signal);
   } finally {
-    release();
+    release?.();
   }
 }
+
+export const warmNext = (board, id, random) => step(board, id, random, "Warm");
+export const nextPost = (board, id, random) => step(board, id, random, "Advance");
 
 const placesKey = "the-board:places";
 

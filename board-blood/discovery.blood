@@ -8,21 +8,21 @@ priv struct StepTicket {
     priv origin: Option<str>,
 }
 
-@derive(std.Json)
-priv enum StepIntent {
-    Warm
-    Advance {busy:bool, upcoming:Option<StepTicket>}
-}
+@derive(Copy,std.Json)
+priv enum StepIntent { Warm, Advance }
 
 @derive(std.Json)
 priv struct StepInput {
     priv id: str,
     priv random: bool,
     priv intent: StepIntent,
+    priv busy: bool=false,
+    priv upcoming: Option<StepTicket> = .None,
 }
 
 @derive(std.Json)
 priv struct StepLock {
+    priv status:str="#status",
     priv delay:u64=160,
     priv label:str="Loading next meme…",
     priv controls:str=r#":is(.arrows button,.post-actions [value="continue"],.post-actions [value="back"]):not([disabled])"#,
@@ -65,7 +65,7 @@ priv fn parent_href(trail:VisitTrail) -> Option<str> {
 priv fn plan_step(input:StepInput,trail:VisitTrail) -> Option<DiscoveryStep> {
     let lock:Option<StepLock> = match input.intent {
         .Warm=>.None,
-        .Advance {busy,..}=>if busy {return .None} else {.Some(StepLock {})},
+        .Advance=>if input.busy {return .None} else {.Some(StepLock {})},
     }
     let origin=parent_href(trail)
     // Starting Random on a profile returns to that profile, even when it
@@ -74,7 +74,7 @@ priv fn plan_step(input:StepInput,trail:VisitTrail) -> Option<DiscoveryStep> {
         if source.route!=.Post {origin=.Some(source.href.clone())}
     }
     let ticket=StepTicket {id:input.id.clone(),random:input.random,origin}
-    if input.intent is .Advance {upcoming:.Some(warm),..} {
+    if lock.is_some() && input.upcoming is .Some(warm) {
         // Never consume a Latest read for Random, or reuse a preview from
         // a different search after a history change.
         if input.id!="" && ticket==warm {
@@ -115,7 +115,7 @@ priv fn departure_path(ticket:DepartureTicket,candidate:str) -> str {
 @derive(std.Json)
 priv struct StepReply {
     priv ticket: StepTicket,
-    priv candidate: Option<str>,
+    priv intent: StepIntent,
     priv current: bool,
     priv dialog: bool,
     priv entry: Option<str> = .None,
@@ -124,21 +124,38 @@ priv struct StepReply {
 @derive(std.Json)
 priv struct StepHistory {priv previousPost:str}
 
+@derive(Copy,std.Json)
+priv enum PreloadTag { img, video }
+
 @derive(std.Json)
 priv enum StepCommand {
-    Reject {message:str}
+    Preload {tag:PreloadTag,source:str,preload:str}
+    Reject {message:Option<str>}
     Assign {path:str}
     Navigate {path:str,state:StepHistory,info:str}
 }
 
-priv fn finish_step(reply:StepReply) -> Option<StepCommand> {
-    if !reply.current || reply.dialog {return .None}
-    let failed=StepCommand.Reject {message:"Couldn’t load the next meme."}
-    let .Some(candidate)=reply.candidate else {return .Some(failed)}
-    if !valid_submission(candidate) {return .Some(failed)}
+// The same promise may wake two independent consumers. A failed warm read
+// evicts the ticket silently, while an attached click still reports failure.
+// A bad media hint must not prevent following a valid candidate ID.
+priv fn finish_step(reply:StepReply,raw:str) -> Option<StepCommand> {
+    if !reply.current {return .None}
+    let candidate:Option<StepCandidate> = std.json.decode(raw) ?? .None
+    if reply.intent is .Warm {
+        let .Some(row)=candidate else {return .Some(.Reject {message:.None})}
+        let hint:StepPreview=std.json.decode(raw) ?? return .None
+        let .Some(asset)=preload_candidate(reply.ticket.id,row.id,hint.kind,hint.revision) else {return .None}
+        if asset.video {return .Some(.Preload {tag:.video,source:asset.source,preload:"metadata"})}
+        return .Some(.Preload {tag:.img,source:asset.source,preload:""})
+    }
+    if reply.dialog {return .None}
+    let failed=StepCommand.Reject {message:.Some("Couldn’t load the next meme.")}
+    let .Some(row)=candidate else {return .Some(failed)}
+    let id=row.id
+    if !valid_submission(id) {return .Some(failed)}
     let ticket=reply.ticket
-    if candidate=="" || candidate==ticket.id {return .Some(.Reject {message:"No next meme."})}
-    let path=candidate_path(candidate,ticket.random,ticket.origin)
+    if id=="" || id==ticket.id {return .Some(.Reject {message:.Some("No next meme.")})}
+    let path=candidate_path(id,ticket.random,ticket.origin)
     if reply.entry is .Some(key) {
         if ticket.id!="" && valid_submission(ticket.id) {
             let state=StepHistory {previousPost:key.clone()}
@@ -148,17 +165,31 @@ priv fn finish_step(reply:StepReply) -> Option<StepCommand> {
     .Some(.Assign {path})
 }
 
-priv fn follow_post(raw:str) -> str {
-    let reply:StepReply=std.json.decode(raw) ?? return "null"
-    std.json.encode(finish_step(reply))
-}
+@derive(std.Json)
+priv struct StepCandidate {priv id:str=""}
 
 @derive(std.Json)
-priv struct StepPreview {priv id:str, priv kind:PostMedia, priv revision:u64}
+priv struct StepPreview {priv kind:PostMedia, priv revision:u64}
 
-priv fn step_preview(current:str,raw:str) -> Option<Preload> {
-    let row:StepPreview=std.json.decode(raw) ?? return .None
-    preload_candidate(current,row.id,row.kind,row.revision)
+priv fn follow_post(args:Vec<str>) -> str {
+    if args.len()!=3 {return "null"}
+    let reply:StepReply=std.json.decode(args[1]) ?? return "null"
+    std.json.encode(finish_step(reply,args[2]))
+}
+
+test "discovery consumers share the read, not the action or failure policy" {
+    let ticket=StepTicket {id:"first",random:false,origin:.None}
+    let reply=StepReply {ticket,intent:.Warm,current:true,dialog:false}
+    assert finish_step(reply,"null") is .Some(.Reject {message:.None})
+    let video=r#"{"id":"second","kind":"video","revision":7}"#
+    assert finish_step(reply,video) is .Some(.Preload {tag:.video,source:"/media/post/second?v=7",preload:"metadata"})
+    assert finish_step(reply,r#"{"id":"second","kind":"gif","revision":8}"#) is .Some(.Preload {tag:.img,source:"/media/post/second?v=8",..})
+    assert finish_step(reply,r#"{"id":"second"}"#) is .None
+    reply.current=false
+    assert finish_step(reply,video) is .None
+    reply.current=true
+    reply.intent=.Advance
+    assert finish_step(reply,r#"{"id":"second"}"#) is .Some(.Assign {path:"/meme/second"})
 }
 
 test "discovery reuses only the current post, mode and origin while unlocked" {
@@ -168,7 +199,8 @@ test "discovery reuses only the current post, mode and origin while unlocked" {
     let .Some(warm)=plan_step(input,trail) else {assert false;return}
     let .Some(request)=warm.request else {assert false;return}
     assert warm.lock.is_none() && request.endpoint=="search" && request.query.get("cursor")? == "first"
-    input.intent=.Advance {busy:false,upcoming:.Some(warm.ticket.clone())}
+    input.intent=.Advance
+    input.upcoming=.Some(warm.ticket.clone())
     let .Some(reused)=plan_step(input,trail) else {assert false;return}
     assert reused.request.is_none() && reused.lock.is_some()
     parent.href="/search?type=image"
@@ -178,38 +210,37 @@ test "discovery reuses only the current post, mode and origin while unlocked" {
     input.random=true
     let .Some(random)=plan_step(input,trail) else {assert false;return}
     assert random.request is .Some(blood_web.GetJson {endpoint:"random",..})
-    input.intent=.Advance {busy:true,upcoming:.None}
+    input.busy=true
     assert plan_step(input,trail).is_none()
 }
 
 test "discovery preserves profile context and records a previous post only with a navigation entry" {
-    let input=StepInput {id:"first",random:true,intent:.Advance {busy:false,upcoming:.None}}
+    let input=StepInput {id:"first",random:true,intent:.Advance}
     let trail=VisitTrail {source:.Some(ReturnLink {route:.Profile,href:"/profile/u?returnTo=/meme/a",label:"Back to profile"})}
     let .Some(step)=plan_step(input,trail) else {assert false;return}
-    let reply=StepReply {ticket:step.ticket,candidate:.Some("second"),current:true,dialog:false}
-    let .Some(.Assign {path})=finish_step(reply) else {assert false;return}
+    let reply=StepReply {ticket:step.ticket,intent:.Advance,current:true,dialog:false}
+    let row=r#"{"id":"second"}"#
+    let .Some(.Assign {path})=finish_step(reply,row) else {assert false;return}
     assert path=="/meme/second?mode=random&returnTo=%2Fprofile%2Fu%3FreturnTo%3D%2Fmeme%2Fa"
     reply.entry=.Some("first-key")
-    let .Some(.Navigate {state,..})=finish_step(reply) else {assert false;return}
+    let .Some(.Navigate {state,..})=finish_step(reply,row) else {assert false;return}
     assert state.previousPost=="first-key"
     reply.ticket.id=""
-    assert finish_step(reply) is .Some(.Assign {..})
+    assert finish_step(reply,row) is .Some(.Assign {..})
 }
 
 test "discovery distinguishes empty and failed reads and ignores stale responses" {
     let ticket=StepTicket {id:"first",random:false,origin:.None}
-    let reply=StepReply {ticket,candidate:.Some("first"),current:true,dialog:false}
-    assert finish_step(reply) is .Some(.Reject {message:"No next meme."})
-    reply.candidate=.Some("")
-    assert finish_step(reply) is .Some(.Reject {message:"No next meme."})
-    reply.candidate=.None
-    assert finish_step(reply) is .Some(.Reject {message:"Couldn’t load the next meme."})
+    let reply=StepReply {ticket,intent:.Advance,current:true,dialog:false}
+    for row in [r#"{"id":"first"}"#,"{}"] {
+        assert finish_step(reply,row) is .Some(.Reject {message:.Some("No next meme.")})
+    }
+    assert finish_step(reply,"null") is .Some(.Reject {message:.Some("Couldn’t load the next meme.")})
     reply.dialog=true
-    assert finish_step(reply).is_none()
+    assert finish_step(reply,"null").is_none()
     reply.dialog=false
     reply.current=false
-    reply.candidate=.Some("second")
-    assert finish_step(reply).is_none()
+    assert finish_step(reply,"null").is_none()
 }
 
 test "random deletion preserves the origin but never reopens a removed post" {
