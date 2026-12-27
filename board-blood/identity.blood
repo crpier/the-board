@@ -8,7 +8,7 @@ priv const session_cookie:str="__Host-board"
 @derive(std.Json)
 priv struct CookieRule { priv slot: str, priv name: str, priv suffix: str }
 
-priv fn cookie_plan(event:str) -> str {
+priv fn cookie_plan(event:str) -> Vec<CookieRule> {
     let rules: Vec<CookieRule> = []
     for slot in ["session","state","destination"] {
         let name=match slot {
@@ -18,11 +18,11 @@ priv fn cookie_plan(event:str) -> str {
             "login"=>if slot=="session" {continue} else {600},
             "authenticated"=>if slot=="session" {session_seconds} else {0},
             "logout"=>0,
-            _=>return "invalid",
+            _=>return [],
         }
         rules.push(CookieRule {slot:slot.clone(),name,suffix:"; Max-Age=$seconds; Secure; HttpOnly; SameSite=Lax; Path=/"})
     }
-    std.json.encode(rules)
+    rules
 }
 
 // Keep the return path local and limited to pages that initiate sign-in.
@@ -52,74 +52,140 @@ priv struct SignIn {
 }
 
 @derive(std.Json)
-priv struct Authorization {
-    priv response_type: str,
-    priv scope: str,
-    priv code_challenge_method: str,
-}
-@derive(std.Json)
-priv struct LoginPlan { priv endpoint: str, priv params: Authorization }
-@derive(std.Json)
-priv struct ExchangePlan {
-    priv endpoint: str,
-    priv profile: str,
-    priv grant_type: str,
-    priv timeout: u64,
-    priv limit: u64,
+priv struct AuthResponse {
+    priv status:u64,
+    priv body:Option<str> = .None,
+    priv cookies:Vec<CookieRule> = [],
+    priv headers:Vec<Vec<str>> = [],
 }
 
-priv fn sign_in(raw:str) -> str {
-    let request:SignIn=std.json.decode(raw) ?? return "403"
-    if !request.configured || !request.local {return "503"}
-    if request.path=="/login" {
-        return std.json.encode(LoginPlan {
-            endpoint:"https://accounts.google.com/o/oauth2/v2/auth",
-            params:Authorization {response_type:"code",scope:"openid profile",code_challenge_method:"S256"}
-        })
+priv fn auth_redirect(event:str) -> AuthResponse {
+    AuthResponse {status:303,cookies:cookie_plan(event),headers:[["Cache-Control","no-store"]]}
+}
+
+priv fn auth_failure() -> AuthResponse {
+    AuthResponse {status:403,body:.Some("Sign-in failed")}
+}
+
+// Both the session check and its revocation use the same host-only cookie.
+@derive(std.Json)
+priv struct SessionPlan {
+    priv name:str,
+    priv sql:str,
+    priv response:Option<AuthResponse> = .None,
+}
+
+priv fn session_plan(event:str) -> str {
+    if event=="identity" {return std.json.encode(SessionPlan {name:session_cookie,sql:query(event)})}
+    if event!="logout" {return "invalid"}
+    let response=AuthResponse {status:200,body:.Some("{}"),cookies:cookie_plan(event),
+        headers:[["Content-Type","application/json"]]}
+    std.json.encode(SessionPlan {name:session_cookie,sql:query(event),response:.Some(response)})
+}
+
+@derive(std.Json)
+priv struct Authorization {
+    priv response_type:str="code",
+    priv scope:str="openid profile",
+    priv code_challenge_method:str="S256",
+}
+
+@derive(std.Json)
+priv struct LoginPlan {
+    priv endpoint:str="https://accounts.google.com/o/oauth2/v2/auth",
+    priv callback:str="/callback",
+    priv params:Authorization,
+    priv destination:str,
+    priv response:AuthResponse,
+}
+
+@derive(std.Json)
+priv struct ExchangePlan {
+    priv endpoint:str="https://oauth2.googleapis.com/token",
+    priv profile:str="https://openidconnect.googleapis.com/v1/userinfo",
+    priv callback:str="/callback",
+    priv grant_type:str="authorization_code",
+    priv timeout:u64=15000,
+    priv limit:u64=65536,
+    priv failure:AuthResponse,
+}
+
+priv fn sign_in(raw:str,destination:str) -> str {
+    let request:SignIn=std.json.decode(raw) ?? return std.json.encode(auth_failure())
+    if !request.configured || !request.local {
+        return std.json.encode(AuthResponse {status:503,body:.Some("Google sign-in is not configured.")})
     }
-    if request.path!="/callback" || request.denied || !request.code || !request.state {return "403"}
-    std.json.encode(ExchangePlan {endpoint:"https://oauth2.googleapis.com/token",
-        profile:"https://openidconnect.googleapis.com/v1/userinfo",grant_type:"authorization_code",
-        timeout:15000,limit:65536})
+    if request.path=="/login" {
+        return std.json.encode(LoginPlan {params:Authorization {},destination:login_destination(destination),response:auth_redirect("login")})
+    }
+    if request.path!="/callback" || request.denied || !request.code || !request.state {return std.json.encode(auth_failure())}
+    std.json.encode(ExchangePlan {failure:auth_failure()})
 }
 
 test "OAuth exchange requires configured origin, authorization and matching state" {
     let request=SignIn {path:"/callback",configured:true,local:true,code:true,state:true,denied:false}
-    assert sign_in(std.json.encode(request)).contains("authorization_code")
+    assert sign_in(std.json.encode(request),"").contains("authorization_code")
     request.denied=true
-    assert sign_in(std.json.encode(request))=="403"
+    assert sign_in(std.json.encode(request),"")==std.json.encode(auth_failure())
     request.denied=false
     request.state=false
-    assert sign_in(std.json.encode(request))=="403"
+    assert sign_in(std.json.encode(request),"")==std.json.encode(auth_failure())
     request.local=false
-    assert sign_in(std.json.encode(request))=="503"
+    let error:AuthResponse=std.json.decode(sign_in(std.json.encode(request),""))?
+    assert error.status==503
+}
+
+@derive(std.Json)
+priv struct RegistrationValues {
+    priv sub:str,
+    priv name:str,
+    priv avatar:str,
+    priv expires:u64,
 }
 
 @derive(std.Json)
 priv struct Registration {
-    priv name: str,
-    priv avatar: str,
-    priv lifetime: u64,
-    priv statements: Vec<Vec<str>>,
+    priv values:RegistrationValues,
+    priv statements:Vec<Vec<str>>,
+    priv destination:str,
+    priv response:AuthResponse,
+}
+
+priv fn profile_value(raw:str,key:str) -> str fails {std.json.Bad} {
+    std.json.Cursor.new(raw).field(key)?.as_str()?
 }
 
 priv fn registration(args:Vec<str>) -> str {
-    if args.len()!=4 {return "denied"}
-    let subject:str=std.json.decode(args[1]) ?? return "denied"
-    if subject=="" || subject.len()>255 {return "denied"}
+    let denied=std.json.encode(auth_failure())
+    if args.len()!=4 {return denied}
+    let subject=profile_value(args[1],"sub") ?? return denied
+    if subject=="" || subject.len()>255 {return denied}
     for i in 0..subject.len() {
         let b=subject.byte(i)
-        if b<33 || b>126 {return "denied"}
+        if b<33 || b>126 {return denied}
     }
-    let display:str=std.json.decode(args[2]) ?? ""
-    let picture:str=std.json.decode(args[3]) ?? ""
+    let display=profile_value(args[1],"name") ?? ""
+    let picture=profile_value(args[1],"picture") ?? ""
     let name=if display.trim()=="" {"Member"} else {display.trim()}
     let avatar=if picture.starts_with("https://lh3.googleusercontent.com/") {picture.clone()} else {""}
+    let now=std.num.parse_u64(args[3]) ?? return denied
+    if now>std.u64.MAX-session_seconds*1000 {return denied}
+    let values=RegistrationValues {sub:subject,name,avatar,expires:now+session_seconds*1000}
     let statements: Vec<Vec<str>> = []
-    statements.push(["register","id","sub","name"])
-    statements.push(["avatar","avatar","sub"])
-    statements.push(["session","digest","expires","sub"])
-    std.json.encode(Registration {name,avatar,lifetime:session_seconds,statements})
+    statements.push([query("register"),"id","sub","name"])
+    statements.push([query("avatar"),"avatar","sub"])
+    statements.push([query("session"),"digest","expires","sub"])
+    std.json.encode(Registration {values,statements,destination:login_destination(args[2]),response:auth_redirect("authenticated")})
+}
+
+test "session issue requires a scalar subject, limits avatar origins and clears both login cookies" {
+    let args:Vec<str> = ["registration",r#"{"sub":["subject"]}"#,"//other.invalid","1000"]
+    assert registration(args)==std.json.encode(auth_failure())
+    args[1]=r#"{"sub":"subject","name":false,"picture":"https://other.invalid/avatar"}"#
+    let plan:Registration=std.json.decode(registration(args))?
+    assert plan.values.expires==604801000 && plan.values.name=="Member" && plan.values.avatar==""
+    assert plan.destination=="/" && plan.response.cookies.len()==3
+    assert plan.response.cookies[1].suffix.contains("Max-Age=0;")
 }
 
 test "login returns to the initiating review, composition or post" {

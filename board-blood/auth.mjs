@@ -7,20 +7,15 @@ const cookie = (request, key) =>
     .find((part) => part.startsWith(`${key}=`))
     ?.slice(key.length + 1);
 
-function cookies(board, event) {
-  const rules = board.plan("cookies", event);
+function reply({ body, cookies, ...init }, values = {}, location) {
+  const response = new Response(body, init);
 
-  return {
-    read(request, slot) {
-      return cookie(request, rules.find((rule) => rule.slot === slot).name);
-    },
-    apply(response, values = {}) {
-      for (const { slot, name, suffix } of rules)
-        response.headers.append("Set-Cookie", `${name}=${values[slot] ?? ""}${suffix}`);
+  if (location) response.headers.set("Location", location);
 
-      return response;
-    },
-  };
+  for (const { slot, name, suffix } of cookies)
+    response.headers.append("Set-Cookie", `${name}=${values[slot] ?? ""}${suffix}`);
+
+  return response;
 }
 
 const digest = async (value) => {
@@ -32,50 +27,42 @@ const digest = async (value) => {
   });
 };
 
-function redirect(location) {
-  return new Response(null, {
-    status: 303,
-    headers: {
-      Location: location,
-      "Cache-Control": "no-store",
-    },
-  });
-}
-
 export async function identity(request, db, board) {
   if (!request.headers.has("Cookie")) return null;
-  const token = cookie(request, board("cookies", "session"));
+  const { name, sql } = board.plan("session-plan", "identity");
+  const token = cookie(request, name);
 
-  if (!token) return null;
-
-  return db
-    .prepare(board("query", "identity"))
-    .bind(await digest(token), Date.now())
-    .first();
+  return token
+    ? db
+        .prepare(sql)
+        .bind(await digest(token), Date.now())
+        .first()
+    : null;
 }
 
 export async function logout(request, db, board) {
-  const policy = cookies(board, "logout");
+  const { name, sql, response } = board.plan("session-plan", "logout");
   await db
-    .prepare(board("query", "logout"))
-    .bind(await digest(policy.read(request, "session") || ""))
+    .prepare(sql)
+    .bind(await digest(cookie(request, name) || ""))
     .run();
 
-  return policy.apply(Response.json({}));
+  return reply(response);
 }
 
 export async function google(request, env, board, providerFetch = fetch) {
   const url = new URL(request.url);
 
-  const login = cookies(board, "login");
-  const [expected, verifier, ...extra] = (login.read(request, "state") || "").split(".");
+  const login = board.plan("login-cookies", "");
+  const read = (slot) => cookie(request, login.find((rule) => rule.slot === slot).name);
+  const [expected, verifier, ...extra] = (read("state") || "").split(".");
 
   const single = (key) =>
     url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : null;
 
   const code = single("code");
 
-  const operation = board(
+  const provider = board.plan(
     "sign-in",
     JSON.stringify({
       path: url.pathname,
@@ -85,17 +72,12 @@ export async function google(request, env, board, providerFetch = fetch) {
       state: Boolean(expected && verifier && !extra.length && expected === single("state")),
       denied: url.searchParams.has("error"),
     }),
+    single("return") || "/",
   );
 
-  const denied = new Response("Sign-in failed", { status: 403 });
-
-  if (operation === "403") return denied;
-
-  if (operation === "503")
-    return new Response("Google sign-in is not configured.", { status: 503 });
-  const provider = JSON.parse(operation);
+  if (provider.status) return reply(provider);
   const client_id = env.GOOGLE_CLIENT_ID;
-  const redirect_uri = `${env.APP_ORIGIN}/callback`;
+  const redirect_uri = env.APP_ORIGIN + provider.callback;
 
   if (provider.params) {
     const challengeVerifier = crypto.randomUUID() + crypto.randomUUID();
@@ -109,14 +91,14 @@ export async function google(request, env, board, providerFetch = fetch) {
       code_challenge: await digest(challengeVerifier),
     });
 
-    const target = single("return") || "/";
-
-    const path = board("login-destination", target);
-
-    return login.apply(redirect(`${provider.endpoint}?${params}`), {
-      state: `${nonce}.${challengeVerifier}`,
-      destination: encodeURIComponent(path),
-    });
+    return reply(
+      provider.response,
+      {
+        state: `${nonce}.${challengeVerifier}`,
+        destination: encodeURIComponent(provider.destination),
+      },
+      `${provider.endpoint}?${params}`,
+    );
   }
 
   const signal = AbortSignal.timeout(provider.timeout);
@@ -145,53 +127,40 @@ export async function google(request, env, board, providerFetch = fetch) {
   const bearer = token?.access_token;
 
   // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Do not coerce JSON arrays or objects into credentials.
-  if (typeof bearer !== "string" || !/^[a-zA-Z0-9._~+/-]+=*$/.test(bearer)) return denied;
+  if (typeof bearer !== "string" || !/^[a-zA-Z0-9._~+/-]+=*$/.test(bearer))
+    return reply(provider.failure);
 
   const profile = await exchange(provider.profile, {
     headers: { Authorization: `Bearer ${bearer}` },
   }).catch(() => null);
 
-  if (!profile) return denied;
-  const { sub, name, picture } = profile;
-
-  const plan = board(
-    "registration",
-    JSON.stringify(sub ?? null),
-    JSON.stringify(name ?? null),
-    JSON.stringify(picture ?? null),
-  );
-
-  if (plan === "denied") return denied;
-  const { avatar, lifetime, name: display, statements } = JSON.parse(plan);
-  const secret = crypto.randomUUID() + crypto.randomUUID();
-
-  const values = {
-    id: crypto.randomUUID(),
-    sub,
-    name: display,
-    avatar,
-    digest: await digest(secret),
-    expires: Date.now() + lifetime * 1000,
-  };
-
-  await env.DB.batch(
-    statements.map(([action, ...slots]) =>
-      env.DB.prepare(board("query", action)).bind(...slots.map((slot) => values[slot])),
-    ),
-  );
-
+  if (!profile) return reply(provider.failure);
   let destination = "/";
 
   try {
-    destination = decodeURIComponent(login.read(request, "destination") || "/");
+    destination = decodeURIComponent(read("destination") || "/");
   } catch {
     // A damaged optional return cookie must not interrupt a valid sign-in.
   }
 
-  const target = new URL(board("login-destination", destination), url.origin);
+  const { sub, name, picture } = profile;
 
-  return cookies(board, "authenticated").apply(
-    redirect(target.origin === url.origin ? target.href : "/"),
-    { session: secret },
+  const plan = board.plan(
+    "registration",
+    JSON.stringify({ sub, name, picture }),
+    destination,
+    Date.now(),
   );
+
+  if (plan.status) return reply(plan);
+  const session = crypto.randomUUID() + crypto.randomUUID();
+  const values = { ...plan.values, id: crypto.randomUUID(), digest: await digest(session) };
+  await env.DB.batch(
+    plan.statements.map(([sql, ...slots]) =>
+      env.DB.prepare(sql).bind(...slots.map((slot) => values[slot])),
+    ),
+  );
+  const target = new URL(plan.destination, url.origin);
+
+  return reply(plan.response, { session }, target.origin === url.origin ? target.href : "/");
 }
