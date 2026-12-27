@@ -2807,7 +2807,8 @@ try {
     // the same browser multipart binding. Check the real form, not a direct POST.
     await page.getByRole("button", { name: "Menu", exact: true }).click();
     await page.getByRole("button", { name: "Sign out", exact: true }).click();
-    await page.waitForURL(`${root}/`);
+    await page.locator('#menu a[href="/login"]').waitFor({ state: "attached" });
+    assert.equal(page.url(), `${root}/`);
     await page.getByRole("button", { name: "Menu", exact: true }).click();
     await page.getByRole("link", { name: "Sign in to post" }).waitFor();
     assert.deepEqual(errors, []);

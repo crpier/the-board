@@ -465,7 +465,8 @@ The product should let guests browse public content immediately, let authenticat
   only for admins. The menu groups Upload meme, Create meme and Random before
   My posts, Settings, Users and Reports, omitting inapplicable or desktop-direct
   entries. House rules and Sign out follow, with Sign out separated from routine
-  actions. Keyboard order matches the visual order. Guests see Sign in above Random.
+  actions. Confirmed sign-out replaces the current entry with a fresh guest
+  homepage. Keyboard order matches the visual order. Guests see Sign in above Random.
   My posts links directly to the viewer's profile. Narrower
   layouts may wrap navigation rather than overflow the page. The disclosure uses
   native popover dismissal with Escape/outside interaction and ordinary

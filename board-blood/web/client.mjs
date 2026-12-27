@@ -1108,8 +1108,12 @@ async function mutate(action, id, fields) {
 
   if (effect === "logout") {
     clearEditors();
+    // The form still holds its write lock. A normal local navigation would
+    // be canceled; replace this entry and reload with a fresh guest heap.
+    history.replaceState(null, "", "/");
+    loading();
 
-    return location.assign("/");
+    return location.reload();
   }
 
   let destinationSignal = signal;
