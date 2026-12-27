@@ -515,6 +515,9 @@ priv fn completion_plan(query:str,suffix:str,reply:Option<str>) -> SuggestionPla
     if token == "" && suffix!="" { return .Dismiss }
     // JS splits at the DOM's UTF-16 caret. Complete the entire token,
     // including the remainder of an escaped or quoted value to its right.
+    // A closing delimiter before the caret is not part of the lookup.
+    // Capture this before scanning the suffix, which may close the phrase.
+    let closed= !quoted && token.ends_with("\"")
     let end:u64=0
     while end<suffix.len() {
         let b=suffix.byte(end)
@@ -541,7 +544,8 @@ priv fn completion_plan(query:str,suffix:str,reply:Option<str>) -> SuggestionPla
         let .Some(raw)=reply else {
             let endpoint=if field=="author:" {"authors"} else {"tags"}
             let at=if token.len()>field.len() && token.byte(field.len())==34 {field.len()+1} else {field.len()}
-            let q=token[at..token.len()].clone().replace("\\\"","\"").replace("\\\\","\\")
+            let stop=if at>field.len() && closed {token.len()-1} else {token.len()}
+            let q=token[at..stop].clone().replace("\\\"","\"").replace("\\\\","\\")
             if endpoint=="authors" && q.starts_with("@") {q=q[1..q.len()].clone()}
             if q.trim()=="" {return .Dismiss}
             let params: Map<str, str> = Map.new()
@@ -567,6 +571,14 @@ test "remote suggestions plan the normalized query and deadline" {
     assert author.request.timeout==15000 && author.delay==120 && author.pending==300
     let tag:Lookup = std.json.decode(suggestions(["suggest","tag:Sa",""]))?
     assert tag.request.endpoint=="tags" && tag.request.query.get("q")? == "sa"
+}
+
+test "quoted lookups omit the closing delimiter but keep escaped quotes" {
+    let tag:Lookup=std.json.decode(suggestions(["suggest",r#"tag:"Sun""#," type:gif"]))?
+    assert tag.request.query.get("q")? == "sun"
+    let author:Lookup=std.json.decode(suggestions(["suggest",r#"author:"Ex\""#,r#"ample""#]))?
+    assert author.request.query.get("q")? == "ex\""
+    assert suggestions(["suggest",r#"tag:"""#,""])=="[]"
 }
 
 test "field palette preserves earlier clauses and only offers formats after type" {
