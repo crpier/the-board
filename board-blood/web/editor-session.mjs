@@ -1,17 +1,13 @@
+import { focusTarget } from "../platform/dom.mjs";
+import { bindCommands } from "../platform/effects.mjs";
+
 // A submitted write can still commit after the caller stops waiting.
 // Only the winning response may trigger a route refresh.
-export async function confirmed(request, ms) {
-  let timer;
+export function confirmed(request, ms) {
+  const deadline = Promise.withResolvers();
+  const timer = setTimeout(() => deadline.reject(new DOMException("", "TimeoutError")), ms);
 
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new DOMException("", "TimeoutError")), ms);
-  });
-
-  try {
-    return await Promise.race([request, deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
+  return Promise.race([request, deadline.promise]).finally(() => clearTimeout(timer));
 }
 
 // Canvas and Image.decode do not accept AbortSignal. Stop waiting for
@@ -29,7 +25,7 @@ export async function untilAbort(request, signal) {
   }
 }
 
-export function restoreAction(board, id, command) {
+function restoreAction(board, { id, command }) {
   const card = document.querySelector(`article[data-post="${CSS.escape(id)}"]`);
 
   if (!card) return;
@@ -47,7 +43,7 @@ export function restoreAction(board, id, command) {
   const target = { trigger, button }[action];
 
   if (!target) return;
-  target.focus({ preventScroll: true });
+  focusTarget(target);
 
   function reveal() {
     if (document.activeElement !== target) return;
@@ -60,47 +56,64 @@ export function restoreAction(board, id, command) {
 
   reveal();
 
-  if (decode)
-    card
-      .querySelector("img")
-      ?.decode()
-      .then(reveal, () => {});
+  const image = decode && card.querySelector("img");
+
+  if (image) image.decode().then(reveal, () => {});
 }
 
-export function guardEditor(board, dialog, visit, protect, ask) {
+export function guardEditor(board, dialog, visit, protect, origin, ask) {
   const controller = new AbortController();
   const signal = AbortSignal.any([visit, controller.signal]);
+  const close = () => dialog.close();
   let destination;
-  let state = "idle";
+  let state;
 
-  function step(input, guard = "leave") {
-    const plan = board.plan("editor-departure", JSON.stringify({ state, input, guard }));
+  const executeStep = bindCommands({
+    close,
+    restore: () => restoreAction(board, origin),
+    prevent: (_, event) => event.preventDefault(),
+    ask(_, event) {
+      destination = event.destination;
+      ask();
+    },
+    clear() {
+      destination = null;
+    },
+    assign: () => location.assign(destination.url),
+    traverse() {
+      const { finished } = globalThis.navigation.traverseTo(destination.key);
+      finished.then(close, () => step("Rejected"));
+    },
+  });
 
+  function step(input, event) {
+    const traversable = Boolean(destination?.key);
+    const guard = event && protect();
+    const request = { state, input, guard, aborted: visit.aborted, traversable };
+    const plan = board.plan("editor-departure", JSON.stringify(request));
     state = plan.state;
 
-    return plan.action;
+    for (const action of plan.steps) executeStep(action, event);
   }
 
-  const close = () => dialog.close();
   visit.addEventListener("abort", close, { once: true, signal: controller.signal });
-  dialog.addEventListener("close", () => controller.abort(), { once: true });
+  dialog.addEventListener(
+    "close",
+    () => {
+      controller.abort();
+      dialog.remove();
+      step("Closed");
+    },
+    { signal: controller.signal },
+  );
 
   function guard(event) {
     if (!dialog.open) return;
     const { cancelable, canIntercept: intercept, navigationType: kind } = event;
-
-    const input =
-      event.type === "navigate" ? { Navigate: { cancelable, intercept, kind } } : "Unload";
-
-    const action = step(input, protect());
-
-    if (action === "native") return;
-    event.preventDefault();
-
-    if (action === "ask") {
-      destination = event.destination;
-      ask();
-    }
+    step(
+      event.type === "navigate" ? { Navigate: { cancelable, intercept, kind } } : "Unload",
+      event,
+    );
   }
 
   window.addEventListener("beforeunload", guard, { signal });
@@ -108,28 +121,25 @@ export function guardEditor(board, dialog, visit, protect, ask) {
 
   return {
     signal,
-    get leaving() {
-      return state !== "idle";
-    },
-    stay() {
-      step("Stay");
-      destination = null;
-    },
-    discard() {
-      const action = step({ Discard: { traversable: Boolean(destination?.key) } });
+    bind(handlers, reply, failed) {
+      const execute = bindCommands({ ...handlers, Dialog: ({ input }) => step(input) });
 
-      if (action === "traverse") {
-        // Keep focus inside the outgoing dialog until the visit takes over.
-        globalThis.navigation
-          .traverseTo(destination.key)
-          .finished.then(close, () => step("Rejected"));
-
-        return;
+      // Apply a turn synchronously. Only native async operations yield a reply.
+      function deliver(event) {
+        if (event && dialog.open && !signal.aborted) return reply(event);
       }
 
-      close();
+      return (effects, target) => {
+        let pending;
 
-      if (action === "assign") location.assign(destination.url);
+        for (const effect of effects) {
+          const request = execute(effect, target);
+
+          if (request?.then) pending = request.catch(failed).then(deliver);
+        }
+
+        return pending;
+      };
     },
   };
 }

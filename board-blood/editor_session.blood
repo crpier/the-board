@@ -10,24 +10,35 @@ priv enum DepartureEvent {
     Navigate {cancelable:bool, intercept:bool, kind:str}
     Unload
     Stay
-    Discard {traversable:bool}
+    Discard
+    Close
     Rejected
+    Closed
+    Complete
 }
 
 @derive(Copy,std.Json)
-priv enum DepartureAction { native, block, ask, clear, close, assign, traverse }
+priv enum DepartureAction { native, block, ask, clear, close, assign, traverse, restore, complete }
+
+@derive(Copy,std.Json)
+priv enum DepartureStep { prevent, ask, clear, close, assign, traverse, restore }
+
+@derive(std.Json)
+priv struct DepartureReply {priv state:Departure,priv steps:Vec<DepartureStep>}
 
 @derive(Copy,std.Json)
 priv struct DeparturePlan { priv state:Departure, priv action:DepartureAction }
 
-priv fn editor_departure(state:Departure,event:DepartureEvent,guard:str) -> DeparturePlan {
+priv fn editor_departure(state:Departure,event:DepartureEvent,guard:DetailExit,traversable:bool) -> DeparturePlan {
     let action:DepartureAction=match event {
+        .Closed=>if state is .idle {.restore} else {.native},
+        .Complete=>.complete,
         .Stay=>.clear,
         .Rejected=>.native,
-        .Discard {traversable} if state is .pending=>if traversable {.traverse} else {.assign},
-        .Discard {..}=>.close,
+        .Discard if state is .pending=>if traversable {.traverse} else {.assign},
+        .Discard | .Close=>.close,
         _ if state is .approved=>.native,
-        .Unload=>if guard=="leave" {.native} else {.block},
+        .Unload=>if guard==.leave {.native} else {.block},
         .Navigate {cancelable,intercept,kind}=>navigation_action(guard,cancelable,intercept,kind,state is .pending),
     }
     let next:Departure=match action {
@@ -42,16 +53,29 @@ priv fn editor_departure(state:Departure,event:DepartureEvent,guard:str) -> Depa
 
 @derive(std.Json)
 priv struct DepartureInput {
-    priv state:Departure, priv input:DepartureEvent, priv guard:str,
+    priv state:Departure = .idle, priv input:DepartureEvent, priv guard:DetailExit = .leave,
+    priv aborted:bool=false, priv traversable:bool=false,
 }
 
 priv fn departure_plan(raw:str) -> str {
     let request:DepartureInput=std.json.decode(raw) ?? return "invalid"
-    std.json.encode(editor_departure(request.state,request.input,request.guard))
+    let plan=editor_departure(request.state,request.input,request.guard,request.traversable)
+    let steps:Vec<DepartureStep> = match plan.action {
+        .native=>[],
+        .block=>[.prevent],
+        .ask=>[.prevent,.ask],
+        .clear=>[.clear],
+        .close | .complete=>[.close],
+        .assign=>[.close,.assign],
+        .traverse=>[.traverse],
+        .restore=>[],
+    }
+    if !request.aborted && (plan.action is .complete || plan.action is .restore) {steps.push(.restore)}
+    std.json.encode(DepartureReply {state:plan.state,steps})
 }
 
-@derive(std.Json)
-priv struct RestorePlan { priv target:str, priv decode:bool }
+@derive(Copy,std.Json)
+priv struct RestorePlan { priv target:RestoreTarget, priv decode:bool }
 
 priv fn restore_plan(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
@@ -61,15 +85,32 @@ priv fn restore_plan(args:Vec<str>) -> str {
 
 test "editor approves only a requested traversal and restores guards on rejection" {
     let back=DepartureEvent.Navigate {cancelable:true,intercept:true,kind:"traverse"}
-    let ask=editor_departure(.idle,back,"confirm")
+    let ask=editor_departure(.idle,back,.confirm,false)
     assert ask.state is .pending && ask.action is .ask
-    assert editor_departure(ask.state,back,"confirm").action is .block
-    let leave=editor_departure(ask.state,.Discard {traversable:true},"confirm")
+    assert editor_departure(ask.state,back,.confirm,false).action is .block
+    let leave=editor_departure(ask.state,.Discard,.confirm,true)
     assert leave.action is .traverse && leave.state is .approved
-    assert editor_departure(leave.state,.Unload,"confirm").action is .native
-    let failed=editor_departure(leave.state,.Rejected,"confirm")
-    assert editor_departure(failed.state,.Unload,"confirm").action is .block
-    assert editor_departure(failed.state,.Stay,"confirm").state is .idle
-    assert editor_departure(ask.state,.Discard {traversable:false},"confirm").action is .assign
-    assert editor_departure(.idle,.Discard {traversable:false},"confirm").action is .close
+    assert editor_departure(leave.state,.Unload,.confirm,false).action is .native
+    let failed=editor_departure(leave.state,.Rejected,.confirm,false)
+    assert editor_departure(failed.state,.Unload,.confirm,false).action is .block
+    assert editor_departure(failed.state,.Stay,.confirm,false).state is .idle
+    assert editor_departure(ask.state,.Discard,.confirm,false).action is .assign
+    assert editor_departure(.idle,.Discard,.confirm,false).action is .close
+}
+
+test "editor only restores the triggering action on the current visit without an outgoing destination" {
+    let request=DepartureInput {input:.Complete}
+    let saved:DepartureReply=std.json.decode(departure_plan(std.json.encode(request)))?
+    assert saved.steps.len()==2 && saved.steps[0] is .close && saved.steps[1] is .restore
+    request.aborted=true
+    let stale:DepartureReply=std.json.decode(departure_plan(std.json.encode(request)))?
+    assert stale.steps.len()==1 && stale.steps[0] is .close
+    request.aborted=false
+    request.state=.pending
+    request.input=.Discard
+    let leave:DepartureReply=std.json.decode(departure_plan(std.json.encode(request)))?
+    assert leave.steps[0] is .close && leave.steps[1] is .assign
+    request.input=.Closed
+    let closed:DepartureReply=std.json.decode(departure_plan(std.json.encode(request)))?
+    assert closed.steps.is_empty()
 }

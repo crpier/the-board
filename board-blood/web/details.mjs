@@ -1,40 +1,47 @@
-import { applyControls } from "../platform/dom.mjs";
-import { guardEditor, restoreAction } from "./editor-session.mjs";
+import { applyControls, listen } from "../platform/dom.mjs";
+import { guardEditor } from "./editor-session.mjs";
 import { labelCard } from "./interactions.mjs";
 
-export async function details(board, article, mutate, visit, checkViewer) {
+export function details(board, article, mutate, visit, checkViewer) {
   const id = article.dataset.post;
   const mount = board.plan("details-mount", id);
   article.insertAdjacentHTML("beforeend", mount.html);
   const dialog = article.querySelector("dialog");
+  const nodes = { dialog };
 
-  const nodes = Object.fromEntries(
-    Array.from(dialog.querySelectorAll("[data-detail]"), (node) => [node.dataset.detail, node]),
-  );
-
-  const { title, tags, form } = nodes;
-  nodes.focused = title;
-  let session = {};
+  for (const node of dialog.querySelectorAll("[data-detail]")) nodes[node.dataset.detail] = node;
+  let session = mount.start.session;
   let timer;
 
   const guard = guardEditor(
     board,
     dialog,
     visit,
-    () => plan("departure").exit,
-    () => dispatch("cancel"),
+    () => plan({ event: "departure" }),
+    { id, command: "edit" },
+    () => dispatch({ event: "cancel" }),
   );
 
-  async function current() {
-    const signal = AbortSignal.any([guard.signal, AbortSignal.timeout(mount.deadline)]);
-    const response = await fetch(mount.url, { signal });
+  guard.signal.addEventListener("abort", () => clearTimeout(timer));
 
-    if (!response.ok) return dispatch("unavailable");
-    const { viewer, admin, rows } = await response.json();
-    signal.throwIfAborted();
-    const accepted = dialog.open && article.isConnected && checkViewer(viewer, admin);
-    const paused = article.querySelector("img")?.ariaHidden === "true";
-    dispatch("loaded", { id, viewer: accepted ? viewer : "", paused }, rows);
+  function plan({ rows, ...event }) {
+    const local = { title: nodes.title.value, tags: nodes.tags.value };
+    const cancelFocused = document.activeElement === nodes.cancel;
+
+    return board.plan(
+      "details-event",
+      JSON.stringify(session),
+      JSON.stringify({ id, local, cancelFocused, ...event }),
+      JSON.stringify(rows) ?? "",
+    );
+  }
+
+  function dispatch(input) {
+    if (!dialog.open) return;
+    const update = plan(input);
+    session = update.session;
+
+    return execute(update.effects);
   }
 
   function refresh(card) {
@@ -62,104 +69,49 @@ export async function details(board, article, mutate, visit, checkViewer) {
     article.querySelector(":scope > .tags").outerHTML = card.links;
   }
 
-  function plan(event, extra, rows) {
-    return board.plan(
-      "details-event",
-      JSON.stringify(session),
-      JSON.stringify({
-        event,
-        local: { title: title.value, tags: tags.value },
-        cancelFocused: document.activeElement === nodes.cancel,
-        ...extra,
-      }),
-      JSON.stringify(rows) ?? "",
-    );
-  }
+  const execute = guard.bind(
+    {
+      Refresh: ({ card }) => refresh(card),
+      Render({ status, changes, clearTimer, timer: next }) {
+        if (clearTimer) clearTimeout(timer);
 
-  function dispatch(event, extra, rows) {
-    if (!dialog.open && event !== "saved") return;
-    const update = plan(event, extra, rows);
-    session = update.session;
+        if (status) dialog.dataset.state = status;
+        applyControls(nodes, changes);
 
-    if (update.clearTimer) clearTimeout(timer);
+        if (next) timer = setTimeout(() => dispatch({ event: next.event }), next.delay);
+      },
+      async Read({ url, deadline }) {
+        const signal = AbortSignal.any([guard.signal, AbortSignal.timeout(deadline)]);
+        const response = await fetch(url, { signal });
 
-    if (update.card) refresh(update.card);
+        if (!response.ok) return { event: "unavailable" };
+        const { viewer, admin, rows } = await response.json();
+        signal.throwIfAborted();
+        const accepted = dialog.open && article.isConnected && checkViewer(viewer, admin);
+        const paused = article.querySelector("img")?.ariaHidden === "true";
 
-    if (update.status) dialog.dataset.state = update.status;
-
-    if (update.values) {
-      for (const field of [title, tags]) {
-        const next = update.values[field.name];
-
-        if (field.value !== next) field.value = next;
-      }
-    }
-
-    if (update.invalid != null) tags.ariaInvalid = String(update.invalid);
-    title.readOnly = tags.readOnly = update.freeze;
-    applyControls(nodes, update.controls);
-    form.inert = session.confirming;
-    nodes.fields.inert = update.blockFields;
-
-    if (update.focus === "comparisonTitle") nodes.comparison.scrollTop = 0;
-    nodes[update.focus]?.focus({ preventScroll: update.focus === "heading" });
-
-    if (update.timer) timer = setTimeout(() => dispatch(update.timer.event), update.timer.delay);
-
-    switch (update.effect) {
-      case "read":
-        return current().catch(({ name, message }) => dispatch("unavailable", { name, message }));
-      case "write": {
+        return { event: "loaded", viewer: accepted ? viewer : "", paused, rows };
+      },
+      async Write({ fields }) {
         const data = new FormData();
 
-        for (const [name, value] of Object.entries(session.pending)) data.set(name, value);
+        for (const [name, value] of Object.entries(fields)) data.set(name, value);
+        await mutate("edit", id, data);
 
-        return mutate("edit", id, data).then(
-          () => dispatch("saved"),
-          ({ status, name, message }) => dispatch("rejected", { status, name, message }),
-        );
-      }
+        return { event: "saved" };
+      },
+    },
+    dispatch,
+    ({ status, name, message }) => ({ event: "failed", status, name, message }),
+  );
 
-      case "stay":
-        return guard.stay();
-      case "discard":
-        return guard.discard();
-      case "close":
-        return dialog.close();
-      case "restore":
-        dialog.close();
-
-        if (!visit.aborted) restoreAction(board, id, "edit");
-    }
-  }
-
-  dialog.oncancel = (event) => {
-    event.preventDefault();
-    dispatch("escape");
-  };
-
-  dialog.onclose = () => {
-    dialog.remove();
-    clearTimeout(timer);
-
-    if (!visit.aborted && !guard.leaving) restoreAction(board, id, "edit");
-  };
-
-  form.addEventListener("focusin", ({ target }) => {
-    if (target.matches("input")) nodes.focused = target;
-  });
-
-  for (const { target, event, action } of mount.bindings) {
-    nodes[target].addEventListener(event, (native) => {
-      if (event === "submit") {
-        native.preventDefault();
-        native.stopPropagation();
-      }
-
-      dispatch(action, { composing: native.isComposing });
-    });
-  }
-
+  listen(
+    nodes,
+    mount.bindings,
+    (event, native) => dispatch({ event, composing: native.isComposing }),
+    guard.signal,
+  );
   dialog.showModal();
-  await dispatch("open");
+
+  return execute(mount.start.effects);
 }

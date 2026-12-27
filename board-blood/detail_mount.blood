@@ -7,18 +7,24 @@ priv struct DetailCard {
 
 @derive(std.Json)
 priv struct DetailMount {
-    priv html:str, priv url:str, priv deadline:u64,
+    priv html:str, priv start:DetailReply,
     priv bindings:Vec<blood_web.Subscription<DetailNode,DetailEvent>>,
 }
 
 // Bind intent to the mounted controls, not arbitrary button values. The native
 // submit event covers both the Save button and Enter from either field.
 priv fn detail_mount(id:str) -> DetailMount {
-    DetailMount {html:edit_dialog(),url:with_query("/api/meme","id",id),deadline:editor_timeout("details"),bindings:[
+    let input=DetailInput {event:.open,id:id.clone(),local:Details {title:"",tags:""}}
+    let session=DetailSession {}
+    let start=detail_commands(session,detail_step(session,input),.None)
+    DetailMount {html:edit_dialog(),start,bindings:[
+        blood_web.Subscription {target:.dialog,event:.cancel,action:.escape,prevent:true},
+        blood_web.Subscription {target:.title,event:.focus,action:.titleFocus},
+        blood_web.Subscription {target:.tags,event:.focus,action:.tagsFocus},
         blood_web.Subscription {target:.title,event:.input,action:.edit},
         blood_web.Subscription {target:.tags,event:.input,action:.typing},
         blood_web.Subscription {target:.tags,event:.blur,action:.blur},
-        blood_web.Subscription {target:.form,event:.submit,action:.submit},
+        blood_web.Subscription {target:.form,event:.submit,action:.submit,prevent:true,stop:true},
         blood_web.Subscription {target:.cancel,event:.click,action:.cancel},
         blood_web.Subscription {target:.reload,event:.click,action:.reload},
         blood_web.Subscription {target:.accept,event:.click,action:.latest},
