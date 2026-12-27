@@ -140,7 +140,12 @@ priv fn suggestion_edit(s:SuggestionEditor,before:str,after:str) -> SuggestionEd
     }
     edit.state.cursor=.Some(s.start)
     let plan=if s.composing || s.start!=s.end {SuggestionPlan.Dismiss} else {completion_plan(before,after,.None)}
-    if plan is .Dismiss {edit.commands.push(.Dismiss)} else {edit.commands.push(.Start {plan})}
+    if plan is .Dismiss {
+        // Moving through rejected text is not an edit. Leave the correction
+        // alone unless a completion can take its place in the live region.
+        if s.event is .selectionchange && !s.valid {return edit}
+        edit.commands.push(.Dismiss)
+    } else {edit.commands.push(.Start {plan})}
     edit.commands.push(search_validity("",true))
     edit
 }
@@ -182,6 +187,19 @@ test "filter selection preserves correction until a collapsed edit" {
     s.event=.input
     s.composing=true
     assert suggestion_edit(s,"typ","").commands[0] is .Dismiss
+}
+
+test "moving inside an unclosed phrase preserves the correction until input" {
+    let s=SuggestionEditor {event:.selectionchange,start:10,end:10,units:11,composing:false,focused:true,valid:false,unchanged:false}
+    let moved=suggestion_edit(s,"title:\"ope","n")
+    assert moved.state.cursor is .Some(10) && moved.commands.is_empty()
+    s.event=.input
+    s.units=12
+    s.start=12
+    s.end=12
+    let corrected=suggestion_edit(s,"title:\"open\"","")
+    let .Controls {changes}=corrected.commands[1] else {assert false;return}
+    assert changes[0].ariaInvalid is .Some(false) && changes[1].text is .Some("")
 }
 
 test "search submission closes the list before accepting or rejecting the query" {
