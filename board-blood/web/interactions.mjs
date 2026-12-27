@@ -59,109 +59,102 @@ function capture(media, canvas = document.createElement("canvas")) {
   return canvas;
 }
 
+function manualCopy(board, html, url, signal) {
+  const dialog = createDialog(html);
+  const input = dialog.querySelector("textarea");
+  input.value = url;
+  input.onfocus = input.onclick = () => input.select();
+  dialog.onkeydown = (event) => {
+    const { key, ctrlKey, metaKey, altKey, shiftKey, target } = event;
+    const modified = ctrlKey || metaKey || altKey;
+    const selector = board.plan("copy-focus", key, modified, shiftKey, target.localName);
+
+    if (!selector) return;
+    event.preventDefault();
+    dialog.querySelector(selector).focus();
+  };
+
+  const close = () => dialog.close();
+  dialog.onclose = () => {
+    signal.removeEventListener("abort", close);
+    dialog.remove();
+  };
+
+  signal.addEventListener("abort", close, { once: true });
+  document.body.append(dialog);
+
+  try {
+    dialog.showModal();
+  } catch (error) {
+    dialog.onclose();
+    throw error;
+  }
+}
+
 export async function copyMedia(board, card, signal) {
   const media = card.querySelector("img,video");
   const url = media.src;
-  const supported = Boolean(navigator.clipboard?.write && globalThis.ClipboardItem);
-
-  const step = (event, ok = true, mime = "") =>
-    board.plan(
-      "copy-step",
-      event,
-      ok,
-      mime,
-      JSON.stringify({
-        kind: card.dataset.kind,
-        current: !signal.aborted && media.isConnected && media.src === url && card.contains(media),
-        supported,
-        dialog: Boolean(document.querySelector("dialog[open]")),
-        touch: matchMedia("(pointer: coarse)").matches,
-        mac: /mac/i.test(navigator.platform),
-      }),
-    );
-
   const button = card.querySelector('[value="share"]');
   const receipt = button.nextElementSibling;
-  receipt.textContent = "";
-  delete button.dataset.copied;
   let blob;
 
+  function advance({ effect = null, payload = null }, outcome, result) {
+    const state = {
+      completed: effect,
+      failed: outcome === "error",
+      payload,
+      visible: result === true,
+      mime: blob?.type ?? null,
+      kind: card.dataset.kind,
+      connected: media.isConnected,
+      contained: card.contains(media),
+      unchanged: media.src === url,
+      supported: Boolean(navigator.clipboard?.write && globalThis.ClipboardItem),
+      dialog: Boolean(document.querySelector("dialog[open]")),
+      touch: matchMedia("(pointer: coarse)").matches,
+      mac: /mac/i.test(navigator.platform),
+    };
+
+    const plan = board.plan("copy-step", JSON.stringify(state));
+    plan.effect ??= "";
+
+    return plan;
+  }
+
+  function clear() {
+    delete button.dataset.copied;
+    receipt.textContent = "";
+  }
+
   const handlers = {
-    async fetch() {
+    async Fetch() {
       const response = await fetch(url, { signal });
       blob = response.ok ? await response.blob() : null;
-
-      return Boolean(blob);
     },
-    async convert() {
-      await media.decode();
-      signal.throwIfAborted();
+    Decode: () => media.decode(),
+    async Encode() {
       blob = await new Promise((resolve) => capture(media).toBlob(resolve));
-
-      return Boolean(blob);
     },
-    pixels: () => navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]),
-    link: () => navigator.clipboard.writeText(url),
-    manual(plan) {
-      const dialog = createDialog(plan.dialog);
-      const input = dialog.querySelector("textarea");
-      input.value = url;
-      input.onclick = () => input.select();
-      const done = dialog.querySelector("button");
-      // Tab past the last control can otherwise move focus into browser
-      // chrome, where Escape no longer belongs to the manual copy dialog.
-      dialog.onkeydown = (event) => {
-        if (event.key !== "Tab" || event.ctrlKey || event.metaKey || event.altKey) return;
+    Pixels: () => navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]),
+    Link: () => navigator.clipboard.writeText(url),
+    Locate() {
+      const { left, top, width, height } = button.getBoundingClientRect();
 
-        if (event.shiftKey && event.target === input) {
-          event.preventDefault();
-          done.focus();
-        } else if (!event.shiftKey && event.target === done) {
-          event.preventDefault();
-          input.focus();
-          input.select();
-        }
-      };
-
-      const close = () => dialog.close();
-      dialog.onclose = () => {
-        signal.removeEventListener("abort", close);
-        dialog.remove();
-      };
-
-      signal.addEventListener("abort", close, { once: true });
-      document.body.append(dialog);
-      dialog.showModal();
-      input.select();
+      return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    },
+    Manual: ({ dialog }) => manualCopy(board, dialog, url, signal),
+    Receipt({ message, label, delay }) {
+      button.dataset.copied = String(setTimeout(clear, delay));
+      receipt.textContent = message;
+      button.dataset.success = label;
     },
   };
 
-  const plan = await runEffects(
-    step("start"),
-    handlers,
-    ({ effect }, outcome, result) => step(effect, outcome === "ok" && result !== false, blob?.type),
-    signal,
-  );
+  clearTimeout(Number(button.dataset.copied));
+  clear();
+  const plan = await runEffects(advance({}), handlers, advance, signal);
 
-  if (!plan?.label || signal.aborted) return plan?.message ?? "";
-  // Announce in place unless the trigger has scrolled away or is covered.
-  const rect = button.getBoundingClientRect();
-
-  const target = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-
-  if (!button.contains(target)) return plan.message;
-
-  const stamp = String(performance.now());
-  button.dataset.copied = stamp;
-  receipt.textContent = plan.message;
-  button.dataset.success = plan.label;
-  setTimeout(() => {
-    if (button.dataset.copied !== stamp) return;
-    delete button.dataset.copied;
-    receipt.textContent = "";
-  }, plan.delay);
-
-  return "";
+  return plan?.message ?? "";
 }
 
 function installGif(board, button, signal) {
@@ -169,38 +162,35 @@ function installGif(board, button, signal) {
   const canvas = button.querySelector("canvas");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-  function toggle(event) {
-    const plan = board.plan(
-      "gif-step",
-      event,
-      reduced.matches,
-      !canvas.hidden,
-      Boolean(img.naturalWidth),
-      img.alt,
-    );
+  function update({ type }) {
+    const state = {
+      event: type,
+      initialized: Boolean(button.dataset.initialized),
+      complete: img.complete,
+      ready: Boolean(img.naturalWidth),
+      reduced: reduced.matches,
+      stopped: !canvas.hidden,
+      alt: img.alt,
+    };
 
-    if (!plan) return;
+    const { wait, initialize, control } = board.plan("gif-step", JSON.stringify(state));
 
-    if (plan.capture) capture(img, canvas);
-    canvas.hidden = !plan.capture;
-    img.ariaHidden = String(plan.capture);
-    button.title = plan.title;
-    button.ariaLabel = plan.label;
+    if (wait) img.addEventListener("load", update, { once: true, signal });
+
+    if (initialize) button.dataset.initialized = "true";
+
+    if (!control) return;
+
+    if (control.capture) capture(img, canvas);
+    canvas.hidden = !control.capture;
+    img.ariaHidden = String(control.capture);
+    button.title = control.title;
+    button.ariaLabel = control.label;
   }
 
-  button.onclick = () => toggle("click");
-
-  reduced.addEventListener("change", () => toggle("init"), { signal });
-
-  if (button.dataset.initialized) return;
-
-  const init = () => {
-    button.dataset.initialized = "true";
-    toggle("init");
-  };
-
-  if (img.complete && img.naturalWidth) init();
-  else img.addEventListener("load", init, { once: true, signal });
+  button.onclick = update;
+  reduced.addEventListener("change", update, { signal });
+  update({ type: "mount" });
 }
 
 export function browse(app, board, route, routeBusy) {

@@ -129,29 +129,75 @@ test "preloading requires a distinct post and known media revision" {
 
 // Native animated images don't expose a timeline. Canvas captures the
 // default frame, so describe this as Stop rather than a frame-accurate pause.
+@derive(Copy,std.Json,std.Eq)
+priv enum GifEvent { mount, load, change, click }
+
+@derive(std.Json)
+priv struct GifObservation {
+    priv event:GifEvent,
+    priv initialized:bool,
+    priv complete:bool,
+    priv ready:bool,
+    priv reduced:bool,
+    priv stopped:bool,
+    priv alt:str,
+}
+
 @derive(std.Json)
 priv struct GifControl { priv capture:bool, priv title:str, priv label:str }
 
-priv fn gif_control(init:bool,reduced:bool,stopped:bool,ready:bool,alt:str) -> Option<GifControl> {
-    if init && (!reduced || stopped) {return .None}
-    if !stopped && !ready {return .None}
-    let title=if stopped {"Stop GIF"} else {"Play GIF"}
-    .Some(GifControl {capture:!stopped,label:"$title: $alt",title})
+@derive(std.Json)
+priv struct GifPlan {
+    priv wait:bool = false,
+    priv initialize:bool = false,
+    priv control:Option<GifControl> = .None,
+}
+
+priv fn gif_control(state:GifObservation) -> GifPlan {
+    // Remounting a retained card must not undo the user's choice to play.
+    if state.event==.mount {
+        if state.initialized {return GifPlan {}}
+        if !state.complete || !state.ready {return GifPlan {wait:true}}
+    }
+    let plan=GifPlan {initialize:state.event==.mount || state.event==.load}
+    if state.event!=.click && (!state.reduced || state.stopped) {return plan}
+    if !state.stopped && !state.ready {return plan}
+    let title=if state.stopped {"Stop GIF"} else {"Play GIF"}
+    plan.control=.Some(GifControl {capture:!state.stopped,label:"$title: ${state.alt}",title})
+    plan
 }
 
 priv fn gif_step(args:Vec<str>) -> str {
-    if args.len()!=6 {return "null"}
-    std.json.encode(gif_control(args[1]=="init",args[2]=="true",args[3]=="true",args[4]=="true",args[5]))
+    if args.len()!=2 {return "invalid"}
+    let state:GifObservation=std.json.decode(args[1]) ?? return "invalid"
+    std.json.encode(gif_control(state))
 }
 
-test "reduced motion stops an animated GIF but does not restart a stopped GIF" {
-    let .Some(init)=gif_control(true,true,false,true,"test") else {assert false;return}
-    assert init.capture && init.label=="Play GIF: test"
-    assert gif_control(true,true,true,true,"test").is_none()
-    let .Some(play)=gif_control(false,true,true,true,"test") else {assert false;return}
+test "GIF waits for the first frame and keeps an explicit play on remount" {
+    let state=GifObservation {event:.mount,initialized:false,complete:false,ready:false,reduced:true,stopped:false,alt:"test"}
+    assert gif_control(state).wait && !gif_control(state).initialize
+    state.event=.click
+    assert gif_control(state).control.is_none()
+    state.ready=true
+    state.complete=true
+    state.event=.load
+    let init=gif_control(state)
+    let .Some(stop)=init.control else {assert false;return}
+    assert init.initialize && stop.capture && stop.label=="Play GIF: test"
+    state.stopped=true
+    state.initialized=true
+    state.event=.change
+    assert gif_control(state).control.is_none()
+    state.event=.click
+    let .Some(play)=gif_control(state).control else {assert false;return}
     assert !play.capture && play.title=="Stop GIF"
-    assert gif_control(false,false,false,true,"test").is_some()
-    assert gif_control(false,false,false,false,"test").is_none()
+    state.stopped=false
+    state.event=.mount
+    assert gif_control(state).control.is_none()
+    state.event=.change
+    assert gif_control(state).control.is_some()
+    state.reduced=false
+    assert gif_control(state).control.is_none()
 }
 
 // Keep the movement threshold for the mobile header independent of card
