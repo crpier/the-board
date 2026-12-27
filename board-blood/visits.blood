@@ -207,23 +207,20 @@ priv fn recover_page(mut next:PageCommand,failure:PageFailure) {
     next.state.pages=1
     let page=match failure {
         .Missing=>{
-            next.effect="missing"
             RecoveryPage {browse:false,focus:"h1",prevent_scroll:true,title:"The Board",html:unavailable_page()}
         },
         .Challenge {route,target}=>{
-            next.effect="signin"
             next.state.account=""
             next.state.role=0
             next.reset=true
             RecoveryPage {login:login_destination(target),html:render(["view","signin","","0","[]",route.clone()])}
         },
         .InvalidSearch {query,reason}=>{
-            next.effect="correction"
             let html=render(["view","invalid",next.state.account.clone(),"${next.state.role}","[]",query.clone(),reason.clone()])
             RecoveryPage {focus:"input[type=search]",html}
         },
     }
-    next.recovery=.Some(page)
+    next.action=.Some(.Recover {page})
 }
 
 test "a missing page keeps editors but never displays previous viewer details" {
@@ -232,13 +229,13 @@ test "a missing page keeps editors but never displays previous viewer details" {
     state.role=1
     let next=PageCommand {state}
     recover_page(mut next,.Missing)
-    let .Some(missing)=next.recovery.clone() else {assert false;return}
+    let .Some(.Recover {page:missing})=next.action.clone() else {assert false;return}
     assert !missing.browse && !next.reset && !missing.html.contains("prior-viewer")
     recover_page(mut next,.InvalidSearch {query:"bad",reason:"<error>"})
-    let .Some(search)=next.recovery.clone() else {assert false;return}
+    let .Some(.Recover {page:search})=next.action.clone() else {assert false;return}
     assert search.browse && search.html.contains("&lt;error&gt;")
     recover_page(mut next,.Challenge {route:"upload",target:"/upload"})
-    let .Some(signin)=next.recovery.clone() else {assert false;return}
+    let .Some(.Recover {page:signin})=next.action.clone() else {assert false;return}
     assert next.reset && signin.login=="/upload" && !signin.html.contains("prior-viewer")
     assert next.state.role==0 && next.state.account==""
 }

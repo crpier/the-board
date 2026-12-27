@@ -262,20 +262,21 @@ await test("old visits cannot release a newer save, page or refresh", () => {
         "page-result",
         JSON.stringify(state),
         JSON.stringify({ visit, generation, pages, route: "profile", background }),
-        JSON.stringify({ Response: { status, target: "/profile/viewer" } }),
+        JSON.stringify({ status, target: "/profile/viewer" }),
         JSON.stringify(activity),
+        JSON.stringify({ route: "profile" }),
       ),
     );
 
     state = result.state;
 
-    return result.effect;
+    return result.action;
   }
 
-  assert.equal(receive(404, idle), "");
+  assert.equal(receive(404, idle), null);
   assert.equal(state.loaded, true);
   send({ Written: { visit: state.visit } });
-  assert.equal(receive(404, editing), "");
+  assert.equal(receive(404, editing), null);
   assert.equal(state.loaded, true);
   assert.equal(send({ Refresh: { activity: editing } }), "identity");
   assert.equal(
@@ -319,10 +320,10 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   send({ Refreshed: { visit: 0, generation: 2, failed: false } });
   assert.equal(send({ Refresh: { activity: idle } }), "wait");
   send({ Refreshed: { visit: state.visit, generation: 2, failed: false } });
-  assert.equal(receive(404, "", false), "missing");
+  assert.equal(receive(404, "", false).Recover.page.browse, false);
   assert.equal(state.account, "viewer");
   assert.equal(send({ Secondary: { viewer: "other", admin: 0 } }), "reset");
-  assert.equal(receive(401, editing), "signin");
+  assert.equal(receive(401, editing).Recover.page.login, "/profile/viewer");
   assert.equal(state.account, "");
   assert.equal(state.loaded, false);
 });

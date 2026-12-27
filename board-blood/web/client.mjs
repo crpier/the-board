@@ -1,5 +1,5 @@
 import { applyControls, focusTarget, listen } from "../platform/dom.mjs";
-import { bindCommands, postForm, readScope, runEffects } from "../platform/effects.mjs";
+import { bindCommands, postForm, readScope } from "../platform/effects.mjs";
 import { beginAccountWrite, prepareSettings, reviewLanding, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
@@ -392,10 +392,12 @@ function activity() {
 async function load(initial = [], background = false, published) {
   const signal = reading.start();
 
+  const address = JSON.stringify({ route, id, q, cursor: page.cursor });
+
   const start = board.plan(
     "start-page",
     JSON.stringify(state),
-    route,
+    address,
     background,
     Boolean(composition),
   );
@@ -403,34 +405,14 @@ async function load(initial = [], background = false, published) {
   state = start.state;
   const { visit, generation } = start.ticket;
   const ticket = JSON.stringify(start.ticket);
-  const search = new URLSearchParams({ id, q, cursor: page.cursor });
   const assets = start.asset && editorAssets(start.asset, signal);
-
-  // Redirects, cancellation and errors can skip the editor await entirely.
+  // An early challenge, cancellation or error can skip the asset await.
   assets?.catch(() => {});
-  let response, payload;
   const refreshed = [];
-  const ids = (rows) => rows.slice(0, start.window).map((row) => row.id ?? "");
+  let payload;
 
-  const handlers = {
-    async request() {
-      response = await fetch(`${start.path}?${search}`, { signal: readSignal(signal) });
-
-      return { Response: { status: response.status, target: location.pathname + location.search } };
-    },
-    async render() {
-      payload = await response.json();
-      const { viewer, admin, rows } = payload;
-
-      return { Content: { viewer, admin, ids: ids(rows) } };
-    },
-    async more(step) {
-      const rows = await fetchPage(step.cursor, signal);
-      refreshed.push(rows);
-
-      return { Appended: { depth: refreshed.length + 1, ids: ids(rows) } };
-    },
-    mount: () =>
+  const execute = bindCommands({
+    Mount: () =>
       mountPage({
         initial,
         background,
@@ -441,34 +423,43 @@ async function load(initial = [], background = false, published) {
         refreshed,
         assets,
       }),
-    missing: recoveryPage,
-    signin: recoveryPage,
-    "invalid-search": async () => {
-      const { viewer, admin, error } = await response.json();
-
-      return { Correction: { viewer, admin, query: q, reason: error } };
-    },
-    correction: recoveryPage,
-    remount() {
+    Recover: ({ page }) => recoveryPage(page),
+    Remount() {
       document.querySelector("#crop")?.close();
       void navigate().catch(showError);
     },
-    error() {
-      throw Error("Page unavailable.");
+    Fail({ message }) {
+      throw Error(message);
     },
-  };
+    Fetch: ({ request }) => read(request),
+  });
 
-  function advance(_step, outcome, result) {
-    if (outcome === "error") throw result;
+  async function read({ path, decode, window }) {
+    const response = await fetch(path, { signal: readSignal(signal) });
+    const { status } = response;
+    const body = decode.includes(status) ? await response.json() : null;
 
-    if (!result) return { effect: "" };
+    if (signal.aborted) return;
+    const { viewer, admin, rows, error } = body ?? {};
+    const depth = payload ? refreshed.length + 2 : 1;
+
+    const sample = {
+      status,
+      viewer,
+      admin,
+      error,
+      depth,
+      target: location.pathname + location.search,
+      ids: rows?.slice(0, window).map((row) => row.id ?? ""),
+    };
 
     const next = board.plan(
       "page-result",
       JSON.stringify(state),
       ticket,
-      JSON.stringify(result),
+      JSON.stringify(sample),
       background ? JSON.stringify(activity()) : "",
+      address,
     );
 
     state = next.state;
@@ -478,11 +469,14 @@ async function load(initial = [], background = false, published) {
       initial = [];
     }
 
-    return next;
+    if (payload) refreshed.push(rows);
+    else payload = body;
+
+    if (next.action) return execute(next.action);
   }
 
   try {
-    await runEffects({ effect: start.effect }, handlers, advance, signal);
+    await read(start.request);
   } catch (error) {
     if (signal.aborted) return;
     const effect = dispatch({ ReadError: { generation, background, visit } });
@@ -505,7 +499,7 @@ async function editorAssets(adapter, signal) {
   return { host, module };
 }
 
-function recoveryPage({ recovery }) {
+function recoveryPage(recovery) {
   releaseView();
   clipboard.abort();
   delete app.dataset.restoring;
