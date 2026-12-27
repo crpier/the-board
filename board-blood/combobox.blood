@@ -46,21 +46,28 @@ priv fn caret_action(args:Vec<str>) -> str {
     if args[2]!=args[4] {"refresh"} else {"ignore"}
 }
 
-priv fn combobox_key(args:Vec<str>) -> str {
-    if args.len()!=7 || args[4]=="true" || args[5]=="true" {return "ignore"}
-    let action=suggestion_key(args.slice(0,4))
-    if action=="close" && args[6]=="true" {"blur"} else {action}
+priv fn combobox_key(args:Vec<str>) -> blood_web.ListboxAction {
+    if args.len()!=3 {return .Native}
+    let input:blood_web.ListboxKey=std.json.decode(args[1]) ?? return .Native
+    let action=blood_web.listbox_key(input)
+    if action is .Dismiss {return if args[2]=="true" {.Blur} else {.Dismiss}}
+    if input.count>100 {.Native} else {action}
 }
 
-test "combobox leaves composition and modified keys native, dismisses feedback before blur" {
-    let args:Vec<str> = ["combobox-key","Escape","-1","0","true","false","true"]
-    assert combobox_key(args)=="ignore"
-    args[4]="false"
-    assert combobox_key(args)=="blur"
-    args[6]="false"
-    assert combobox_key(args)=="close"
-    args[5]="true"
-    assert combobox_key(args)=="ignore"
+test "combobox dismisses feedback before blur and limits suggestion navigation" {
+    let args:Vec<str> = ["combobox-key",r#"{"key":"Escape","selected":null,"count":0,"composing":true,"modified":false}"#,"true"]
+    assert combobox_key(args) is .Native
+    args[1]=std.json.encode(blood_web.ListboxKey {key:"Escape",count:0})
+    assert combobox_key(args) is .Blur
+    args[2]="false"
+    assert combobox_key(args) is .Dismiss
+    args[1]=std.json.encode(blood_web.ListboxKey {key:"ArrowDown",count:101})
+    assert combobox_key(args) is .Native
+    args[1]=r#"{"key":"ArrowDown","selected":null,"count":3,"composing":false,"modified":false}"#
+    assert combobox_key(args) is .Select {index:0}
+}
+
+test "selection can invalidate the caret without hiding a correction" {
     assert caret_action(["caret","true","1","2","1","false"])=="forget"
     assert caret_action(["caret","true","1","1","undefined","true"])=="refresh"
 }

@@ -1,4 +1,5 @@
 import { delay, getJson, readScope, runEffects } from "../platform/effects.mjs";
+import { listboxKeys } from "../platform/keyboard.mjs";
 
 const endpoints = { authors: "/api/authors", tags: "/api/tags" };
 
@@ -25,7 +26,15 @@ export function attachSuggestions(app, board) {
     input.addEventListener("focus", () => input.select(), { once: true });
   }
 
-  let selected = -1;
+  const keys = listboxKeys(input, list, {
+    decide: (snapshot) =>
+      board.plan("combobox-key", JSON.stringify(snapshot), list.hidden && !note.textContent),
+    close,
+    onSelect() {
+      delete list.dataset.pointer;
+    },
+  });
+
   let pending;
   const request = readScope();
   let cursor;
@@ -55,8 +64,7 @@ export function attachSuggestions(app, board) {
     clearTimeout(pending);
     note.textContent = "";
     delete list.dataset.pointer;
-    selected = -1;
-    input.removeAttribute("aria-activedescendant");
+    keys.reset();
   }
 
   function close() {
@@ -224,37 +232,7 @@ export function attachSuggestions(app, board) {
     if (!event.detail) app.querySelector('nav [popovertarget="menu"]')?.focus();
   };
 
-  input.onkeydown = (event) => {
-    const rows = list.children;
-
-    const key = board.plan(
-      "combobox-key",
-      event.key,
-      selected,
-      rows.length,
-      composing || event.isComposing,
-      event.shiftKey || event.metaKey || event.ctrlKey || event.altKey,
-      list.hidden && !note.textContent,
-    );
-
-    if (key === "ignore") return;
-    event.preventDefault();
-
-    if (key === "blur") input.blur();
-
-    if (key === "blur" || key === "close") return close();
-
-    if (key === "accept") return rows[selected].click();
-    delete list.dataset.pointer;
-
-    if (selected >= 0) rows[selected].ariaSelected = "false";
-    selected = Number(key);
-    rows[selected].ariaSelected = "true";
-    input.setAttribute("aria-activedescendant", rows[selected].id);
-
-    if (selected === 0) list.scrollTop = 0;
-    else rows[selected].scrollIntoView({ block: "nearest" });
-  };
+  input.onkeydown = (event) => keys.keydown(event, composing);
 
   return close;
 }
