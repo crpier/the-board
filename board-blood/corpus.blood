@@ -1,0 +1,83 @@
+namespace board_blood
+
+// The library is already optimized. Derive a stable object key from the
+// verified bytes, never from original_path or the library's extension.
+priv fn corpus_file(args:Vec<str>) -> str {
+    if args.len()!=7 || !valid_hash(args[1]) || args[1]!=args[2] ||
+        file_error(args[3],args[4])!="ok" {return "invalid"}
+    let extension=match args[3] {
+        "image/png"=>"png","image/jpeg"=>"jpg","image/webp"=>"webp",
+        "image/gif"=>"gif","video/mp4"=>"mp4","video/quicktime"=>"mov",
+        "video/webm"=>"webm", _=>return "invalid",
+    }
+    let kind=if extension=="gif" {"gif"} else if args[3].starts_with("video/") {"video"} else {"image"}
+    if kind!=args[5] {return "invalid"}
+    let tags: Vec<str> = std.json.decode(args[6]) ?? return "invalid"
+    let values: Vec<str> = []
+    let safety="safe"
+    for tag in tags {
+        if tag=="offensive" {safety="offensive"} else {values.push(tag.clone())}
+    }
+    std.json.encode(CorpusFile {key:"imports/meme-index/${args[1]}.$extension",
+        mime:args[3].clone(),safety,tags:csv_tags(values),entries:std.json.encode(values)})
+}
+
+@derive(std.Json)
+priv struct CorpusFile {
+    priv key: str,
+    priv mime: str,
+    priv safety: str,
+    priv tags: str,
+    priv entries: str,
+}
+
+priv fn corpus_sql(operation:str) -> str {
+    match operation {
+        "rows"=>r#"SELECT id,hash,original_path,media_type,width,height,duration_seconds,
+            ocr_text,description,tags,transcript,transcript_source,provider,model_version,
+            needs_review,review_reason,seconds,processed_at,tags_version,tagged_at,ingest_run_id
+            FROM memes ORDER BY hash"#,
+        "owner"=>"SELECT id FROM users WHERE admin=1 ORDER BY joined,id LIMIT 1",
+        "setup"=>r#"CREATE TABLE IF NOT EXISTS corpus_source(
+            digest TEXT PRIMARY KEY NOT NULL,post TEXT UNIQUE NOT NULL REFERENCES memes(id),
+            document TEXT NOT NULL CHECK(json_valid(document)))"#,
+        // A replay must never resurrect a deleted post or replace edits.
+        "existing"=>"SELECT post FROM corpus_source WHERE digest=?",
+        "post"=>r#"INSERT INTO memes(id,author,created,visibility,status,kind,media_key,digest,
+            mime,safety,description,ocr,transcript,provider,model,ai_tags,ai_values,indexed)
+            SELECT 'import-'||:hash,:owner,:now,'public','ready',d->>'media_type',:key,:hash,
+                :mime,:safety,d->>'description',d->>'ocr_text',coalesce(d->>'transcript',''),
+                d->>'provider',d->>'model_version',:tags,:entries,1 FROM (SELECT :document AS d)
+            WHERE typeof(d->>'id')='integer' AND typeof(d->>'original_path')='text'
+                AND typeof(d->>'processed_at')='text' AND typeof(d->>'needs_review')='integer'
+                AND typeof(d->>'provider')='text' AND typeof(d->>'model_version')='text'
+                AND typeof(d->>'description')='text' AND typeof(d->>'ocr_text')='text'
+                AND typeof(d->>'transcript') IN ('null','text')
+                AND typeof(d->>'transcript_source') IN ('null','text')
+                AND typeof(d->>'review_reason') IN ('null','text')
+                AND typeof(d->>'tagged_at') IN ('null','text')
+                AND typeof(d->>'tags_version') IN ('null','integer')
+                AND typeof(d->>'ingest_run_id') IN ('null','integer')
+                AND typeof(d->>'width') IN ('null','integer','real')
+                AND typeof(d->>'height') IN ('null','integer','real')
+                AND typeof(d->>'seconds') IN ('null','integer','real')
+                AND typeof(d->>'duration_seconds') IN ('null','integer','real')
+                AND NOT EXISTS(SELECT 1 FROM memes WHERE digest=:hash OR media_key=:key)"#,
+        "archive"=>"INSERT INTO corpus_source VALUES(:hash,'import-'||:hash,:document)",
+        "vocabulary"=>"INSERT OR IGNORE INTO registry VALUES('dark-humor','ai'),('reaction','ai'),('shitpost','ai')",
+        _=>"invalid",
+    }
+}
+
+test "corpus validation uses detected format, actual hash and per-kind limits" {
+    let args: Vec<str> = std.json.decode(r#"["corpus-file","a","b","image/gif","26214400","gif","[\"offensive\"]"]"#)?
+    args[1]="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert corpus_file(args)=="invalid"
+    args[2]=args[1].clone()
+    assert corpus_file(args).contains("offensive")
+    args[4]="26214401"
+    assert corpus_file(args)=="invalid"
+    args[4]="100"
+    args[5]="image"
+    assert corpus_file(args)=="invalid"
+}

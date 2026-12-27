@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Board</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#121418" />
+  <link rel="preload" href="/board.wasm" as="fetch" crossorigin />
+  <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="/inter-700.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="stylesheet" href="/board.css" />
+  <link rel="stylesheet" href="/motion.css" />
+  <link rel="stylesheet" href="/discovery.css" />
+  <link rel="stylesheet" href="/account.css" />
+  <link rel="stylesheet" href="/editing.css" />
+  <link rel="stylesheet" href="/media.css" />
+  <link rel="stylesheet" href="/publish.css" />
+  <link rel="stylesheet" href="/studio.css" />
+  <script type="module" src="/account.mjs"></script>
+  <script type="module" src="/client.mjs"></script>
+  <body>
+    <div id="status" role="status">Loading The Board…</div>
+    <div id="app"></div>
+    <template id="load-error">
+      <section class="empty failed-read">
+        <span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <h1>Couldn’t load this page.</h1>
+        <p>Check your connection.</p>
+        <a href="/">Browse latest memes</a>
+      </section>
+    </template>
+    <template id="unavailable">
+      <main class="unavailable">
+        <section class="empty">
+          <span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+          <h1 tabindex="-1">Page unavailable.</h1>
+          <p>This page may have moved or you may not have access.</p>
+          <a href="/">Browse latest memes</a>
+        </section>
+      </main>
+    </template>
+    <template id="pending-page">
+      <main aria-busy="true">
+        <p role="status">Loading…</p>
+        <div class="placeholder" aria-hidden="true"></div>
+      </main>
+    </template>
+    <template id="feed-loading">
+      <main aria-busy="true">
+        <h1>Latest memes</h1>
+        <div class="placeholder" aria-hidden="true"></div>
+        <div class="placeholder" aria-hidden="true"></div>
+      </main>
+    </template>
+  </body>
+</html>

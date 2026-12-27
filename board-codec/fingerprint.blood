@@ -1,0 +1,63 @@
+namespace board_codec
+
+priv fn sample_json(duration:u64,hashes:Vec<str>) -> str {
+    let ms=if duration==0 {"null"} else {"$duration"}
+    let samples=std.json.encode(hashes).replace("\"\"","null")
+    "{\"algorithm\":\"phash-dct63-v1\",\"durationMs\":$ms,\"hashes\":$samples}"
+}
+
+// phash-dct63-v1: one bit per low frequency coefficient, excluding DC.
+// The decoder provides a 32x32 RGB frame, composited onto #f5f5f5.
+priv fn fingerprint(rgb:[u8]) -> str {
+    if rgb.len()!=3072 {return ""}
+    let pixels: Vec<f64> = []
+    let low:u64=255
+    let high:u64=0
+    for i in 0..1024 {
+        let p=(rgb[i*3].to_u64()*19595+rgb[i*3+1].to_u64()*38470+rgb[i*3+2].to_u64()*7471+32768)/65536
+        if p<low {low=p}
+        if p>high {high=p}
+        pixels.push(p.to_f64())
+    }
+    if high-low<8 {return ""}
+    let basis: Vec<f64> = []
+    let columns: Vec<f64> = []
+    for f in 0..8 {
+        for x in 0..32 {
+            basis.push(std.f64.cos(3.141592653589793*(x.to_f64()+0.5)*f.to_f64()/32.0))
+        }
+        for y in 0..32 {
+            let sum=0.0
+            for x in 0..32 {sum+=pixels[y*32+x]*basis[f*32+x]}
+            columns.push(sum)
+        }
+    }
+    let coefficients: Vec<i64> = []
+    for i in 1..64 {
+        let sum=0.0
+        for y in 0..32 {sum+=columns[(i%8)*32+y]*basis[(i/8)*32+y]}
+        coefficients.push(std.f64.round(sum*10000.0).to_i64())
+    }
+    let sorted=coefficients.clone()
+    sorted.sort()
+    let bits:u64=0
+    for i in 0..63 {
+        if coefficients[i]>sorted[31] {bits=bits | (1 << i)}
+    }
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_u64_be(bits)
+    std.enc.hex_str(bytes)
+}
+
+test "reject low contrast and short frames" {
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..3072 {bytes.push_byte(120)}
+    assert fingerprint(bytes)==""
+    assert fingerprint(bytes.view_of()[0..32])==""
+}
+
+test "match the existing index for a deterministic RGB frame" {
+    let bytes=std.bytes.Bytes.new()
+    for i in 0..3072 {bytes.push_byte(((i*i+i/7)%256).to_u8())}
+    assert fingerprint(bytes)=="5b0c3ee75e184c52"
+}

@@ -1,0 +1,102 @@
+namespace board_blood
+
+@derive(std.Json)
+priv struct ComparisonPage { priv matches: Vec<u64>, priv next: str }
+
+priv fn compare_page(args:Vec<str>) -> str {
+    let left=normalize_sample(args[1],args[2])
+    let matches: Vec<u64> = []
+    let count=(args.len()-3)/2
+    for i in 0..count {
+        if similar(left,normalize_sample(args[3+2*i],args[4+2*i])) {matches.push(i)}
+    }
+    std.json.encode(ComparisonPage {matches,next:if count<64 {"compared"} else {"advance"}})
+}
+
+// Missing frame samples are never evidence of a match.
+@derive(std.Json)
+priv struct Sample { priv algorithm: str, priv duration: u64, priv hashes: Vec<str> }
+
+@derive(std.Json)
+priv struct Fingerprint {
+    priv algorithm: str,
+    priv durationMs: std.Option<u64>,
+    priv hashes: Vec<std.Option<str>>,
+}
+
+priv fn normalize_sample(text:str,kind:str) -> str {
+    if text.len()>1024 {return "invalid"}
+    let data:Fingerprint=std.json.decode(text) ?? return "invalid"
+    if data.algorithm!="phash-dct63-v1" {return "invalid"}
+    let duration=data.durationMs ?? 0
+    if kind=="image" {
+        if duration!=0 || data.hashes.len()!=1 {return "invalid"}
+    } else if (kind!="video" && kind!="gif") || duration==0 || data.hashes.len()!=6 {return "invalid"}
+    let hashes: Vec<str> = []
+    for frame in data.hashes {
+        let .Some(hash)=frame else {hashes.push("");continue}
+        if !close_frame(hash,hash) {return "invalid"}
+        hashes.push(hash.clone())
+    }
+    std.json.encode(Sample {algorithm:data.algorithm.clone(),duration,hashes})
+}
+
+test "decoder output must correspond to the media kind and retain empty slots" {
+    let still=r#"{"algorithm":"phash-dct63-v1","durationMs":null,"hashes":[null]}"#
+    assert normalize_sample(still,"image").contains("\"hashes\":[\"\"]")
+    assert normalize_sample(still,"gif")=="invalid"
+    assert normalize_sample(still.replace("[null]","[\"broken\"]"),"image")=="invalid"
+}
+
+priv fn digit(c: u8) -> u8 {
+    if c>=48 && c<=57 { return c-48 }
+    if c>=97 && c<=102 { return c-87 }
+    16
+}
+
+priv fn close_frame(left: str, right: str) -> bool {
+    if left.len()!=16 || right.len()!=16 || left.byte(0)>55 || right.byte(0)>55 { return false }
+    let bits: u64 = 0
+    for i in 0..16 {
+        let a = digit(left.byte(i))
+        let b = digit(right.byte(i))
+        if a==16 || b==16 { return false }
+        let difference = a ^ b
+        while difference!=0 {
+            difference = difference & (difference-1)
+            bits+=1
+            if bits>8 { return false }
+        }
+    }
+    true
+}
+
+priv fn similar(left: str,right: str) -> bool {
+    let a: Sample = std.json.decode(left) ?? return false
+    let b: Sample = std.json.decode(right) ?? return false
+    if a.algorithm!="phash-dct63-v1" || b.algorithm!=a.algorithm || a.hashes.len()!=b.hashes.len() { return false }
+    if a.hashes.len()==1 { return a.duration==0 && b.duration==0 && close_frame(a.hashes[0],b.hashes[0]) }
+    if a.hashes.len()!=6 || a.duration==0 || b.duration==0 { return false }
+    let longer = if a.duration>b.duration { a.duration } else { b.duration }
+    let gap = longer - bounded(a.duration,b.duration)
+    if longer>180000 || (gap>150 && gap*100>longer*15) { return false }
+    let count: u64 = 0
+    let moving_a = false
+    let moving_b = false
+    for i in 0..6 {
+        if !close_frame(a.hashes[i],b.hashes[i]) { continue }
+        count+=1
+        for j in 0..i {
+            if !close_frame(a.hashes[j],b.hashes[j]) { continue }
+            if !close_frame(a.hashes[i],a.hashes[j]) { moving_a=true }
+            if !close_frame(b.hashes[i],b.hashes[j]) { moving_b=true }
+        }
+    }
+    count>=4 && moving_a && moving_b
+}
+
+test "visual matching has an eight bit tolerance" {
+    assert close_frame("0000000000000000","00000000000000ff")
+    assert !close_frame("0000000000000000","00000000000001ff")
+    assert !close_frame("","")
+}

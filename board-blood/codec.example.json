@@ -1,0 +1,16 @@
+{
+  "name": "STAGING_CODEC",
+  "main": "../../codec.mjs",
+  "workers_dev": false,
+  "preview_urls": false,
+  "compatibility_date": "2026-08-02",
+  "containers": [
+    {
+      "class_name": "BloodCodec",
+      "scheduling_policy": "durable_object",
+      "images": { "codec": { "dockerfile": "../../../board-codec/Dockerfile" } }
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "CODEC", "class_name": "BloodCodec" }] },
+  "exports": { "BloodCodec": { "type": "durable-object", "storage": "sqlite" } }
+}

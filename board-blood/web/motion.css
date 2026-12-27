@@ -1,0 +1,832 @@
+/* Reserve the reading edge for content. A live-region update should never
+   move the target out from under a pointer or a keyboard user. */
+body:has(#app nav) #status:not(:empty) {
+  position: fixed;
+  inset: auto 0 max(1.25rem, env(safe-area-inset-bottom));
+  z-index: 20;
+  width: fit-content;
+  max-width: min(32rem, calc(100vw - 2rem));
+  max-height: 30dvh;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 0.75rem 1rem;
+  margin-inline: auto;
+  background: #262d36;
+  border: 1px solid #53606d;
+  border-radius: 0.9rem;
+  box-shadow: 0 0.5rem 1.75rem #0005;
+  font-size: 0.9375rem;
+  font-weight: 500;
+}
+body:has(#undo-notice) #status:not(:empty) {
+  bottom: 6.5rem;
+}
+.post-actions [value="share"][aria-busy="true"] {
+  color: var(--mint);
+  cursor: progress;
+}
+.post-actions [value="share"][aria-busy="true"]::before {
+  box-sizing: border-box;
+  background: none;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .post-actions [value="share"][aria-busy="true"]::before {
+    animation: turn 0.72s linear infinite;
+  }
+  body:has(#app nav) #status:not(:empty),
+  #undo-notice {
+    animation: notice-in 0.16s ease-out;
+  }
+  @keyframes turn {
+    to {
+      rotate: 1turn;
+    }
+  }
+  @keyframes notice-in {
+    from {
+      translate: 0 0.5rem;
+      opacity: 0;
+    }
+  }
+}
+nav:has(#menu:popover-open) [popovertarget="menu"],
+.post-actions:has(:popover-open) .overflow {
+  color: var(--mint);
+  background: #23272e;
+}
+#menu,
+.commands[popover] {
+  transform-origin: top right;
+}
+.commands[popover] {
+  transform-origin: bottom right;
+}
+.commands[popover] [value="remove"] {
+  border-top: 1px solid var(--line);
+  margin-top: 0.4rem;
+  border-radius: 0 0 0.45rem 0.45rem;
+}
+#app {
+  overflow-x: clip;
+}
+article[data-commit] {
+  box-shadow: 0 0 0 2px var(--mint);
+}
+#app[aria-busy]::after {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 25;
+  height: 2px;
+  background: var(--mint);
+}
+.cancel-visit {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  background: transparent;
+  color: var(--mint);
+  border: 0;
+  gap: 0.45rem;
+}
+.cancel-visit::before {
+  content: "←";
+}
+#app main:focus,
+#app main :is(h1, h2)[tabindex="-1"]:focus {
+  outline: none;
+}
+#app main :is(h1, h2)[tabindex="-1"]:focus-visible {
+  text-decoration: underline;
+  text-decoration-color: var(--mint);
+  text-underline-offset: 0.2em;
+}
+#status:has(button) {
+  text-align: center;
+}
+dialog[data-confirmation] {
+  box-sizing: border-box;
+  width: min(24rem, calc(100vw - 2rem));
+  padding: 1.35rem;
+  border: 1px solid #49515c;
+  box-shadow: 0 16px 70px #0006;
+  border-radius: 1.15rem;
+  overflow-wrap: anywhere;
+}
+dialog[data-confirmation] form {
+  display: block;
+  margin: 0;
+}
+dialog[data-confirmation] h2 {
+  font-size: 1.25rem;
+  font-weight: 650;
+  margin: 0;
+  line-height: 1.3;
+}
+dialog[data-confirmation] p {
+  color: var(--muted);
+  font-size: 0.92rem;
+  margin: 0.75rem 0 0;
+}
+dialog[data-confirmation] p:empty {
+  display: none;
+}
+dialog[data-confirmation] .subject {
+  color: var(--ink);
+  font-weight: 550;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+dialog[data-confirmation] form > div {
+  display: flex;
+  align-items: stretch;
+  gap: 0.7rem;
+  justify-content: end;
+  margin-top: 1.4rem;
+}
+dialog[data-confirmation] button {
+  min-width: 0;
+  min-height: 44px;
+  margin: 0;
+  padding: 0.65rem 1rem;
+  border-radius: 0.75rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+dialog[data-confirmation] [value="yes"] {
+  background: #ffafa6;
+  border-color: transparent;
+  color: #341615;
+}
+dialog[data-confirmation] [value="yes"]:hover {
+  background: #ffbfb9;
+}
+dialog[data-confirmation] [aria-disabled="true"] {
+  opacity: 0.25;
+  cursor: progress;
+}
+dialog[data-confirmation] [value="yes"][aria-disabled="true"] {
+  opacity: 1;
+  cursor: progress;
+}
+dialog[data-confirmation] [value="yes"] {
+  min-width: min(8rem, 38vw);
+}
+#undo-notice [aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #app nav {
+    transition: transform 155ms cubic-bezier(0.15, 0.7, 0.25, 1);
+  }
+  #app nav:focus-within {
+    transition: none;
+  }
+  #app[aria-busy]::after {
+    transform-origin: 0 0;
+    animation: pending 1.6s ease-out both;
+  }
+  #menu:popover-open,
+  .template-menu:popover-open,
+  .commands:popover-open {
+    animation: open-panel 115ms cubic-bezier(0.18, 0.8, 0.25, 1);
+  }
+  :is(#keys, [data-confirmation])[open] {
+    animation: open-panel 0.14s cubic-bezier(0.18, 0.8, 0.25, 1);
+  }
+  :is(#keys, [data-confirmation])[open]::backdrop {
+    animation: dim 0.13s ease-out;
+  }
+  @keyframes dim {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes open-panel {
+    from {
+      opacity: 0.91;
+      scale: 0.975;
+    }
+  }
+  @keyframes pending {
+    from {
+      scale: 0.06 1;
+    }
+    to {
+      scale: 0.93 1;
+    }
+  }
+}
+.opening {
+  position: fixed;
+  bottom: max(1.25rem, env(safe-area-inset-bottom));
+  left: 50%;
+  translate: -50% 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: max-content;
+  background: #23272e;
+  border: 1px solid #49515c;
+  box-shadow: 0 6px 24px #0006;
+  padding: 0.25rem 1rem 0.25rem 0.25rem;
+  border-radius: 1rem;
+}
+.opening p {
+  margin: 0;
+  font-size: 0.925rem;
+}
+#app nav :focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+#keys {
+  box-sizing: border-box;
+  width: min(42rem, 92vw);
+  padding: clamp(1rem, 3vw, 1.65rem);
+  border-radius: 1.15rem;
+  border-color: #49515c;
+  box-shadow: 0 16px 70px #0006;
+}
+#keys[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 2rem);
+  overflow: hidden;
+}
+#keys h2 {
+  margin: 0 0 1.25rem;
+  font-size: 1.32rem;
+}
+#keys h3 {
+  margin: 0 0 0.45rem;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--mint);
+}
+#keys > div {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #788493 var(--surface);
+  background:
+    linear-gradient(var(--surface) 30%, transparent) center top / 100% 2rem no-repeat local,
+    linear-gradient(transparent, var(--surface) 70%) center bottom / 100% 2rem no-repeat local,
+    linear-gradient(#0007, transparent) center top / 100% 0.85rem no-repeat scroll,
+    linear-gradient(transparent, #0007) center bottom / 100% 0.85rem no-repeat scroll;
+  display: grid;
+  grid-template-columns: 1fr 1.2fr;
+  gap: 1.7rem;
+}
+#keys p {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2.55rem;
+  font-size: 0.885rem;
+  margin: 0;
+  border-bottom: 1px solid #333842;
+}
+#keys p span {
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 0.77rem;
+}
+#keys kbd {
+  display: inline-block;
+  font:
+    600 0.85rem/1.5 "Space Mono",
+    monospace;
+  background: #2c323b;
+  border: 1px solid #515967;
+  border-bottom-width: 2px;
+  min-width: 1.52rem;
+  text-align: center;
+  padding: 0 0.28rem;
+  border-radius: 0.375rem;
+  color: var(--ink);
+}
+#keys .danger {
+  color: #ffafa7;
+}
+#keys form {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 1.2rem;
+}
+#keys button {
+  min-height: 44px;
+  min-width: 6rem;
+}
+@media (max-width: 38rem) {
+  #keys > div {
+    grid-template-columns: 1fr;
+    gap: 1.3rem;
+  }
+}
+[data-report] form {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.5rem 0.85rem 0.85rem;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+[data-report] label {
+  display: grid;
+  gap: 0.3rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+[data-report] :is(input, select) {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  font-size: 1rem;
+  min-height: 44px;
+}
+[data-report] [data-write-error] {
+  color: #ffb1ab;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+  max-width: 16rem;
+}
+.post-actions .commands [data-report] button {
+  background: var(--mint);
+  border: 0;
+  color: #131918;
+  text-align: center;
+  font-weight: 600;
+  min-height: 44px;
+}
+.commands:has([data-report]) {
+  width: min(19rem, 90vw);
+}
+.report-receipt {
+  color: var(--mint);
+  font-size: 0.9rem;
+  margin: 0 0.25rem 0 0;
+  margin-left: auto;
+}
+.post-actions .report-receipt + .overflow {
+  margin-left: 0;
+}
+dialog[data-confirmation] [value="no"] {
+  flex: none;
+  white-space: nowrap;
+}
+dialog[data-confirmation] form.role [value="yes"] {
+  background: var(--mint);
+  color: #152421;
+}
+@media (max-width: 23rem) {
+  dialog[data-confirmation] form > div {
+    flex-direction: column;
+  }
+}
+#app[data-restoring] main {
+  visibility: hidden;
+}
+#app[data-restoring]::before {
+  content: "";
+  position: fixed;
+  inset: 6rem max(0px, calc(50vw - 17.5rem)) auto;
+  height: min(60svh, 32rem);
+  background: var(--surface);
+  border-radius: 1rem;
+}
+#app nav [aria-label="Menu"]:focus {
+  box-shadow: inset 0 0 0 2px var(--mint);
+  color: var(--mint);
+}
+#status button[aria-busy="true"] {
+  cursor: progress;
+  color: var(--mint);
+}
+#status:has(button) {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
+  justify-content: center;
+  min-height: 55svh;
+}
+#status:has(button) button {
+  min-width: 12rem;
+  min-height: 46px;
+}
+[data-report][open] ~ form {
+  display: none;
+}
+[data-report] small {
+  color: var(--muted);
+  font-size: 0.875rem;
+  max-width: 16rem;
+}
+[data-report]:has([data-write-error]:not([hidden])) small {
+  display: none;
+}
+[data-report] :is(small, [data-write-error]) {
+  padding-top: 0.35rem;
+  min-height: 2.65em;
+  line-height: 1.3;
+}
+[data-report] form {
+  gap: 0.4rem;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .commands [data-report][open] form,
+  .report-receipt {
+    animation: notice-in 150ms ease-out;
+  }
+}
+.commands [data-report] summary::after {
+  content: "+";
+  float: right;
+  font-size: 1.2rem;
+  color: var(--muted);
+}
+.commands [data-report][open] summary::after {
+  content: "Collapse";
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+/* Keep Undo in the same column through progress, failure and retry. */
+#undo-notice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  box-sizing: border-box;
+  width: min(30rem, calc(100vw - 1.5rem));
+  max-width: none;
+  gap: 0.45rem;
+  padding: 0.65rem 0.85rem;
+}
+#undo-notice span {
+  min-height: 3em;
+  align-content: center;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+#undo-notice button {
+  min-width: 44px;
+  min-height: 44px;
+}
+@media (max-width: 26rem) {
+  #undo-notice {
+    font-size: 0.875rem;
+    padding: 0.45rem 0.65rem;
+  }
+  #undo-notice span {
+    min-height: 4.1em;
+  }
+}
+/* A commit cue follows the finger without changing the layout or hit targets. */
+article[data-commit]:not(:has(h1))::after {
+  position: absolute;
+  inset: auto;
+  top: var(--drag-y);
+  translate: 0 -50%;
+  width: 2.4rem;
+  height: 2.4rem;
+  display: grid;
+  place-items: center;
+  background: var(--mint);
+  color: #152421;
+  border-radius: 50%;
+  font-weight: 700;
+  font-size: 1.25rem;
+  pointer-events: none;
+  box-shadow: 0 2px 10px #0005;
+}
+article[data-commit="next"]::after {
+  content: "↓";
+  right: 1.4rem;
+}
+article[data-commit="previous"]::after {
+  content: "↑";
+  left: 1.4rem;
+}
+article[data-commit] {
+  position: relative;
+}
+#app nav[tabindex="-1"]:focus {
+  outline: none;
+}
+article[data-post] {
+  box-sizing: border-box;
+}
+.creator-receipt {
+  background: var(--surface);
+  padding: 0.85rem 1rem;
+  border-radius: 0.9rem;
+  margin-bottom: 1rem;
+}
+.creator-receipt a {
+  color: var(--mint);
+}
+main.unavailable {
+  padding-top: clamp(2rem, 18svh, 10rem);
+}
+#undo-notice:has(i)::before,
+#undo-notice i {
+  position: absolute;
+  inset: auto 0.75rem 4px;
+  height: 3px;
+  background: var(--mint);
+  transform-origin: left;
+  border-radius: 1px;
+}
+#undo-notice:has(i)::before {
+  content: "";
+  background: #596367;
+}
+@media (prefers-reduced-motion: reduce) {
+  #undo-notice:has(i)::before,
+  #undo-notice i {
+    display: none;
+  }
+}
+
+.post-actions .commands [data-report] summary {
+  font-weight: 600;
+  font-size: 1rem;
+}
+#menu a[href="/random"] {
+  color: var(--ink);
+}
+@media (height < 495px) and (width >= 480px) {
+  #menu:popover-open:has(form) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 24rem;
+    box-sizing: border-box;
+  }
+  #menu:popover-open a.divider,
+  #menu:popover-open form {
+    margin: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+}
+@media (height < 370px) {
+  .commands:has([data-report][open]) {
+    max-height: calc(100dvh - 16px) !important;
+    inset-block: 8px auto !important;
+  }
+  .post-actions .commands [data-report] button {
+    position: sticky;
+    bottom: 0;
+  }
+  [data-report] small {
+    display: none;
+  }
+}
+@media (max-width: 359px), (640px <= width < 735px) {
+  nav .board-mark + span {
+    display: none;
+  }
+}
+.byline .timestamp {
+  white-space: nowrap;
+}
+.byline a:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#status:has(.failed-read) {
+  margin: 0 auto;
+  max-width: 32rem;
+  padding: clamp(2rem, 18svh, 10rem) 1rem 1rem;
+  box-sizing: border-box;
+}
+#status .failed-read {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  color: var(--ink);
+}
+#status .failed-read a {
+  order: 1;
+  background: none;
+  color: var(--muted);
+  font-size: 0.9rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#status .failed-read button {
+  min-height: 44px;
+  background: var(--mint);
+  color: #121418;
+  border: 0;
+  border-radius: 0.7rem;
+  font-weight: 600;
+  padding: 0 1.25rem;
+}
+.failed-read h1,
+main.unavailable .empty h1 {
+  font-size: clamp(1.35rem, 5vw, 1.7rem);
+  margin: 0.75rem 0 0;
+  letter-spacing: -0.03em;
+}
+#app main.unavailable .empty h1[tabindex="-1"]:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 4px;
+  text-decoration: none;
+  border-radius: 0.25rem;
+}
+
+#status .failed-read p {
+  margin-bottom: 1.25rem;
+}
+#status .failed-read {
+  padding-inline: 1.5rem;
+}
+
+#menu a[href="/login"] {
+  color: var(--mint);
+}
+@media (height < 495px) and (width >= 640px) {
+  #menu:popover-open:has(a[href="/admin"]) {
+    grid-template-rows: repeat(4, auto);
+    grid-auto-flow: column;
+  }
+  #menu:popover-open:has(a[href="/admin"]) a[href="/admin/users"] {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  #menu:popover-open:has(a[href="/admin"]) a[href="/admin"] {
+    grid-column: 2;
+    grid-row: 2;
+  }
+  #menu:popover-open:has(a[href="/admin"]) form {
+    grid-column: 2;
+    grid-row: 4;
+  }
+}
+@media (max-height: 430px) {
+  main > section.empty {
+    padding-block: 1rem;
+  }
+  main.unavailable,
+  #status:has(.failed-read) {
+    padding-top: 1rem;
+  }
+}
+/* Keep template commands out of the library grid's row sizing. */
+.templates .template-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 0 0.5rem;
+  background: none;
+  color: var(--muted);
+  font-size: 0.875rem;
+  min-height: 44px;
+  border: 0;
+}
+.templates .template-trigger::after {
+  content: "•••" / "";
+  letter-spacing: 0.15em;
+}
+.templates .template-trigger:is(:hover, :focus-visible),
+.templates article:has(:popover-open) .template-trigger {
+  background: #ffffff0b;
+  color: var(--mint);
+}
+.template-menu:popover-open {
+  box-sizing: border-box;
+  inset-block: max(0.75rem, (100dvh - 26rem)/2) auto;
+  margin-block: 0;
+  width: min(22rem, calc(100vw - 1.5rem));
+  max-height: calc(100dvh - 1.5rem);
+  padding: 0.75rem 1rem;
+  border: 1px solid #49515c;
+  background: #23272e;
+  color: var(--ink);
+  box-shadow: 0 12px 50px #0008;
+  border-radius: 1rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.template-menu::backdrop {
+  background: #08091288;
+}
+.template-menu header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border-bottom: 1px solid #49515c;
+  padding-bottom: 0.5rem;
+}
+.template-menu strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.template-menu header button {
+  min-width: 44px;
+  min-height: 44px;
+  color: var(--ink);
+  background: none;
+  border: 0;
+  font-size: 1.45rem;
+}
+#creator ~ .templates .template-menu [value="discard"] {
+  color: #ffafa7;
+}
+.template-menu [data-report] form {
+  padding-inline: 0;
+}
+.template-menu [value="flag"] {
+  min-height: 44px;
+  color: #121418;
+  background: var(--mint);
+  font-weight: 600;
+}
+@media (max-height: 480px) and (min-width: 540px) {
+  nav {
+    padding-block: 0.35rem;
+  }
+  article[data-post] {
+    padding-top: 0.6rem;
+  }
+  article[data-post] > :is(img, .gif, .player),
+  article[data-post] > a > img {
+    margin-top: 0.6rem;
+  }
+  main > #return {
+    margin-block: 0;
+  }
+  :is(.commands, .template-menu) [data-report] button {
+    grid-column: 2;
+  }
+  :is(.commands, .template-menu) [data-report]:has([data-write-error][hidden]) small {
+    display: block;
+  }
+  .post-actions .commands:popover-open:has([data-report][open]) {
+    inset: 0 !important;
+    margin: auto;
+    max-height: calc(100dvh - 1rem) !important;
+    width: min(30rem, 90vw);
+    max-width: 90vw;
+  }
+  .commands:has([data-report][open])::backdrop {
+    background: #08091299;
+  }
+  :is(.commands, .template-menu) [data-report] form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.9rem;
+    align-items: center;
+  }
+  :is(.commands, .template-menu) [data-report] :is(input, select) {
+    max-width: 100%;
+  }
+  .template-menu:popover-open {
+    top: max(0.75rem, (100dvh - 19rem)/2);
+    width: min(30rem, 90vw);
+  }
+  /* Use horizontal space before making the reader scroll. Long titles
+     and bylines still wrap independently. */
+  nav .board-mark + span {
+    display: none;
+  }
+  main > .arrows + h1 {
+    font-size: 1.2rem;
+    padding-block: 0.4rem;
+  }
+  article[data-post] > :is(h1, h2):first-child,
+  article[data-post] > :is(h1, h2):first-child + .byline {
+    display: inline-flex;
+    vertical-align: middle;
+    align-items: center;
+    margin-block: 0;
+    box-sizing: border-box;
+    max-width: calc(100% - 1rem);
+  }
+  article[data-post] > :is(h1, h2):first-child {
+    font-size: 1.1rem;
+  }
+  article[data-post] > :is(h1, h2):first-child + .byline {
+    font-size: 0.875rem;
+    gap: 0.45rem;
+  }
+  .commands [data-report][open] summary::after {
+    color: var(--mint);
+    font-size: 0.875rem;
+  }
+  [data-report] [data-write-error] {
+    text-wrap: balance;
+  }
+}

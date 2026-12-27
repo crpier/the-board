@@ -1,0 +1,120 @@
+namespace board_blood
+
+// The persisted metadata and file come from one transaction. Do not mix
+// fresh DOM values with an older revision, even if autofill changed a field.
+priv fn draft_publish(args:Vec<str>) -> str {
+    if args.len()!=6 {return "block:Invalid draft."}
+    let guard=draft_guard(args[1],args[2],false)
+    if guard!="ok" {return "block:$guard"}
+    if args[5]!="true" {return "block:Saved file unavailable. Reload the draft."}
+    let saved:DraftMetadata=std.json.decode(args[3]) ?? return "Invalid draft."
+    let current:DraftMetadata=std.json.decode(args[4]) ?? return "Invalid draft."
+    if current.title!=saved.title || current.tagsText!=saved.tagsText || current.visibility!=saved.visibility {
+        return "Draft has unsaved changes. Edit the draft and try again."
+    }
+    let fields=MemeFields {title:saved.title,tags:saved.tagsText,visibility:saved.visibility,submission:args[1].clone()}
+    let error=prepare_meme(mut fields)
+    if error=="Title is too long." {return "title:$error"}
+    if error=="Tags are too long." || error=="Close quoted tags before saving." {return "tags:$error"}
+    if error!="ok" {return error}
+    std.json.encode(fields)
+}
+
+test "draft submission uses the verified revision and rejects an unsaved audience" {
+    let args: Vec<str> = std.json.decode(r#"["draft-publish","rev","rev","","","true"]"#)?
+    args[3]=r#"{"title":"  Saved ","tagsText":"a, A","visibility":"hidden"}"#
+    args[4]=args[3].clone()
+    let fields:MemeFields=std.json.decode(draft_publish(args))?
+    assert fields.title=="Saved" && fields.tags=="a" && fields.visibility=="hidden" && fields.submission=="rev"
+    args[4]=args[3].replace("hidden","public")
+    assert draft_publish(args).starts_with("Draft has unsaved")
+    args[2]="newer"
+    assert draft_publish(args).starts_with("block:The draft changed")
+    args[2]="rev"
+    args[5]="false"
+    assert draft_publish(args).starts_with("block:Saved file")
+}
+
+// IndexedDB writes run in order. A failure blocks the remaining snapshots
+// until the owner reloads the draft or retries post-publication cleanup.
+@derive(std.Json)
+priv struct DraftState {
+    priv writes: u64,
+    priv failed: bool,
+    priv submitting: bool,
+    priv cleanup: bool,
+    priv busy: bool,
+    priv warn: bool,
+    priv effect: str,
+    priv locked: bool,
+    priv retry: bool,
+    priv message: str,
+}
+
+priv fn draft_event(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let state:DraftState=if args[1]=="restore" {
+        DraftState {writes:0,failed:false,submitting:false,cleanup:false,busy:false,warn:false,effect:"",locked:false,retry:false,message:""}
+    } else {std.json.decode(args[2]) ?? return "invalid"}
+    state.effect="ok"
+    state.message=""
+    match args[1] {
+        "restore"=>(),
+        "discarded"=>{
+            if !state.warn {state.effect="discarded";state.message="Draft discarded"}
+        },
+        "failed"=>{state.failed=true},
+        "enqueue"=>{state.writes+=1;if !state.cleanup {state.message="Saving draft…"}},
+        "written"=>{
+            if state.writes==0 {return "invalid"}
+            state.writes-=1
+            if state.writes==0 && !state.failed && !state.cleanup {state.effect="saved";state.message="Draft saved"}
+        },
+        "submit"=>{
+            if state.busy || state.failed {state.effect="ignore"}
+            else if args[3]!="true" {state.effect="choose";state.message="Choose a file."}
+            else {state.submitting=true}
+        },
+        "cleanup"=>{
+            if state.cleanup || (!state.submitting && !state.retry) {state.effect="ignore"}
+            else {state.failed=false;state.cleanup=true}
+        },
+        "cleaned"=>{
+            state.cleanup=false
+            state.retry=state.failed
+            state.effect=if state.failed {"draft-error"} else {"draft"}
+        },
+        "settled"=>{state.submitting=false},
+        _=>return "invalid",
+    }
+    state.busy=state.submitting || state.cleanup
+    state.locked=state.busy || state.failed
+    state.warn=state.busy || state.failed || state.writes>0
+    std.json.encode(state)
+}
+
+test "only a successful last write may announce draft discard" {
+    let args:Vec<str> = ["draft-event","restore","","false"]
+    for event in ["restore","enqueue","discarded","written","discarded","failed","discarded"] {
+        args[1]=event.clone()
+        args[2]=draft_event(args)
+        let state:DraftState=std.json.decode(args[2])?
+        if event=="discarded" {assert (state.message=="Draft discarded")==!state.warn}
+    }
+}
+
+test "failed draft cleanup permits cleanup retry but blocks publication" {
+    let args: Vec<str> = std.json.decode(r#"["draft-event","restore","","true"]"#)?
+    for event in ["restore","submit","cleanup","enqueue","failed","written","cleaned","settled","submit"] {
+        args[1]=event.clone()
+        args[2]=draft_event(args)
+    }
+    let state:DraftState=std.json.decode(args[2])?
+    assert state.warn && !state.busy && state.effect=="ignore"
+    for event in ["cleanup","enqueue","written","cleaned"] {
+        args[1]=event.clone()
+        args[2]=draft_event(args)
+    }
+    let done:DraftState=std.json.decode(args[2])?
+    assert !done.warn && done.effect=="draft"
+}

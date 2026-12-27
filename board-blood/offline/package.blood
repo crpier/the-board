@@ -1,0 +1,7 @@
+Package {
+    name: "board_offline"
+    entry: "board_offline.dispatch"
+    deps: [Dep { name: "board_blood" }]
+    caps: []
+    ffi: Ffi { symbols: ["board_dispatch"] }
+}

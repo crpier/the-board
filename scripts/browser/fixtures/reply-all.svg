@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="500" viewBox="0 0 800 500">
+  <title>Retro inbox dialog asking to undo a reply-all email</title>
+  <defs><pattern id="lines" width="5" height="5" patternUnits="userSpaceOnUse"><path d="M0 .5h5" stroke="#000" opacity=".1"/></pattern></defs>
+  <path fill="#aeb4df" d="M0 0h800v500H0z"/>
+  <path fill="url(#lines)" d="M0 0h800v500H0z"/>
+  <path fill="#504f82" d="M101 108h616v314H101z"/>
+  <path fill="#e9e5db" stroke="#25264b" stroke-width="4" d="M83 88h616v314H83z"/>
+  <path fill="#25264b" d="M83 88h616v51H83z"/>
+  <path fill="none" stroke="#d8d8f4" stroke-width="2" d="M652 100h30v26h-30zm6 5 18 16m0-16-18 16"/>
+  <g font-family="monospace" fill="#25264b">
+    <text x="102" y="121" font-size="22" font-weight="700" fill="#efecff">Inbox.exe</text>
+    <text x="120" y="205" font-size="32" font-weight="700">You replied to everyone.</text>
+    <text x="120" y="250" font-size="21">Everyone replied to everyone.</text>
+    <text x="120" y="280" font-size="21">The office is now closed.</text>
+    <rect x="455" y="322" width="208" height="46" fill="#c8c6f2" stroke="#25264b" stroke-width="3"/>
+    <text x="559" y="351" text-anchor="middle" font-weight="700" font-size="19">UNDO MONDAY</text>
+  </g>
+</svg>

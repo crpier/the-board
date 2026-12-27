@@ -1,0 +1,132 @@
+namespace board_blood
+
+priv const session_seconds:u64=604800
+priv const session_cookie:str="__Host-board"
+
+// The Worker fills values by slot. No session secret or verifier is
+// serialized into a Blood event.
+@derive(std.Json)
+priv struct CookieRule { priv slot: str, priv name: str, priv suffix: str }
+
+priv fn cookie_plan(event:str) -> str {
+    let rules: Vec<CookieRule> = []
+    for slot in ["session","state","destination"] {
+        let name=match slot {
+            "session"=>session_cookie,"state"=>"__Host-board-state",_=>"__Host-board-return"
+        }
+        let seconds:u64=match event {
+            "login"=>if slot=="session" {continue} else {600},
+            "authenticated"=>if slot=="session" {session_seconds} else {0},
+            "logout"=>0,
+            _=>return "invalid",
+        }
+        rules.push(CookieRule {slot:slot.clone(),name,suffix:"; Max-Age=$seconds; Secure; HttpOnly; SameSite=Lax; Path=/"})
+    }
+    std.json.encode(rules)
+}
+
+// Keep the return path local and limited to pages that initiate sign-in.
+priv fn login_destination(target:str) -> str {
+    if target.len()>=1500 || target.contains("#") || target.contains("\\") {return "/"}
+    for i in 0..target.len() {
+        if target.byte(i)<32 || target.byte(i)==127 {return "/"}
+    }
+    let path=target.split("?")[0]
+    if path=="/" || path=="/upload" || path=="/create" || path=="/search" || path=="/settings" {return target.clone()}
+    let parts=path.split("/")
+    if parts.len()==3 && parts[0]=="" && (parts[1]=="meme" || parts[1]=="profile" || parts[1]=="alternates" || parts[1]=="progress") &&
+        parts[2]!="" && valid_submission(parts[2]) {return target.clone()}
+    "/"
+}
+
+// Keep secrets in the Worker. Only presence, multiplicity and local
+// comparison results cross the boundary to select the OAuth operation.
+@derive(std.Json)
+priv struct SignIn {
+    priv path: str,
+    priv configured: bool,
+    priv local: bool,
+    priv code: bool,
+    priv state: bool,
+    priv denied: bool,
+}
+
+@derive(std.Json)
+priv struct Authorization {
+    priv response_type: str,
+    priv scope: str,
+    priv code_challenge_method: str,
+}
+@derive(std.Json)
+priv struct LoginPlan { priv endpoint: str, priv params: Authorization }
+@derive(std.Json)
+priv struct ExchangePlan {
+    priv endpoint: str,
+    priv profile: str,
+    priv grant_type: str,
+    priv timeout: u64,
+    priv limit: u64,
+}
+
+priv fn sign_in(raw:str) -> str {
+    let request:SignIn=std.json.decode(raw) ?? return "403"
+    if !request.configured || !request.local {return "503"}
+    if request.path=="/login" {
+        return std.json.encode(LoginPlan {
+            endpoint:"https://accounts.google.com/o/oauth2/v2/auth",
+            params:Authorization {response_type:"code",scope:"openid profile",code_challenge_method:"S256"}
+        })
+    }
+    if request.path!="/callback" || request.denied || !request.code || !request.state {return "403"}
+    std.json.encode(ExchangePlan {endpoint:"https://oauth2.googleapis.com/token",
+        profile:"https://openidconnect.googleapis.com/v1/userinfo",grant_type:"authorization_code",
+        timeout:15000,limit:65536})
+}
+
+test "OAuth exchange requires configured origin, authorization and matching state" {
+    let request=SignIn {path:"/callback",configured:true,local:true,code:true,state:true,denied:false}
+    assert sign_in(std.json.encode(request)).contains("authorization_code")
+    request.denied=true
+    assert sign_in(std.json.encode(request))=="403"
+    request.denied=false
+    request.state=false
+    assert sign_in(std.json.encode(request))=="403"
+    request.local=false
+    assert sign_in(std.json.encode(request))=="503"
+}
+
+@derive(std.Json)
+priv struct Registration {
+    priv name: str,
+    priv avatar: str,
+    priv lifetime: u64,
+    priv statements: Vec<Vec<str>>,
+}
+
+priv fn registration(args:Vec<str>) -> str {
+    if args.len()!=4 {return "denied"}
+    let subject:str=std.json.decode(args[1]) ?? return "denied"
+    if subject=="" || subject.len()>255 {return "denied"}
+    for i in 0..subject.len() {
+        let b=subject.byte(i)
+        if b<33 || b>126 {return "denied"}
+    }
+    let display:str=std.json.decode(args[2]) ?? ""
+    let picture:str=std.json.decode(args[3]) ?? ""
+    let name=if display.trim()=="" {"Member"} else {display.trim()}
+    let avatar=if picture.starts_with("https://lh3.googleusercontent.com/") {picture.clone()} else {""}
+    let statements: Vec<Vec<str>> = []
+    statements.push(["register","id","sub","name"])
+    statements.push(["avatar","avatar","sub"])
+    statements.push(["session","digest","expires","sub"])
+    std.json.encode(Registration {name,avatar,lifetime:session_seconds,statements})
+}
+
+test "login returns to the initiating review, composition or post" {
+    for path in ["/settings","/progress/task","/upload?shared=one","/create?template=x","/meme/example?report=1","/profile/user-2"] {
+        assert login_destination(path)==path
+    }
+    for path in ["/api/logout","/login","/meme/","/upload/extra","//example.invalid","/upload#other"] {
+        assert login_destination(path)=="/"
+    }
+}

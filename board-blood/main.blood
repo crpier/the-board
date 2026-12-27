@@ -1,0 +1,193 @@
+namespace board_blood
+
+priv fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+test "escape browser content and quoted attributes" {
+    assert escape("<&\">") == "&lt;&amp;&quot;&gt;"
+}
+
+test "media and discovery share the ready audience predicate" {
+    for action in ["media", "source", "meme", "feed", "random", "profile", "search", "report"] {
+        assert query(action).contains(visible)
+    }
+}
+
+pub fn server(input: [u8], mut output: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(input) ?? ""
+    let args: Vec<str> = std.json.decode(text) ?? []
+    if args.len() < 2 { return 0 }
+    let result = match args[0] {
+        "preview-target" => preview_target(args),
+        "still-limit" => "${still_megabytes*1048576}",
+        "unfurl" => if args.len()==7 { unfurl(args) } else { "" },
+        "query" => query(args[1]),
+        "statement" => if args.len()==5 {statement_plan(args[1],args[2],if args[1]=="correct" {args[4].clone()} else {args[3].clone()})} else {""},
+        "upload-target" => upload_target(args),
+        "policy" => request_policy(args),
+        "worker" => worker_route(args),
+        "login-destination" => login_destination(args[1]),
+        "registration" => registration(args),
+        "cookies" => if args[1]=="session" {session_cookie} else {cookie_plan(args[1])},
+        "sign-in" => sign_in(args[1]),
+        "resource" => resource(args),
+        "delivery" => delivery(args),
+        "media-read" => media_read(args),
+        "requested-bytes" => if args.len()==3 {std.json.encode(requested_bytes(std.num.parse_u64(args[1]) ?? 0,args[2]))} else {"invalid"},
+        "read-plan" => read_plan(args),
+        "write-plan" => write_plan(args),
+        "form-shape" => form_shape(args),
+        "throttle" => if args.len()==3 {throttle(args[1],args[2])} else {"invalid"},
+        "transaction" => transaction(args),
+        "transaction-result" => transaction_result(args),
+        "staged-object" => staged_object(args),
+        "stored-bytes" => stored_bytes(args),
+        "write-fields" => write_fields(args),
+        "receipt-state" => receipt_state(args),
+        "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
+        "index-fields" => if args.len()==3 {index_fields(args[1],args[2])} else {"invalid"},
+        "processor" => processor_request(args),
+        "frame-parts" => frame_parts(args[1]),
+        "inference" => inference_request(args),
+        "maintenance" => maintenance(args),
+        "delivery-plan" => delivery_plan(args),
+        "delivery-check" => delivery_check(args),
+        "model-input" => model_input(args[1],args[2]),
+        "file-service" => file_service(args),
+        "provider" => provider_plan(args),
+        "compare-page" => if args.len()>=3 {compare_page(args)} else {"invalid"},
+        "sample" => if args.len()==3 {normalize_sample(args[1],args[2])} else {"invalid"},
+        _ => "",
+    }
+    respond(result,mut output)
+}
+
+pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
+    let text=std.text.from_utf8_slice(input) ?? return 0
+    let args: Vec<str> = std.json.decode(text) ?? return 0
+    if args.len()<2 {return 0}
+    let result=match args[0] {
+        "creator-request" => creator_request(args[1]),
+        "studio" => studio_event(args),
+        "template-intent" => template_intent(args),
+        "creator-image" => creator_image(args),
+        "compose" => compose(args),
+        "target" => layer_target(args),
+        "publication" => publication_event(args),
+        "lettering" => lettering(args),
+        "caption-words" => caption_words(args[1]),
+        "receive" => share_receipt(args),
+        "stored-blob" => stored_blob(args),
+        "share-policy" => share_policy(args),
+        "share-failure" => share_failure(args[1]),
+        "inbox" => inbox(args),
+        "chips" => tag_chips(args),
+        "draft-publish" => draft_publish(args),
+        "draft-write" => draft_write(args),
+        "draft-snapshot" => draft_snapshot(args),
+        "upload-receipt" => upload_receipt(args),
+        "upload-progress" => upload_progress(args),
+        "upload-reply" => upload_reply(args),
+        "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
+        "queue-item" => queue_item(args),
+        "queue-event" => queue_event(args),
+        "upload-status" => upload_status(args),
+        "draft-event" => draft_event(args),
+        "batch" => batch(args),
+        "batch-limits" => batch_limits(),
+        "transfer-progress" => transfer_progress(args),
+        "confirm-event" => confirmation_event(args),
+        "confirmation" => if args.len()==3 {confirmation(args[1],args[2])} else {"skip"},
+        _=>"",
+    }
+    respond(result,mut output)
+}
+
+pub fn browser(input: [u8], mut output: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(input) ?? ""
+    let args: Vec<str> = std.json.decode(text) ?? []
+    if args.len() < 2 { return 0 }
+    let result = match args[0] {
+        "view" => render(args),
+        "app" => application(args),
+        "write-error" => write_error(args),
+        "login-destination" => login_destination(args[1]),
+        "rect" => crop_rect(args),
+        "crop-controls" => crop_controls(args),
+        "crop-save" => crop_save(args[1]),
+        "crop-command" => crop_command(args),
+        "crop-ticket" => crop_ticket(args[1]),
+        "adjust" | "crop-key" => adjust_rect(args),
+        "artwork" => artwork(args),
+        "still-limit" => "${still_megabytes*1048576}",
+        "artwork-document" => artwork_document(args),
+        "artwork-size" => artwork_size(args),
+        "crop-dialog" => crop_dialog(),
+        "edit-dialog" => edit_dialog(),
+        "editor-exit" => editor_exit(args[1]),
+        "editor-navigation" => editor_navigation(args),
+        "editor-deadline" => editor_deadline(args[1]),
+        "editor-card" => editor_card(args),
+        "post-age" => post_age(std.num.parse_u64(args[1]) ?? 0),
+        "card-labels" => card_labels(args),
+        "editor-failure" => editor_failure(args),
+        "detail-save" => detail_save(args),
+        "action-menu" => action_menu(args),
+        "form" => form_action(args),
+        "details-state" => details_state(args),
+        "keys" => keyboard(args[1]),
+        "shortcuts" => shortcut_dialog(),
+        "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
+        "suggest" => suggestions(args),
+        "search-submit" => search_submission(args[1]),
+        "tag-query" => "tag:${search_literal(args[1])}",
+        "suggestion-key" => suggestion_key(args),
+        "drag-hint" => drag_hint(args),
+        "swipe" => touch_event(args[1]),
+        "playback" => playback(args),
+        "preload" => preload(args),
+        "media-feedback" => media_feedback(args),
+        "copy-step" => copy_step(args),
+        "gif-step" => gif_step(args),
+        "header-motion" => header_motion(args),
+        "action-target" => action_target(args),
+        "arrows" => arrow_state(args),
+        "card-step" => card_step(args),
+        "control-label" => if args.len()==3 {control_label(args[1],args[2]=="true")} else {"invalid"},
+        "sound" => if args.len()==5 {std.json.encode(sound_plan(args[1],args[2],args[3]=="true",args[4]))} else {"invalid"},
+        "timeline" => if args.len()==4 {std.json.encode(timeline(args[1],args[2],args[3]))} else {"invalid"},
+        "return-path" => return_path(args[1]),
+        "return-hop" => return_hop(args),
+        "transcript-origin" => transcript_origin(args),
+        "page" => page(args),
+        "random-destination" => random_destination(args[1]),
+        "previous-post" => previous_post(args),
+        "continuation" => discovery_request(args),
+        "discovery-start" => discovery_start(args),
+        "follow" => follow_post(args),
+        "complete" => completion(args),
+        "creator-destination" => creator_destination(args),
+        "report-intent" => report_intent(args),
+        "replacement" => replacement(args),
+        "confirm-event" => confirmation_event(args),
+        "confirmation" => if args.len()==3 {confirmation(args[1],args[2])} else {"skip"},
+        "places" => reading_places(args),
+        "saved-place" => saved_place(args),
+        "restore-step" => if args.len()==5 {restore_step(std.num.parse_u64(args[1]) ?? 0,
+            std.num.parse_u64(args[2]) ?? 0,args[3],args[4]=="true")} else {"offset"},
+        "navigation" => navigation_mode(args[1]),
+        "refresh-cursor" => if args.len()>=3 {refresh_cursor(args)} else {"done"},
+        "session" => session_transition(args),
+        "drop" => drop_policy(args),
+        "selection" => selection_json(args),
+        _ => "",
+    }
+    respond(result,mut output)
+}
+
+priv fn respond(result:str,mut output:[u8]) -> u32 {
+    if result.len() > output.len() { return 0 }
+    for i in 0..result.len() { output[i] = std.text.byte(result, i) }
+    result.len().to_u32()
+}

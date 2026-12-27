@@ -1,0 +1,965 @@
+/* Editor and finished preview share a stage; no CSS scaling or easing on
+   canvas geometry. Layer coordinates and pointer hit boxes stay in sync. */
+main:has(> #creator) {
+  max-width: 70rem;
+}
+main:has(> #creator) > h1 {
+  font-size: clamp(1.6rem, 3vw, 2.125rem);
+  padding-block: 1.25rem;
+}
+#creator {
+  --studio-edge: #3a434c;
+  --stage-height: clamp(18rem, 54dvh, 37rem);
+  --stage-inset: 1.5rem;
+  position: relative;
+  align-items: start;
+  gap: 0;
+}
+#creator :is(button, input, select, textarea, .file-button, .workspace):focus-visible,
+#creator ~ .templates a:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 3px;
+}
+#creator :is(#composition, #publish-details) {
+  display: grid;
+  align-items: start;
+  border: 0;
+  padding: 0;
+  gap: 1.25rem;
+  grid-template-columns: minmax(0, 1.55fr) minmax(24rem, 1fr);
+  margin: 0;
+}
+#creator:has(#composition:not([hidden])) .picker {
+  position: absolute;
+  right: 0;
+  top: -3.85rem;
+  border-radius: 0.6rem;
+  width: fit-content;
+}
+#creator:has(#publish-details:not([hidden])) .picker,
+#creator:has(#publish-details:not([hidden])) ~ * {
+  display: none;
+}
+#creator .picker {
+  padding-bottom: 2.5rem;
+}
+#creator .studio-notice:not(:empty) {
+  position: absolute;
+  bottom: 0.6rem;
+  left: 1rem;
+  right: 1rem;
+  text-align: center;
+  font-size: 0.875rem;
+  color: #ffc9a9;
+  font-weight: 600;
+  pointer-events: none;
+}
+#creator .layer-notice {
+  color: var(--mint);
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+#creator .layer-notice.error {
+  color: #ffd3bb;
+}
+#creator :is(.layer-notice, .studio-notice):empty,
+#creator .readout:has(.layer-notice:not(:empty)) span {
+  display: none;
+}
+#creator .artboard,
+#creator .inspector {
+  min-width: 0;
+}
+#creator .artboard,
+#publish-details .stage {
+  position: sticky;
+  top: 5rem;
+}
+#creator .artboard {
+  grid-row: 1;
+  grid-column: 1;
+}
+#creator:not([data-work=""]) #composition button:disabled,
+#publish-details:disabled button {
+  opacity: 0.78;
+  cursor: progress;
+}
+#creator[data-work="details"] [value="details"],
+#creator[data-work="copy"] [value="copy"],
+#creator[data-work="download"] [value="download"],
+#publish-details:disabled [value="publish"] {
+  box-shadow: inset 0 -3px #4fc4ae;
+}
+#creator #publish-details :is(input, select, textarea, [role="status"]) {
+  scroll-margin-bottom: 1.25rem;
+}
+#creator #publish-details:disabled [role="status"] {
+  color: var(--ink);
+}
+#creator .stage {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  height: var(--stage-height);
+  padding: var(--stage-inset);
+  border-radius: 1rem;
+  background:
+    radial-gradient(#9aaec32e 0.7px, transparent 1px) center/14px 14px,
+    #0c0e12;
+  box-shadow: inset 0 0 0 1px #343941;
+}
+#creator #composition .workspace {
+  position: relative;
+  top: auto;
+  margin: 0;
+  cursor: default;
+}
+#creator .workspace canvas,
+#creator .stage img {
+  margin: 0;
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: calc(var(--stage-height) - 2 * var(--stage-inset));
+  box-shadow:
+    0 0 0 1px #545a62,
+    0 0.5rem 1.3rem #0006;
+}
+#creator #composition .stage {
+  container-type: size;
+}
+#creator .stage:has(.loupe:not([hidden])) {
+  display: flex;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 1rem;
+}
+#creator .stage:has(.loupe.horizontal:not([hidden])) {
+  flex-direction: column;
+}
+#creator .stage:has(.loupe:not([hidden])) .workspace {
+  flex: none;
+}
+#creator .loupe {
+  display: grid;
+  justify-items: center;
+  width: min(60cqw, 21rem);
+  min-width: 0;
+  gap: 0.5rem;
+  border: 1px solid var(--studio-edge);
+  border-radius: 0.75rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  padding: 0.5rem;
+  background: #191c22;
+  pointer-events: none;
+}
+#creator .loupe canvas {
+  max-width: 100%;
+  max-height: min(5rem, 40cqh);
+  object-fit: contain;
+}
+#creator .loupe.horizontal {
+  width: min(90cqw, 21rem);
+}
+#creator .loupe.horizontal canvas {
+  max-height: min(5rem, 20cqh);
+}
+@container (width < 32rem) {
+  #creator .loupe.small {
+    display: none;
+  }
+}
+@container (height < 11rem) or (aspect-ratio > 2.25) {
+  #creator .loupe.horizontal {
+    display: none;
+  }
+}
+#creator .outline {
+  box-sizing: border-box;
+  outline: 2px solid var(--mint);
+  outline-offset: 0;
+  box-shadow:
+    0 0 0 3px #10151bcc,
+    inset 0 0 0 1px #10151bcc;
+  cursor: grab;
+}
+/* Keep the visible grip smaller than its target. The drag itself never
+   animates; the center line only confirms an exact alignment. */
+#creator .outline span {
+  cursor: ew-resize;
+  display: grid;
+  place-items: center;
+  background: none;
+}
+#creator .outline span svg {
+  pointer-events: none;
+  width: 1.45rem;
+  height: 1.45rem;
+  border-radius: 0.5rem;
+  background: var(--mint);
+  box-shadow:
+    0 0 0 2px #121418,
+    0 1px 5px #0006;
+  fill: none;
+  stroke: #122720;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#creator .workspace.centered::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 50%;
+  border-left: 1px dashed var(--mint);
+  filter: drop-shadow(0 1px 1px #000);
+  opacity: 0;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #creator:has([value="center"]:focus) .workspace.centered::after {
+    animation: studio-guide 0.42s ease-out;
+  }
+  @keyframes studio-guide {
+    0%,
+    30% {
+      opacity: 1;
+    }
+  }
+}
+#creator .workspace.centered[data-drag]::after {
+  opacity: 1;
+  animation: none;
+}
+
+#creator .workspace[data-drag="drag"] {
+  cursor: grabbing;
+}
+#creator .workspace[data-drag="stretch"] {
+  cursor: ew-resize;
+}
+#creator .workspace[data-drag] .outline {
+  background: #8ceac514;
+}
+#creator .readout {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 2.75rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+#creator .readout span:first-child {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+#creator .readout #move-help {
+  text-align: right;
+}
+#creator .readout:has([data-layer=""]) #move-help {
+  display: none;
+}
+#creator .readout:has(.layer-picker[hidden]) [data-layer]:not([data-layer=""])::before {
+  content: attr(data-layer) / "";
+  color: var(--mint);
+  margin-right: 0.625rem;
+  font-weight: 600;
+}
+#creator .layer-picker {
+  order: -1;
+  position: relative;
+  flex: none;
+  min-width: 3.5rem;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  margin-block: -0.375rem;
+  color: var(--mint);
+}
+#creator .layer-picker strong {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  border: 1px solid #497364;
+  border-radius: 0.5rem;
+  padding: 0.25rem 0.45rem;
+  font-variant-numeric: tabular-nums;
+  background: #19362d;
+  font-size: 0.8125rem;
+}
+#creator .layer-picker strong::after {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-0.1rem) rotate(45deg);
+}
+#creator .layer-picker select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+#creator .layer-picker:has(:focus-visible) strong {
+  outline: 2px solid var(--mint);
+  outline-offset: 3px;
+}
+#creator .layer-picker:not([hidden]) + .layer-notice:empty ~ #move-help {
+  margin-left: auto;
+}
+#creator .inspector {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  background: var(--surface);
+  padding: 1rem;
+  border: 1px solid var(--studio-edge);
+  border-radius: 1rem;
+}
+#creator :is(.tools button, .file-button) {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 44px;
+  color: var(--ink);
+  border-color: #46505d;
+  line-height: 1.25;
+}
+#creator .tools svg,
+#creator .layer-intro svg {
+  width: 1.2rem;
+  height: 1.2rem;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#creator .tools.export {
+  grid-template-columns: auto 1fr 1.25fr 1.35fr;
+}
+#creator .tools.export [value="discard"] {
+  padding-inline: 0.75rem;
+}
+#creator .tools.add {
+  grid-template-columns: 1fr 1.2fr 1fr;
+}
+#creator .tools.add :is(button, label) {
+  flex-direction: column;
+  grid-column: auto;
+  min-height: 4.75rem;
+  text-align: center;
+  background: #222b2c;
+  color: var(--mint);
+  border-color: #40544f;
+  font-size: 0.8125rem;
+  padding: 0.4rem;
+  box-sizing: border-box;
+}
+#creator .file-button::before {
+  content: none;
+}
+#creator .layer-intro {
+  display: grid;
+  justify-items: center;
+  gap: 0.4rem;
+  text-align: center;
+  padding: 2.5rem 0;
+  border-top: 1px solid var(--studio-edge);
+}
+#creator .layer-intro svg {
+  width: 2.5rem;
+  height: 2.5rem;
+  color: var(--mint);
+  margin-bottom: 0.6rem;
+}
+#creator .layer-intro span {
+  color: var(--muted);
+  max-width: 28ch;
+  font-size: 0.875rem;
+}
+#creator .layer-intro:has(+ #selected:not([hidden])) {
+  display: none;
+}
+#creator #selected {
+  padding: 0;
+  gap: 0.875rem;
+  border-radius: 0;
+}
+/* The strip is horizontally scrollable even on a narrow phone. */
+#creator #selected .strip {
+  position: relative;
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr) 2.5rem;
+  align-items: center;
+  gap: 0.45rem;
+}
+#creator .strip > button {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  background: transparent;
+  border-color: var(--studio-edge);
+  padding: 0;
+}
+#creator .strip > button:hover:enabled {
+  border-color: var(--mint);
+}
+#creator .strip > button svg {
+  width: 1.125rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+#creator #selected .layers {
+  padding: 0;
+  container-type: inline-size;
+  scroll-snap-type: x mandatory;
+  gap: 0.375rem;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+#creator #selected .layers button:focus-visible {
+  outline-offset: -4px;
+}
+#creator #selected .layers button {
+  flex: 0 0 calc(50% - 0.1875rem);
+  min-width: 0;
+  padding-inline: 0.375rem;
+  scroll-snap-align: start;
+  justify-content: center;
+}
+#creator #selected .layers button:only-child {
+  flex-basis: 100%;
+}
+#creator #selected .layers button span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container (width < 18rem) {
+  #creator #selected .layers button:has(canvas) span {
+    max-width: 1ch;
+    text-overflow: clip;
+  }
+}
+#creator #selected .layers canvas {
+  flex: none;
+}
+#creator .typography textarea::placeholder {
+  color: #a4aebc;
+}
+#creator .scale {
+  display: flex;
+  align-items: center;
+  grid-column: 1/-1;
+}
+#creator .scale span {
+  min-width: 2.5rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--mint);
+}
+#creator .typography .scale input {
+  margin: 0;
+  flex: 1;
+  accent-color: var(--mint);
+  padding: 0;
+  background: transparent;
+}
+
+#creator .layers button {
+  min-height: 44px;
+  white-space: nowrap;
+  border-color: #48525e;
+}
+#creator .layers button[aria-pressed="true"] {
+  border-color: var(--mint);
+  box-shadow: inset 0 -2px var(--mint);
+}
+#creator .typography {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem 0.5rem;
+}
+#creator .typography textarea {
+  resize: vertical;
+  min-height: 4.25rem;
+  color: var(--ink);
+}
+#creator .typography :is(input, select) {
+  height: 44px;
+  width: 100%;
+  padding: 0.35rem;
+  cursor: pointer;
+}
+#creator .typography input[type="checkbox"] {
+  width: 1.35rem;
+  height: 1.35rem;
+  place-self: center;
+  accent-color: var(--mint);
+}
+#creator .typography label:has(input[type="checkbox"]) {
+  grid-template-rows: auto 44px;
+  cursor: pointer;
+  justify-items: center;
+}
+#creator :is(.typography, .coordinates) label {
+  font-size: 0.8125rem;
+  color: #c6cdd6;
+}
+#creator .coordinates {
+  display: grid;
+  gap: 0.5rem;
+  border-top: 1px solid var(--studio-edge);
+  padding-top: 0.875rem;
+}
+#creator .coordinates input {
+  height: 44px;
+  font-variant-numeric: tabular-nums;
+}
+#creator .tools.arrange {
+  grid-template-columns: 1.45fr 1fr 1.1fr;
+}
+#creator .tools.arrange button {
+  font-size: 0.8125rem;
+}
+#creator #composition :is(textarea, input, select, button) {
+  scroll-margin-top: 1rem;
+  scroll-margin-bottom: 1rem;
+}
+#creator .tools :is([value="publish"], [value="details"]) {
+  background: var(--mint);
+  color: #101714;
+  border: 0;
+}
+#creator #publish-details .metadata {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(9.25rem, 40%);
+  gap: 0.625rem;
+}
+#creator #publish-details [name="tags"] {
+  height: 44px;
+  min-height: 44px;
+  line-height: 1.25;
+  font-size: 0.875rem;
+  padding: 0.2rem 0.5rem;
+  resize: vertical;
+}
+#creator #publish-details .inspector {
+  gap: 0.875rem;
+}
+#creator #publish-details h2 {
+  margin: 0;
+  font-size: 1.375rem;
+}
+#creator #publish-details :is(input, select):not([type="checkbox"]) {
+  min-height: 44px;
+}
+#creator [aria-invalid="true"] {
+  border-color: #ffb79b;
+}
+#creator #publish-details:enabled [role="status"]:not(:empty) {
+  border-left: 2px solid #ffb79b;
+  padding-left: 0.75rem;
+}
+#creator #review-status strong {
+  display: block;
+  color: var(--mint);
+}
+#creator #review-status strong::before {
+  content: "✓ " / "";
+}
+#creator #contribute strong {
+  color: #ffceac;
+}
+#creator #contribute {
+  border-top: 1px solid var(--studio-edge);
+  padding-top: 0.5rem;
+}
+#creator #contribute label:first-child {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  min-height: 44px;
+}
+#creator #contribute input[type="checkbox"] {
+  accent-color: var(--mint);
+  width: 1.2rem;
+  height: 1.2rem;
+  margin: 0;
+}
+#creator #contribute p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+#creator #contribute label:last-child {
+  margin-top: 0.5rem;
+}
+/* Validation, transfer and recovery share a single live region. Reserve
+   two lines so status changes never push the primary action away. */
+#creator #publish-details [role="status"] {
+  min-height: 2lh;
+  white-space: pre-line;
+  line-height: 1.375rem;
+  margin: 0;
+  color: #ffd3bb;
+  font-size: 0.9rem;
+}
+#creator #publish-details [value="publish"] {
+  scroll-margin-bottom: 1.25rem;
+  grid-area: 1 / 2;
+}
+#creator #publish-details:has([value="discard"]:not([hidden])) [value="back"] {
+  display: none;
+}
+#creator #publish-details [value="discard"] {
+  color: #ffb4ad;
+  background: none;
+  border: 0;
+  grid-column: 1/-1;
+}
+#creator #publish-details:has([value="skip"][hidden]) [value="discard"] {
+  grid-area: 1 / 1;
+}
+/* The library remains available for replacing a base during editing. */
+#creator ~ h2[data-visit-focus] {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+#creator ~ .templates {
+  align-items: start;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 16rem), 1fr));
+}
+#creator ~ .templates article {
+  box-sizing: border-box;
+  padding: 0.75rem;
+  border-radius: 1rem;
+  border: 1px solid var(--studio-edge, #3a434c);
+}
+#creator ~ .templates article > a {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.75rem 0.375rem;
+  font-weight: 600;
+  text-decoration: none;
+  margin-bottom: 0.75rem;
+}
+#creator ~ .templates a span[title] {
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+#creator ~ .templates a:focus-visible span[title] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#creator ~ .templates img {
+  grid-area: 1 / 1 / 2 / -1;
+  border-radius: 0.625rem;
+  background: #0c0e12;
+  object-fit: contain;
+  display: block;
+  margin: 0;
+}
+#creator ~ .templates :is(summary, button[value="discard"]) {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+#creator ~ .templates summary::after {
+  content: "+" / "";
+  margin-left: auto;
+}
+#creator ~ .templates [open] summary::after {
+  content: "−" / "";
+}
+#creator ~ form[action="/create"] {
+  max-width: 32rem;
+}
+@media (hover: hover) {
+  #creator .tools :is(button, .file-button):not(:disabled):hover,
+  #creator .layers button:hover,
+  #creator ~ .templates article:has(a:hover) {
+    border-color: var(--mint);
+    color: var(--mint);
+    background: #243736;
+  }
+  #creator .tools :is([value="publish"], [value="details"]):not(:disabled):hover {
+    color: #101714;
+    background: #b3fadc;
+  }
+}
+@media (width < 64rem) {
+  main:has(> #creator) {
+    max-width: 40rem;
+  }
+  #creator {
+    --stage-height: clamp(8.5rem, 34dvh, 20rem);
+    --stage-inset: 1rem;
+  }
+  #creator :is(#composition, #publish-details) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.75rem;
+  }
+  #creator .artboard {
+    display: contents;
+  }
+  #creator .artboard .stage {
+    order: -2;
+    position: sticky;
+    top: 4.5rem;
+    z-index: 1;
+    box-shadow:
+      0 -0.5rem #121418,
+      0 0.5rem #121418;
+  }
+  #creator .tools.export {
+    order: 1;
+  }
+  #creator .readout {
+    order: -1;
+    position: sticky;
+    top: calc(4.5rem + var(--stage-height));
+    z-index: 1;
+    min-height: 2.5rem;
+    background: #121418;
+    margin-block: -0.75rem;
+    padding-block: 0.25rem;
+  }
+  #creator #composition :is(textarea, input, select, button) {
+    scroll-margin-top: calc(var(--stage-height) + 3.75rem);
+  }
+  #creator .layer-notice {
+    font-size: 0.8125rem;
+  }
+  /* Keep the header above the sticky canvas instead of exposing a
+     narrow strip of controls that have scrolled behind it. */
+  #app:has(#creator) nav.away {
+    transform: none;
+  }
+
+  #creator #publish-details {
+    /* Keep a single start edge for the review, its optional fields and
+       recovery messages instead of clamping scroll to each new height. */
+    min-height: calc(100dvh - 5rem);
+    grid-template-rows: auto 1fr;
+  }
+  #creator #publish-details .stage {
+    --stage-height: clamp(9rem, min(30dvh, 100dvh - 35rem), 18rem);
+    position: static;
+  }
+  #creator #publish-details .inspector {
+    gap: 0.5rem;
+  }
+}
+@media (width < 36rem), (orientation: landscape) and (width < 64rem) {
+  #creator .readout #move-help {
+    font-size: 0;
+  }
+  #creator .readout #move-help::after {
+    content: "Drag to move";
+    font-size: 0.75rem;
+  }
+  #creator:has(.workspace:focus-visible) .readout #move-help::after {
+    content: "Arrows move · +/− resize";
+  }
+}
+@media (width < 36rem) {
+  #creator .picker {
+    padding-bottom: 3.5rem;
+  }
+  #creator:has(~ .templates article) .picker:has(+ #composition[hidden]) {
+    padding-top: 1rem;
+    padding-bottom: 3.25rem;
+    gap: 0.25rem;
+  }
+  #creator:has(~ .templates article) .picker svg {
+    display: none;
+  }
+  #creator #selected .layers button:not(:has(canvas))::before {
+    display: none;
+  }
+  #creator .inspector {
+    padding: 0.75rem;
+  }
+  #creator .tools.export {
+    grid-template-columns: 1fr 1fr;
+  }
+  #creator .tools.export [value="discard"] {
+    order: 1;
+  }
+  #creator .tools.export [value="details"] {
+    order: 2;
+  }
+  #creator .typography {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #creator .tools.add :is(button, label) {
+    min-height: 4.5rem;
+    font-size: 0.75rem;
+  }
+  #creator .tools.arrange {
+    grid-template-columns: 1fr 1fr;
+  }
+  #creator .tools.arrange [value="remove"] {
+    grid-column: 1/-1;
+  }
+}
+@media (width < 23rem) {
+  #creator .tools [value="details"] span {
+    display: none;
+  }
+  #creator .readout {
+    font-size: 0.6875rem;
+  }
+  #creator .readout #move-help::after {
+    font-size: 0.6875rem;
+  }
+  #creator #publish-details .metadata {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #creator #publish-details .tools button {
+    min-height: 3.625rem;
+  }
+  #creator #publish-details [role="status"] {
+    min-height: 3lh;
+  }
+}
+@media (height < 28rem) {
+  #creator .artboard .stage,
+  #creator .readout {
+    position: static;
+  }
+  #creator #composition :is(textarea, input, select, button) {
+    scroll-margin-top: 1rem;
+  }
+}
+/* Short landscape keeps editing controls beside the art instead of
+   stacking a toolbar underneath a nearly full-height pinned stage. */
+@media (orientation: landscape) and (36rem <= width < 64rem) {
+  main:has(> #creator #composition:not([hidden])) {
+    max-width: 60rem;
+  }
+  #creator #composition {
+    grid-template-columns: minmax(0, 1fr) minmax(18rem, 1fr);
+  }
+  #creator .artboard {
+    display: block;
+    --stage-height: clamp(9rem, 100dvh - 12rem, 23rem);
+    --stage-inset: 0.75rem;
+  }
+  #creator .artboard .stage,
+  #creator .readout {
+    position: static;
+    margin: 0;
+  }
+  #creator .artboard .stage {
+    box-shadow: inset 0 0 0 1px #343941;
+  }
+  #creator .tools.export,
+  #creator .typography {
+    grid-template-columns: 1fr 1fr;
+  }
+  #creator #composition .inspector {
+    box-sizing: border-box;
+    max-height: max(10rem, 100dvh - 9.5rem);
+    overflow-y: auto;
+    padding: 0.75rem;
+  }
+  #creator #composition :is(textarea, input, select, button) {
+    scroll-margin-top: 1rem;
+  }
+}
+/* Match the compact site header. Leave room for the full layer picker
+   below the artwork, even on a 320px-high phone turned sideways. */
+@media (height <= 480px) and (36rem <= width < 64rem) {
+  main:has(> #creator #composition:not([hidden])) > h1 {
+    display: flex;
+    align-items: center;
+    min-height: 3rem;
+    padding-block: 0;
+    font-size: 1.25rem;
+  }
+  #creator:has(#composition:not([hidden])) .picker {
+    top: -2.875rem;
+  }
+  #creator .artboard {
+    --stage-height: max(8rem, 100dvh - 9.75rem);
+    --stage-inset: 0.625rem;
+  }
+  #creator #composition .inspector {
+    max-height: max(10rem, 100dvh - 7rem);
+    scrollbar-width: thin;
+    scrollbar-color: #687780 transparent;
+  }
+}
+@media (pointer: coarse) {
+  #creator .outline span {
+    width: 44px;
+    height: 44px;
+    bottom: -22px;
+    right: -22px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #creator :is(.tools button, .layers button, .file-button, .picker span),
+  #creator ~ .templates article {
+    transition:
+      background-color 0.14s,
+      border-color 0.14s,
+      color 0.14s,
+      scale 0.1s;
+  }
+  #creator :is(.tools button, .layers button, .file-button, .picker):active {
+    scale: 0.98;
+  }
+  #creator .outline span:hover {
+    scale: 1.14;
+    transition: scale 0.12s;
+  }
+  #creator
+    :is(
+      .inspector,
+      #selected,
+      .layer-intro,
+      .studio-notice:not(:empty),
+      .layer-notice:not(:empty),
+      #contribute label:last-child
+    ) {
+    animation: studio-arrive 0.18s ease-out;
+  }
+  #creator .layers button[aria-pressed="true"] {
+    animation: studio-select 0.18s ease-out;
+  }
+  @keyframes studio-arrive {
+    from {
+      opacity: 0.82;
+    }
+  }
+  @keyframes studio-select {
+    from {
+      box-shadow:
+        inset 0 -4px var(--mint),
+        0 0 0 4px #8ceac52e;
+    }
+  }
+}

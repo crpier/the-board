@@ -1,0 +1,101 @@
+namespace board_blood
+
+// Binary responses stream directly to object storage. Only bounded metadata
+// and the six JPEG samples are buffered by the Worker.
+@derive(std.Json)
+priv struct ProcessorRequest {
+    priv endpoint: str,
+    priv method: str,
+    priv headers: Vec<Vec<str>>,
+    priv limit: u64,
+    priv timeout: u64,
+}
+
+priv fn processor_request(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let limit:u64=match args[1] {
+        "optimize"=>0,
+        "fingerprint"=>1024,
+        "gif-frames"=>1200100,
+        _=>return "invalid",
+    }
+    let headers: Vec<Vec<str>> = []
+    headers.push(["Content-Type",args[2].clone()])
+    std.json.encode(ProcessorRequest {endpoint:"https://processor.invalid/${args[1]}",method:"POST",headers,limit,timeout:165000})
+}
+
+@derive(std.Json)
+priv struct SampleData { priv mimeType: str, priv data: str }
+@derive(std.Json)
+priv struct SamplePart { priv inlineData: SampleData }
+
+priv fn frame_parts(raw:str) -> str {
+    let frames: Vec<str> = std.json.decode(raw) ?? return "invalid"
+    if frames.is_empty() || frames.len()>6 {return "invalid"}
+    let parts: Vec<SamplePart> = []
+    for frame in frames {
+        // The native sampler caps each JPEG at 150,000 bytes.
+        if frame.len()>200000 || frame.len()%4!=0 || !frame.starts_with("/9j/") {return "invalid"}
+        parts.push(SamplePart {inlineData:SampleData {mimeType:"image/jpeg",data:frame.clone()}})
+    }
+    std.json.encode(parts)
+}
+
+test "processor requests accept only known operations and bounded JPEG sample arrays" {
+    let args: Vec<str> = std.json.decode(r#"["processor","fingerprint","image/png"]"#)?
+    let plan:ProcessorRequest=std.json.decode(processor_request(args))?
+    assert plan.limit==1024 && plan.method=="POST" && plan.timeout==165000
+    args[1]="unknown"
+    assert processor_request(args)=="invalid"
+    assert frame_parts("[]")=="invalid"
+    assert frame_parts(r#"["/9j/AAAA","AAAA"]"#)=="invalid"
+}
+
+// Keep object streams on the host. A delivery object starts out retired
+// and can only be attached after checking the stored length and signature.
+@derive(std.Json)
+priv struct DeliveryPlan {
+    priv key: str,
+    priv mime: str,
+    priv size: u64,
+    priv prefix: u64,
+    priv steps: Vec<str>,
+}
+
+priv fn delivery_plan(args:Vec<str>) -> str {
+    if args.len()!=6 || args[1]!="true" || args[5]=="" || !valid_submission(args[5]) {return "invalid"}
+    let mime=std.text.ascii_lower_str(args[3].split(";")[0].trim())
+    let kind=match mime {
+        "image/png" | "image/jpeg" | "image/webp"=>"image",
+        "image/gif"=>"gif",
+        "video/mp4" | "video/quicktime" | "video/webm"=>"video",
+        _=>return "invalid",
+    }
+    let size=std.num.parse_u64(args[4]) ?? return "invalid"
+    if kind!=args[2] || size<12 || file_error(mime,args[4])!="ok" {return "invalid"}
+    let steps: Vec<str> = []
+    for step in ["retire","store","verify","optimized"] {steps.push(step.clone())}
+    std.json.encode(DeliveryPlan {key:"memes/${args[5]}",mime,size,prefix:12,steps})
+}
+
+priv fn delivery_check(args:Vec<str>) -> str {
+    if args.len()!=7 || args[3]!=args[4] || classify(args[2],args[5])!=args[1] {return "reject"}
+    if normalize_sample(args[6],args[1])!="invalid" {return "inline"}
+    // Missing or malformed optional metadata must not fail the conversion.
+    if args[1]=="image" {"omit"} else {"decode"}
+}
+
+test "delivery validates kind before storage and stored bytes before attachment" {
+    let request: Vec<str> = std.json.decode(r#"["delivery","true","video","Video/MP4; extra=test","123","sample"]"#)?
+    let plan:DeliveryPlan=std.json.decode(delivery_plan(request))?
+    assert plan.key=="memes/sample" && plan.mime=="video/mp4" && plan.prefix==12
+    request[2]="image"
+    assert delivery_plan(request)=="invalid"
+    let stored: Vec<str> = std.json.decode(r#"["check","video","video/mp4","123","123","000000186674797069736f6d","broken"]"#)?
+    assert delivery_check(stored)=="decode"
+    stored[4]="122"
+    assert delivery_check(stored)=="reject"
+    stored[4]="123"
+    stored[5]="89504e470d0a1a0a0000000d"
+    assert delivery_check(stored)=="reject"
+}

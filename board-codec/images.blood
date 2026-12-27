@@ -1,0 +1,99 @@
+namespace board_codec
+
+// Each invocation runs inside its own empty directory with one input.
+// Force the decoder instead of letting the input select a delegate.
+priv fn image(move args:Vec<str>) -> Vec<u8> needs {std.sys.Process} fails {Invalid} {
+    let limits: Vec<str> = ["-limit","thread","2","-limit","memory","256MiB",
+        "-limit","map","512MiB","-limit","disk","1GiB","-limit","list-length","480"]
+    limits.append_move(move args)
+    run("magick",move limits,25)?
+}
+
+priv fn image_hash(source:str) -> str needs {std.sys.Process} fails {Invalid} {
+    let rgb=image([source.clone(),"-filter","Lanczos","-resize","32x32!","-background","#f5f5f5",
+        "-alpha","remove","-alpha","off","-colorspace","sRGB","-depth","8","rgb:-"])?
+    fingerprint(rgb)
+}
+
+priv fn still(format:str,action:str) -> str needs {std.sys.Process} fails {Invalid} {
+    let source="$format:input"
+    let info=std.text.from_utf8(image([source.clone(),"-format","%w %h %n","info:"])?) ?? fail Invalid {}
+    let fields=info.split(" ")
+    if fields.len()!=3 || fields[2]!="1" {fail Invalid {}}
+    let w=std.num.parse_u64(fields[0]) ?? fail Invalid {}
+    let h=std.num.parse_u64(fields[1]) ?? fail Invalid {}
+    if w>24000000 || h>24000000 || w*h>24000000 {fail Invalid {}}
+    let output=if action=="optimize" {"$format:output"} else {"miff:preview"}
+    image([source,"-auto-orient","-filter","Lanczos","-resize","1920x1920>",
+        "+profile","!icc,*","-quality","85",output])?
+    let target=if action=="optimize" {"$format:output"} else {"miff:preview"}
+    sample_json(0,[image_hash(target)?])
+}
+
+// Match the original six centered time slots (including repeated frames).
+priv fn time_indices(ends:Vec<u64>) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let frame:u64=0
+    for i in 0..6 {
+        while frame+1<ends.len() && 12*ends[frame]<=(2*i+1)*ends[ends.len()-1] {frame+=1}
+        indices.push(frame)
+    }
+    indices
+}
+
+test "uneven animation timing preserves repeated time slots" {
+    let samples=time_indices([10,110,120])
+    assert samples.len()==6 && samples[0]==1 && samples[4]==1 && samples[5]==2
+}
+
+// Palette reduction can alter colors or disposal across delta frames. Only
+// accept a smaller file when every composited frame and delay still matches.
+priv fn same_animation() -> bool needs {std.sys.Process} {
+    let original=image(["gif:input","-coalesce","-format","%T:%#\n","info:"]) ?? return false
+    let optimized=image(["gif:output","-coalesce","-format","%T:%#\n","info:"]) ?? return false
+    std.bytes.common_prefix_len(original,optimized)==original.len() && original.len()==optimized.len()
+}
+
+priv fn animation(action:str) -> str needs {std.sys.Process} fails {Invalid} {
+    let info=std.text.from_utf8(image(["gif:input","-format","%W %H %T\n","info:"])?) ?? fail Invalid {}
+    let ends: Vec<u64> = []
+    let total:u64=0
+    let pixels:u64=0
+    for line in info.lines() {
+        let fields=line.split(" ")
+        if fields.len()!=3 || ends.len()>=480 {fail Invalid {}}
+        let w=std.num.parse_u64(fields[0]) ?? fail Invalid {}
+        let h=std.num.parse_u64(fields[1]) ?? fail Invalid {}
+        let delay=std.num.parse_u64(fields[2]) ?? fail Invalid {}
+        if w>65535 || h>65535 || w*h>24000000 || delay>65535 {fail Invalid {}}
+        pixels+=w*h
+        if pixels>320000000 {fail Invalid {}}
+        total+=if delay==0 {10} else {10*delay}
+        ends.push(total)
+    }
+    if ends.is_empty() {fail Invalid {}}
+    if action=="optimize" {
+        image(["gif:input","-coalesce","-strip","-layers","OptimizeFrame","gif:output"])?
+        return ""
+    }
+    image(["gif:input","-coalesce","-strip","+adjoin","miff:frame-%d"])?
+    let samples: Vec<str> = []
+    if action=="fingerprint" {
+        for i in time_indices(ends) {samples.push(image_hash("miff:frame-$i")?)}
+        return sample_json(total,samples)
+    }
+    let count=std.num.min(ends.len(),6)
+    for i in 0..count {
+        let index=if count==1 {0} else {(i*(ends.len()-1)+(count-1)/2)/(count-1)}
+        let jpeg=sample_jpeg(index,"768x768>","78")?
+        if jpeg.len()>150000 {jpeg=sample_jpeg(index,"512x512>","60")?}
+        if jpeg.len()>150000 {fail Invalid {}}
+        samples.push(std.enc.base64_str(jpeg,.Standard))
+    }
+    std.json.encode(samples)
+}
+
+priv fn sample_jpeg(index:u64,size:str,quality:str) -> Vec<u8> needs {std.sys.Process} fails {Invalid} {
+    image(["miff:frame-$index","-resize",size.clone(),"-background","#f5f5f5","-alpha","remove",
+        "-alpha","off","-quality",quality.clone(),"jpeg:-"])?
+}

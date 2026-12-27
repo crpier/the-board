@@ -1,0 +1,369 @@
+namespace board_blood
+
+priv fn worker_route(args:Vec<str>) -> str {
+    if args.len()!=4 {return "404"}
+    let method=args[1]
+    let path=args[2]
+    // A share that reached the server missed the device's receiver.
+    // Never open the body, authenticate the sender or redirect to a form.
+    if path=="/share-target" {
+        return r#"{"status":503,"message":"Share not saved. Open The Board once in Chrome, then share again. No files were published."}"#
+    }
+    if method=="POST" && args[3]!="true" {return "403"}
+    if path=="/login" || path=="/callback" {return if method=="GET" {"google"} else {"405"}}
+    if path=="/api/logout" {return if method=="POST" {"logout"} else {"405"}}
+    if path.starts_with("/meme/") && (method=="GET" || method=="HEAD") {return "preview"}
+    "board"
+}
+
+test "only the public post shell can skip viewer resolution" {
+    let args: Vec<str> = ["worker","GET","/meme/post","false"]
+    assert worker_route(args)=="preview"
+    args[1]="HEAD"
+    assert worker_route(args)=="preview"
+    for path in ["/api/meme","/media/post/post","/source/post","/base/post"] {
+        args[2]=path.clone()
+        assert worker_route(args)=="board"
+    }
+}
+
+priv fn write_error(args:Vec<str>) -> str {
+    if args.len()!=4 {return "Couldn’t save."}
+    let action=args[1]
+    let status=args[2]
+    if (status=="400" || status=="429") && args[3]=="true" {return "message"}
+    if status=="410" && action=="crop" {return "Crop upload expired. Adjust the crop or save again to upload a fresh copy."}
+    if status=="409" && (action=="edit" || action=="correct" || action=="crop" || action=="crop-upload") {
+        return "Post changed or is no longer available. Reload before saving."
+    }
+    if status=="409" && (action.starts_with("report-") || action=="dismiss") {return "This report changed. Refresh the review queue."}
+    if status=="409" && action=="demote" {return "At least one admin must remain. Make someone else an admin first."}
+    if status=="409" && (action=="report" || action=="flag") {
+        return "Couldn’t submit this report. Check for an existing report or reload the post."
+    }
+    if status=="401" {return "Sign in again before saving."}
+    if action=="undo" || action=="restore" {
+        return if status=="409" {"This item is no longer available to restore."} else {"Couldn’t restore. Try Undo again."}
+    }
+    if action=="report" || action=="flag" {return "Couldn’t send the report. Try again."}
+    if action=="publish" {return "Couldn’t confirm publication. Check your posts before retrying."}
+    if action=="reindex" && status=="409" {return "Couldn’t queue indexing. Refresh to check if it’s already queued."}
+    if action=="reindex" {return "Couldn’t queue indexing. Check the post and retry."}
+    if action=="rename" {return "Couldn’t save your display name. Try again."}
+    "Couldn’t save. Check the post and try again."
+}
+
+test "only same-origin POST can end a session and sign-in uses GET" {
+    let args: Vec<str> = std.json.decode(r#"["worker","POST","/api/logout","false"]"#)?
+    assert worker_route(args)=="403"
+    args[3]="true"
+    assert worker_route(args)=="logout"
+    args[2]="/callback"
+    assert worker_route(args)=="405"
+    args[1]="GET"
+    assert worker_route(args)=="google"
+    args[2]="/api/logout"
+    assert worker_route(args)=="405"
+}
+
+@derive(std.Json)
+priv struct WritePlan {
+    priv sql: str,
+    priv receipt: str,
+    priv quota: str,
+    priv upload: bool,
+    priv still: bool,
+    priv create: bool,
+    priv processing: bool,
+    priv limit: u64,
+    priv operation: str,
+    priv fields: u64,
+    priv characters: u64,
+}
+
+priv const max_form_fields: u64 = 64
+
+priv fn write_plan(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let action=match args[1] {"resume-meme"=>"publish","resume-template"=>"template",_=>args[1].clone()}
+    let policy=args[2]
+    let upload=policy=="publish" || policy=="template" || policy=="crop"
+    let staged=action=="publish" && args[3]=="true"
+    let sql=if staged {"stage"} else {action.clone()}
+    let receipt=match action { "publish"=>"receipt", "template"=>"template-receipt", _=>"" }
+    let quota=match policy { "template"=>"template", "crop" | "edit"=>"edit", _=>"" }
+    let limit:u64=if upload {105906176} else {65536}
+    let size=std.num.parse_u64(args[4]) ?? return "413"
+    if size==0 || size>limit {return "413"}
+    std.json.encode(WritePlan {sql,receipt,quota,upload,still:action=="template" || policy=="crop" || staged,
+        create:upload && policy!="crop",processing:staged || action=="retry-optimization",limit,operation:action,
+        fields:max_form_fields,characters:65536})
+}
+
+// Inspect the form shape before copying any untrusted text into Wasm.
+// The host measures UTF-16 code units and keeps the file stream opaque.
+priv fn form_shape(args:Vec<str>) -> str {
+    if args.len()!=7 {return "400"}
+    let plan:WritePlan=std.json.decode(args[1]) ?? return "400"
+    let fields=std.num.parse_u64(args[2]) ?? return "400"
+    let characters=std.num.parse_u64(args[3]) ?? return "400"
+    if fields>plan.fields || characters>plan.characters || args[6]=="true" {return "400"}
+    // Missing files defer to account and metadata errors, as in the
+    // original inspect step. Malformed or excessive parts stop immediately.
+    if plan.upload {
+        if args[4]=="0" {return "missing"}
+        return if args[4]=="1" && args[5]=="true" {"file"} else {"400"}
+    }
+    if args[4]=="0" {"text"} else {"400"}
+}
+
+test "multipart files must be unique, named file and allowed by the operation" {
+    let request: Vec<str> = std.json.decode(r#"["write-plan","publish","publish","true","100"]"#)?
+    let args: Vec<str> = std.json.decode(r#"["form-shape","","64","65536","1","true","false"]"#)?
+    args[1]=write_plan(request)
+    assert form_shape(args)=="file"
+    args[4]="2"
+    assert form_shape(args)=="400"
+    args[4]="1"
+    args[5]="false"
+    assert form_shape(args)=="400"
+    request[1]="edit"
+    request[2]="edit"
+    args[1]=write_plan(request)
+    args[5]="true"
+    assert form_shape(args)=="400"
+    args[4]="0"
+    assert form_shape(args)=="text"
+    args[6]="true"
+    assert form_shape(args)=="400"
+    args[6]="false"
+    args[3]="65537"
+    assert form_shape(args)=="400"
+}
+
+@derive(std.Json)
+priv struct ReadPlan { priv q: str, priv secondary: str }
+
+priv fn read_plan(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let q=args[2].clone()
+    if args[1]=="search" && args[3]!="" {
+        if q!="" {q.push(" ")}
+        q.push("type:${args[3]}")
+    }
+    let secondary=""
+    if args[1]=="profile" && args[4]=="" {secondary="profile-header"}
+    if args[1]=="search" && args[4]=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
+    std.json.encode(ReadPlan {q,secondary})
+}
+
+priv fn display_tags(raw:str) -> str {
+    let tags: Vec<str> = std.json.decode(canonical_tags(raw)) ?? return "invalid"
+    std.json.encode(csv_tags(tags))
+}
+
+priv fn csv_tags(tags:Vec<str>) -> str {
+    let fields: Vec<str> = []
+    for tag in tags {
+        if tag.contains(",") || tag.contains("\"") {
+            let quoted=tag.replace("\"","\"\"")
+            fields.push("\"$quoted\"")
+        } else {fields.push(tag.clone())}
+    }
+    std.text.join(fields,", ")
+}
+
+@derive(std.Json)
+priv struct WriteFields {
+    priv submission: str,
+    priv old_title: str,
+    priv old_tags: str,
+    priv revision: str,
+    priv description: str,
+    priv ocr: str,
+    priv transcript: str,
+    priv ai_tags: str,
+    priv id: str,
+    priv name: str,
+    priv title: str,
+    priv visibility: str,
+    priv tags: str,
+    priv details: str,
+    priv reason: str,
+    priv report: str,
+    priv creator: bool,
+}
+
+priv fn valid_submission(value:str) -> bool {
+    bounded_identifier(value,128)
+}
+
+priv fn bounded_identifier(value:str,limit:u64) -> bool {
+    if value.len()>limit {return false}
+    for i in 0..value.len() {
+        let b=value.byte(i)
+        if (b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122) || b==45 || b==95 {continue}
+        return false
+    }
+    true
+}
+
+// Only these form values may reach SQL. Identity, timestamps, storage keys
+// and digests are supplied independently by the host.
+priv fn write_fields(args:Vec<str>) -> str {
+    if args.len()<3 || args.len()%2==0 {return "400"}
+    let data=WriteFields {submission:"",old_title:"",old_tags:"",revision:"",description:"",
+        ocr:"",transcript:"",ai_tags:"",id:"",name:"",title:"",visibility:"",tags:"",details:"",reason:"",report:"",creator:false}
+    // The form limit keeps a direct comparison of borrowed keys bounded.
+    if (args.len()-3)/2>max_form_fields {return "400"}
+    let i:u64=3
+    while i<args.len() {
+        let key=args[i]
+        let prior:u64=3
+        while prior<i {
+            if args[prior]==key {return "400"}
+            prior+=2
+        }
+        let value=args[i+1].trim()
+        match key {
+            "expectedAccount"=>{if value!="" && value!=args[2] {return "409"}},
+            "creator"=>{data.creator=value=="1"},
+            "submission"=>{data.submission=value},
+            "old_title"=>{data.old_title=value},
+            "old_tags"=>{data.old_tags=value},
+            "revision"=>{data.revision=value},
+            "description"=>{data.description=value},
+            "ocr"=>{data.ocr=value},
+            "transcript"=>{data.transcript=value},
+            "ai_tags"=>{data.ai_tags=value},
+            "id"=>{data.id=value},
+            "name"=>{data.name=value},
+            "title"=>{data.title=value},
+            "visibility"=>{data.visibility=value},
+            "tags"=>{data.tags=value},
+            "details"=>{data.details=value},
+            "reason"=>{data.reason=value},
+            "report"=>{data.report=value},
+            _=>(),
+        }
+        i+=2
+    }
+    if data.creator && args[1]!="publish" && args[1]!="template" {return "400"}
+    if !valid_submission(data.submission) {return "400"}
+    if (args[1]=="crop" || data.creator || args[1]=="resume-meme" || args[1]=="resume-template") && data.submission=="" {return "400"}
+    let invalid="Close quoted tags before saving."
+    data.tags=std.json.decode(display_tags(data.tags)) ?? return invalid
+    data.ai_tags=std.json.decode(display_tags(data.ai_tags)) ?? return invalid
+    if args[1]=="correct" {
+        if data.description.len()>4096 || data.ocr.len()>12000 || data.transcript.len()>24000 || data.ai_tags.len()>1000 {
+            return "Index correction is too long."
+        }
+    }
+    let error=validate_fields(args[1],data)
+    if error!="ok" {return error}
+    std.json.encode(data)
+}
+
+test "write fields reject ambiguous audiences and ignore storage parameters" {
+    let args: Vec<str> = std.json.decode(r#"["write-fields","publish","owner","visibility","hidden","key","ignored","title","  title  "]"#)?
+    let data:WriteFields=std.json.decode(write_fields(args))?
+    assert data.title=="title" && data.visibility=="hidden" && !write_fields(args).contains("ignored")
+    args.push("visibility")
+    args.push("public")
+    assert write_fields(args)=="400"
+}
+
+priv fn receipt_state(args:Vec<str>) -> str {
+    // A resume request only queries an existing receipt for the same
+    // account and submission. A retransmission must also match its bytes.
+    if args.len()==3 && args[1]=="resume" {
+        return match args[2] {"deleted"=>"conflict","ready"=>"ready",_=>"processing"}
+    }
+    if args.len()!=4 || args[1]=="" || args[1]!=args[2] || args[3]=="deleted" {return "conflict"}
+    if args[3]=="ready" {"ready"} else {"processing"}
+}
+
+test "submission retries require matching bytes and a retained post" {
+    assert valid_submission("draft_42-file") && valid_submission("")
+    assert !valid_submission("bad key") && !valid_submission("no/slash")
+    let args: Vec<str> = std.json.decode(r#"["receipt-state","abc","abc","processing"]"#)?
+    assert receipt_state(args)=="processing"
+    args[3]="ready"
+    assert receipt_state(args)=="ready"
+    args[2]="different"
+    assert receipt_state(args)=="conflict"
+    args[2]="abc"
+    args[3]="deleted"
+    assert receipt_state(args)=="conflict"
+}
+
+test "write plans preserve crop identity and only stage ordinary posts" {
+    let args: Vec<str> = std.json.decode(r#"["write-plan","crop-upload","crop","true","1024"]"#)?
+    let crop:WritePlan=std.json.decode(write_plan(args))?
+    assert crop.upload && !crop.create && crop.sql=="crop-upload" && crop.quota=="edit"
+    args[1]="crop"
+    args[2]="write"
+    let commit:WritePlan=std.json.decode(write_plan(args))?
+    assert !commit.upload && commit.quota=="" && commit.sql=="crop"
+    args[1]="publish"
+    args[2]="publish"
+    let post:WritePlan=std.json.decode(write_plan(args))?
+    assert post.processing && post.sql=="stage" && post.receipt=="receipt"
+    args[4]="105906177"
+    assert write_plan(args)=="413"
+    let tags:str=std.json.decode(display_tags("RED, \"New York, NY\",red"))?
+    assert tags=="red, \"new york, ny\""
+}
+
+// Host callbacks only run after the operation is selected from this closed list.
+priv fn request_policy(args: Vec<str>) -> str {
+    if args.len() != 5 { return "404" }
+    let action = args[2]
+    let guest = args[3] == ""
+    let moderator = args[4] == "1"
+    if args[1] == "GET" || args[1] == "HEAD" {
+        return match action {
+            "about" | "viewer" => "static",
+            "upload" => if guest { "401" } else { "static" },
+            "settings" => if guest { "401" } else { "read" },
+            "reports" | "users" | "safety" | "failures" | "duplicates" => if moderator { "read" } else { "404" },
+            "create" | "progress" => if guest { "401" } else { "read" },
+            "next" | "feed" | "meme" | "profile" | "search" | "random" | "alternates" | "authors" | "tags" => "read",
+            _ => "404",
+        }
+    }
+    if args[1] != "POST" { return "405" }
+    if guest { return "401" }
+    match action {
+        "publish" => "publish",
+        "template" => "template",
+        "crop-upload" => "crop",
+        "crop" => "write",
+        "resume-meme" | "resume-template" => "resume",
+        "edit" | "correct" => "edit",
+        "promote" | "demote" | "remove" | "dismiss" | "report-hide" | "report-remove" | "report-discard" | "reindex" => if moderator { "write" } else { "403" },
+        "discard" | "restore" | "flag" | "hide" | "delete" | "undo" | "rename" | "report" | "retry-optimization" => "write",
+        _ => "405",
+    }
+}
+
+priv fn validate_fields(action:str,fields:WriteFields) -> str {
+    let error=validate_metadata(fields.title,fields.tags)
+    if error!="ok" {return error}
+    if fields.details.len() > 2000 { return "Report details are too long." }
+    if action == "report" || action == "flag" {
+        return match fields.reason {
+            "spam" | "harassment" | "hate_speech" | "illegal_content" | "other" => "ok",
+            _ => "Choose a report reason.",
+        }
+    }
+    "ok"
+}
+
+test "internal SQL operations are never exposed over HTTP" {
+    for action in ["source", "limit-edit", "people", "media", "base"] {
+        let payload = "[\"policy\",\"GET\",\"$action\",\"user\",\"1\"]"
+        let args: Vec<str> = std.json.decode(payload)?
+        assert request_policy(args) == "404"
+    }
+}

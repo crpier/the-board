@@ -1,0 +1,147 @@
+namespace board_blood
+
+// Only content collections enter the archive. Account credentials and
+// unprojected profile fields must never appear in source_content.
+priv fn projection(operation:str) -> str {
+    match operation {
+        // Finalized tombstones retain keys for history, not storage claims.
+        "references"=>r#"WITH retained AS (SELECT * FROM memes
+                WHERE status<>'deleted' OR deletion_kind='owner')
+            SELECT media_key FROM retained
+            UNION SELECT media_key FROM templates WHERE status<>'deleted' OR deleted_by IS NOT NULL
+            UNION SELECT original_key FROM retained WHERE original_key IS NOT NULL"#,
+        "originals"=>r#"SELECT DISTINCT original_key,digest FROM memes
+            WHERE original_key IS NOT NULL AND digest IS NOT NULL
+              AND (status<>'deleted' OR deletion_kind='owner')"#,
+        "collections"=>r#"["memes","memeIndexes","templates","reports","tagRegistry","exactMediaGroups","mediaFingerprints","retiredMediaKeys"]"#,
+        // A fresh migration is not a resume of an old optimizer or reclaimer.
+        // Legacy single-use markers outlive deletion. Only a malformed marker
+        // or a key still present in the full bucket inventory needs review.
+        "cutover"=>r#"
+            SELECT CASE
+              WHEN NOT EXISTS(SELECT 1 FROM users WHERE admin=1 AND length(trim(google_sub))>0)
+                THEN 'No mapped administrator'
+              WHEN EXISTS(SELECT 1 FROM memes WHERE status IN ('draft','processing') OR lease IS NOT NULL)
+                THEN 'Drain unfinished uploads before migration'
+              WHEN EXISTS(SELECT 1 FROM source_content WHERE collection='retiredMediaKeys'
+                AND (json_type(document,'$.mediaKey') IS NOT 'text' OR trim(document->>'mediaKey')=''
+                  OR document->>'mediaKey' IN (SELECT value FROM json_each(?))))
+                THEN 'Reconcile archived media retirements before migration'
+              WHEN (SELECT count(*) FROM source_content WHERE collection='memes')<>(SELECT count(*) FROM memes)
+                OR (SELECT count(*) FROM source_content WHERE collection='templates')<>(SELECT count(*) FROM templates)
+                OR (SELECT count(*) FROM source_content WHERE collection='reports')<>(SELECT count(*) FROM reports)
+                THEN 'Source collection count mismatch'
+            END AS error
+        "#,
+        // Match the online still/animation split. SQLite orders IDs so each
+        // pair is emitted once, in the canonical order used by review cursors.
+        "samples"=>"SELECT id,kind,fingerprint,kind='image' AS still FROM memes
+            WHERE status='ready' AND fingerprint IS NOT NULL ORDER BY still,id",
+        "pair"=>"INSERT INTO similar(first,second) VALUES(?,?)",
+        "compared"=>"DELETE FROM comparisons WHERE post IN
+            (SELECT id FROM memes WHERE status='ready' AND fingerprint IS NOT NULL)",
+        "setup"=>r#"
+            CREATE TABLE source_content(
+                collection TEXT NOT NULL, id TEXT NOT NULL, document TEXT NOT NULL,
+                PRIMARY KEY(collection,id));
+            CREATE TEMP TABLE subjects(owner TEXT, subject TEXT);
+        "#,
+        "account"=>r#"INSERT INTO subjects SELECT ?,? WHERE ?='google'"#,
+        "user"=>r#"
+            INSERT INTO users(id,name,admin,joined,avatar)
+            SELECT d->>'_id',coalesce(nullif(d->>'displayName',''),nullif(d->>'name',''),'Member'),
+                json_type(d,'$.isAdmin') IS 'true',cast(coalesce(d->>'_creationTime',0) AS INTEGER),
+                coalesce(d->>'image','') FROM (SELECT ? AS d)
+        "#,
+        "archive"=>"INSERT INTO source_content VALUES(?,?,?)",
+        "validate"=>r#"
+            SELECT CASE
+              WHEN EXISTS(SELECT 1 FROM subjects GROUP BY owner HAVING count(*)>1)
+                OR EXISTS(SELECT 1 FROM subjects GROUP BY subject HAVING count(*)>1)
+                OR EXISTS(SELECT 1 FROM subjects WHERE subject IS NULL OR subject='')
+                THEN 'Ambiguous Google account'
+              WHEN EXISTS(SELECT 1 FROM subjects s WHERE NOT EXISTS(SELECT 1 FROM users WHERE id=s.owner))
+                THEN 'Google account without user'
+              WHEN EXISTS(SELECT 1 FROM users WHERE board_valid('id',id)=0)
+                THEN 'Invalid profile ID'
+              WHEN EXISTS(SELECT 1 FROM source_content WHERE collection IN ('memes','templates')
+                AND (board_valid('id',id)=0 OR coalesce(document->>'mediaKey','')=''))
+                THEN 'Invalid post ID or media key'
+              WHEN EXISTS(SELECT 1 FROM source_content WHERE collection='memes'
+                AND document->>'contentHashVerified'=1 AND board_valid('digest',lower(document->>'contentHash'))=0)
+                THEN 'Malformed verified original digest'
+              WHEN EXISTS(SELECT 1 FROM source_content WHERE collection='memeIndexes'
+                GROUP BY document->>'memeId' HAVING count(*)>1)
+                THEN 'Multiple indexes for one post'
+              WHEN EXISTS(SELECT 1 FROM source_content i WHERE collection='memeIndexes'
+                AND document->>'status' IN ('ready','failed','pending')
+                AND NOT EXISTS(SELECT 1 FROM source_content p WHERE p.collection='memes' AND p.id=i.document->>'memeId'))
+                THEN 'Index without post'
+            END AS error
+        "#,
+        "apply"=>r#"
+            UPDATE users SET google_sub=subject FROM subjects WHERE id=owner;
+            DROP TABLE subjects;
+
+            INSERT INTO memes(id,author,title,tags,tag_values,created,visibility,status,kind,media_key,
+                deleted,deletion_kind,digest,safety,revision,mime,submission,original_key)
+            SELECT id,document->>'authorId',coalesce(document->>'title',''),board_csv(document->'tags'),
+                document->'tags',document->>'_creationTime',
+                CASE document->>'visibility' WHEN 'private' THEN 'hidden' ELSE document->>'visibility' END,
+                document->>'status',document->>'mediaType',document->>'mediaKey',document->>'deletedAt',
+                CASE WHEN document->>'deletionKind'='moderator' THEN 'moderator'
+                    WHEN document->>'status'='deleted' AND length(document->>'reclaimJobId')>0 THEN 'owner' END,
+                CASE WHEN document->>'contentHashVerified'=1 THEN lower(document->>'contentHash') END,
+                document->>'safetyVerdict',json_type(document,'$.mediaEditedAt') IS NOT NULL,
+                document->>'$.optimization.contentType',document->>'creatorRequestId',
+                CASE WHEN coalesce(document->>'originalMediaReleased',0)=0 THEN document->>'originalMediaKey' END
+            FROM source_content WHERE collection='memes';
+
+            UPDATE memes SET attempts=board_attempts(document->>'status',coalesce(document->'attempts','0'))
+            FROM source_content i WHERE i.collection='memeIndexes' AND memes.id=i.document->>'memeId'
+                AND i.document->>'status' IN ('pending','failed');
+            UPDATE memes SET description=coalesce(document->>'description',''),
+                transcript=coalesce(document->>'transcript',''),ocr=coalesce(document->>'ocrText',''),
+                ai_tags=board_csv(coalesce(document->>'aiTags','[]')),ai_values=coalesce(document->>'aiTags','[]'),
+                corrected_at=document->>'contentEditedAt',provider=document->>'provider',
+                model=document->>'modelVersion',indexed=1
+            FROM source_content i WHERE i.collection='memeIndexes' AND memes.id=i.document->>'memeId'
+                AND i.document->>'status'='ready';
+
+            INSERT INTO templates(id,author,name,media_key,created,status,deleted,deleted_by)
+            SELECT id,document->>'authorId',document->>'name',document->>'mediaKey',
+                document->>'_creationTime',document->>'status',document->>'deletedAt',
+                CASE WHEN document->>'status'='deleted' AND length(document->>'reclaimJobId')>0
+                    THEN document->>'authorId' END
+            FROM source_content WHERE collection='templates';
+
+            INSERT INTO reports(id,reporter,meme,template,reason,details,status,created,resolved_by)
+            SELECT id,document->>'reporterId',document->>'memeId',document->>'templateId',
+                document->>'reason',coalesce(document->>'details',''),document->>'status',
+                coalesce(document->>'_creationTime',0),document->>'resolvedBy'
+            FROM source_content WHERE collection='reports';
+            INSERT INTO registry(name,origin)
+            SELECT document->>'name',document->>'origin' FROM source_content WHERE collection='tagRegistry'
+            ON CONFLICT(name) DO UPDATE SET origin=excluded.origin WHERE registry.origin<>'user';
+            UPDATE memes SET fingerprint=document->'fingerprint' FROM source_content f
+            WHERE f.collection='mediaFingerprints' AND memes.id=f.document->>'memeId'
+                AND memes.media_key=f.document->>'mediaKey';
+
+            WITH deleted AS (
+                SELECT document->>'mediaKey' AS delivery,
+                    CASE WHEN collection='memes' AND coalesce(document->>'originalMediaReleased',0)=0
+                        THEN document->>'originalMediaKey' END AS original,
+                    board_retire(document->>'status',length(document->>'reclaimJobId')>0,document->>'deletedAt') AS deadline
+                FROM source_content WHERE collection IN ('memes','templates')
+                    AND document->>'status'='deleted' AND length(document->>'reclaimJobId')>0
+                    AND document->>'deletedAt' IS NOT NULL
+            )
+            INSERT INTO retired(media_key,after_ms)
+            SELECT key,max(deadline) FROM (
+                SELECT delivery AS key,deadline FROM deleted UNION ALL
+                SELECT original,deadline FROM deleted WHERE original IS NOT NULL
+            ) WHERE deadline IS NOT NULL GROUP BY key;
+        "#,
+        _=>"invalid",
+    }
+}

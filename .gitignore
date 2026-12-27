@@ -1,0 +1,41 @@
+dist
+.wrangler
+.output
+.vercel
+.netlify
+.vinxi
+app.config.timestamp_*.js
+.autoloop
+/.pi/autoloop.json
+.playwright-mcp
+
+# Environment
+.env
+.env*.local
+
+# dependencies
+node_modules/
+
+# IDEs and editors
+/.idea
+.project
+.classpath
+*.launch
+.settings/
+
+# Temp
+gitignore
+
+# System Files
+.DS_Store
+Thumbs.db
+.vitest/
+
+# Keep operator credentials and migration data out of source control.
+.dev.vars*
+.env.*
+!.env.example
+*.sqlite*
+*.jsonl
+*.pem
+client_secret*.json

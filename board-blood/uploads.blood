@@ -1,0 +1,533 @@
+namespace board_blood
+
+priv const title_bytes:u64=300
+priv const batch_rows:u64=128
+
+// Each UTF-16 code unit contributes at least one UTF-8 byte. One extra
+// unit is enough to detect overflow without copying unbounded input.
+priv fn batch_limits() -> str {
+    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1}}"
+}
+
+@derive(std.Json)
+priv struct MemeFields {
+    priv title: str,
+    priv tags: str,
+    priv visibility: str,
+    priv submission: str,
+}
+
+priv fn prepare_meme(mut fields:MemeFields) -> str {
+    if fields.submission=="" || !valid_submission(fields.submission) {return "Missing submission ID."}
+    if fields.visibility!="public" && fields.visibility!="hidden" {return "Choose an audience."}
+    fields.title=fields.title.trim()
+    fields.tags=std.json.decode(display_tags(fields.tags)) ?? return "Close quoted tags before saving."
+    validate_metadata(fields.title,fields.tags)
+}
+
+priv fn validate_metadata(title:str,tags:str) -> str {
+    if title.len() > title_bytes { return "Title is too long." }
+    if tags.len() > 1000 { return "Tags are too long." }
+    "ok"
+}
+
+@derive(Copy,std.Json)
+priv struct UploadStatus { priv busy: bool, priv warn: bool, priv allow: bool }
+
+priv fn upload_status(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let sending=args[1]=="true"
+    let busy=sending || args[2]=="true"
+    let warn=sending || args[3]!="true" && args[4]!="0"
+    std.json.encode(UploadStatus {busy,warn,allow:!busy})
+}
+
+test "quick uploads and detailed publication share a lock but only manual picks warn while idle" {
+    let args: Vec<str> = std.json.decode(r#"["upload-status","false","false","false","1"]"#)?
+    let manual:UploadStatus=std.json.decode(upload_status(args))?
+    assert manual.allow && manual.warn
+    args[3]="true"
+    let phone:UploadStatus=std.json.decode(upload_status(args))?
+    assert phone.allow && !phone.warn
+    args[1]="true"
+    let sending:UploadStatus=std.json.decode(upload_status(args))?
+    assert sending.warn && !sending.allow
+    args[1]="false"
+    args[2]="true"
+    let draft:UploadStatus=std.json.decode(upload_status(args))?
+    assert draft.busy && !draft.allow
+}
+
+// Keep accepted receipts through a failed local delete. A failed manual
+// removal instead restores the original file and its prior retry settings.
+@derive(std.Json)
+priv struct QueueRow {
+    priv valid: bool,
+    priv audience: str,
+    priv accepted: bool,
+    priv cleaning: bool,
+    priv effect: str,
+}
+
+// Removing one file can move the next Remove button under the pointer.
+// Collapse only a repeat on a different row in the same gesture. Keyboard
+// activations and attempts to retry a blocked local deletion are distinct.
+@derive(std.Json)
+priv struct RemovalHit {
+    priv pointer:str,
+    priv at:f64,
+    priv x:f64,
+    priv y:f64,
+    priv submission:str,
+}
+
+priv fn removal_gesture(previous:str,current:str) -> str {
+    let hit:RemovalHit=std.json.decode(current) ?? return "ignore"
+    let last:RemovalHit=std.json.decode(previous) ?? return "remove"
+    if hit.pointer=="" || last.pointer!=hit.pointer || last.submission==hit.submission {return "remove"}
+    let dx=hit.x-last.x
+    let dy=hit.y-last.y
+    if hit.at>=last.at && hit.at-last.at<300.0 && dx*dx+dy*dy<100.0 {return "ignore"}
+    "remove"
+}
+
+test "remove treats a stationary second tap as one gesture, not a second file" {
+    let last=RemovalHit {pointer:"touch",at:10.0,x:20.0,y:30.0,submission:"one"}
+    let hit=RemovalHit {pointer:"touch",at:75.0,x:21.0,y:30.0,submission:"two"}
+    assert removal_gesture(std.json.encode(last),std.json.encode(hit))=="ignore"
+    assert removal_gesture(std.json.encode(last),std.json.encode(last))=="remove"
+    hit.at=310.0
+    assert removal_gesture(std.json.encode(last),std.json.encode(hit))=="remove"
+    hit.at=75.0
+    hit.x=30.0
+    assert removal_gesture(std.json.encode(last),std.json.encode(hit))=="remove"
+    hit.x=20.0
+    hit.pointer="mouse"
+    assert removal_gesture(std.json.encode(last),std.json.encode(hit))=="remove"
+    hit.pointer=""
+    last.pointer=""
+    assert removal_gesture(std.json.encode(last),std.json.encode(hit))=="remove"
+}
+
+priv fn queue_event(args:Vec<str>) -> str {
+    if args.len()==4 && args[1]=="remove-gesture" {return removal_gesture(args[2],args[3])}
+    if args.len()!=5 {return "invalid"}
+    let row:QueueRow=if args[1]=="add" {
+        QueueRow {valid:args[4]=="true",audience:"",accepted:false,cleaning:false,effect:""}
+    } else {std.json.decode(args[2]) ?? return "invalid"}
+    row.effect="ignore"
+    if args[1]=="absent" && !row.cleaning {
+        // Another tab finished cleanup while this review was detached.
+        row.effect=if row.accepted {"receipt"} else {"release"}
+    } else if row.cleaning {
+        if args[1]=="cleaned" || args[1]=="blocked" {
+            row.cleaning=false
+            row.effect=if args[1]=="cleaned" {if row.accepted {"receipt"} else {"release"}}
+                else if row.accepted {"share-error"} else {"restore"}
+        }
+    } else if args[1]=="failed" && row.valid && !row.accepted {
+        row.audience=args[4].clone()
+        row.effect="retry"
+    } else if args[1]=="remove" || args[1]=="accepted" && row.valid || args[1]=="cleanup" && row.accepted {
+        if args[1]=="accepted" {row.accepted=true;row.valid=false;row.audience=""}
+        row.cleaning=args[3]!=""
+        row.effect=if row.cleaning {"forget"} else if row.accepted {"receipt"} else {"release"}
+    }
+    std.json.encode(row)
+}
+
+test "cleanup failure keeps accepted files out of publication and restores unsubmitted removals" {
+    let args: Vec<str> = std.json.decode(r#"["queue-event","add","","phone","true"]"#)?
+    for event in ["add","remove","blocked","accepted","blocked","failed","cleanup","cleaned"] {
+        args[1]=event.clone()
+        args[2]=queue_event(args)
+        let row:QueueRow=std.json.decode(args[2])?
+        if event=="blocked" && !row.accepted {assert row.valid && row.effect=="restore"}
+        if event=="blocked" && row.accepted {assert !row.valid && row.effect=="share-error"}
+        if event=="failed" {assert row.effect=="ignore"}
+        if event=="cleanup" {assert row.effect=="forget"}
+        if event=="cleaned" {assert row.effect=="receipt" && row.accepted}
+    }
+}
+
+test "external cleanup preserves accepted links and drops unpublished previews" {
+    let args: Vec<str> = ["queue-event","add","","phone","true"]
+    args[2]=queue_event(args)
+    args[1]="absent"
+    let removed:QueueRow=std.json.decode(queue_event(args))?
+    assert removed.effect=="release"
+    for event in ["accepted","blocked","absent"] {
+        args[1]=event.clone()
+        args[2]=queue_event(args)
+    }
+    let accepted:QueueRow=std.json.decode(args[2])?
+    assert accepted.effect=="receipt" && !accepted.valid
+}
+
+@derive(std.Json)
+priv struct Transfer {
+    priv index: u64,
+    priv title: str,
+    priv visibility: str,
+    priv submission: str,
+}
+@derive(std.Json)
+priv struct Batch {
+    priv transfers: Vec<Transfer>,
+    priv summary: str,
+    priv adjustable: Vec<u64>,
+    priv ready: u64,
+    priv hidden: u64,
+    priv errors: Vec<u64>,
+    priv hints: Vec<str>,
+}
+
+// Once all chunks are frozen, progress only needs the position and total.
+// Replanning every remaining row after every receipt would be quadratic.
+priv fn transfer_progress(args:Vec<str>) -> str {
+    if args.len()!=3 && args.len()!=4 {return "Uploading…"}
+    let index=std.num.parse_u64(args[1]) ?? return "Uploading…"
+    let total=std.num.parse_u64(args[2]) ?? return "Uploading…"
+    if index>=total {return "Uploading…"}
+    if args.len()==4 && args[3]=="confirm" {return "Confirming ${index+1} of $total…"}
+    "Uploading ${index+1} of $total…"
+}
+
+test "progress spans upload planning groups" {
+    let args: Vec<str> = std.json.decode(r#"["transfer-progress","128","257"]"#)?
+    assert transfer_progress(args)=="Uploading 129 of 257…"
+    args.push("confirm")
+    assert transfer_progress(args)=="Confirming 129 of 257…"
+}
+
+// A capped UTF-16 sample may omit more text. Report a safe prefix rather
+// than an inaccurate excess count whenever the sample reaches the cap.
+priv fn title_hint(title:str) -> str {
+    let boundary=title.floor_char_boundary(title_bytes)
+    let units:u64=0
+    let length:u64=0
+    let excess:u64=0
+    for c in title[0..boundary].chars() {
+        length+=1
+        units+=if c>65535 {2} else {1}
+    }
+    for c in title[boundary..title.len()].chars() {
+        excess+=1
+        units+=if c>65535 {2} else {1}
+    }
+    if units>title_bytes {return "Keep the first $length characters."}
+    if excess==1 {return "Remove the last character."}
+    "Remove the last $excess characters."
+}
+
+test "title hints respect UTF-16 clipping and complete UTF-8 characters" {
+    let title=""
+    for i in 0..149 {title.push("🌲")}
+    assert title_hint(title)=="Remove the last 74 characters."
+    assert title_hint("${title}abc")=="Keep the first 75 characters."
+}
+
+// Freeze the ordered eligible rows before any network calls. Removed,
+// accepted and unsupported files never re-enter the retry list.
+priv fn batch(args: Vec<str>) -> str {
+    let transfers: Vec<Transfer> = []
+    if args.len()<5 || args.len()>5+batch_rows*6 || (args.len()-5)%6!=0 {return "invalid"}
+    let offset=std.num.parse_u64(args[2]) ?? return "invalid"
+    let ready=std.num.parse_u64(args[3]) ?? return "invalid"
+    let hidden=std.num.parse_u64(args[4]) ?? return "invalid"
+    if hidden>ready || ready>offset || offset>std.u64.MAX-args.len() {return "invalid"}
+    let errors: Vec<u64> = []
+    let hints: Vec<str> = []
+    let adjustable: Vec<u64> = []
+    let i:u64=5
+    while i+5<args.len() {
+        let index=offset+(i-5)/6
+        let previous=args[i+3]
+        if args[i+4]!="true" || args[i+5]!="false" {i+=6;continue}
+        // A title correction must not silently bypass a batch audience choice.
+        if previous=="" && args[1]=="" {adjustable.push(index)}
+        if args[i+1].len()>title_bytes {
+            errors.push(index)
+            hints.push(title_hint(args[i+1]))
+            i+=6
+            continue
+        }
+        if (args[1]=="" && previous=="") || (args[1]==args[i+2] && previous!="") {
+            let audience=if previous=="" {args[i].clone()} else {previous.clone()}
+            if audience=="hidden" || audience=="public" {
+                ready+=1
+                if audience=="hidden" {hidden+=1}
+                transfers.push(Transfer {index,title:args[i+1].clone(),visibility:audience,submission:args[i+2].clone()})
+            }
+        }
+        i+=6
+    }
+    let blocked=offset+(args.len()-5)/6-ready
+    let summary=if ready==0 {""} else {"$ready ready"}
+    if ready>hidden {summary.push(" · ${ready-hidden} public")}
+    if hidden>0 {summary.push(" · $hidden signed-in only")}
+    if blocked>0 {
+        if ready>0 {summary.push("\n")}
+        summary.push(if blocked==1 {"1 file needs attention"} else {"$blocked files need attention"})
+    }
+    std.json.encode(Batch {transfers,summary,adjustable,ready,hidden,errors,hints})
+}
+
+@derive(std.Json)
+priv struct UploadSelection { priv mode: str, priv id: str, priv key: str, priv handoff: bool }
+
+priv fn upload_selection(single:Vec<str>,group:Vec<str>) -> UploadSelection {
+    if single.is_empty() && group.is_empty() {
+        return UploadSelection {mode:"manual",id:"",key:"manual",handoff:false}
+    }
+    if single.len()+group.len()==1 {
+        let mode=if single.is_empty() {"shared"} else {"share"}
+        let id=if single.is_empty() {group[0].clone()} else {single[0].clone()}
+        if id!="" && valid_submission(id) {
+            return UploadSelection {mode,key:"$mode=$id",id,handoff:true}
+        }
+    }
+    UploadSelection {mode:"invalid",id:"",key:"invalid",handoff:true}
+}
+
+priv fn selection_json(args:Vec<str>) -> str {
+    let single: Vec<str> = std.json.decode(args[1]) ?? return "invalid"
+    let group: Vec<str> = std.json.decode(args[2]) ?? return "invalid"
+    std.json.encode(upload_selection(single,group))
+}
+
+@derive(std.Json)
+priv struct DropPlan { priv action: str, priv prompt: str, priv destination: str }
+
+priv fn drop_policy(args:Vec<str>) -> str {
+    let plan=DropPlan {action:"ignore",prompt:"",destination:""}
+    if args.len()!=9 || args[1]!="true" || args[5]=="true" {return std.json.encode(plan)}
+    let upload=args[6]=="upload"
+    if args[3]=="true" || (upload && args[2]!="" && args[8]!="true") {
+        plan.action="busy"
+        plan.prompt="Finish the current transfer before adding files."
+    } else if args[2]=="" {
+        plan.action="login"
+        plan.prompt="Sign in to upload, then choose or drop your files again."
+        plan.destination=if args[6]=="upload" {login_destination(args[7])} else {"/upload"}
+    } else if upload && args[4]=="true" {
+        plan.action="handoff"
+        plan.prompt="Open manual upload to add more files."
+    } else {
+        plan.action=if args[6]=="upload" {"append"} else {"open"}
+        plan.destination="/upload"
+        plan.prompt="Drop files to review before publishing"
+    }
+    std.json.encode(plan)
+}
+
+test "drop requires a mounted manual queue before appending" {
+    let args:Vec<str> = ["drop","true","owner","false","false","false","upload","/upload","false"]
+    let waiting:DropPlan=std.json.decode(drop_policy(args))?
+    assert waiting.action=="busy"
+    args[8]="true"
+    let ready:DropPlan=std.json.decode(drop_policy(args))?
+    assert ready.action=="append"
+    args[4]="true"
+    let phone:DropPlan=std.json.decode(drop_policy(args))?
+    assert phone.action=="handoff"
+    args[6]="feed"
+    let feed:DropPlan=std.json.decode(drop_policy(args))?
+    assert feed.action=="open"
+}
+
+test "ambiguous handoff URLs never open a manual queue or choose a receipt" {
+    let args: Vec<str> = std.json.decode(r#"["selection","[]","[]"]"#)?
+    let manual:UploadSelection=std.json.decode(selection_json(args))?
+    assert !manual.handoff
+    args[1]=r#"["a"]"#
+    let one:UploadSelection=std.json.decode(selection_json(args))?
+    assert one.key=="share=a" && one.handoff
+    args[2]=r#"["b"]"#
+    let both:UploadSelection=std.json.decode(selection_json(args))?
+    assert both.mode=="invalid" && both.handoff
+    args[1]="[]"
+    args[2]=r#"["a","b"]"#
+    let repeated:UploadSelection=std.json.decode(selection_json(args))?
+    assert repeated.mode=="invalid"
+}
+
+test "batch skips invalid files and keeps separate settings in pick order" {
+    let args: Vec<str> = std.json.decode(r#"["batch","","0","0","0","hidden","same","one","","true","false","","","","","false","false","public","same","two","","true","false"]"#)?
+    let result:Batch=std.json.decode(batch(args))?
+    assert result.transfers.len()==2 && result.transfers[1].index==2
+    assert result.transfers[0].visibility=="hidden" && result.transfers[1].submission=="two"
+    assert result.summary=="2 ready · 1 public · 1 signed-in only\n1 file needs attention"
+    args[8]="hidden"
+    args[5]="public"
+    let fresh:Batch=std.json.decode(batch(args))?
+    assert fresh.transfers.len()==1 && fresh.adjustable[0]==2
+    args[1]="one"
+    let retry:Batch=std.json.decode(batch(args))?
+    assert retry.transfers.len()==1 && retry.transfers[0].visibility=="hidden" && retry.adjustable.is_empty()
+    args[1]=""
+    args[2]="128"
+    args[3]="127"
+    args[4]="1"
+    let more:Batch=std.json.decode(batch(args))?
+    assert more.transfers[0].index==130 && more.summary=="128 ready · 127 public · 1 signed-in only\n3 files need attention"
+    args[18]=""
+    for i in 0..76 {args[18].push("🌲")}
+    let blocked:Batch=std.json.decode(batch(args))?
+    assert blocked.transfers.is_empty() && blocked.errors[0]==130
+    assert blocked.hints[0]=="Remove the last character."
+    assert blocked.adjustable.len()==1 && blocked.adjustable[0]==130
+}
+
+priv const still_megabytes:u64=10
+
+priv fn file_error(mime: str, size: str) -> str {
+    let bytes = std.num.parse_u64(size) ?? 0
+    let megabytes: u64 = match mime {
+        "image/jpeg" | "image/png" | "image/webp" => still_megabytes,
+        "image/gif" => 25,
+        "video/mp4" | "video/quicktime" | "video/webm" => 100,
+        _ => 0,
+    }
+    if bytes == 0 { return "The file is empty." }
+    if megabytes == 0 { return "Unsupported media format." }
+    if bytes > megabytes * 1048576 { return "This format is limited to $megabytes MB." }
+    "ok"
+}
+
+priv fn share_error(args: Vec<str>) -> str {
+    if args.len() < 4 || args.len() % 2 != 0 { return "Choose at least one file." }
+    let pending = std.num.parse_u64(args[1]) ?? 262144000
+    let bytes: u64 = 0
+    let i: u64 = 2
+    while i < args.len() {
+        let error = file_error(args[i],args[i+1])
+        if error != "ok" { return error }
+        bytes += std.num.parse_u64(args[i+1]) ?? 0
+        if bytes > 104857600 { return "Share at most 100 MB at once." }
+        i += 2
+    }
+    if pending > 262144000 - bytes { return "Remove pending shares before adding more. Limit: 250 MB." }
+    "ok"
+}
+
+priv fn upload_page() -> str {
+    r#"<h1>Quick upload</h1>
+    <a id="manual-link" href="/upload" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12H3m8-8-8 8 8 8"/></svg>Back to manual upload</a>
+    <section id="queue">
+      <label class="picker" id="pick">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 14v4q0 2 2 2h12q2 0 2-2v-4"/><path d="M12 15V3m-5 5 5-5 5 5"/></svg>
+        <strong>Add one or more files</strong><small class="desktop">Drop images, GIFs or videos anywhere</small><small class="mobile">Images, GIFs or videos</small>
+        <span>Choose files</span><input aria-label="Choose files" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"></label>
+      <fieldset hidden><legend>Set audience for all <span hidden>Current: Mixed</span></legend>
+        <button type="button" value="public"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3q-8 9 0 18 8-9 0-18"/></svg>Public</button>
+        <button type="button" value="hidden"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>Signed-in only</button>
+      </fieldset>
+      <label id="jump-file" hidden>Jump to file<select></select></label>
+      <div id="items"></div>
+      <span class="sr-only" role="status" data-removed></span>
+      <div class="publish-bar"><button id="submit-queue" hidden aria-describedby="batch-summary">Publish</button><p tabindex="-1" role="status" id="batch-summary"></p></div>
+    </section>
+    <div id="share-error" hidden><p role="alert">Couldn’t read pending phone shares. No files were removed.</p><button type="button">Retry reading shares</button></div>
+    <div id="share-cleanup" hidden><p role="alert">Some accepted files still need local cleanup.</p><button type="button">Retry shared file cleanup</button></div>
+    <section id="pending" hidden><h2>Pending phone shares</h2></section>
+    <details id="manual"><summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4H6q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-6M10 14l1-4 8-8 3 3-8 8-4 1Z"/></svg><span>Upload with details<small>One file · Tags · Autosaved draft</small></span></summary>
+      <form id="draft"><fieldset disabled>
+        <label class="file-button"><span>Choose draft file</span><input aria-describedby="draft-file-error" type="file" name="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"></label>
+        <span id="draft-file-error" role="alert" hidden></span>
+        <div id="draft-file"><div><output></output><small aria-hidden="true"></small></div></div>
+        <label>Title<input name="title" aria-describedby="draft-title-error" placeholder="Optional"></label>
+        <span id="draft-title-error" role="alert" hidden></span>
+        <div><label for="draft-tags">Tags</label><div class="tokens"><input id="draft-tags" aria-describedby="draft-tag-tip draft-tags-error" name="tags" placeholder="Add tags"></div><small id="draft-tag-tip">Add tags with Enter or commas. Quote tags containing commas.</small><span id="draft-tags-error" role="alert" hidden></span></div>
+        <label>Audience<select name="visibility"><option value="public">Public</option><option value="hidden">Signed-in only</option></select></label>
+        <button value="publish">Publish with details</button><button type="button" id="discard">Discard draft</button>
+      </fieldset></form>
+      <p role="status" tabindex="-1"></p>
+      <button id="new-draft" hidden>New detailed upload <small>Default: Public</small></button>
+      <button id="reload-draft" hidden>Reload saved draft</button>
+      <button id="retry-cleanup" hidden>Retry local cleanup</button>
+    </details>
+    <a class="create-link" data-opener href="/create"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 17l5-5 4 4 5-6 4 5"/><circle cx="9" cy="9" r="1"/></svg><span>Create a meme<small>From an image or template</small></span></a>
+    <details id="privacy"><summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6l8-3 8 3v6q0 6-8 10-8-4-8-10ZM9 12l2 2 4-5"/></svg>Local storage and privacy</summary>
+      <p><strong>Keep your originals.</strong> Clearing site data or running low on space can remove local files.</p>
+      <p><strong>Anyone using this browser profile can read local files.</strong> This browser stores one draft per account and pending phone shares locally, without encryption, sync or backup.</p>
+      <p><strong>Quick picks stay in this tab.</strong> Wait for “Draft saved” before leaving a detailed upload.</p>
+    </details>"#
+}
+
+priv fn queue_item(args: Vec<str>) -> str {
+    if args.len() != 4 { return "Missing file." }
+    let name = escape(args[1])
+    let error = file_error(args[2],args[3])
+    let html = "<h3 tabindex=\"-1\"><bdi>$name</bdi></h3>"
+    if args[3]=="unavailable" {
+        html.push("<p role=\"alert\">Shared file unavailable. Remove it and share it again.</p>")
+    }
+    else if error != "ok" {
+        html.push("<p role=\"alert\">$error</p><small>Choose JPEG, PNG, WebP, GIF, MP4, MOV or WebM.</small>")
+    }
+    else {
+        if args[2].starts_with("video/") { html.push("<video controls playsinline preload=\"metadata\"></video>") }
+        else { html.push("<img alt=\"$name\">") }
+        html.push("<label>Title<input name=\"title\" placeholder=\"Optional\"><span class=\"title-hint\"><span data-title-error role=\"alert\" hidden></span></span></label><label>Audience<select><option value=\"public\">Public</option><option value=\"hidden\">Signed-in only</option></select></label>")
+    }
+    html.push("<button type=\"button\">Remove</button><p role=\"status\" tabindex=\"-1\"></p><button type=\"button\" data-retry hidden>Retry file</button>")
+    html
+}
+
+priv fn canonical_tags(text: str) -> str {
+    let tags: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if separator(text.byte(i)) || text.byte(i) == 44 { i += 1; continue }
+        let field = std.bytes.Bytes.new()
+        if text.byte(i) == 34 {
+            i += 1
+            let closed = false
+            while i < text.len() {
+                let b = text.byte(i)
+                i += 1
+                if b == 34 {
+                    if i == text.len() || text.byte(i) != 34 { closed = true; break }
+                    i += 1
+                }
+                field.push_byte(b)
+            }
+            while i < text.len() && separator(text.byte(i)) { i += 1 }
+            if !closed || (i < text.len() && text.byte(i) != 44) { return "invalid" }
+        } else {
+            while i < text.len() && text.byte(i) != 44 {
+                field.push_byte(text.byte(i))
+                i += 1
+            }
+        }
+        let raw = field.to_str() ?? ""
+        let value = search_text(raw.trim(),false)
+        if value == "" || tags.contains(value) { continue }
+        tags.push(move value)
+    }
+    std.json.encode(tags)
+}
+
+test "quoted CSV values and upload size thresholds" {
+    assert canonical_tags("cat, CAT, \"berlin, germany\"") == "[\"cat\",\"berlin, germany\"]"
+    assert canonical_tags("\"open") == "invalid"
+    assert file_error("image/gif","26214400") == "ok"
+    assert file_error("image/gif","26214401") != "ok"
+    assert file_error("video/mp4","104857600") == "ok"
+}
+
+// Keep the editable CSV (including unfinished quotes) separate from the
+// normalized chips. Only an explicit chip removal rewrites the input.
+priv fn tag_chips(args:Vec<str>) -> str {
+    let values:Vec<str> = std.json.decode(canonical_tags(args[1])) ?? return "invalid"
+    if args.len()==2 {return std.json.encode(values)}
+    let keep:Vec<str> = []
+    for value in values {if value!=args[2] {keep.push(value.clone())}}
+    csv_tags(keep)
+}
+
+test "draft chips remove one normalized tag and preserve quoted commas" {
+    assert tag_chips(["chips","cat, CAT, \"a,b\"","cat"])=="\"a,b\""
+    assert tag_chips(["chips","\"open"])=="invalid"
+}

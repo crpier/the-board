@@ -1,0 +1,184 @@
+namespace board_blood
+
+// Each tab owns one value. A visit can contain many reads; finishing a
+// superseded read must not release a newer visit's navigation lock.
+@derive(std.Json)
+priv struct Application {
+    priv visit: u64,
+    priv generation: u64,
+    priv pages: u64,
+    priv writes: u64,
+    priv mounting: bool,
+    priv paging: bool,
+    priv checking: bool,
+    priv loaded: bool,
+    priv account: str,
+    priv role: u64,
+    priv busy: bool,
+}
+
+priv fn initial_application() -> Application {
+    Application {visit:0,generation:0,pages:1,writes:0,mounting:false,
+        paging:false,checking:false,loaded:false,account:"",role:0,busy:false}
+}
+
+@derive(std.Json)
+priv struct Transition { priv state: Application, priv effect: str }
+
+priv fn application(args:Vec<str>) -> str {
+    if args.len()!=6 {return "invalid"}
+    let event=args[1]
+    let state:Application=if event=="init" {initial_application()} else {
+        std.json.decode(args[2]) ?? return "invalid"
+    }
+    let visit=std.num.parse_u64(args[3]) ?? return "invalid"
+    let effect="ok"
+    if visit!=state.visit {effect="ignore"}
+    else {
+        match event {
+            "init"=>(),
+            "navigate"=>{
+                state.visit+=1
+                state.mounting=true
+                state.paging=false
+                state.checking=false
+                state.loaded=false
+                state.writes=0
+                state.pages=1
+            },
+            "mounted"=>{state.mounting=false},
+            "read"=>{state.generation+=1;state.paging=false},
+            "read-error"=>{
+                effect=if args[4]!="${state.generation}" {"ignore"}
+                    else if args[5]!="true" && !state.loaded {"retry"}
+                    else {"report"}
+            },
+            "refresh-ready"=>{
+                // Pagination can finish during a refresh, leaving the page
+                // idle again but deeper than the snapshot we just read.
+                effect=if args[4]=="${state.generation}:${state.pages}" && refresh_mode(state,args[5])=="content" {
+                    "replace"
+                } else {"ignore"}
+            },
+            "response" | "background-response"=>{
+                effect=match args[4] {
+                    "401"=>"signin","404"=>"missing",
+                    "400"=>if args[5]=="search" {"invalid-search"} else {"error"},
+                    "200"=>"render",_=>"error",
+                }
+                // A delete, edit or page append may have started since the
+                // refresh began. Keep the mounted state until that work ends.
+                // Still read identity on success and honor session revocation.
+                if event=="background-response" && effect!="signin" && effect!="render" &&
+                    refresh_mode(state,args[5])!="content" {effect="ignore"}
+                if effect=="signin" || effect=="missing" {
+                    state.loaded=false
+                    state.pages=1
+                }
+                // A missing page says nothing about who owns retained files.
+                // Keep their owner until a fresh viewer read can compare it.
+                if effect=="signin" {
+                    state.account=""
+                    state.role=0
+                }
+            },
+            "viewer" | "render"=>{
+                state.account=args[4].clone()
+                state.role=std.num.parse_u64(args[5]) ?? return "invalid"
+                state.loaded=event=="render"
+                state.pages=1
+            },
+            "append"=>{state.pages+=1},
+            "page-start"=>{
+                if state.paging || state.busy {effect="ignore"} else {state.paging=true}
+            },
+            "page-end"=>{if args[4]=="${state.generation}" {state.paging=false}},
+            "write"=>{state.writes+=1},
+            "restore-start"=>{
+                if state.busy || state.paging || state.account=="" || state.account!=args[4] || args[5]=="true" {
+                    effect="ignore"
+                } else {state.writes+=1}
+            },
+            "written"=>{if state.writes>0 {state.writes-=1}},
+            "feedback"=>{
+                effect=if !state.loaded || state.account!=args[4] {"ignore"}
+                    else {"page"}
+            },
+            "refresh" | "activity"=>{
+                effect=refresh_mode(state,args[4])
+                if event=="refresh" {
+                    if state.checking {effect="wait"}
+                    else if effect!="wait" {state.checking=true}
+                }
+            },
+            "viewer-response"=>{
+                effect=if args[4]!="${state.generation}" || refresh_mode(state,args[5])=="wait" {
+                    "ignore"
+                } else {"secondary"}
+            },
+            "refreshed"=>{state.checking=false},
+            _=>return "invalid",
+        }
+    }
+    state.busy=state.mounting || state.writes>0
+    std.json.encode(Transition {state,effect})
+}
+
+test "a late read cannot replace appended posts or offer retry for a newer visit" {
+    let state=initial_application()
+    let args:Vec<str> = ["app","read-error",std.json.encode(state),"0","0","false"]
+    let retry:Transition=std.json.decode(application(args))?
+    assert retry.effect=="retry"
+    state.generation=1
+    args[2]=std.json.encode(state)
+    let late:Transition=std.json.decode(application(args))?
+    assert late.effect=="ignore"
+    state.loaded=true
+    args[1]="refresh-ready"
+    args[4]="1:1"
+    args[5]=std.json.encode(Activity {visible:true,refresh:true,retained:false,transferring:false,
+        navigating:false,interacting:false,playing:false,typing:false})
+    args[2]=std.json.encode(state)
+    let current:Transition=std.json.decode(application(args))?
+    assert current.effect=="replace"
+    state.pages=2
+    args[2]=std.json.encode(state)
+    let deeper:Transition=std.json.decode(application(args))?
+    assert deeper.effect=="ignore"
+}
+
+test "undo belongs to the deleting account and waits for active transfers" {
+    let args: Vec<str> = std.json.decode(r#"["app","restore-start","","0","owner","false"]"#)?
+    let state=initial_application()
+    state.account="other"
+    args[2]=std.json.encode(state)
+    let changed:Transition=std.json.decode(application(args))?
+    assert changed.effect=="ignore" && !changed.state.busy
+    state.account="owner"
+    args[2]=std.json.encode(state)
+    args[5]="true"
+    let busy:Transition=std.json.decode(application(args))?
+    assert busy.effect=="ignore"
+    args[5]="false"
+    let start:Transition=std.json.decode(application(args))?
+    assert start.effect=="ok" && start.state.writes==1 && start.state.busy
+}
+
+test "late completions cannot unlock a later visit or a concurrent write" {
+    let args: Vec<str> = std.json.decode(r#"["app","navigate","","0","",""]"#)?
+    args[2]=std.json.encode(initial_application())
+    let first:Transition=std.json.decode(application(args))?
+    assert first.state.visit==1 && first.state.busy
+    args[2]=std.json.encode(first.state)
+    args[1]="mounted"
+    let stale:Transition=std.json.decode(application(args))?
+    assert stale.effect=="ignore" && stale.state.mounting
+    args[3]="1"
+    for event in ["mounted","write","write","written"] {
+        args[1]=event.clone()
+        let next:Transition=std.json.decode(application(args))?
+        args[2]=std.json.encode(next.state)
+    }
+    let state:Application=std.json.decode(args[2])?
+    assert state.busy && state.writes==1 && !state.mounting
+}

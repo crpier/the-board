@@ -1,0 +1,1236 @@
+/* Native modals keep focus, scrolling and the dismissal gesture local. */
+.post-editor:is(#post-details, #crop) {
+  --edge: clamp(14px, 3vw, 24px);
+  box-sizing: border-box;
+  width: min(100% - 24px, 30rem);
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  overscroll-behavior: contain;
+  border: 1px solid #454d58;
+  border-radius: 20px;
+  padding: var(--edge);
+  background: #1b1e24;
+  box-shadow: 0 24px 80px #0008;
+  color: #f3f5f6;
+  font:
+    400 0.875rem/1.45 Inter,
+    sans-serif;
+  overflow-wrap: anywhere;
+}
+.post-editor::backdrop {
+  background: #07090dd9;
+}
+.post-editor:is(#post-details, #crop) h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font:
+    700 1.25rem/1.35 Inter,
+    sans-serif;
+  letter-spacing: -0.035em;
+  margin: 0;
+  outline: none;
+}
+.post-editor svg {
+  width: 21px;
+  height: 21px;
+  color: var(--mint);
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.9;
+}
+.post-editor p {
+  color: var(--muted);
+  margin: 0;
+}
+.post-editor [role="status"] {
+  font-size: 0.8125rem;
+}
+.post-editor:is([data-state="error"], [data-state="stale"], [data-state="dirty"]) [role="status"] {
+  color: #ffd090;
+}
+.post-editor:is([data-state="loading"], [data-state="saving"], [data-state="uploading"])
+  [role="status"]::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  vertical-align: -2px;
+  border: 2px solid #8ceac550;
+  border-top-color: var(--mint);
+  border-radius: 50%;
+}
+.post-editor:is(#post-details, #crop) :is(input, select) {
+  box-sizing: border-box;
+  font:
+    400 1rem/1.4 Inter,
+    sans-serif;
+  color: inherit;
+  padding: 9px 12px;
+  min-width: 0;
+  min-height: 44px;
+  background: #12151a;
+  border: 1px solid #535c68;
+  border-radius: 10px;
+}
+.post-editor:is(#post-details, #crop) input[aria-invalid="true"] {
+  border-color: #ffbe7b;
+}
+.post-editor:is(#post-details, #crop) button:where([value]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid #505967;
+  color: inherit;
+  background: #262b33;
+  font:
+    600 0.875rem/1.2 Inter,
+    sans-serif;
+}
+.post-editor:is(#post-details, #crop)
+  button:is(
+    [value="save"],
+    [value="review"],
+    [value="keep"],
+    [value="mine"],
+    [value="reload"],
+    [aria-pressed="true"]
+  ) {
+  background: var(--mint);
+  color: #101714;
+  border-color: transparent;
+}
+.post-editor:is(#post-details, #crop) button[value="cancel"] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+.post-editor:is(#post-details, #crop) button:is(:disabled, [aria-disabled="true"]) {
+  opacity: 0.55;
+}
+.post-editor:is(#post-details, #crop) button[value]:enabled:not([aria-disabled="true"]):hover {
+  filter: brightness(1.11);
+  border-color: #ffffff77;
+}
+.post-editor:is(#post-details, #crop) :is(button, input, summary, select, #viewport):focus-visible,
+.post-editor:is(#post-details, #crop) input:focus {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+.post-editor .edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* The draft stays mounted, including the native selection and undo stack. */
+#post-details[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 22px;
+}
+#post-details form,
+#post-details #discard-edit {
+  grid-area: 2/1;
+  display: grid;
+  gap: 16px;
+}
+#post-details.post-editor form[inert] {
+  visibility: hidden;
+}
+#post-details fieldset {
+  grid-area: 1/1;
+  border: 0;
+  padding: 0;
+  gap: 16px;
+}
+#post-details [role="status"] {
+  grid-area: 2/1;
+  min-height: 2.9em;
+}
+#post-details [value="save"] {
+  width: 100%;
+}
+#post-details :is(#conflicts, #discard-edit) strong {
+  font-weight: 600;
+  font-size: 1rem;
+  outline: none;
+}
+#post-details #discard-edit {
+  grid-template-rows: auto auto 1fr auto;
+}
+#post-details #discard-title {
+  font-size: 1.25rem;
+}
+#post-details button[value="discard"] {
+  background: #3e252a;
+  border-color: #804447;
+  color: #ffbbb4;
+}
+#post-details #conflicts {
+  display: grid;
+  gap: 10px;
+  grid-area: 1/1/-1/-1;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+}
+#post-details form {
+  grid-template-rows: auto auto auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+#post-details form > .edit-actions {
+  grid-area: 3/1;
+}
+#post-details .comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  overflow: auto;
+  max-height: max(8rem, 100dvh - 14rem);
+  scrollbar-width: thin;
+  scrollbar-color: #8995a2 #12151a;
+  font-size: 0.8125rem;
+}
+#post-details .comparison div {
+  display: contents;
+}
+#post-details .comparison span {
+  grid-row: 1;
+  position: sticky;
+  top: 0;
+  padding: 3px 4px;
+  background: #1b1e24;
+}
+#post-details .comparison bdi {
+  grid-row: 2;
+}
+#post-details .comparison span {
+  color: var(--mint);
+  font-weight: 600;
+}
+#post-details .comparison bdi {
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: #12151a;
+}
+#post-details #conflicts p {
+  font-size: 0.8125rem;
+}
+#post-details #conflicts bdi {
+  display: block;
+  color: var(--ink);
+}
+#post-details:has(#conflicts:not([hidden])) :is([role="status"], [value="save"], fieldset) {
+  visibility: hidden;
+}
+
+#post-details [value="cancel"] {
+  position: absolute;
+  top: calc(var(--edge) - 8px);
+  right: var(--edge);
+  pointer-events: auto;
+}
+#post-details:has(#conflicts:not([hidden])) .edit-actions:has([value="cancel"]) {
+  pointer-events: none;
+}
+
+#post-details .comparison bdi.changed {
+  color: var(--mint);
+  font-weight: 600;
+}
+
+/* A stable picture well and action row, including review and pending saves. */
+#crop.post-editor {
+  width: min(100% - 24px, 64rem);
+  --well: clamp(23rem, 100dvh - 15rem, 35rem);
+  --side: 15rem;
+}
+#crop[open],
+#crop section {
+  display: grid;
+  row-gap: 16px;
+  align-items: center;
+}
+#crop .tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  position: absolute;
+  right: var(--edge);
+  top: calc(var(--edge) - 8px);
+}
+#crop .tools button[value] {
+  font-size: 0.8125rem;
+  padding-inline: 10px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+#crop .tools button[aria-pressed="true"] {
+  background: #243d36;
+  color: var(--mint);
+}
+#crop .tools svg {
+  color: inherit;
+  width: 17px;
+  height: 17px;
+}
+#crop output {
+  font-size: 0.8125rem;
+  color: var(--mint);
+  font-variant-numeric: tabular-nums;
+}
+#crop.post-editor :where(#viewport, .crop-proof) {
+  height: var(--well);
+  margin: 0;
+  background: #0f1115;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 1px #ffffff12;
+  user-select: none;
+  overflow-anchor: none;
+}
+#crop #viewport {
+  scrollbar-width: thin;
+  scrollbar-color: #555e68 transparent;
+}
+#crop #surface {
+  margin: 24px auto;
+  top: max(0px, (var(--well) - 48px - var(--picture-height)) / 2);
+}
+#crop #viewport.pan-view {
+  cursor: grab;
+}
+#crop #viewport.pan-view:active {
+  cursor: grabbing;
+}
+#crop .crop-settings {
+  display: grid;
+  align-self: start;
+  gap: 14px;
+}
+#crop label {
+  font:
+    600 0.8125rem/1.35 Inter,
+    sans-serif;
+  display: grid;
+  gap: 5px;
+  color: #d4d8df;
+}
+#crop summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+#crop summary::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+#crop details[open] summary::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+#crop .coordinates {
+  margin: 0 0 12px;
+  gap: 10px;
+}
+#crop input {
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
+}
+#crop input::-webkit-inner-spin-button {
+  appearance: none;
+}
+#crop [value="apply"] {
+  width: 100%;
+}
+#crop #crop-help {
+  font-size: 0.8125rem;
+}
+#crop .edit-actions {
+  grid-column: 1/-1;
+  min-height: 44px;
+}
+#crop [role="status"] {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  font-variant-numeric: tabular-nums;
+}
+#crop .edit-actions button {
+  min-width: 116px;
+}
+#crop .crop-proof {
+  display: grid;
+  place-items: center;
+}
+#crop .crop-proof canvas {
+  width: 100%;
+  height: 100%;
+  max-height: var(--well);
+  border-radius: 12px;
+}
+#crop .crop-settings strong {
+  color: var(--mint);
+  font-size: 1rem;
+}
+
+#crop-map {
+  position: absolute;
+  top: calc(var(--edge) - 5px);
+  left: calc(var(--edge) + 154px);
+  overflow: hidden;
+  pointer-events: none;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px #9998;
+}
+#crop-map img {
+  width: auto;
+  height: auto;
+  max-height: 38px;
+  max-width: 60px;
+  margin: 0;
+}
+#crop-map i {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--mint);
+  box-shadow: 0 0 0 90px #0009;
+}
+
+/* Larger hit regions than the actual handles. No interpolation of pixel geometry. */
+#crop #selection {
+  outline: 2px solid var(--mint);
+  box-shadow: 0 0 0 100vmax #040608ad;
+}
+#crop #selection:focus-visible {
+  outline-color: white;
+}
+#crop #selection::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  background:
+    linear-gradient(to right, transparent calc(100% - 1px), #ffffff99 0) 0 0 / calc(100% / 3) 100%,
+    linear-gradient(to bottom, transparent calc(100% - 1px), #ffffff99 0) 0 0 / 100% calc(100% / 3);
+}
+#crop #selection:is(.dragging, :focus-within):not([inert])::before {
+  opacity: 1;
+}
+#crop #selection button {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  outline: 0;
+  scale: 1;
+}
+#crop #selection :is([data-grip="nw"], [data-grip="se"]) {
+  cursor: nwse-resize;
+}
+#crop #selection :is([data-grip="ne"], [data-grip="sw"]) {
+  cursor: nesw-resize;
+}
+#crop #selection button::after {
+  content: "";
+  width: 12px;
+  height: 12px;
+  border-radius: 4px;
+  background: var(--mint);
+  box-shadow:
+    0 0 0 1px #0f1416,
+    0 1px 5px #0008;
+}
+#crop #selection :is([data-grip="n"], [data-grip="s"])::after {
+  width: 22px;
+  height: 7px;
+}
+#crop #selection :is([data-grip="w"], [data-grip="e"])::after {
+  width: 7px;
+  height: 22px;
+}
+#crop #selection button:is(:hover, :focus)::after {
+  background: white;
+  scale: 1.18;
+  box-shadow:
+    0 0 0 2px #121418,
+    0 0 0 4px var(--mint);
+}
+#crop #selection[inert] button {
+  visibility: hidden;
+}
+
+@media (min-width: 801px) {
+  #crop[open] {
+    grid-template-columns: minmax(0, 1fr) auto var(--side);
+    column-gap: 8px;
+  }
+  #crop section {
+    display: contents;
+  }
+  #crop h2 {
+    grid-column: 1/-1;
+  }
+  #crop :is(#viewport, .crop-proof) {
+    grid-column: 1/3;
+    margin-right: 16px;
+  }
+  #crop .edit-actions {
+    grid-area: 3/3;
+  }
+  #crop [role="status"] {
+    grid-area: 3/1;
+  }
+  #crop [value="cancel"] {
+    grid-area: 3/2;
+  }
+}
+@media (max-width: 800px) {
+  #crop-map {
+    top: calc(var(--edge) + 4px);
+    left: calc(var(--edge) + 108px);
+  }
+  #crop-map img {
+    max-width: 66px;
+    max-height: 40px;
+  }
+
+  #crop.post-editor {
+    --well: clamp(150px, 100dvh - 482px, 440px);
+    width: min(100% - 12px, 36rem);
+    padding: 12px;
+    --edge: 12px;
+  }
+  #crop[open],
+  #crop section {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  #crop h2 {
+    min-height: 44px;
+  }
+  #crop .tools {
+    background: #12151a;
+    border-radius: 10px;
+    position: static;
+    gap: 0;
+    justify-content: space-between;
+  }
+  #crop .tools button[value] {
+    padding-inline: 6px;
+    gap: 4px;
+  }
+  #crop .crop-settings {
+    gap: 4px;
+  }
+  #crop .crop-settings > label {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  #crop select {
+    min-width: 50%;
+  }
+  #crop .coordinates {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  #crop.post-editor input {
+    padding-inline: 6px;
+  }
+  #crop h2 svg,
+  #crop #crop-help,
+  #crop .tools button svg {
+    display: none;
+  }
+  #crop .tools button[value="out"] {
+    min-width: 44px;
+  }
+
+  #crop [value="cancel"] {
+    position: absolute;
+    right: var(--edge);
+    top: var(--edge);
+  }
+  #crop [role="status"],
+  #crop #bounds {
+    min-height: 38px;
+  }
+  #crop #bounds {
+    display: flex;
+    align-items: center;
+    margin-bottom: 8px;
+  }
+  #crop:has(details[open]):has(section:first-of-type:not([hidden])) [role="status"] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  #crop:has(#selection :focus-visible) #bounds::after {
+    content: "Arrows 1 px · Shift 10 px";
+    margin-left: 6px;
+    text-wrap: balance;
+  }
+  #crop section:last-of-type {
+    display: contents;
+  }
+  #crop section:last-of-type .edit-actions {
+    grid-area: 5/1;
+  }
+  #crop:has(section:last-of-type:not([hidden])) [role="status"] {
+    grid-area: 4/1;
+  }
+  #crop[data-state="uploading"] [value="cancel"] {
+    position: static;
+    grid-area: 5/1;
+    justify-self: start;
+    z-index: 1;
+    width: calc(50% - 4px);
+  }
+  #crop[data-state="uploading"] [value="adjust"] {
+    visibility: hidden;
+  }
+
+  #crop.post-editor section:last-of-type .crop-proof {
+    grid-area: 2/1;
+  }
+  #crop section:last-of-type .crop-settings {
+    grid-area: 3/1;
+  }
+  #crop .edit-actions button {
+    flex: 1;
+    min-width: 0;
+  }
+  #crop section:last-of-type .crop-settings {
+    padding-block: 20px;
+    gap: 8px;
+    min-height: 111px;
+    align-content: center;
+  }
+  #crop.post-editor section:last-of-type .crop-proof {
+    height: calc(var(--well) + 112px);
+  }
+  #crop section:last-of-type canvas {
+    max-height: calc(var(--well) + 112px);
+  }
+  #crop output {
+    position: absolute;
+    right: calc(var(--edge) + 85px);
+    top: calc(var(--edge) + 13px);
+  }
+}
+@media (max-width: 370px) {
+  #crop output {
+    font-size: 0.6875rem;
+    right: 92px;
+  }
+  #crop h2 span {
+    font-size: 1rem;
+  }
+  #crop h2 svg {
+    display: none;
+  }
+  #post-details .edit-actions button[value] {
+    font-size: 0.8125rem;
+    padding-inline: 8px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .post-editor[open] {
+    animation: edit-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .post-editor[open]::backdrop {
+    animation: edit-dim 130ms ease-out;
+  }
+  .post-editor :is(#discard-edit, #conflicts) {
+    animation: edit-in 150ms ease-out;
+  }
+  .post-editor [role="status"]::before {
+    animation: edit-spin 0.8s linear infinite;
+  }
+  #crop #selection::before {
+    transition: opacity 120ms ease-out;
+  }
+  #crop #selection button::after {
+    transition:
+      scale 120ms ease-out,
+      box-shadow 120ms ease-out;
+  }
+}
+@keyframes edit-in {
+  from {
+    opacity: 0.94;
+    translate: 0 6px;
+  }
+}
+@keyframes edit-dim {
+  from {
+    opacity: 0.5;
+  }
+}
+@keyframes edit-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@media (max-width: 389px) {
+  #crop-map {
+    top: 19px;
+    left: 101px;
+  }
+  #crop-map img {
+    max-width: 42px;
+    max-height: 32px;
+  }
+  #crop:not(.zoom-limit) output::before {
+    content: none;
+  }
+  #crop.zoom-limit output {
+    font-size: 0.625rem;
+    right: 80px;
+  }
+  #crop .tools button[value="pan"] {
+    margin-right: 3px;
+  }
+}
+@media (max-height: 630px) and (max-width: 800px) {
+  #crop.post-editor {
+    --well: clamp(162px, 100dvh - 410px, 185px);
+  }
+  #crop[open],
+  #crop section {
+    row-gap: 4px;
+  }
+  #crop #bounds {
+    margin-bottom: 4px;
+  }
+  #crop .coordinates {
+    margin-bottom: 4px;
+  }
+  #crop section:last-of-type .crop-settings {
+    padding-block: 18px;
+  }
+  #crop.post-editor section:last-of-type .crop-proof {
+    height: calc(var(--well) + 108px);
+  }
+}
+
+#post-details:is([data-state="loading"], [data-state="unavailable"]) input::placeholder {
+  color: transparent;
+}
+#post-details[data-state="unavailable"] [role="status"] {
+  color: #ffd090;
+}
+#post-details #discard-edit .edit-actions {
+  gap: 14px;
+}
+#post-details button[value="reload"] {
+  width: 100%;
+}
+#crop .crop-proof {
+  overflow: hidden;
+}
+#crop #bounds {
+  font-size: 0.8125rem;
+}
+#crop:is([data-state="error"], [data-state="dirty"]) #bounds {
+  color: #ffd090;
+}
+#crop:not(.zoom-limit) output::before {
+  content: "View ";
+}
+#crop #viewport.pan-view {
+  box-shadow: inset 0 0 0 2px var(--mint);
+}
+#crop .tools [aria-pressed="true"] {
+  outline: 1px solid var(--mint);
+}
+#crop .tools button[value="out"] {
+  white-space: nowrap;
+}
+@media (min-width: 801px) {
+  #crop #bounds {
+    display: flex;
+    align-items: center;
+    min-height: 38px;
+    margin-bottom: 8px;
+  }
+  #crop:not([data-state="dirty"], [data-state="error"], [data-state="loading"]) #bounds {
+    visibility: hidden;
+  }
+  #crop #crop-help {
+    margin-top: -2px;
+  }
+  #crop .crop-settings {
+    gap: 6px;
+  }
+  #crop .coordinates {
+    margin-bottom: 0;
+  }
+  #crop:has(details[open]):has(section:first-of-type:not([hidden])):is(
+      [data-state="dirty"],
+      [data-state="error"],
+      [data-state="loading"]
+    )
+    [role="status"] {
+    clip-path: inset(50%);
+  }
+}
+@media (min-width: 801px) and (max-width: 950px) {
+  #crop .tools svg {
+    display: none;
+  }
+}
+@media (max-width: 370px) {
+  #crop .tools button[value] {
+    font-size: 0.75rem;
+    padding-inline: 4px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #post-details[data-state="loading"] [role="status"]::before {
+    animation:
+      edit-spin 0.8s linear infinite,
+      edit-show 0.12s 0.12s backwards;
+  }
+}
+@keyframes edit-show {
+  from {
+    opacity: 0;
+  }
+}
+
+#post-details:is([data-state="loading"], [data-state="unavailable"]) input:disabled {
+  background-image: linear-gradient(90deg, #363c45, #2b3038);
+  background-size: 35% 9px;
+  background-repeat: no-repeat;
+  background-position: 12px center;
+}
+#crop.post-editor input[aria-invalid="true"]:not(.bound-limit) {
+  border-color: #535c68;
+}
+#crop-map b {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px dashed white;
+  box-shadow:
+    0 0 0 1px #000b,
+    inset 0 0 0 1px #000b;
+}
+#crop:has(.pan-view):not(.zoom-limit) #crop-map {
+  transform-origin: left center;
+  scale: 1.24;
+}
+@media (max-width: 800px) {
+  #crop.post-editor:has(details:not([open])) {
+    --well: clamp(170px, 100dvh - 334px, 580px);
+  }
+  #crop.post-editor:has(section:last-of-type:not([hidden])) {
+    --well: clamp(112px, 100dvh - 482px, 440px);
+  }
+  #crop:has(.pan-view):not(.zoom-limit) #crop-map {
+    scale: 1.12;
+  }
+}
+@media (max-height: 630px) and (max-width: 800px) {
+  #crop.post-editor:has(section:last-of-type:not([hidden])) {
+    --well: clamp(112px, 100dvh - 447px, 185px);
+  }
+}
+#post-details[data-state="loading"] [name="title"]:disabled {
+  background-size: 62% 9px;
+}
+#post-details[data-state="saving"] fieldset {
+  opacity: 0.72;
+}
+#post-details[data-state="unavailable"] fieldset {
+  opacity: 0.38;
+}
+#post-details[data-state="unavailable"] [role="status"] {
+  font-weight: 600;
+}
+#post-details #conflicts .edit-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+#post-details #conflicts button {
+  height: 100%;
+  padding-inline: 6px;
+}
+#post-details #discard-edit dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: center;
+  align-self: center;
+  gap: 8px 16px;
+  margin: 0;
+  padding: 14px;
+  border-radius: 10px;
+  background: #12151a;
+}
+#post-details #discard-edit dt {
+  color: var(--muted);
+}
+#post-details #discard-edit dd {
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Labels and emphasis change together. Interpolating mint and charcoal
+   through each other briefly makes the new label unreadable. */
+#crop.post-editor button:is([value="cancel"], [value="save"]) {
+  transition-property: scale;
+}
+#crop.post-editor #selection button:focus-visible {
+  outline-color: transparent;
+}
+#crop.post-editor[data-state="dirty"] button[value="apply"],
+#crop.post-editor[data-state="stale"] button[value="cancel"] {
+  background: var(--mint);
+  color: #101714;
+  border-color: transparent;
+}
+#crop[data-state="saving"] [value="cancel"],
+#crop[data-state="stale"] section:last-of-type .edit-actions {
+  visibility: hidden;
+}
+#crop:is([data-state="timeout"], [data-state="uncertain"]) [role="status"] {
+  color: #ffd090;
+}
+#crop #bounds {
+  text-wrap: balance;
+}
+#crop section:first-of-type .edit-actions [value="review"]:disabled {
+  background: #262b33;
+  color: #d4d8df;
+}
+@media (min-width: 801px) {
+  #crop:has(section:last-of-type:not([hidden])) [role="status"] {
+    grid-area: 2/3;
+    align-self: end;
+    margin-bottom: 8px;
+  }
+  #crop:has(section:last-of-type:not([hidden])) .crop-settings {
+    grid-area: 2/3;
+    align-self: end;
+    margin-bottom: 84px;
+    gap: 12px;
+  }
+  #crop[data-state="source-error"] .crop-settings {
+    grid-area: 2/3;
+  }
+  #crop[data-state="source-error"] [role="status"] {
+    grid-area: 2/3;
+    align-self: end;
+  }
+  #crop[data-state="source-error"] #crop-help {
+    visibility: hidden;
+  }
+  #crop[data-state="stale"] [value="cancel"] {
+    grid-area: 3/3;
+  }
+}
+@media (max-width: 800px) {
+  #crop[data-state="stale"] [value="cancel"] {
+    position: static;
+    grid-area: 5/1;
+  }
+  #crop [value="cancel"] {
+    white-space: nowrap;
+  }
+  #crop:has(#selection :focus-visible) #bounds {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+}
+/* Short landscape keeps the image and critical actions in view. Only the
+   optional coordinate controls scroll, not the entire workspace. */
+@media (min-width: 640px) and (max-height: 520px) {
+  #crop.post-editor[open] {
+    width: calc(100% - 18px);
+    --edge: 10px;
+    padding: var(--edge);
+    --well: max(156px, 100dvh - 150px);
+    grid-template-columns: minmax(0, 1fr) 264px;
+    gap: 8px 14px;
+  }
+  #crop.post-editor[open]:has(details),
+  #crop.post-editor[open]:has(section:last-of-type:not([hidden])) {
+    --well: max(156px, 100dvh - 150px);
+  }
+  #crop section {
+    display: contents;
+  }
+  #crop.post-editor h2 {
+    grid-area: 1/1;
+    min-height: 44px;
+    font-size: 1rem;
+  }
+  #crop .tools {
+    position: absolute;
+    top: 10px;
+    right: 82px;
+    gap: 0;
+  }
+  #crop .tools button[value] {
+    padding-inline: 6px;
+    font-size: 0.75rem;
+  }
+  #crop .tools svg,
+  #crop #crop-help {
+    display: none;
+  }
+  #crop .tools output {
+    position: static;
+    margin-left: 8px;
+    font-size: 0.75rem;
+  }
+  #crop-map {
+    top: 12px;
+    left: 122px;
+  }
+  #crop-map img {
+    max-width: 40px;
+    max-height: 32px;
+  }
+  #crop.post-editor #viewport,
+  #crop.post-editor section:last-of-type .crop-proof {
+    grid-area: 2/1;
+    height: var(--well);
+    margin: 0;
+  }
+  #crop.post-editor section:last-of-type .crop-proof canvas {
+    max-height: var(--well);
+  }
+  #crop.post-editor section .crop-settings {
+    grid-area: 2/2;
+    max-height: var(--well);
+    overflow: auto;
+    gap: 5px;
+    padding: 0 6px;
+  }
+  #crop .crop-settings > label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  #crop .coordinates {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    margin: 0;
+  }
+  #crop.post-editor input {
+    padding-inline: 4px;
+  }
+  #crop.post-editor section .edit-actions {
+    grid-area: 3/2;
+  }
+  #crop .edit-actions button {
+    flex: 1;
+    min-width: 0;
+  }
+  #crop.post-editor [value="cancel"] {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    padding-inline: 8px;
+  }
+  #crop.post-editor:is([data-state="stale"], [data-state="uploading"]) [value="cancel"] {
+    position: static;
+    grid-area: 3/2;
+  }
+  #crop.post-editor[data-state="uploading"] [value="cancel"] {
+    width: 130px;
+    justify-self: start;
+    z-index: 1;
+  }
+  #crop[data-state="uploading"] [value="adjust"] {
+    visibility: hidden;
+  }
+  #crop.post-editor[open]:has(section:last-of-type:not([hidden])) [role="status"],
+  #crop.post-editor[open] [role="status"] {
+    grid-area: 3/1;
+    margin: 0;
+  }
+  #crop:has(#selection :focus-visible) #bounds {
+    display: flex;
+    flex-direction: column;
+    align-items: start;
+    white-space: nowrap;
+  }
+  #crop:has(#selection :focus-visible) #bounds::after {
+    margin: 0;
+  }
+  #crop.post-editor #bounds {
+    margin: 0;
+    min-height: 38px;
+  }
+}
+
+@media (max-width: 639px) and (max-height: 630px) {
+  #crop details[open] {
+    position: relative;
+  }
+  #crop details[open] #bounds {
+    min-height: 44px;
+    margin: 0 118px 0 0;
+    font-size: 0.75rem;
+    line-height: 1.2;
+  }
+  #crop details[open] button[value="apply"] {
+    position: absolute;
+    bottom: 0;
+    right: 0;
+    width: 112px;
+    font-size: 0.75rem;
+    min-height: 44px;
+    padding: 4px;
+  }
+  #crop:has(#selection :focus-visible) #bounds {
+    display: flex;
+  }
+  #crop:has(#selection :focus-visible) #bounds::after {
+    display: none;
+  }
+}
+@media (max-height: 520px) {
+  #post-details.post-editor {
+    --edge: 14px;
+  }
+}
+
+#crop.post-editor[data-state="uploading"] button[value="cancel"] {
+  background: #2c333b;
+  border-color: #abb3ba;
+  color: #fff;
+}
+#crop:is([data-state="source-error"], [data-state="stale"]) :is([role="status"], #bounds) {
+  color: #ffd090;
+  font-weight: 600;
+}
+#crop[data-state="canceled"] [role="status"] {
+  color: var(--mint);
+}
+#crop section:last-of-type .crop-settings p:first-of-type {
+  color: #f3f5f6;
+  font-weight: 600;
+}
+#crop[data-state="stale"] section:last-of-type .crop-settings p {
+  display: none;
+}
+#post-details.post-editor button[value="save"]:disabled {
+  background: #2e353f;
+  color: #e3e7ed;
+  border-color: #505967;
+}
+@media (min-width: 640px) and (max-height: 520px) {
+  #post-details.post-editor {
+    width: min(100% - 24px, 38rem);
+  }
+  #post-details #conflicts {
+    gap: 6px;
+  }
+  #crop.post-editor section:last-of-type .crop-settings {
+    margin: 0;
+    align-self: center;
+  }
+}
+@media (min-width: 801px) {
+  #post-details .comparison {
+    font-size: 0.875rem;
+  }
+  #crop #crop-map img {
+    max-width: 84px;
+    max-height: 42px;
+  }
+}
+
+#crop button {
+  user-select: none;
+}
+#post-details [role="status"],
+#crop[data-state="uncertain"] [role="status"] {
+  text-wrap: balance;
+  align-content: center;
+}
+#crop[data-state="uncertain"] [role="status"] {
+  align-items: start;
+}
+#crop[data-recovery] .crop-settings strong {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+#crop:not([data-recovery]) .crop-uncertain,
+#crop[data-recovery] .crop-settings p:nth-of-type(2),
+#crop[data-recovery] [value="adjust"],
+#crop:not([data-recovery]) .crop-check,
+#crop[data-state="uploading"] [role="status"]:empty::before {
+  display: none;
+}
+
+#crop .crop-check {
+  display: grid;
+  place-items: center;
+  font-weight: 600;
+  font-size: 0.875rem;
+  border: 1px solid #67717e;
+  border-radius: 0.65rem;
+  min-height: 44px;
+  box-sizing: border-box;
+  min-width: 116px;
+  background: var(--mint);
+  color: #101714;
+  text-decoration: none;
+}
+#crop .crop-check:hover {
+  border-color: var(--mint);
+}
+#crop .crop-check:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+#crop[data-recovery] .crop-settings .crop-uncertain {
+  order: -1;
+  color: var(--ink);
+  font-weight: 600;
+}
+#crop[data-recovery] section:last-of-type .crop-settings p:first-of-type {
+  color: var(--muted);
+  font-weight: 400;
+}
+@media (max-width: 800px), (max-height: 520px) {
+  #crop .crop-check {
+    flex: 1;
+    padding-inline: 14px;
+    min-width: 0;
+  }
+}
+
+#crop.post-editor[data-recovery] button[value="save"] {
+  color: var(--ink);
+  background: #23272e;
+  border-color: #67717e;
+}
+#crop .crop-check[inert] {
+  opacity: 0.65;
+}

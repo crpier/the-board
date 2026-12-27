@@ -1,0 +1,185 @@
+namespace board_blood
+
+// Both R2 writes and offline inventory checks verify the exact object.
+// The host can skip hashing a missing or truncated response.
+priv fn stored_bytes(args:Vec<str>) -> str {
+    if args.len()!=5 || !valid_hash(args[1]) || args[2]!=args[3] ||
+        (std.num.parse_u64(args[2]) ?? 0)==0 {return "reject"}
+    if args[4]=="" {return "hash"}
+    if args[1]==args[4] {"verified"} else {"reject"}
+}
+
+test "verification requires both byte count and the expected digest" {
+    let hash="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let args:Vec<str> = ["stored-bytes",hash.clone(),"12","11",""]
+    assert stored_bytes(args)=="reject"
+    args[3]="12"
+    assert stored_bytes(args)=="hash"
+    args[4]="wrong"
+    assert stored_bytes(args)=="reject"
+    args[4]=hash
+    assert stored_bytes(args)=="verified"
+}
+
+// A repeat transfer must match the ticket before we touch storage. A failed
+// read never reaches the verification step and leaves the ticket intact.
+priv fn staged_object(args:Vec<str>) -> str {
+    if args.len()!=5 {return "conflict"}
+    let resume=args[1]=="restore"
+    if !resume && args[1]!="reuse" {return "conflict"}
+    if !resume && args[2]!="" && args[2]!=args[3] {return "conflict"}
+    if args[4]=="absent" {return if resume {"missing"} else {"continue"}}
+    if args[2]=="" {return "conflict"}
+    if args[4]=="read" {return "read"}
+    if args[4]!=args[2] {return "detach"}
+    if resume {"resume"} else {"staged"}
+}
+
+test "creator retries verify the existing object before reserving another transfer" {
+    let args: Vec<str> = ["staged-object","reuse","abc","different","read"]
+    assert staged_object(args)=="conflict"
+    args[3]="abc"
+    assert staged_object(args)=="read"
+    args[4]="abc"
+    assert staged_object(args)=="staged"
+    args[1]="restore"
+    assert staged_object(args)=="resume"
+    args[4]=""
+    assert staged_object(args)=="detach"
+    args[4]="absent"
+    assert staged_object(args)=="missing"
+    args[1]="reuse"
+    assert staged_object(args)=="continue"
+    args[3]="different"
+    assert staged_object(args)=="conflict"
+}
+
+@derive(std.Json)
+priv struct Throttle { priv seconds: str, priv error: str }
+
+priv fn throttle(deadline:str,clock:str) -> str {
+    let now=std.num.parse_u64(clock) ?? 0
+    let retry=std.num.parse_u64(deadline) ?? now
+    let seconds=if retry>now {1+(retry-now-1)/1000} else {1}
+    std.json.encode(Throttle {seconds:"$seconds",error:"Try again in ${seconds}s."})
+}
+
+test "quota retries round up and stay positive across a window boundary" {
+    let past:Throttle=std.json.decode(throttle("999","1000"))?
+    let exact:Throttle=std.json.decode(throttle("2000","1000"))?
+    let later:Throttle=std.json.decode(throttle("2001","1000"))?
+    assert past.seconds=="1" && exact.seconds=="1"
+    assert later.seconds=="2" && later.error=="Try again in 2s."
+}
+
+// The host supplies only the Worker-generated plan and validated form facts.
+// Each operation either continues to the next step or returns a response.
+@derive(std.Json)
+priv struct Transaction {
+    priv steps: Vec<str>,
+    priv conflict: Vec<str>,
+    priv success: str,
+    priv sql: str,
+}
+
+@derive(std.Json)
+priv struct UploadTarget { priv kind: str, priv key: str, priv still: bool, priv create: bool }
+
+// Only the host generates randomness and supplies bytes. Use the same
+// signature and still-image rules for a fresh file and a staged creator file.
+priv fn upload_target(args:Vec<str>) -> str {
+    if args.len()!=9 || args[8]=="" || !valid_submission(args[8]) {return "invalid"}
+    let plan:WritePlan=std.json.decode(args[1]) ?? return "invalid"
+    if !plan.upload {return "invalid"}
+    let error=file_error(args[2],args[3])
+    if error!="ok" {return error}
+    let kind=upload_kind(plan.operation,UploadHeader {mime:args[2].clone(),prefix:args[4].clone(),
+        name:args[5].clone(),visibility:args[6].clone()})
+    if kind=="invalid" || (args[7]=="true" && kind!="image") {return "invalid"}
+    let still=kind=="image" && (plan.still || args[7]=="true")
+    std.json.encode(UploadTarget {kind,key:"memes/${args[8]}",still,create:plan.create})
+}
+
+test "creator staging always requires a still even with optimization disabled" {
+    let input: Vec<str> = std.json.decode(r#"["write-plan","publish","publish","false","300"]"#)?
+    let args: Vec<str> = std.json.decode(r#"["upload-target","","image/png","100","89504e470d0a1a0a0000000d","","hidden","true","key"]"#)?
+    args[1]=write_plan(input)
+    let target:UploadTarget=std.json.decode(upload_target(args))?
+    assert target.still && target.create && target.key=="memes/key"
+    args[2]="image/gif"
+    args[4]="474946383961000000000000"
+    assert upload_target(args)=="invalid"
+    args[7]="false"
+    let motion:UploadTarget=std.json.decode(upload_target(args))?
+    assert !motion.still && motion.kind=="gif"
+}
+
+priv fn transaction(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let plan:WritePlan=std.json.decode(args[1]) ?? return "invalid"
+    let creator=args[2]=="true"
+    let resume=args[3]=="resume"
+    let receipt=plan.receipt!="" && args[4]=="true"
+    if (creator || resume) && !receipt {return "invalid"}
+    let steps: Vec<str> = []
+    let conflict: Vec<str> = []
+    // Never charge a second quota reservation for a confirmed retry.
+    if resume {
+        steps.push("accepted")
+        steps.push("restore")
+    }
+    if plan.upload {
+        steps.push("inspect")
+        if receipt {steps.push("receipt")}
+        if creator {steps.push("reuse")}
+    }
+    if plan.quota!="" {steps.push("reserve")}
+    if plan.upload {
+        steps.push("retire")
+        steps.push("store")
+        // Only a new, unreferenced object can be dropped on a lost race.
+        // Staged creator objects remain covered by delayed retirement.
+        if !creator {conflict.push("delete")}
+    }
+    steps.push("commit")
+    if plan.sql=="crop" {conflict.push("crop-receipt")}
+    if receipt {conflict.push("receipt")}
+    if creator {conflict.push("reuse")}
+    let success=if creator {"staged"} else if plan.sql=="crop-upload" {"submission"}
+        else if plan.processing {"processing"} else {"ready"}
+    let sql=if creator {"creator-store"} else if resume {"resume-${plan.sql}"} else {plan.sql.clone()}
+    std.json.encode(Transaction {steps,conflict,success,sql})
+}
+
+priv fn transaction_result(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let id=std.json.encode(args[2])
+    match args[1] {
+        "submission"=>"{\"submission\":${std.json.encode(args[3])}}",
+        "staged"=>"{\"staged\":true}",
+        "missing"=>"{\"missing\":true}",
+        "accepted"=>"{\"id\":$id}",
+        "ready"=>"{\"id\":$id,\"processing\":false}",
+        "processing"=>"{\"id\":$id,\"processing\":true}",
+        "expired"=>"410",
+        _=>"409",
+    }
+}
+
+test "creator staging and resumption never delete a referenced object" {
+    let request: Vec<str> = std.json.decode(r#"["write-plan","template","template","true","100"]"#)?
+    let args: Vec<str> = std.json.decode(r#"["transaction","","true","template","true"]"#)?
+    args[1]=write_plan(request)
+    let stage:Transaction=std.json.decode(transaction(args))?
+    assert std.json.encode(stage.steps)==r#"["inspect","receipt","reuse","reserve","retire","store","commit"]"#
+    assert stage.sql=="creator-store" && stage.success=="staged"
+    assert std.json.encode(stage.conflict)==r#"["receipt","reuse"]"#
+    request[1]="resume-template"
+    request[2]="resume"
+    args[1]=write_plan(request)
+    args[2]="false"
+    args[3]="resume"
+    let resume:Transaction=std.json.decode(transaction(args))?
+    assert std.json.encode(resume.steps)==r#"["accepted","restore","commit"]"#
+    assert resume.sql=="resume-template" && resume.success=="ready"
+}

@@ -1,0 +1,614 @@
+namespace board_blood
+
+priv const unconfirmed_save: str = "Save not confirmed. Retry or close and reload to check."
+
+priv fn editor_deadline(operation:str) -> str {
+    match operation {
+        "write" | "crop-upload"=>"30000",
+        "publish"=>"300000",
+        "source" | "details" | "template"=>"15000",
+        "tag-pause"=>"800",
+        "progress"=>"140",
+        _=>"0",
+    }
+}
+
+// A protected edit remembers only the first requested destination. Reloads
+// and cross-origin departures use the browser's native unload warning.
+priv fn editor_navigation(args:Vec<str>) -> str {
+    if args.len()!=6 || args[2]!="true" || args[3]!="true" || args[4]=="reload" {return "native"}
+    if args[1]=="wait" {return "block"}
+    if args[1]=="confirm" {return if args[5]=="true" {"block"} else {"ask"}}
+    "native"
+}
+
+test "dirty Back retains the first destination and submission locks until confirmation" {
+    let args: Vec<str> = std.json.decode(r#"["editor-navigation","confirm","true","true","traverse","false"]"#)?
+    assert editor_navigation(args)=="ask"
+    args[5]="true"
+    assert editor_navigation(args)=="block"
+    args[1]="wait"
+    assert editor_navigation(args)=="block"
+    args[4]="reload"
+    assert editor_navigation(args)=="native"
+}
+
+// Upload failures cannot commit a change. After submission, transport
+// errors and 5xx replies leave the outcome unknown for either editor.
+priv fn editor_failure(args:Vec<str>) -> str {
+    if args.len()!=5 {return "uncertain"}
+    let status=std.num.parse_u64(args[2]) ?? 0
+    if status==409 {return if args[1]=="details" {"conflict"} else {"stale"}}
+    if args[1]=="upload" {
+        if args[4]=="true" {return "canceled"}
+        if args[3]=="TimeoutError" {return "timeout"}
+        return "review"
+    }
+    if status==0 || status>=500 || status==408 {return "uncertain"}
+    "review"
+}
+
+test "unconfirmed edits lock the submitted snapshot but uploads remain adjustable" {
+    let args: Vec<str> = std.json.decode(r#"["editor-failure","details","503","Error","false"]"#)?
+    assert editor_failure(args)=="uncertain"
+    args[1]="upload"
+    assert editor_failure(args)=="review"
+    args[1]="crop"
+    args[2]="410"
+    assert editor_failure(args)=="review"
+    args[2]="409"
+    assert editor_failure(args)=="stale"
+}
+
+@derive(Copy,std.Json)
+priv struct ActionMenu { priv height: f64, priv right: f64, priv above: bool, priv offset:f64 }
+
+priv fn action_menu(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let top=std.num.parse_f64(args[1]) ?? 0.0
+    let bottom=std.num.parse_f64(args[2]) ?? 0.0
+    let right=std.num.parse_f64(args[3]) ?? 0.0
+    let viewport=std.num.parse_f64(args[4]) ?? 0.0
+    let above=top>viewport-bottom
+    // When neither side can fit the expanded report, allow the panel to
+    // overlap its trigger rather than hiding the submit or moderation rows.
+    let anchor=if above {viewport-top+4.0} else {bottom+4.0}
+    let offset=std.num.max(8.0,std.num.min(viewport-350.0,anchor))
+    let room=viewport-offset-8.0
+    std.json.encode(ActionMenu {above,offset,height:if room<44.0 {44.0} else {room},
+        right:if right<8.0 {8.0} else {right}})
+}
+
+test "post menus open on the roomier side of the trigger" {
+    let box:Vec<str> = ["action-menu","600","644","1","700"]
+    let above:ActionMenu=std.json.decode(action_menu(box))?
+    assert above.above && above.offset==104.0 && above.height==588.0 && above.right==8.0
+    box[1]="50"
+    box[2]="94"
+    let below:ActionMenu=std.json.decode(action_menu(box))?
+    assert !below.above && below.offset==98.0 && below.height==594.0
+    let landscape:ActionMenu=std.json.decode(action_menu(["action-menu","160","204","10","390"]))?
+    assert landscape.height==342.0 && landscape.offset==40.0
+}
+
+priv fn editor_exit(state:str) -> str {
+    match state {
+        "saving"=>"wait",
+        "changed" | "invalid"=>"confirm",
+        _=>"leave",
+    }
+}
+
+test "editor blocks departure only until confirmation expires" {
+    assert editor_exit("changed")=="confirm"
+    assert editor_exit("saving")=="wait"
+    assert editor_exit("unconfirmed")=="leave"
+}
+
+priv fn edit_dialog() -> str {
+    r#"<dialog id="post-details" class="post-editor" aria-labelledby="details-title">
+      <h2 id="details-title" tabindex="-1" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-6M17 3a2.8 2.8 0 0 1 4 4L12 16l-5 1 1-5zM15 5l4 4"/></svg>Edit details</h2>
+      <form><fieldset disabled>
+        <label>Title<input name="title" placeholder="Add a title"></label>
+        <label>Tags<input name="tags" placeholder="Comma-separated tags" aria-describedby="details-note"></label>
+      </fieldset>
+      <div id="conflicts" hidden>
+        <strong tabindex="-1" aria-describedby="compare-note">The saved details changed</strong>
+        <div class="comparison" tabindex="0">
+          <div><span>Latest</span><bdi></bdi></div>
+          <div><span>My edit</span><bdi class="changed"></bdi></div>
+        </div>
+        <p id="compare-note"></p>
+        <div class="edit-actions"><button type="button" value="latest">Use latest</button>
+          <button type="button" value="mine">Keep my changes</button></div>
+      </div>
+      <p role="status" id="details-note">Loading current details…</p>
+      <div class="edit-actions"><button type="button" value="cancel">Cancel</button>
+        <button type="button" value="reload" hidden>Try again</button><button value="save" disabled>Save</button></div>
+      </form>
+      <div hidden id="discard-edit" role="group" aria-labelledby="discard-title">
+        <strong id="discard-title">Discard your changes?</strong>
+        <p>Your edits to this post will be lost.</p>
+        <dl><dt>Title</dt><dd dir="auto"></dd><dt>Tags</dt><dd dir="auto"></dd></dl>
+        <div class="edit-actions"><button value="keep">Keep editing</button><button value="discard">Discard changes</button></div>
+      </div></dialog>"#
+}
+
+@derive(std.Json)
+priv struct Details { priv title: str, priv tags: str }
+
+@derive(std.Json)
+priv struct DetailPlan {
+    priv values: Details, priv field: str, priv exit: str, priv save: bool, priv invalid: bool, priv message: str,
+}
+
+// Compare all three versions. Only divergent edits to the same field need a
+// decision. Resolve title first; a second choice must not undo the first.
+priv fn detail_plan(original:Details, local:Details, latest:Details, action:str) -> DetailPlan {
+    let resolving=action=="conflict" || action=="latest" || action=="mine"
+    let title=local.title.trim()
+    let tags=canonical_tags(local.tags)
+    let original_tags=canonical_tags(original.tags)
+    let draft=local.clone()
+    let field=""
+    if resolving {
+        let saved_tags=canonical_tags(latest.tags)
+        if title==original.title || title==latest.title {draft.title=latest.title.clone()}
+        else if original.title!=latest.title {field="title"}
+        if tags==original_tags || tags==saved_tags {draft.tags=latest.tags.clone()}
+        else if original_tags!=saved_tags && field=="" {field="tags"}
+        if action=="latest" {
+            if field=="title" {draft.title=latest.title.clone()}
+            if field=="tags" {draft.tags=latest.tags.clone()}
+        }
+    }
+    let pending=action=="conflict" && field!=""
+    let base=if resolving && !pending {latest} else {original}
+    let invalid=tags=="invalid"
+    let changed=draft.title.trim()!=base.title || canonical_tags(draft.tags)!=canonical_tags(base.tags)
+    let state=if invalid {"invalid"} else if changed {"changed"} else {"same"}
+    let message=if pending {"Choose which $field to use. Review before saving."}
+        else if invalid && action!="typing" {"Add a closing quote to finish the tag."}
+        else if resolving && changed {"Your edits are ready to review."}
+        else if resolving {"Latest details loaded."}
+        else {r#"Quote tags that include commas: "red, blue"."#}
+    DetailPlan {values:draft,field,invalid:invalid && action!="typing",exit:editor_exit(state),save:changed && !invalid && !pending,message}
+}
+
+test "accepting a conflicting title keeps local tags and vice versa" {
+    let base=Details {title:"old",tags:"one"}
+    let local=Details {title:"draft",tags:"two"}
+    let latest=Details {title:"other",tags:"one"}
+    let title=detail_plan(base,local,latest,"latest")
+    assert title.field=="title" && title.values.title=="other" && title.values.tags=="two" && title.save
+    latest.title="old"
+    latest.tags="three"
+    let tags=detail_plan(base,local,latest,"latest")
+    assert tags.field=="tags" && tags.values.title=="draft" && tags.values.tags=="three" && tags.save
+    latest.tags="TWO, two"
+    let same=detail_plan(base,local,latest,"conflict")
+    assert same.field=="" && same.save
+}
+
+priv fn details_state(args: Vec<str>) -> str {
+    if args.len()!=8 {return "invalid"}
+    std.json.encode(detail_plan(
+        Details {title:args[2].clone(),tags:args[3].clone()},
+        Details {title:args[4].clone(),tags:args[5].clone()},
+        Details {title:args[6].clone(),tags:args[7].clone()},args[1]))
+}
+
+@derive(std.Json)
+priv struct DetailSave {
+    priv phase:str,
+    priv freeze:bool,
+    priv label:str,
+    priv cancel:str,
+    priv message:str,
+    priv exit:str,
+    priv submit:str,
+}
+
+// A rejected retry says nothing about whether the original request reached
+// storage. Only a conflict supplies a new base for editing.
+priv fn detail_save(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let phase=args[1]
+    let frozen=args[2]=="true"
+    if phase=="review" && frozen {phase="uncertain"}
+    let freeze=phase=="uncertain"
+    let submit=match phase {
+        "uncertain"=>"retry",
+        "edit" | "review" if args[3]=="true"=>"write",
+        _=>"ignore",
+    }
+    let exit=match phase {
+        "saving" | "loading" | "uncertain"=>editor_exit(phase),
+        _=>"draft",
+    }
+    std.json.encode(DetailSave {phase:phase.clone(),freeze,submit,exit,
+        label:if freeze {"Retry save"} else if phase=="saving" {"Saving…"} else {"Save"},
+        cancel:if freeze {"Close"} else {"Cancel"},
+        message:match phase {"saving"=>"Updating post details…","uncertain"=>unconfirmed_save,_=>""}})
+}
+
+test "details remain frozen after a rejected retry until conflict reconciliation" {
+    let args:Vec<str> = ["detail-save","review","true","true"]
+    let retry:DetailSave=std.json.decode(detail_save(args))?
+    assert retry.freeze && retry.submit=="retry" && retry.exit=="leave"
+    args[1]="conflict"
+    let conflict:DetailSave=std.json.decode(detail_save(args))?
+    assert !conflict.freeze && conflict.submit=="ignore" && conflict.exit=="draft"
+    args[1]="saving"
+    let saving:DetailSave=std.json.decode(detail_save(args))?
+    assert saving.submit=="ignore" && saving.exit=="wait"
+}
+
+test "keeping a title preserves concurrent tag changes even after CSV reformatting" {
+    let base=Details {title:"old",tags:"one, two"}
+    let draft=Details {title:"mine",tags:"\"one\",two"}
+    let latest=Details {title:"other",tags:"three"}
+    let plan=detail_plan(base,draft,latest,"mine")
+    assert plan.values.title=="mine" && plan.values.tags=="three" && plan.save
+    assert plan.exit=="confirm"
+}
+
+@derive(Copy, std.Json)
+priv struct Rect { priv left: u64, priv top: u64, priv width: u64, priv height: u64 }
+
+priv fn shift_edge(edge: u64, delta: i64, low: u64, high: u64) -> u64 {
+    let target=edge.to_i64()+delta
+    if target<low.to_i64() { return low }
+    bounded(target.to_u64(),high)
+}
+
+// Keep translation separate from each edge: rounding an unrelated resize
+// must not spend a partial move. Only rect ever reaches the pixel renderer.
+@derive(Copy,std.Json)
+priv struct CropCarry {
+    priv x:f64, priv y:f64, priv west:f64, priv east:f64, priv north:f64, priv south:f64, priv scale:f64,
+}
+
+@derive(std.Json)
+priv struct Adjustment { priv rect:Rect, priv carry:CropCarry }
+
+priv fn crop_pixel(value:f64) -> u64 {
+    // Stabilize exact half-pixel ties after scaling through a CSS viewport.
+    (value+0.500000001).to_u64()
+}
+
+priv fn slide(edge:u64,delta:f64,low:u64,high:u64,mut carry:f64) -> u64 {
+    let target=std.num.clamp(edge.to_f64()+carry+delta,low.to_f64(),high.to_f64())
+    let pixel=crop_pixel(target)
+    carry=target-pixel.to_f64()
+    pixel
+}
+
+// Each sample starts from the state at pointerdown, including its carry.
+priv fn adjust_rect(args: Vec<str>) -> str {
+    if args.len()!=9 { return "Invalid adjustment." }
+    let w=std.num.parse_u64(args[1]) ?? 0
+    let h=std.num.parse_u64(args[2]) ?? 0
+    let r: Rect=std.json.decode(args[3]) ?? return "No selection."
+    let carry:CropCarry=std.json.decode(args[8]) ?? CropCarry {x:0.0,y:0.0,west:0.0,east:0.0,north:0.0,south:0.0,scale:0.0}
+    let grip=args[4]
+    let dx=std.num.parse_f64(args[5]) ?? 0.0
+    let dy=std.num.parse_f64(args[6]) ?? 0.0
+    if args[0]=="crop-key" {
+        let step:f64=if args[6]=="true" {10.0} else {1.0}
+        match args[5] {
+            "ArrowLeft"=>{dx= -step}, "ArrowRight"=>{dx=step},
+            "ArrowUp"=>{dy= -step}, "ArrowDown"=>{dy=step},
+            _=>return "ignore",
+        }
+        if (grip=="e" || grip=="w") && dx==0.0 {return "ignore"}
+        if (grip=="n" || grip=="s") && dy==0.0 {return "ignore"}
+    }
+    if w>100000 || h>100000 || r.width==0 || r.height==0 || r.width>w || r.height>h || r.left>w-r.width || r.top>h-r.height { return "Invalid selection." }
+    if dx>100000.0 || dx< -100000.0 || dy>100000.0 || dy< -100000.0 { return "Invalid adjustment." }
+    if grip=="move" {
+        r.left=slide(r.left,dx,0,w-r.width,mut carry.x)
+        r.top=slide(r.top,dy,0,h-r.height,mut carry.y)
+        return std.json.encode(Adjustment {rect:r,carry})
+    }
+    let right=r.left+r.width
+    let bottom=r.top+r.height
+    let west=grip.contains("w")
+    let north=grip.contains("n")
+    let east=grip.contains("e")
+    let south=grip.contains("s")
+    let ratio:f64=match args[7] {
+        "square"=>1.0, "4:3"=>4.0/3.0, "16:9"=>16.0/9.0, "9:16"=>9.0/16.0, _=>0.0,
+    }
+    if ratio==0.0 {
+        if west { r.width=right-slide(r.left,dx,0,right-1,mut carry.west) }
+        if north { r.height=bottom-slide(r.top,dy,0,bottom-1,mut carry.north) }
+        if east { r.width=slide(right,dx,r.left+1,w,mut carry.east)-r.left }
+        if south { r.height=slide(bottom,dy,r.top+1,h,mut carry.south)-r.top }
+    } else {
+        // Both dimensions derive from one continuous long side. Blending by
+        // squared distance keeps near-vertical corner drags responsive.
+        let max_w=if west {right} else {w-r.left}
+        let max_h=if north {bottom} else {h-r.top}
+        let across=std.num.min(1.0,ratio)
+        let down=std.num.min(1.0,1.0/ratio)
+        let x=if west || east {dx*dx} else {0.0}
+        let y=if north || south {dy*dy} else {0.0}
+        if x+y>0.0 {
+            let horizontal=if west {-dx} else {dx}
+            let vertical=if north {-dy} else {dy}
+            let change=(horizontal*x/across+vertical*y/down)/(x+y)
+            let size=if ratio>=1.0 {r.width} else {r.height}
+            let limit=std.num.min(max_w.to_f64()/across,max_h.to_f64()/down)
+            let extent=std.num.clamp(size.to_f64()+carry.scale+change,1.0,limit)
+            carry.scale=extent-crop_pixel(extent).to_f64()
+            r.width=positive(crop_pixel(extent*across))
+            r.height=positive(crop_pixel(extent*down))
+        }
+    }
+    if west { r.left=right-r.width }
+    if north { r.top=bottom-r.height }
+    std.json.encode(Adjustment {rect:r,carry})
+}
+
+test "partial translations and edge resizes accumulate independently and reverse" {
+    let args:Vec<str> = ["adjust","512","512",r#"{"left":40,"top":40,"width":100,"height":100}"#,"move","0.3","0","Freeform","null"]
+    for delta in ["0.3","-0.3"] {
+        args[5]=delta.clone()
+        for grip in ["move","w","move","w"] {
+            args[4]=grip.clone()
+            let next:Adjustment=std.json.decode(adjust_rect(args))?
+            args[3]=std.json.encode(next.rect)
+            args[8]=std.json.encode(next.carry)
+        }
+        let rect:Rect=std.json.decode(args[3])?
+        if delta=="0.3" {assert rect.left==42 && rect.width==99}
+        else {assert rect.left==40 && rect.width==100}
+    }
+}
+
+test "portrait corner keys preserve the opposite corner and restore the exact pixels" {
+    let args:Vec<str> = ["crop-key","512","512",r#"{"left":40,"top":40,"width":90,"height":160}"#,"nw","ArrowUp","false","9:16","null"]
+    let larger:Adjustment=std.json.decode(adjust_rect(args))?
+    assert larger.rect.height==161 && larger.rect.width==91 && larger.rect.left==39 && larger.rect.top==39
+    args[3]=std.json.encode(larger.rect)
+    args[8]=std.json.encode(larger.carry)
+    args[5]="ArrowDown"
+    let restored:Adjustment=std.json.decode(adjust_rect(args))?
+    assert restored.rect.height==160 && restored.rect.width==90 && restored.rect.left==40 && restored.rect.top==40
+}
+
+test "opposite edge remains anchored for minimum size and preset resizes" {
+    let args: Vec<str> = std.json.decode(r#"["adjust","512","512","{\"left\":40,\"top\":40,\"width\":100,\"height\":100}","w","150","0","Freeform","null"]"#)?
+    let small:Adjustment=std.json.decode(adjust_rect(args))?
+    assert small.rect.left==139 && small.rect.width==1
+    args[4]="nw"
+    args[5]="-10"
+    args[7]="square"
+    let larger:Adjustment=std.json.decode(adjust_rect(args))?
+    assert larger.rect.left==30 && larger.rect.top==30 && larger.rect.width==110 && larger.rect.height==110
+}
+
+@derive(std.Json)
+priv struct CoordinateError { priv error: str, priv affected: Vec<str>, priv focus:str }
+
+priv fn coordinate_error(error:str, horizontal:bool, vertical:bool, focus:str) -> str {
+    let affected: Vec<str> = []
+    if horizontal {affected.push("left");affected.push("width")}
+    if vertical {affected.push("top");affected.push("height")}
+    std.json.encode(CoordinateError {error:error.clone(),affected,focus:focus.clone()})
+}
+
+// Coordinates are always measured in source pixels. The canvas preview and
+// final upload use the same validated rectangle, even after resizing the page.
+priv fn crop_rect(args: Vec<str>) -> str {
+    if args.len() != 8 { return coordinate_error("Incomplete selection.",true,true,"width") }
+    let w = std.num.parse_u64(args[1]) ?? 0
+    let h = std.num.parse_u64(args[2]) ?? 0
+    let x = std.num.parse_u64(args[3]) ?? w
+    let y = std.num.parse_u64(args[4]) ?? h
+    let width = std.num.parse_u64(args[5]) ?? 0
+    let height = std.num.parse_u64(args[6]) ?? 0
+    let horizontal=w>100000 || x>=w || width==0 || width>w-x
+    let vertical=h>100000 || y>=h || height==0 || height>h-y
+    if horizontal && vertical {return coordinate_error("Both coordinate pairs must fit inside the image.",true,true,"width")}
+    if horizontal {
+        let error=if x>=w {"Left must be less than $w px."} else {"At left $x, width must be 1–${w-x} px."}
+        return coordinate_error(error,true,false,if x>=w {"left"} else {"width"})
+    }
+    if vertical {
+        let error=if y>=h {"Top must be less than $h px."} else {"At top $y, height must be 1–${h-y} px."}
+        return coordinate_error(error,false,true,if y>=h {"top"} else {"height"})
+    }
+    let a: u64 = 0
+    let b: u64 = 1
+    match args[7] {
+        "square" => { a = 1 },
+        "4:3" => { a = 4; b = 3 },
+        "16:9" => { a = 16; b = 9 },
+        "9:16" => { a = 9; b = 16 },
+        _ => (),
+    }
+    if a != 0 {
+        if width*b > height*a { width = (height*a + b/2)/b }
+        else { height = (width*b + a/2)/a }
+    }
+    if width == 0 || height == 0 { return coordinate_error("Choose a larger selection for this ratio.",true,true,"width") }
+    std.json.encode(Rect { left:x, top:y, width, height })
+}
+
+priv fn crop_dialog() -> str {
+    r#"<dialog id="crop" class="post-editor" aria-labelledby="crop-title">
+        <h2 id="crop-title" tabindex="-1" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h2m5 0h7a2 2 0 0 1 2 2v7m0 5v2"/></svg><span>Edit image</span></h2>
+        <section>
+          <div class="tools"><button value="zoom"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg>Zoom in</button>
+          <button value="out" aria-label="Zoom out" title="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6"/></svg>Zoom out</button>
+          <button value="fit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5M7 9h10v6H7z"/></svg>Fit image</button>
+          <button value="pan" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v20M2 12h20M9 5l3-3 3 3m4 4 3 3-3 3M5 9l-3 3 3 3m4 4 3 3 3-3"/></svg>Pan view</button><output aria-label="View zoom"></output></div>
+          <div id="viewport" tabindex="0" aria-label="Crop workspace"><div id="surface">
+            <canvas aria-label="Image"></canvas>
+            <div id="selection" role="group" aria-label="Move crop" aria-describedby="crop-help" data-grip="move" tabindex="0">
+              <button aria-label="Resize top left" data-grip="nw"></button>
+              <button aria-label="Resize top" data-grip="n"></button>
+              <button aria-label="Resize top right" data-grip="ne"></button>
+              <button aria-label="Resize right" data-grip="e"></button>
+              <button aria-label="Resize bottom right" data-grip="se"></button>
+              <button aria-label="Resize bottom" data-grip="s"></button>
+              <button aria-label="Resize bottom left" data-grip="sw"></button>
+              <button aria-label="Resize left" data-grip="w"></button>
+            </div>
+          </div></div>
+          <div class="crop-settings">
+            <label>Aspect ratio<select name="ratio"><option>Freeform</option><option value="square">Square</option><option>4:3</option><option>16:9</option><option>9:16</option></select></label>
+            <details open><summary>Crop by coordinates</summary><div class="coordinates">
+              <label>Left<input name="left" type="number" inputmode="numeric" min="0"></label>
+              <label>Top<input name="top" type="number" inputmode="numeric" min="0"></label>
+              <label>Width<input name="width" type="number" inputmode="numeric" min="1"></label>
+              <label>Height<input name="height" type="number" inputmode="numeric" min="1"></label>
+            </div><p id="bounds" aria-hidden="true"></p><button value="apply">Apply coordinates</button></details>
+            <p id="crop-help">Drag to adjust. Arrow keys move 1 px, Shift + arrow moves 10 px.</p>
+          </div>
+          <div id="crop-map" aria-hidden="true" hidden><i></i></div>
+          <div class="edit-actions"><button value="reset">Reset</button><button value="review">Review crop</button></div>
+        </section>
+        <section hidden>
+          <div class="crop-proof"><canvas aria-label="Cropped image"></canvas></div>
+          <div class="crop-settings"><strong></strong><p>Saving replaces this image permanently.</p><p>The link and reports stay the same.</p><p class="crop-uncertain">Your crop may already be saved.</p></div>
+          <div class="edit-actions"><button value="adjust">Adjust crop</button><a class="crop-check" target="_blank" rel="noopener noreferrer" aria-label="View post in a new tab">View post ↗</a><button value="save">Save crop</button></div>
+        </section>
+        <p role="status"></p><button value="cancel">Cancel</button>
+    </dialog>"#
+}
+
+@derive(std.Json)
+priv struct KeyEvent {
+    priv key: str,
+    priv now: u64,
+    priv until: u64,
+    priv shift: bool,
+    priv modified: bool,
+    priv repeat: bool,
+    priv composing: bool,
+    priv editing: bool,
+    priv dialog: bool,
+    priv busy: bool,
+    priv discovering: bool,
+    priv control: bool,
+    priv title: bool,
+}
+
+@derive(std.Json)
+priv struct KeyResult { priv command: str, priv until: u64 }
+
+priv fn keyboard(raw:str) -> str {
+    let e:KeyEvent=std.json.decode(raw) ?? return r#"{"command":"ignore","until":0}"#
+    let command=shortcut(e)
+    let until=if command=="prefix" && e.now<9007199254740991 {e.now+900} else {0}
+    std.json.encode(KeyResult {command,until})
+}
+
+priv fn shortcut(e:KeyEvent) -> str {
+    if e.busy || e.modified || e.repeat || e.composing || e.editing || e.dialog {return "ignore"}
+    let key = std.text.ascii_lower_str(e.key)
+    if e.discovering {return if key=="e" && !e.shift {"edit"} else {"ignore"}}
+    if e.control {
+        if key=="?" || key=="/" {return "ignore"}
+        if !e.title && (key=="g" || e.now<e.until) {return "ignore"}
+    }
+    if key=="?" {return "help"}
+    if !e.shift && key=="/" {return "search"}
+    if !e.shift && key=="g" {return "prefix"}
+    // An unrecognized second key cancels the chord. In particular, G D
+    // must not fall through to a destructive standalone command.
+    if e.now<e.until {
+        if e.shift {return "ignore"}
+        if key == "h" { return "home" }
+        if key == "s" { return "search" }
+        if key == "r" { return "random" }
+        return "ignore"
+    }
+    if e.shift { return if key == "d" { "remove" } else { "ignore" } }
+    match key {
+        "j" | "l" => "next",
+        "k" | "h" => "previous",
+        "d" => "delete",
+        "x" => "hide",
+        "e" => "edit",
+        "r" => "report",
+        "m" => "mute",
+        _ => "ignore",
+    }
+}
+
+test "arrows stay native, incomplete chords cannot delete and discovery permits only editing" {
+    let e=KeyEvent {key:"ArrowRight",now:100,until:0,shift:false,modified:false,repeat:false,
+        composing:false,editing:false,dialog:false,busy:false,discovering:false,control:true,title:false}
+    assert shortcut(e)=="ignore"
+    e.key="j"
+    assert shortcut(e)=="next"
+    e.discovering=true
+    assert shortcut(e)=="ignore"
+    e.key="d"
+    assert shortcut(e)=="ignore"
+    e.key="e"
+    assert shortcut(e)=="edit"
+    e.busy=true
+    assert shortcut(e)=="ignore"
+    e.busy=false
+    e.discovering=false
+    e.key="g"
+    assert shortcut(e)=="ignore"
+    e.title=true
+    let start:KeyResult=std.json.decode(keyboard(std.json.encode(e)))?
+    assert start.until==1000
+    e.until=start.until
+    e.key="d"
+    assert shortcut(e)=="ignore"
+    e.key="r"
+    assert shortcut(e)=="random"
+    e.now=1000
+    assert shortcut(e)=="report"
+    e.composing=true
+    assert shortcut(e)=="ignore"
+}
+
+priv fn shortcut_dialog() -> str {
+    r#"<dialog id="keys" aria-label="Keyboard shortcuts"><h2>Keyboard shortcuts</h2>
+    <div><section><h3>Browse</h3>
+    <p>Next <span><kbd>J</kbd> or <kbd>L</kbd></span></p>
+    <p>Previous <span><kbd>H</kbd> or <kbd>K</kbd></span></p>
+    <p>Shortcut help <kbd>?</kbd></p>
+    <p>Home <span><kbd>G</kbd> then <kbd>H</kbd></span></p>
+    <p>Search <span><kbd>/</kbd> or <kbd>G</kbd> then <kbd>S</kbd></span></p>
+    <p>Random <span><kbd>G</kbd> then <kbd>R</kbd></span></p></section>
+    <section><h3>On a post</h3>
+    <p>Edit details <kbd>E</kbd></p><p>Report <kbd>R</kbd></p><p>Toggle sound <kbd>M</kbd></p>
+    <p>Hide <kbd>X</kbd></p><p>Delete <kbd>D</kbd></p>
+    <p class="danger">Remove permanently <span><kbd>Shift</kbd> + <kbd>D</kbd></span></p></section></div>
+    <form method="dialog"><button autofocus>Close <kbd>Esc</kbd></button></form></dialog>"#
+}
+
+test "selection uses inclusive image edges, preset ratios and bounded integer coordinates" {
+    let edge: Vec<str> = std.json.decode(r#"["rect","20","10","19","9","1","1","Freeform"]"#)?
+    assert crop_rect(edge).contains("\"width\":1")
+    let bad: Vec<str> = std.json.decode(r#"["rect","20","10","19","9","2","1","Freeform"]"#)?
+    let problem:CoordinateError=std.json.decode(crop_rect(bad))?
+    assert problem.affected.len()==2 && problem.affected[0]=="left" && problem.affected[1]=="width"
+    let wide: Vec<str> = std.json.decode(r#"["rect","160","100","0","0","160","100","16:9"]"#)?
+    assert crop_rect(wide).contains("\"height\":90")
+}
+
+test "near vertical preset corner drags use vertical motion" {
+    let args:Vec<str> = ["adjust","800","550",r#"{"left":40,"top":40,"width":100,"height":100}"#,"nw","1","-35","square","null"]
+    let rect:Adjustment=std.json.decode(adjust_rect(args))?
+    assert rect.rect.width==135 && rect.rect.left==5 && rect.rect.top==5
+}
+
+test "unfinished quoted tags guard Save without interrupting typing" {
+    let base=Details {title:"",tags:""}
+    let draft=Details {title:"",tags:"\"clay"}
+    let typing=detail_plan(base,draft,base,"typing")
+    let paused=detail_plan(base,draft,base,"edit")
+    assert !typing.save && !typing.invalid && typing.exit=="confirm"
+    assert paused.invalid && !paused.save
+}

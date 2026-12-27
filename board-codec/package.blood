@@ -1,0 +1,6 @@
+Package {
+    name: "board_codec"
+    entry: "board_codec.main"
+    caps: [.Fs,.Process,.Env,.Stdio,.Net,.Scheduler]
+    toolchain: "0.0.23"
+}

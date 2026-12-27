@@ -1,0 +1,252 @@
+namespace board_blood
+
+// Only constants are composed into SQL. The host binds all request values.
+priv const visible: str = "m.status='ready' AND (m.visibility='public' OR :viewer <> '')"
+priv const admin: str = "EXISTS (SELECT 1 FROM users WHERE id=:viewer AND admin=1)"
+
+// Reject mismatched magic bytes before writing to R2. A signature is only a
+// preliminary check; it cannot tell whether the complete file decodes.
+priv fn classify(mime: str, prefix: str) -> str {
+    if prefix.len() != 24 { return "invalid" }
+    if mime == "image/jpeg" && prefix.starts_with("ffd8ff") { return "image" }
+    if mime == "image/png" && prefix.starts_with("89504e470d0a1a0a") { return "image" }
+    if mime == "image/webp" && prefix.starts_with("52494646") && prefix.ends_with("57454250") { return "image" }
+    if mime == "image/gif" && (prefix.starts_with("474946383761") || prefix.starts_with("474946383961")) { return "gif" }
+    if (mime == "video/mp4" || mime == "video/quicktime") && (prefix.find("66747970") ?? 0) == 8 { return "video" }
+    if mime == "video/webm" && prefix.starts_with("1a45dfa3") { return "video" }
+    "invalid"
+}
+
+priv struct UploadHeader { priv mime: str, priv prefix: str, priv name: str, priv visibility: str }
+
+priv fn upload_kind(action:str,file:UploadHeader) -> str {
+    let kind = classify(file.mime,file.prefix)
+    if action == "crop-upload" && file.mime == "image/png" { return kind }
+    if action == "template" && kind == "image" && !file.name.trim().is_empty() && file.name.len() <= 120 { return kind }
+    if action == "publish" && (file.visibility == "public" || file.visibility == "hidden") { return kind }
+    "invalid"
+}
+
+test "media kind is checked against bytes" {
+    assert classify("image/png", "89504e470d0a1a0a0000000d") == "image"
+    assert classify("image/jpeg", "89504e470d0a1a0a0000000d") == "invalid"
+    assert classify("video/mp4", "000000186674797069736f6d") == "video"
+}
+
+// The host supplies scalar bindings; only Blood derives new values or
+// redirects an empty search. Keep user text out of the SQL string.
+@derive(std.Json)
+priv struct StatementPlan {
+    priv action: str,
+    priv terms: str,
+    priv names: str,
+    priv tag_values: str,
+    priv format_filter: str,
+}
+
+priv fn statement_plan(action:str,q:str,tags:str) -> str {
+    let plan=StatementPlan {action:action.clone(),terms:"",names:"",tag_values:"",format_filter:""}
+    match action {
+        "authors"=>{
+            let prefix=if q.starts_with("@") {q[1..q.len()].clone()} else {q.clone()}
+            plan.names=parse_terms(prefix.replace(":"," ").replace("\""," "),true)
+            if !plan.names.starts_with("[") {return plan.names}
+        },
+        "publish" | "edit" | "stage" | "resume-publish" | "resume-stage" | "index-success" | "correct" => {plan.tag_values=canonical_tags(tags)},
+        "search" | "people" => {
+            plan.names=parse_terms(q,true)
+            if !plan.names.starts_with("[") {return plan.names}
+            if action=="search" {
+                plan.format_filter=only_format(plan.names)
+                if plan.format_filter!="" {
+                    plan.action="format-search"
+                    return std.json.encode(plan)
+                }
+                plan.terms=parse_search(q)
+                if !plan.terms.starts_with("[") {return plan.terms}
+                if plan.terms=="[]" {plan.action="feed"}
+            }
+        },
+        _=>(),
+    }
+    std.json.encode(plan)
+}
+
+test "search plans keep literal creator terms and filter empty queries" {
+    let empty:StatementPlan=std.json.decode(statement_plan("search","  ",""))?
+    assert empty.action=="feed"
+    let plan:StatementPlan=std.json.decode(statement_plan("search","the board",""))?
+    assert plan.names.contains("the") && !plan.terms.contains("the")
+    assert statement_plan("people","bad:field","")=="Unknown search field."
+    let format:StatementPlan=std.json.decode(statement_plan("search","type:gif type:gif",""))?
+    assert format.action=="format-search" && format.format_filter=="gif"
+}
+
+priv fn open_report_sql(post:str) -> str {
+    "EXISTS(SELECT 1 FROM reports r WHERE r.reporter=:viewer AND r.meme=$post.id AND r.status='open')"
+}
+
+// Only send card fields. Caption text is used for filtering, not returned
+// with either preview. Both posts share the same authorized read snapshot.
+priv fn preview_sql(post:str,user:str) -> str {
+    "json_object('id',$post.id,'created',$post.created,'title',$post.title,
+      'author',$post.author,'name',$user.name,'kind',$post.kind,'visibility',$post.visibility,
+      'tags',$post.tags,'revision',$post.revision,'indexed',$post.indexed,
+      'description',substr($post.description,1,180),'transcript','','ocr','','ai_tags','',
+      'reported',${open_report_sql(post)},'corrected',0,'provider','','model','','safety','','alternates',0,'original','')"
+}
+
+// The comparison job stores ordered ID pairs. Page the pair index directly:
+// no reverse duplicates or unbounded peer arrays for a frequently matched post.
+priv fn comparison_sql() -> str {
+    "SELECT s.first||'/'||s.second AS id,
+      json_array(${preview_sql("m","u")},${preview_sql("d","v")}) AS previews,
+      trim(m.ocr)<>'' AND trim(d.ocr)<>'' AS caption_match
+    FROM similar s
+    JOIN memes m ON m.id=s.first JOIN users u ON u.id=m.author
+    JOIN memes d ON d.id=s.second JOIN users v ON v.id=d.author
+    WHERE $admin AND $visible AND d.status='ready'
+      AND (s.first,s.second)>(substr(:cursor,1,instr(:cursor,'/')-1),substr(:cursor,instr(:cursor,'/')+1))
+      AND (m.digest IS NULL OR d.digest IS NOT m.digest)
+      AND (trim(m.ocr)='' OR trim(d.ocr)='' OR lower(trim(m.ocr))=lower(trim(d.ocr)))
+    ORDER BY s.first,s.second LIMIT 21"
+}
+
+priv fn query(action: str) -> str {
+    let owner = "author=:viewer AND :viewer<>''"
+    let editable="id=:id AND $owner AND status='ready' AND kind='image'"
+    let ticket="FROM crop_uploads WHERE token=:submission AND post=:id AND $owner AND revision=:revision AND expires>:now"
+    // The retirement row is created before object storage. Once a key is
+    // eligible for collection, even a replayed ticket cannot claim it.
+    let pending="$ticket AND media_key IN (SELECT media_key FROM retired WHERE after_ms>:now AND media_key=crop_uploads.media_key)"
+    let reset="original_key=NULL,revision=revision+1,indexed=0,description='',ocr='',ai_tags='',ai_values=NULL,corrected_at=NULL,transcript='',provider=NULL,model=NULL,safety=NULL,mime='image/png',lease=NULL,attempts=0,retry_at=0,fingerprint=NULL"
+    let moderator = "($owner OR $admin)"
+    let page = " AND (:cursor='' OR (m.created,m.id)<(SELECT created,id FROM memes m WHERE id=:cursor AND $visible)) ORDER BY m.created DESC,m.id DESC LIMIT 21"
+    let reported = "${open_report_sql("m")} AS reported"
+    let columns = "$reported,m.id,m.title,m.author,u.name,m.kind,m.visibility,m.tags,m.description,m.transcript,m.ocr,m.ai_tags,m.revision,m.indexed,m.corrected_at IS NOT NULL AS corrected,coalesce(m.provider,'') AS provider,coalesce(m.model,'') AS model,coalesce(m.safety,'') AS safety"
+    let peer = "d.status='ready' AND (d.visibility='public' OR :viewer<>'') AND d.digest=m.digest"
+    let representative = " AND NOT EXISTS(SELECT 1 FROM memes d WHERE $peer AND (d.created,d.id)<(m.created,m.id))"
+    let alternate = "EXISTS(SELECT 1 FROM memes d WHERE $peer AND d.id<>m.id) AS alternates,CASE WHEN :viewer<>'' AND (m.author=:viewer OR $admin) THEN coalesce((SELECT d.id FROM memes d WHERE $peer AND (d.created,d.id)<(m.created,m.id) ORDER BY d.created,d.id LIMIT 1),'') ELSE '' END AS original"
+    let source = "FROM memes m JOIN users u ON u.id=m.author WHERE $visible"
+    let posts = "SELECT m.created,$columns,$alternate $source"
+    match action {
+        "identity" => "SELECT viewer,admin FROM sessions JOIN users ON viewer=users.id WHERE digest=? AND expires>?",
+        "logout" => "DELETE FROM sessions WHERE digest=?",
+        "register" => "INSERT INTO users(id,google_sub,name,admin) VALUES(?,?,?,NOT EXISTS(SELECT 1 FROM users)) ON CONFLICT(google_sub) DO NOTHING",
+        "avatar" => "UPDATE users SET avatar=? WHERE google_sub=?",
+        "settings" => "SELECT id,name,avatar,joined FROM users WHERE id=:viewer",
+        "profile-header" => "SELECT id,name,avatar,joined FROM users WHERE id=:id",
+        "session" => "INSERT INTO sessions(digest,viewer,expires) SELECT ?,id,? FROM users WHERE google_sub=?",
+        "unfurl" => "SELECT title,kind,revision FROM memes WHERE id=:id AND status='ready' AND visibility='public'",
+        "feed" => "$posts$representative$page",
+        // A format alone browses the feed. Keep its audience representative
+        // through pagination and horizontal continuation.
+        "format-search" => "WITH matches AS NOT MATERIALIZED (
+            $posts$representative AND m.kind=:format_filter
+          )
+          SELECT * FROM matches WHERE :cursor='' OR (created,id)<(SELECT created,id FROM matches WHERE id=:cursor)
+          ORDER BY created DESC,id DESC LIMIT 21",
+        "authors" | "tags" => suggest_sql(action),
+        "safety" => "$posts AND $admin AND m.visibility='public' AND m.safety='offensive'$page",
+        "failures" => "$posts AND $admin AND m.indexed=0 AND m.attempts>=3 AND m.retry_at<=:now$page",
+        "duplicates" => comparison_sql(),
+        "reindex" => "UPDATE memes SET attempts=0,retry_at=0,lease=NULL WHERE $admin AND id=:id AND indexed=0 AND status='ready' AND attempts>=3 AND retry_at<=:now",
+        "profile" => "$posts AND m.author=:id$page",
+        "meme" => "$posts AND m.id=:id",
+        "alternates" => "$posts AND m.id<>:id AND m.digest=(SELECT digest FROM memes m WHERE id=:id AND $visible)$page",
+        "next" => "$posts$representative AND (m.created,m.id)<(SELECT created,id FROM memes m WHERE id=:id AND $visible) AND NOT EXISTS(SELECT 1 FROM memes d WHERE $peer AND d.id=:id) ORDER BY m.created DESC,m.id DESC LIMIT 1",
+        "random" => "$posts$representative AND m.id<>:id AND NOT EXISTS(SELECT 1 FROM memes d WHERE $peer AND d.id=:id) ORDER BY random() LIMIT 1",
+        "search" => search_sql("SELECT m.created,coalesce(m.digest,'post-'||m.id) AS discovery_key,m.tag_values,m.ai_values,$columns,$alternate $source"),
+        "people" => creators_sql("SELECT m.created,$columns,$alternate $source"),
+        "media" => "SELECT media_key FROM memes m WHERE $visible AND m.media_key=:key UNION ALL SELECT media_key FROM templates WHERE media_key=:key AND status='ready' LIMIT 1",
+        "base" => "SELECT media_key FROM templates WHERE id=:id AND status='ready'",
+        "create" => "SELECT id,author,name FROM templates WHERE status='ready' AND instr(lower(name),lower(:q))>0 AND (:cursor='' OR (created,id)<(SELECT created,id FROM templates WHERE id=:cursor)) ORDER BY created DESC,id DESC LIMIT 21",
+        "template" | "resume-template" => {
+            let guard=creator_guard(action,"template")
+            "INSERT INTO templates(id,author,name,media_key,created,status,submission,digest) SELECT :id,:viewer,:name,:key,:now,'ready',:submission,:digest WHERE :viewer<>'' AND length(trim(:name)) BETWEEN 1 AND 120 AND :kind='image'$guard ON CONFLICT(author,submission) DO NOTHING"
+        },
+        "template-receipt" => "SELECT id,status,digest FROM templates WHERE author=:viewer AND submission=:submission",
+        "discard" => "UPDATE templates SET deleted=:now,deleted_by=:viewer,status='deleted' WHERE id=:id AND status='ready' AND $moderator",
+        "restore" => "UPDATE templates SET deleted=NULL,deleted_by=NULL,status='ready' WHERE id=:id AND status='deleted' AND deleted>:now-86400000 AND deleted_by=:viewer",
+        "flag" => "INSERT OR IGNORE INTO reports(id,reporter,template,reason,details,status,created) SELECT :uuid,:viewer,id,:reason,:details,'open',:now FROM templates WHERE status='ready' AND id=:id AND :viewer<>''",
+        "source" => "SELECT media_key,revision FROM memes m WHERE $visible AND m.id=:id",
+        "publish" | "resume-publish" => publish_sql(creator_guard(action,"publish")),
+        "receipt" => "SELECT id,status,coalesce(submission_digest,digest) AS digest FROM memes WHERE author=:viewer AND submission=:submission",
+        "edit" => edit_sql(),
+        "crop-upload" => "INSERT INTO crop_uploads SELECT :uuid,id,author,revision,:key,:digest,:now+1800000 FROM memes WHERE $editable AND revision=:revision",
+        "crop" => "UPDATE memes SET submission_digest=coalesce(submission_digest,digest),(digest,media_key)=(SELECT digest,media_key $pending),$reset WHERE $editable AND revision=:revision AND EXISTS(SELECT 1 $pending)",
+        "crop-receipt" => "SELECT id,CASE WHEN revision=:revision THEN 'expired' WHEN revision=:revision+1 AND media_key=(SELECT media_key $ticket) THEN 'accepted' ELSE 'stale' END AS state FROM memes WHERE $editable",
+        "expire-crops" => "DELETE FROM crop_uploads WHERE expires<=:now",
+        "creator-store" => "INSERT INTO creator_uploads VALUES(:viewer,:operation,:submission,:key,:digest,:mime,:title,:tags,:visibility,:name,:now+1800000) ON CONFLICT(author,operation,submission) DO UPDATE SET media_key=excluded.media_key,expires=excluded.expires WHERE creator_uploads.digest=excluded.digest AND (creator_uploads.media_key IS NULL OR creator_uploads.expires<=:now)",
+        "creator-file" => "SELECT media_key AS key,digest,mime,title,tags,visibility,name,'image' AS kind FROM creator_uploads WHERE $owner AND operation=:operation AND submission=:submission AND expires>:now",
+        "creator-missing" => "UPDATE creator_uploads SET media_key=NULL WHERE $owner AND operation=:operation AND submission=:submission AND media_key=:key AND digest=:digest",
+        "expire-creator" => "DELETE FROM creator_uploads WHERE expires<=:now",
+        "limit-edit" => rate_sql("edit",30),
+        "limit-template" => rate_sql("template",10),
+        "retry" => "SELECT starts+3600000 AS retry FROM limits WHERE viewer=:viewer AND operation=:operation",
+        "correct" => "UPDATE memes SET description=:description,ocr=:ocr,transcript=:transcript,ai_tags=:ai_tags,ai_values=:tag_values,corrected_at=:now WHERE id=:id AND $owner AND status='ready' AND indexed=1 AND revision=:revision",
+        "hide" => "UPDATE memes SET visibility='hidden' WHERE id=:id AND $moderator AND status='ready' AND visibility='public'",
+        "delete" => "UPDATE memes SET status='deleted',deleted=:now,deletion_kind='owner' WHERE id=:id AND $owner AND status='ready'",
+        "remove" => "UPDATE memes SET status='deleted',deleted=:now,deletion_kind='moderator' WHERE id=:id AND $admin AND status='ready'",
+        "undo" => "UPDATE memes SET status='ready',deleted=NULL,deletion_kind=NULL WHERE id=:id AND $owner AND status='deleted' AND deletion_kind='owner' AND deleted>:now-86400000",
+        "rename" => "UPDATE users SET name=:name WHERE id=:viewer AND length(trim(:name)) BETWEEN 1 AND 80",
+        "report" => "INSERT OR IGNORE INTO reports(id,reporter,meme,reason,details,status,created) SELECT :uuid,:viewer,id,:reason,:details,'open',:now FROM memes m WHERE $visible AND id=:id AND author<>:viewer AND :viewer<>''",
+        "reports" => "SELECT r.id,coalesce(r.meme,'') AS meme,coalesce(r.template,'') AS template,r.reason,r.details, u.name AS reporter,coalesce(m.title,t.name) AS title,coalesce(m.kind,'image') AS kind, coalesce(m.revision,0) AS revision,coalesce(m.visibility,'') AS visibility FROM reports r JOIN users u ON u.id=r.reporter LEFT JOIN memes m ON m.id=r.meme LEFT JOIN templates t ON t.id=r.template WHERE r.status='open' AND $admin AND coalesce(m.status,t.status)='ready' AND (:cursor='' OR (r.created,r.id)>(SELECT created,id FROM reports WHERE id=:cursor)) ORDER BY r.created,r.id LIMIT 21",
+        // apply_report_decision commits the target change in this same statement.
+        "report-hide" | "report-remove" | "report-discard" => {
+            let decision=match action {"report-hide"=>"hide", "report-remove"=>"remove", _=>"discard"}
+            let target=match action {
+                "report-discard"=>"template=:id AND EXISTS(SELECT 1 FROM templates WHERE id=:id AND status='ready')",
+                "report-hide"=>"meme=:id AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND status='ready' AND visibility='public')",
+                _=>"meme=:id AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND status='ready')",
+            }
+            "UPDATE reports SET status='resolved',resolved_by=:viewer,resolved_at=:now,resolution='$decision' WHERE $admin AND id=:report AND status='open' AND $target"
+        },
+        "users" => "SELECT id,name,admin FROM users WHERE $admin AND (:cursor='' OR (name,id)>(SELECT name,id FROM users WHERE id=:cursor)) ORDER BY name,id LIMIT 21",
+        "promote" => "UPDATE users SET admin=1 WHERE id=:id AND $admin",
+        "demote" => "UPDATE users SET admin=0 WHERE id=:id AND $admin AND EXISTS(SELECT 1 FROM users WHERE admin=1 AND id<>:id)",
+        "dismiss" => "UPDATE reports SET status='dismissed',resolved_by=:viewer,resolved_at=:now,resolution='dismiss' WHERE id=:id AND status='open' AND $admin",
+        _ => job_sql(action),
+    }
+}
+
+// Object verification runs outside SQLite. Recheck the exact receipt at
+// commit so an expired or replaced staging key cannot become live again.
+priv fn creator_guard(action:str,operation:str) -> str {
+    if !action.starts_with("resume-") {return ""}
+    " AND EXISTS(SELECT 1 FROM creator_uploads c JOIN retired r ON r.media_key=c.media_key WHERE c.author=:viewer AND c.operation='$operation' AND c.submission=:submission AND c.media_key=:key AND c.digest=:digest AND c.expires>:now AND r.after_ms>:now)"
+}
+
+// Two owners can publish identical media. Copy only derived data; each post
+// keeps its own primary key, title, tags, visibility, owner and delivery key.
+priv fn publish_sql(guard:str) -> str {
+    let insert=r#"INSERT INTO memes(id,author,title,tags,tag_values,kind,media_key,created,status,visibility,digest,submission,
+          description,ocr,transcript,ai_tags,ai_values,corrected_at,indexed,safety,provider,model)
+       SELECT :id,:viewer,:title,:tags,:tag_values,:kind,:key,:now,'ready',:visibility,:digest,:submission,
+          coalesce(d.description,''),coalesce(d.ocr,''),coalesce(d.transcript,''),
+          coalesce(d.ai_tags,''),d.ai_values,d.corrected_at,coalesce(d.indexed,0),d.safety,d.provider,d.model
+       FROM (SELECT 1) LEFT JOIN memes d ON d.id=(
+          SELECT id FROM memes WHERE digest=:digest AND indexed=1 AND status='ready'
+          ORDER BY created,id LIMIT 1)
+       WHERE :viewer<>''"#
+    "$insert$guard ON CONFLICT(author,submission) DO NOTHING"
+}
+
+// Unchanged fields follow live values. Same-value retries remain idempotent.
+priv fn edit_sql() -> str {
+    r#"UPDATE memes SET
+       title=CASE WHEN :title=:old_title THEN title ELSE :title END,
+       tag_values=CASE WHEN :tags=:old_tags THEN tag_values ELSE :tag_values END,
+       tags=CASE WHEN :tags=:old_tags THEN tags ELSE :tags END
+       WHERE id=:id AND author=:viewer AND :viewer<>'' AND status='ready'
+       AND (:title=:old_title OR title IN (:old_title,:title))
+       AND (:tags=:old_tags OR tags IN (:old_tags,:tags))"#
+}
+
+priv fn rate_sql(operation: str, limit: u64) -> str {
+    "INSERT INTO limits(viewer,operation,starts,used) VALUES(:viewer,'$operation',:now,1)
+     ON CONFLICT(viewer,operation) DO UPDATE SET
+       used=CASE WHEN starts<=:now-3600000 THEN 1 ELSE used+1 END,
+       starts=CASE WHEN starts<=:now-3600000 THEN :now ELSE starts END
+     WHERE starts<=:now-3600000 OR used<$limit RETURNING used"
+}

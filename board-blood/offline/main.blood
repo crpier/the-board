@@ -1,0 +1,6 @@
+namespace board_offline
+
+@export("board_dispatch")
+pub fn dispatch(input:[u8],mut output:[u8]) -> u32 {
+    board_blood.offline(input,mut output)
+}

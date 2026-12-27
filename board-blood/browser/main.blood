@@ -1,0 +1,9 @@
+namespace board_browser
+
+@export("board_dispatch")
+pub fn dispatch(input:[u8],mut output:[u8]) -> u32 {
+    board_blood.browser(input,mut output)
+}
+
+@export("still_format")
+pub fn still(data:[u8]) -> u32 {board_blood.still_format(data)}

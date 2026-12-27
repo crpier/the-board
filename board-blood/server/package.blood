@@ -1,0 +1,7 @@
+Package {
+    name: "board_server"
+    entry: "board_server.dispatch"
+    deps: [Dep { name: "board_blood" }]
+    caps: []
+    ffi: Ffi { symbols: ["board_dispatch","still_format"] }
+}

@@ -1,0 +1,65 @@
+namespace board_codec
+
+@derive(Copy)
+priv struct Invalid {}
+
+@derive(std.Json)
+priv struct Delivery { priv mime: str, priv file: str, priv fingerprint: str }
+
+priv fn run(program:str, move args:Vec<str>, seconds:u64) -> Vec<u8> needs {std.sys.Process} fails {Invalid} {
+    let cmd=std.sys.command(program)
+    cmd.args=move args
+    cmd.timeout_ns=seconds*1000000000
+    let out=std.sys.run_bytes(cmd,1048576) ?? fail Invalid {}
+    let success=std.sys.Exit.Code {code:0}
+    if out.truncated || out.timed_out || out.status!=success {fail Invalid {}}
+    out.stdout
+}
+
+priv fn media_limit(mime:str) -> u64 {
+    let mb:u64=match mime {
+        "video/mp4" | "video/webm" | "video/quicktime"=>100,
+        "image/gif"=>25,
+        "image/png" | "image/jpeg" | "image/webp"=>10,
+        _=>0,
+    }
+    mb*1048576
+}
+
+priv fn process(action:str,mime:str) -> str needs {std.sys.Process,std.sys.Fs} fails {Invalid} {
+    if action!="optimize" && action!="gif-frames" && action!="fingerprint" {fail Invalid {}}
+    let input=std.sys.Fs.stat("input") ?? fail Invalid {}
+    if input.len==0 || input.len>media_limit(mime) {fail Invalid {}}
+    if action=="gif-frames" && mime!="image/gif" {fail Invalid {}}
+    let result=match mime {
+        "image/gif"=>animation(action)?,
+        "image/png"=>still("png",action)?,
+        "image/jpeg"=>still("jpeg",action)?,
+        "image/webp"=>still("webp",action)?,
+        "video/quicktime" | "video/mp4"=>video("mov",action)?,
+        "video/webm"=>video("matroska",action)?,
+        _=>fail Invalid {},
+    }
+    if action!="optimize" {return result}
+    let output=std.sys.Fs.stat("output") ?? fail Invalid {}
+    let file=if mime=="image/gif" && (output.len>=input.len || !same_animation()) {"input"} else {"output"}
+    let delivery=if mime.starts_with("video/") {"video/mp4"} else {mime.clone()}
+    std.json.encode(Delivery {mime:delivery,file,fingerprint:result})
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=2 {return 2}
+        if args[0]=="serve" {
+            let port=std.num.parse_u16(args[1]) ?? return 2
+            provide {std.tasks.PoolTasks} {
+                serve(port) ?? return 1
+            }
+            return 0
+        }
+        let result=process(args[0],args[1]) ?? return 1
+        std.sys.Stdio.write_out(result) ?? return 1
+        0
+    }
+}

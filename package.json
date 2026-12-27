@@ -1,0 +1,44 @@
+{
+  "name": "the-board",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "sh board-blood/build.sh",
+    "build:codec": "cd board-codec && blood build --release -o board_codec",
+    "check": "pnpm format:check && pnpm lint && pnpm test",
+    "dev": "pnpm build && pnpm preview",
+    "format": "vp fmt",
+    "format:check": "vp fmt --check",
+    "lint": "vp lint .",
+    "prepare": "husky",
+    "preview": "BOARD_PREVIEW_PORT=${BOARD_PREVIEW_PORT:-5000} node board-blood/preview.mjs",
+    "test": "pnpm test:lint && pnpm test:blood",
+    "test:blood": "sh board-blood/check.sh",
+    "test:browser": "pnpm build && node scripts/browser/blood.mjs",
+    "test:lint": "node scripts/check-lint-policy.mjs",
+    "validate:merge": "pnpm check && pnpm test:browser"
+  },
+  "devDependencies": {
+    "@fontsource/anton": "^5.3.0",
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/space-mono": "^5.3.0",
+    "@oxlint/plugins": "1.91.0",
+    "@types/node": "^25.5.2",
+    "file-type": "21.3.4",
+    "husky": "^9.1.7",
+    "lint-staged": "^16.4.0",
+    "playwright-core": "1.66.1",
+    "typescript": "^5.9.3",
+    "vite-plus": "catalog:",
+    "zod": "^4.3.6"
+  },
+  "lint-staged": {
+    "*": "vp fmt --check --no-error-on-unmatched-pattern",
+    "*.{js,ts,jsx,tsx,mjs,cjs,mts,cts}": "vp lint --no-error-on-unmatched-pattern"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "packageManager": "pnpm@12.30.1"
+}

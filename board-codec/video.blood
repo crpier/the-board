@@ -1,0 +1,46 @@
+namespace board_codec
+
+@derive(std.Json)
+priv struct Track { priv width: u64, priv height: u64, priv codec_name: str, priv pix_fmt: str }
+@derive(std.Json)
+priv struct Container { priv duration: str, priv size: str }
+@derive(std.Json)
+priv struct Probe { priv streams: Vec<Track>, priv format: Container }
+
+priv fn video(format:str,action:str) -> str needs {std.sys.Process} fails {Invalid} {
+    let info=run("ffprobe",["-v","error","-protocol_whitelist","file","-f",format.clone(),
+        "-select_streams","V:0","-show_entries","stream=width,height,codec_name,pix_fmt:format=duration,size",
+        "-of","json","input"],15)?
+    let probe:Probe=std.json.decode(std.text.from_utf8(info) ?? fail Invalid {}) ?? fail Invalid {}
+    if probe.streams.len()!=1 {fail Invalid {}}
+    let track=probe.streams[0]
+    let seconds=std.num.parse_f64(probe.format.duration) ?? fail Invalid {}
+    let size=std.num.parse_u64(probe.format.size) ?? fail Invalid {}
+    if !(seconds>0.0 && seconds<=180.0) || track.width>8847360 || track.height>8847360 || track.width*track.height>8847360 {fail Invalid {}}
+    let common: Vec<str> = ["-nostdin","-v","error","-filter_threads","1","-threads","2","-protocol_whitelist","file","-f",format.clone()]
+    if action=="fingerprint" {
+        let hashes: Vec<str> = []
+        for i in 0..6 {
+            let t=(i.to_f64()+0.5)*seconds/6.0
+            let args=common.clone()
+            args.append_move(["-ss","$t","-i","input","-map","0:V:0","-an","-frames:v","1","-vf",
+                "scale=32:32:flags=lanczos,format=rgb24","-c:v","rawvideo","-threads","1","-f","rawvideo","pipe:1"])
+            hashes.push(fingerprint(run("ffmpeg",move args,5)?))
+        }
+        return sample_json(std.num.max(1,std.f64.round(seconds*1000.0).to_u64()),hashes)
+    }
+    common.append_move(["-i","input","-map","0:V:0","-map","0:a:0?","-map_metadata","-1","-map_chapters","-1"])
+    if size<=26214400 && track.codec_name=="h264" && track.pix_fmt=="yuv420p" &&
+        std.num.max(track.width,track.height)<=1280 && std.num.min(track.width,track.height)<=720 {
+        common.push("-c:v")
+        common.push("copy")
+    } else {
+        let rate=std.num.clamp((199229.44/seconds).to_u64()-128,750,5000)
+        let scale="scale=w='min(iw,if(gte(iw,ih),1280,720))':h='min(ih,if(gte(iw,ih),720,1280))':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        common.append_move(["-vf",scale,"-c:v","libx264","-threads","2","-preset","veryfast","-crf","23",
+            "-maxrate","${rate}k","-bufsize","${rate*2}k","-pix_fmt","yuv420p"])
+    }
+    common.append_move(["-c:a","aac","-b:a","128k","-movflags","+faststart","-f","mp4","output"])
+    run("ffmpeg",move common,120)?
+    ""
+}

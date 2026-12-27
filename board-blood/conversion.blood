@@ -1,0 +1,73 @@
+namespace board_blood
+
+// Keep snapshot-specific rules out of both online dispatch tables.
+pub fn offline(input:[u8],mut output:[u8]) -> u32 {
+    let text=std.text.from_utf8_slice(input) ?? return 0
+    let args: Vec<str> = std.json.decode(text) ?? return 0
+    respond(convert_record(args),mut output)
+}
+
+@derive(std.Json)
+priv struct InventoryEntry { priv key: str, priv size: u64, priv sha256: str }
+
+priv fn valid_hash(value:str) -> bool {
+    if value.len()!=64 {return false}
+    for i in 0..64 {
+        let b=value.byte(i)
+        if !(b>=48 && b<=57) && !(b>=97 && b<=102) {return false}
+    }
+    true
+}
+
+priv fn convert_record(args:Vec<str>) -> str {
+    if args.len()<2 {return "invalid"}
+    match args[0] {
+        "boundary"=>word_boundary(),
+        "corpus"=>corpus_sql(args[1]),
+        "corpus-file"=>corpus_file(args),
+        "projection"=>projection(args[1]),
+        "compare-page"=>if args.len()>=3 {compare_page(args)} else {"invalid"},
+        "stored-bytes"=>stored_bytes(args),
+        "tags"=>{
+            let tags: Vec<str> = std.json.decode(args[1]) ?? return "invalid"
+            std.json.encode(csv_tags(tags))
+        },
+        "inventory"=>{
+            let entry:InventoryEntry=std.json.decode(args[1]) ?? return "invalid"
+            if entry.key=="" || entry.size==0 || entry.size>9007199254740991 ||
+                !valid_hash(entry.sha256) {return "invalid"}
+            "ok"
+        },
+        "digest"=>if valid_hash(args[1]) {"ok"} else {"invalid"},
+        "index"=>{
+            if args[1]=="failed" {return "3"}
+            if args[1]=="ready" {return "ready"}
+            if args[1]!="pending" {return "skip"}
+            if args.len()!=3 {return "invalid"}
+            let attempts:u64=std.json.decode(args[2]) ?? return "invalid"
+            if attempts>9007199254740991 {return "invalid"}
+            "$attempts"
+        },
+        "id"=>if args[1]!="" && valid_submission(args[1]) {"ok"} else {"invalid"},
+        "retire"=>{
+            if args.len()!=4 || args[1]!="deleted" || args[2]!="true" || args[3]=="" {return "skip"}
+            let deleted=std.num.parse_u64(args[3]) ?? return "invalid"
+            if deleted>9007199254740991-86400000 {return "invalid"}
+            "${deleted+86400000}"
+        },
+        _=>"invalid",
+    }
+}
+
+test "offline conversion preserves the undo window and rejects unsafe counts" {
+    let args: Vec<str> = std.json.decode(r#"["retire","deleted","true","17"]"#)?
+    assert convert_record(args)=="86400017"
+    args[2]="false"
+    assert convert_record(args)=="skip"
+    let job: Vec<str> = std.json.decode(r#"["index","pending","9007199254740992"]"#)?
+    assert convert_record(job)=="invalid"
+    job[2]="1"
+    assert convert_record(job)=="1"
+    job[1]="failed"
+    assert convert_record(job)=="3"
+}

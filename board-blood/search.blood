@@ -1,0 +1,862 @@
+namespace board_blood
+
+@derive(std.Json)
+priv struct Clause {
+    priv field: str,
+    priv value: str,
+    priv quoted: bool,
+    priv dotted: str,
+    priv variants: str,
+}
+
+// Hosted D1 rejects GLOB patterns above 50 bytes. Keep each complete
+// Unicode range together; a range needs at most two four-byte scalars and '-'.
+priv fn word_classes() -> Vec<str> {
+    let classes:Vec<str> = []
+    let pattern="["
+    let start:u32=0
+    for code in 128u32..1114112 {
+        let word=(code<55296 || code>57343) && std.text.is_alphanumeric(std.text.Char(code))
+        if word && start==0 {start=code}
+        if !word && start!=0 {
+            if pattern.len()>40 {
+                classes.push("$pattern]")
+                pattern="["
+            }
+            pattern.push(std.text.from_scalar(start))
+            if code>start+1 {
+                pattern.push("-")
+                pattern.push(std.text.from_scalar(code-1))
+            }
+            start=0
+        }
+    }
+    if pattern!="[" {classes.push("$pattern]")}
+    classes
+}
+
+priv fn word_boundary() -> str {std.json.encode(word_classes())}
+
+test "Unicode word classes fit hosted D1's byte limit" {
+    let classes=word_classes()
+    assert !classes.is_empty()
+    for pattern in classes { assert pattern.len()<=50 }
+}
+
+priv fn search_text(source:str,words:bool) -> str {
+    let result=""
+    for c in source.chars() {
+        if c>=128 && words && !std.text.is_alphanumeric(c) {result.push(" ")}
+        else {std.text.push_char(mut result,std.text.lower_char(c))}
+    }
+    result
+}
+
+priv fn word_byte(b:u8) -> bool {
+    b>=128 || (b>=97 && b<=122) || (b>=48 && b<=57)
+}
+
+// Keep the original byte offsets for highlights, including internal dots.
+// Only single-letter runs with at least two periods form initialisms.
+priv fn word_end(text:str,start:u64) -> u64 {
+    let end=start
+    while end<text.len() && word_byte(text.byte(end)) {end+=1}
+    if end==start || end!=start+std.text.decode_char(text,start).len {return end}
+    let cursor=end
+    let letters:u64=1
+    while cursor<text.len() && text.byte(cursor)==46 {
+        if cursor+1==text.len() || !word_byte(text.byte(cursor+1)) {break}
+        let next=cursor+1+std.text.decode_char(text,cursor+1).len
+        if next<text.len() && word_byte(text.byte(next)) {break}
+        cursor=next
+        letters+=1
+    }
+    if letters>=3 || (letters==2 && cursor<text.len() && text.byte(cursor)==46 &&
+        (cursor+1==text.len() || !word_byte(text.byte(cursor+1)))) {return cursor}
+    end
+}
+
+priv fn clause(field:str,move value:str,quoted:bool) -> Clause {
+    let dotted=""
+    let length=std.text.char_count(value)
+    if !quoted && field!="tag" && field!="type" && length>=2 && length<=64 {
+        for c in value.chars() {
+            if dotted!="" {dotted.push(".")}
+            std.text.push_char(mut dotted,c)
+        }
+        if length==2 {dotted.push(".")}
+    }
+    // SQLite lower() handles ASCII. Keep reversible Unicode pairs aligned by
+    // scalar position for literal, phrase, tag and edit-distance matching.
+    let variants=""
+    let varied=false
+    for c in value.chars() {
+        let upper=std.text.upper_char(c)
+        let alternate=if c>=128 && std.text.lower_char(upper)==c {upper} else {c}
+        if alternate!=c {varied=true}
+        std.text.push_char(mut variants,alternate)
+    }
+    if !varied {variants=""}
+    Clause {field:field.clone(),value,quoted,dotted,variants}
+}
+
+priv fn stopword(word: str) -> bool {
+    match word {
+        "a" | "about" | "after" | "again" | "all" | "also" | "am" | "an" | "and" | "any" |
+        "are" | "as" | "at" | "be" | "because" | "been" | "before" | "being" | "between" |
+        "both" | "but" | "by" | "can" | "could" | "did" | "do" | "does" | "doing" | "down" |
+        "during" | "each" | "few" | "for" | "from" | "further" | "had" | "has" | "have" |
+        "he" | "her" | "here" | "hers" | "him" | "his" | "how" | "i" | "if" | "in" | "into" |
+        "is" | "it" | "its" | "me" | "more" | "most" | "my" | "no" | "nor" | "not" | "of" |
+        "off" | "on" | "once" | "only" | "or" | "other" | "our" | "ours" | "out" | "over" |
+        "same" | "she" | "should" | "so" | "some" | "such" | "than" | "that" | "the" |
+        "their" | "theirs" | "them" | "then" | "there" | "these" | "they" | "this" |
+        "those" | "through" | "to" | "too" | "under" | "until" | "up" | "us" | "very" |
+        "was" | "we" | "were" | "what" | "when" | "where" | "which" | "while" | "who" |
+        "whom" | "why" | "will" | "with" | "would" | "you" | "your" | "yours" => true,
+        _ => false,
+    }
+}
+
+priv fn separator(b: u8) -> bool {
+    b == 32 || (b>=9 && b<=13)
+}
+
+priv fn phrase_text(source:str) -> str {
+    let result=std.bytes.Bytes.new()
+    let space=false
+    for i in 0..source.len() {
+        let b=source.byte(i)
+        if separator(b) {
+            if !space {result.push_byte(32)}
+            space=true
+        } else {
+            space=false
+            result.push_byte(b)
+        }
+    }
+    result.to_str() ?? ""
+}
+
+// Only ASCII delimiters are sliced, so UTF-8 values keep their original boundaries.
+priv fn parse_terms(text:str,literal_names:bool) -> str {
+    let parts=QueryParts {filters:[],refinements:[]}
+    parse_with_parts(text,literal_names,mut parts)
+}
+
+// Keep source ranges for editing rather than rebuilding the query from
+// normalized terms (which would discard quoting, accents and stopwords).
+priv struct QueryParts {priv filters:Vec<Hit>,priv refinements:Vec<Hit>}
+
+priv fn parse_with_parts(text:str,literal_names:bool,mut parts:QueryParts) -> str {
+    if text.len() > 1024 { return "Search is limited to 1024 bytes." }
+    let clauses: Vec<Clause> = []
+    let kind = ""
+    let i: u64 = 0
+    let meaningful = false
+    while i < text.len() {
+        if separator(text.byte(i)) { i += 1; continue }
+        if clauses.len() == 24 { return "Use at most 24 search terms." }
+        let token_start = i
+        let start = i
+        let field = ""
+        while i < text.len() && !separator(text.byte(i)) && text.byte(i) != 34 {
+            if text.byte(i) == 58 {
+                field = std.text.ascii_lower_str(text[start..i].clone())
+                match field {
+                    "type" | "author" | "tag" | "title" | "description" | "ocr" | "transcript" => (),
+                    _ => return "Unknown search field.",
+                }
+                i += 1
+                start = i
+                break
+            }
+            i += 1
+        }
+        let quoted = i < text.len() && text.byte(i) == 34
+        if quoted {
+            if i != start { return "Start a phrase with a quote." }
+            i += 1
+            start = i
+            while i < text.len() && text.byte(i) != 34 {
+                if text.byte(i)==92 && i+1<text.len() && (text.byte(i+1)==34 || text.byte(i+1)==92) { i+=1 }
+                i += 1
+            }
+            if i == text.len() { return "Close the quoted phrase." }
+        } else {
+            while i < text.len() && !separator(text.byte(i)) {
+                if text.byte(i) == 34 { return "Unexpected quote." }
+                i += 1
+            }
+        }
+        let value = search_text(text[start..i].trim(),false)
+        if quoted {
+            value=value.replace("\\\"","\"").replace("\\\\","\\")
+            if field!="author" && field!="tag" && !literal_names {value=phrase_text(value)}
+            i += 1
+            if i < text.len() && !separator(text.byte(i)) { return "Separate terms with spaces." }
+        }
+        if value.is_empty() { return "Enter a value for each search field." }
+        if field=="type" || field=="author" || field=="tag" {
+            parts.refinements.push(Hit {start:token_start,end:i})
+        }
+        if field == "type" {
+            if value != "image" && value != "gif" && value != "video" { return "Use type:image, type:gif or type:video." }
+            if kind != "" && kind != value { return "Choose one media type." }
+            kind = value.clone()
+            parts.filters.push(Hit {start:token_start,end:i})
+        }
+        if !quoted && field!="type" && field!="tag" {
+            let words=search_text(value,true)
+            let before=clauses.len()
+            let cursor:u64=0
+            while cursor<words.len() {
+                let end=word_end(words,cursor)
+                if end==cursor {cursor+=1;continue}
+                if clauses.len()==24 {return "Use at most 24 search terms."}
+                let word=words[cursor..end].clone()
+                if word.contains(".") {word=word.replace(".","")}
+                if field=="" && !stopword(word) {meaningful=true}
+                clauses.push(clause(field,move word,false))
+                cursor=end
+            }
+            if clauses.len()!=before {continue}
+            quoted=true
+        }
+        if field == "" && (quoted || !stopword(value)) { meaningful = true }
+        clauses.push(clause(field,move value,quoted))
+    }
+    if !literal_names && meaningful {
+        clauses.retain { c => c.field!="" || c.quoted || !stopword(c.value) }
+    }
+    std.json.encode(clauses)
+}
+
+priv fn parse_search(text: str) -> str { parse_terms(text, false) }
+
+// Parsing already rejects conflicting types. Repeating the same filter
+// must not switch pagination or Next into text-search mode.
+priv fn only_format(parsed:str) -> str {
+    let terms: Vec<Clause> = std.json.decode(parsed) ?? return ""
+    if terms.is_empty() {return ""}
+    for term in terms {
+        if term.field!="type" {return ""}
+    }
+    terms[0].value.clone()
+}
+
+priv fn name_match() -> str {
+    "NOT EXISTS(SELECT 1 FROM names WHERE NOT CASE
+          WHEN field='type' THEN 1
+          WHEN field NOT IN ('','author') THEN 0
+          WHEN ${source_match("name")} THEN 1
+          ${approximate_word(true)}
+          ELSE 0 END)"
+}
+
+priv fn author_suggestions_sql() -> str {
+    "WITH names AS MATERIALIZED (${term_tables(":names",true)} SELECT * FROM terms)
+      SELECT DISTINCT u.name AS value FROM users u
+      WHERE EXISTS(SELECT 1 FROM names WHERE field='')
+        AND ${name_match()}
+        AND EXISTS(SELECT 1 FROM memes m WHERE m.author=u.id AND $visible)
+      ORDER BY lower(value),value LIMIT 8"
+}
+
+// Use the same preview set on every page, including requests which don't
+// return People. Name terms retain literal stopwords.
+priv fn preview_tables() -> str {
+    let sql=", names AS MATERIALIZED (${term_tables(":names",false)} SELECT * FROM terms),
+      creators AS MATERIALIZED (SELECT DISTINCT name FROM candidates),
+      eligible AS MATERIALIZED (
+        SELECT name FROM creators WHERE ${name_match()}
+      )"
+    // Rank eligible profiles before filtering previews. A visible creator can
+    // have no post in the requested format (and still occupies one slot).
+    sql.push(r#", profiles AS MATERIALIZED (
+        SELECT DISTINCT author,name FROM candidates
+        WHERE EXISTS(SELECT 1 FROM names WHERE field IN ('','author'))
+        AND NOT (EXISTS(SELECT 1 FROM names WHERE field='author') AND EXISTS(SELECT 1 FROM names WHERE field=''))
+        AND name IN (SELECT name FROM eligible)
+        ORDER BY lower(name),author LIMIT 5
+    ), matching AS (
+        SELECT *, row_number() OVER (PARTITION BY author ORDER BY created DESC,id DESC) AS position
+        FROM candidates WHERE author IN (SELECT author FROM profiles)
+        AND NOT EXISTS(SELECT 1 FROM names WHERE field='type' AND kind<>literal)
+    ), previews AS (
+        SELECT * FROM matching WHERE position<=3
+    )"#)
+    sql
+}
+
+priv fn creators_sql(posts: str) -> str {
+    let sql="WITH candidates AS ($posts)${preview_tables()}"
+    sql.push(r#"
+    SELECT p.id,p.created,p.title,c.author,c.name,u.avatar,p.kind,p.visibility,p.tags,p.description,p.transcript,
+      p.ocr,p.ai_tags,p.revision,p.indexed,p.corrected,p.provider,p.model,p.safety,p.alternates,p.original,p.reported
+    FROM profiles c JOIN users u ON u.id=c.author LEFT JOIN previews p ON p.author=c.author
+    ORDER BY lower(c.name),c.author,p.position"#)
+    sql
+}
+
+@derive(Copy)
+priv struct Hit { priv start: u64, priv end: u64 }
+
+priv fn within_edits(a:Vec<std.text.Char>,b:Vec<std.text.Char>,i:u64,j:u64,left:u64) -> bool {
+    let x=i
+    let y=j
+    while x<a.len() && y<b.len() && a[x]==b[y] {x+=1;y+=1}
+    if x==a.len() {return b.len()-y<=left}
+    if y==b.len() {return a.len()-x<=left}
+    if left==0 {return false}
+    within_edits(a,b,x+1,y+1,left-1) || within_edits(a,b,x+1,y,left-1) ||
+        within_edits(a,b,x,y+1,left-1)
+}
+
+priv fn approximate_hit(source:str,term:Clause) -> Hit {
+    let none=Hit {start:0,end:0}
+    if term.quoted || term.field=="tag" || term.field=="type" || term.field=="author" {return none}
+    let text=term.value.replace(".","")
+    let needle: Vec<std.text.Char> = []
+    for c in text.chars() {needle.push(c)}
+    if needle.len()<2 || needle.len()>64 {return none}
+    let budget:u64=if needle.len()>=7 {2} else {1}
+    let word: Vec<std.text.Char> = []
+    let start:u64=0
+    for end in 0..source.len()+1 {
+        if end<source.len() {
+            let b=source.byte(end)
+            if word_byte(b) {continue}
+        }
+        if end>start && end-start<=4*(needle.len()+budget) {
+            let token=source[start..end]
+            word.clear()
+            for c in token.chars() {word.push(c)}
+            if (word.len()>=3 && text.starts_with(token)) ||
+                (word.len()<=needle.len()+budget && needle.len()<=word.len()+budget && within_edits(word,needle,0,0,budget)) {
+                return Hit {start,end}
+            }
+        }
+        start=end+1
+    }
+    none
+}
+
+priv fn hit_range(source:str,term:Clause) -> Hit {
+    let lower=search_text(source,!term.quoted && term.field!="tag" && term.field!="author")
+    let hit=normalized_hit(lower,term)
+    if hit.end==0 || lower==source {return hit}
+    // Both transforms preserve scalar count, but punctuation and case can
+    // change UTF-8 byte lengths. Return offsets into the original spelling.
+    let start:u64=0
+    let at:u64=0
+    for i in 0..source.len() {
+        if !source.is_char_boundary(i) {continue}
+        if at==hit.start {start=i}
+        if at==hit.end {return Hit {start,end:i}}
+        if at>=lower.len() {break}
+        at+=std.text.decode_char(lower,at).len
+    }
+    Hit {start,end:source.len()}
+}
+
+priv fn normalized_hit(lower:str,term:Clause) -> Hit {
+    if term.quoted && term.value.contains(" ") && term.field!="tag" && term.field!="author" {
+        let position=phrase_text(lower).find(term.value) ?? return Hit {start:0,end:0}
+        let seen:u64=0
+        let first:u64=0
+        for i in 0..lower.len() {
+            if i>0 && separator(lower.byte(i)) && separator(lower.byte(i-1)) {continue}
+            if seen==position {first=i}
+            seen+=1
+            if seen==position+term.value.len() {return Hit {start:first,end:i+1}}
+        }
+        return Hit {start:0,end:0}
+    }
+    if term.quoted || term.field=="tag" || term.field=="author" {
+        let start=lower.find(term.value) ?? return Hit {start:0,end:0}
+        return Hit {start,end:start+term.value.len()}
+    }
+    let length:u64=0
+    for c in term.value.chars() {length+=1;if length==3 {break}}
+    let prefix=length>=3
+    let start:u64=0
+    while start<lower.len() {
+        let end=word_end(lower,start)
+        if end==start {start+=1;continue}
+        let token=lower[start..end]
+        if token==term.value || (prefix && token.starts_with(term.value)) {
+            return Hit {start,end:start+term.value.len()}
+        }
+        if term.dotted!="" && token.contains(".") {
+            let initials=token.clone()
+            if initials.replace(".","")==term.value {return Hit {start,end}}
+        }
+        start=end
+    }
+    approximate_hit(lower,term)
+}
+
+// Highlight the first match of each applicable clause, merging overlaps
+// before escaping so markup can never split an entity or a UTF-8 character.
+priv fn marked_transcript(source:str,q:str) -> str {
+    let terms: Vec<Clause> = std.json.decode(parse_search(q)) ?? return escape(source)
+    marked_source(source,terms,"transcript")
+}
+
+priv fn marked_source(source:str,terms:Vec<Clause>,field:str) -> str {
+    let hits: Vec<Hit> = []
+    for term in terms {
+        if term.field!="" && term.field!=field {continue}
+        let hit=hit_range(source,term)
+        if hit.end>0 {hits.push(hit)}
+    }
+    let html=""
+    let cursor:u64=0
+    while cursor<source.len() {
+        let start=source.len()
+        let end=cursor
+        for hit in hits {
+            if hit.end>cursor && hit.start<start {start=hit.start;end=hit.end}
+        }
+        if start>cursor {html.push(escape(source[cursor..start].clone()))}
+        if start==source.len() {break}
+        for i in 0..hits.len() {
+            let before=end
+            for hit in hits {
+                if hit.start<end && hit.end>end {end=hit.end}
+            }
+            if before==end {break}
+        }
+        html.push("<mark>${escape(source[start..end].clone())}</mark>")
+        cursor=end
+    }
+    html
+}
+
+test "transcript retains surrounding wording, punctuation and safe markup" {
+    assert marked_transcript("go.bar wheeling","transcript:gobar eling")=="go.bar wheeling"
+    assert marked_transcript("go.bar wheeling","transcript:go-bar whee")=="<mark>go</mark>.<mark>bar</mark> <mark>whee</mark>ling"
+    assert marked_transcript("☀ U.S.R. & <test>","transcript:usr test")=="☀ <mark>U.S.R</mark>. &amp; &lt;<mark>test</mark>&gt;"
+    assert marked_transcript("before sunrise after","sun rise sunrise")=="before <mark>sunrise</mark> after"
+    assert marked_transcript("Title","title:Title")=="Title"
+    assert marked_transcript("The meeting, after lunch","transcript:meting")=="The <mark>meeting</mark>, after lunch"
+    assert marked_transcript("The meeting","transcript:\"meting\"")=="The meeting"
+    assert marked_transcript("🌲 Red\t \nchairs & more","\"red  chairs\"")=="🌲 <mark>Red\t \nchairs</mark> &amp; more"
+}
+
+// Bound the excerpt on UTF-8 boundaries and escape each part separately.
+priv fn excerpt(label:str,field:str,source:str,term:Clause,terms:Vec<Clause>) -> str {
+    let hit_range_value=hit_range(source,term)
+    let start=hit_range_value.start
+    let end=hit_range_value.end
+    if end==0 {return ""}
+    let left = if start > 60 { source.floor_char_boundary(start - 60) } else { 0 }
+    let right = if end + 90 < source.len() { source.floor_char_boundary(end + 90) } else { source.len() }
+    // A following OCR line is often an unrelated caption or watermark.
+    if field=="ocr" {
+        let at=end
+        while at<right && source.byte(at)!=10 && source.byte(at)!=13 {at+=1}
+        if at<right {right=at}
+    }
+    let before = if left > 0 { "…" } else { "" }
+    let after = if right < source.len() && (field!="ocr" || (source.byte(right)!=10 && source.byte(right)!=13)) { "…" } else { "" }
+    let marked=marked_source(source[left..right].clone(),terms,field)
+    "<p class=\"match\"><strong>$label:</strong> $before$marked$after</p>"
+}
+
+priv struct CardContext { priv heading:str, priv content:str, priv transcript:bool }
+
+priv fn plain_context(move content:str) -> CardContext {
+    CardContext {heading:"",content,transcript:false}
+}
+
+priv fn tag_excerpt(label:str,source:str,term:Clause,terms:Vec<Clause>) -> str {
+    let values:Vec<str> = std.json.decode(canonical_tags(source)) ?? []
+    for value in values {
+        if term.field=="tag" && value!=term.value {continue}
+        let hit=excerpt(label,"tag",value,term,terms)
+        if hit!="" {return hit}
+    }
+    // Legacy tag serializations need not round trip through canonical_tags.
+    excerpt(label,"tag",source,term,terms)
+}
+
+priv fn text_subject(kind:str) -> str {
+    match kind {"video"=>"video","gif"=>"GIF",_=>"image"}
+}
+
+priv fn match_context(post: Post, terms: Vec<Clause>) -> CardContext {
+    for term in terms {
+        let field = term.field
+        if field == "type" || field == "author" { continue }
+        let context = ""
+        if (field == "" || field == "title") && hit_range(post.title,term).end!=0 {
+            return CardContext {heading:marked_source(post.title,terms,"title"),content:r#"<p class="match"><strong>Matched in title</strong></p>"#,transcript:false}
+        }
+        if context == "" && (field == "" || field == "tag") {
+            context = tag_excerpt("Tag",post.tags,term,terms)
+            if context == "" { context = tag_excerpt("AI tag",post.ai_tags,term,terms) }
+        }
+        if context == "" && (field == "" || field == "ocr") { context = excerpt("Text in ${text_subject(post.kind)}","ocr",post.ocr,term,terms) }
+        if context == "" && (field == "" || field == "description") { context = excerpt("Description","description",post.description,term,terms) }
+        if context != "" { return plain_context(move context) }
+        if field == "" || field == "transcript" {
+            let speech=excerpt("Transcript","transcript",post.transcript,term,terms)
+            if speech!="" {return CardContext {heading:"",content:speech,transcript:post.kind=="video"}}
+        }
+    }
+    plain_context("")
+}
+
+// Only unmatched, unquoted content words need the edit-distance walk.
+// Consume equal characters together; at a mismatch branch into substitution,
+// insertion and deletion, stopping as soon as the edit budget is exhausted.
+priv fn approximate_word(names:bool) -> str {
+    let text=if names {"lower(name)"} else {r#"lower(CASE field WHEN 'title' THEN title WHEN 'description' THEN description
+        WHEN 'ocr' THEN ocr WHEN 'transcript' THEN transcript
+        WHEN 'author' THEN name
+        ELSE title||' '||tags||' '||ai_tags||' '||ocr||' '||description||' '||transcript||' '||name END)"#}
+    // At most two edits cannot alter three disjoint pieces. Keep the
+    // first piece short enough to include reverse prefixes of length three.
+    let sql="WHEN NOT quoted AND field NOT IN ('type','tag') AND n BETWEEN 2 AND 64
+        AND (variants<>'' OR instr($text,first_part)>0 OR instr($text,second_part)>0
+          OR (budget=2 AND instr($text,third_part)>0))
+        AND EXISTS(WITH RECURSIVE chunks AS (
+          SELECT DISTINCT value AS chunk FROM json_each('['||replace(json_quote("
+    for code in 9..127 {
+        if (code<=13 || code>32) && !word_byte(code.to_u8()) && !(code>=65 && code<=90) {
+            text="replace($text,char($code),' ')"
+        }
+    }
+    sql.push(text)
+    // Test the Unicode class once per scalar. Bisect long runs before
+    // indexing UTF-8 so substr never scans a whole transcript per character.
+    sql.push(r#"),' ','","')||']') WHERE value<>''
+        ), mixed AS MATERIALIZED (
+          SELECT row_number() OVER () AS part,chunk FROM chunks
+          WHERE length(CAST(chunk AS BLOB))<>length(chunk)
+        ), pieces(part,pos,span) AS (
+          SELECT part,0,chunk FROM mixed
+          UNION ALL
+          SELECT part,pos+side*(length(span)/2),
+            CASE side WHEN 0 THEN substr(span,1,length(span)/2) ELSE substr(span,length(span)/2+1) END
+          FROM pieces CROSS JOIN (SELECT 0 AS side UNION ALL SELECT 1)
+          WHERE length(span)>64
+        ), offsets(i) AS (
+          SELECT 1 UNION ALL SELECT i+1 FROM offsets WHERE i<64
+        ), characters AS (
+          SELECT part,pos+i AS at,substr(span,i,1) AS c FROM pieces CROSS JOIN offsets
+          WHERE length(span)<=64 AND i<=length(span)
+        ), separated AS (
+          SELECT group_concat(CASE WHEN IS_SEPARATOR THEN ' ' ELSE c END,'' ORDER BY at) AS line
+          FROM characters GROUP BY part
+        ), words AS (
+          SELECT chunk AS value FROM chunks
+          WHERE length(CAST(chunk AS BLOB))=length(chunk)
+          UNION ALL
+          SELECT value FROM separated,json_each('['||replace(json_quote(line),' ','","')||']')
+        )
+        SELECT 1 FROM words word
+        WHERE length(word.value)>0 AND (
+          (length(word.value)>=3 AND instr(needle,word.value)=1) OR (
+            (abs(length(word.value)-n)<=budget OR (variants<>'' AND length(word.value) BETWEEN 3 AND n))
+            AND (variants<>'' OR instr(word.value,first_part)>0 OR instr(word.value,second_part)>0
+              OR (budget=2 AND instr(word.value,third_part)>0))
+            AND EXISTS (
+              WITH RECURSIVE edits(a,b,leftover) AS (
+                SELECT word.value,needle,budget
+                UNION ALL
+                SELECT substr(a,2),substr(b,2),leftover FROM edits
+                  WHERE a<>'' AND b<>'' AND SAME
+                UNION ALL
+                SELECT substr(a,2),substr(b,2),leftover-1 FROM edits
+                  WHERE leftover>0 AND a<>'' AND b<>'' AND NOT SAME
+                UNION ALL
+                SELECT substr(a,2),b,leftover-1 FROM edits
+                  WHERE leftover>0 AND a<>'' AND NOT SAME
+                UNION ALL
+                SELECT a,substr(b,2),leftover-1 FROM edits
+                  WHERE leftover>0 AND b<>'' AND NOT SAME
+              ) SELECT 1 FROM edits WHERE a=b OR (a='' AND leftover=budget AND length(word.value)>=3)
+            )
+          )
+        )) THEN 1"#)
+    sql.replace("IS_SEPARATOR",separator_sql("c")).replace("SAME","(substr(a,1,1)=substr(b,1,1) OR (variants<>'' AND b<>'' AND substr(a,1,1)=substr(variants,n-length(b)+1,1)))")
+}
+
+// Classify a single neighbor, never interpolate a user term into a pattern.
+priv fn separator_sql(c:str) -> str {
+    "(CASE WHEN $c='' THEN 1 WHEN unicode($c)<128 THEN $c NOT GLOB '[a-z0-9]'
+      ELSE NOT EXISTS(SELECT 1 FROM json_each(boundary) ranges WHERE $c GLOB ranges.value) END)"
+}
+
+priv fn fold_sql(column:str) -> str {
+    "(CASE WHEN variants='' THEN lower($column) ELSE (
+      WITH RECURSIVE fold(i,body) AS (
+        SELECT 1,lower($column) UNION ALL
+        SELECT i+1,CASE WHEN substr(variants,i,1)=substr(needle,i,1) THEN body
+            ELSE replace(body,substr(variants,i,1),substr(needle,i,1)) END
+        FROM fold WHERE i<=n
+      ) SELECT body FROM fold WHERE i>n) END)"
+}
+
+// instr finds literal occurrences, including overlaps. A match inside a word
+// must not mask a later word start. Dotted aliases require both boundaries.
+priv fn source_match(column:str) -> str {
+    let text=column.clone()
+    for code in ["9","10","11","12","13"] {text="replace($text,char($code),' ')"}
+    let phrase="replace(replace(replace($text,' ',' '||char(9)),char(9)||' ',''),char(9),'')"
+    if column=="name" {phrase="name"}
+    "CASE WHEN quoted THEN instr(${fold_sql(phrase)},needle)>0
+      WHEN variants='' AND instr(lower($column),needle)=0 AND (dotted='' OR instr(lower($column),dotted)=0) THEN 0
+      ELSE EXISTS(WITH RECURSIVE
+        source(body) AS MATERIALIZED (SELECT ${fold_sql(column)}),
+        tokens(token,whole) AS (SELECT needle,n<min_prefix UNION ALL SELECT dotted,1 WHERE dotted<>''),
+        hits(body,token,whole,pos,prior) AS (
+          SELECT body,token,whole,instr(body,token),char(32) FROM source CROSS JOIN tokens
+          UNION ALL SELECT substr(body,pos+1),token,whole,instr(substr(body,pos+1),token),substr(body,pos,1) FROM hits WHERE pos>0
+        ), edges AS (SELECT CASE WHEN pos=1 THEN prior ELSE substr(body,pos-1,1) END AS prev_char,
+          substr(body,pos+length(token),1) AS next_char,whole FROM hits WHERE pos>0)
+        SELECT 1 FROM edges WHERE ${separator_sql("prev_char")} AND (NOT whole OR ${separator_sql("next_char")})) END"
+}
+
+priv fn term_tables(binding:str,suggesting:bool) -> str {
+    let sql=r#"WITH parsed AS (
+      SELECT value->>'field' AS field, value->>'value' AS literal,
+        value->>'value' AS needle,value->>'dotted' AS dotted,value->>'quoted' AS quoted,
+        value->>'variants' AS variants,:boundary AS boundary, MIN_PREFIX AS min_prefix FROM json_each(:terms)
+    ), lengths AS (
+      SELECT *,length(needle) AS n,1+(length(needle)>=7) AS budget FROM parsed
+    ), terms AS MATERIALIZED (
+      SELECT *,
+        substr(needle,1,min(3,(n+budget)/(budget+1))) AS first_part,
+        substr(needle,1+(n+budget)/(budget+1),(n*2+budget)/(budget+1)-(n+budget)/(budget+1)) AS second_part,
+        substr(needle,1+(n*2+budget)/(budget+1)) AS third_part FROM lengths
+    )"#
+    sql.replace(":terms",binding).replace("MIN_PREFIX",if suggesting {"1"} else {"3"})
+}
+
+// Each clause scores once, at its strongest source. A zero disqualifies the
+// post. Restrict the cursor lookup to the same authorized, ranked candidates.
+priv fn search_sql(posts: str) -> str {
+    let sql = "${term_tables(":terms",false)}, candidates AS ("
+    sql.push(posts)
+    sql.push(")${preview_tables()}")
+    sql.push(r#", scores AS (
+      SELECT id, created, CASE
+        WHEN field='type' AND kind=literal THEN 1
+        WHEN field='tag' AND (EXISTS(SELECT 1 FROM json_each(tag_values) WHERE FOLDED_TAG=literal)
+          OR (tag_values IS NULL AND instr(', '||lower(tags)||', ', ', '||literal||', ')>0)
+          OR EXISTS(SELECT 1 FROM json_each(ai_values) WHERE FOLDED_TAG=literal)
+          OR (ai_values IS NULL AND instr(', '||lower(ai_tags)||', ', ', '||literal||', ')>0)) THEN 7
+        "#)
+    sql=sql.replace("FOLDED_TAG",fold_sql("value"))
+    let tag_match=source_match("value")
+    sql.push("WHEN field IN ('','title') AND ${source_match("title")} THEN 8
+        WHEN field='' AND (
+          EXISTS(SELECT 1 FROM json_each(coalesce(tag_values,json_array(tags)))
+            WHERE $tag_match)
+          OR EXISTS(SELECT 1 FROM json_each(coalesce(ai_values,json_array(ai_tags)))
+            WHERE $tag_match)
+        ) THEN 6
+        WHEN field IN ('','author') AND ${source_match("name")} THEN 5
+        WHEN field IN ('','ocr') AND ${source_match("ocr")} THEN 4
+        WHEN field IN ('','description') AND ${source_match("description")} THEN 3
+        WHEN field IN ('','transcript') AND ${source_match("transcript")} THEN 2
+        ")
+    sql.push(approximate_word(false))
+    sql.push(r#"
+        ELSE 0 END AS points
+      FROM candidates CROSS JOIN terms
+    ), ranked AS (
+      SELECT id,created,sum(points) AS score FROM scores GROUP BY id,created HAVING min(points)>0
+    ), winners AS (
+      SELECT r.*,row_number() OVER (PARTITION BY c.discovery_key
+          ORDER BY r.score DESC,r.created DESC,r.id DESC) AS position
+      FROM ranked r JOIN candidates c ON c.id=r.id
+    )
+    SELECT c.id,c.created,c.title,c.author,c.name,c.kind,c.visibility,c.tags,c.description,c.transcript,c.ocr,c.ai_tags,
+      c.revision,c.indexed,c.corrected,c.provider,c.model,c.safety,c.alternates,c.original,c.reported
+    FROM winners r JOIN candidates c ON c.id=r.id
+    WHERE r.position=1 AND c.discovery_key NOT IN (
+      SELECT discovery_key FROM previews
+    )
+      AND NOT (EXISTS(SELECT 1 FROM names WHERE field='author') AND NOT EXISTS(SELECT 1 FROM names WHERE field NOT IN ('author','type')))
+      AND (:cursor='' OR (r.score,r.created,r.id)<(SELECT score,created,id FROM winners WHERE id=:cursor AND position=1))
+    ORDER BY r.score DESC,r.created DESC,r.id DESC LIMIT 21"#)
+    sql
+}
+
+test "search syntax and phrase boundaries" {
+    assert parse_search("type:gif type:image") == "Choose one media type."
+    assert parse_search("bad:x") == "Unknown search field."
+    assert parse_search("title:\"open") == "Close the quoted phrase."
+    assert parse_search("author:\"Zoë Moon\"").contains("zoë moon")
+    assert parse_search("the sun") == parse_search("sun")
+    assert parse_search("when you were looking through my photos") == parse_search("looking photos")
+    assert parse_search("my yours") == parse_terms("my yours",true)
+    assert parse_search("author:when title:you sunset") == parse_terms("author:when title:you sunset",true)
+    assert parse_search("when sunset") != parse_terms("when sunset",true)
+    assert parse_search("the") != "[]"
+    let terms: Vec<Clause> = std.json.decode(parse_search(r#"tag:"say \"hello\" \\ now" type:gif"#))?
+    assert terms.len()==2 && terms[0].value==r#"say "hello" \ now"#
+}
+
+priv fn without_filters(query:str,filters:Vec<Hit>) -> str {
+    let output=""
+    let cursor:u64=0
+    for filter in filters {
+        output.push(query[cursor..filter.start].clone())
+        cursor=filter.end
+    }
+    output.push(query[cursor..].clone())
+    output.trim()
+}
+
+priv fn format_links(current:str) -> str {
+    let html=r#"<span class="search-formats">"#
+    for kind in ["image","gif","video"] {
+        let label=format_name(kind)
+        if kind==current {
+            html.push("<span aria-current=\"true\">$label</span>")
+            continue
+        }
+        html.push("<a href=\"/search?q=type%3A$kind\">$label</a>")
+    }
+    html.push("</span>")
+    html
+}
+
+priv fn search_empty(query:str,terms:Vec<Clause>,filters:Vec<Hit>) -> str {
+    let html=r#"<section class="search-state"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="13" cy="13" r="9"/><path d="m20 20 8 8M9 13h8"/></svg>"#
+    let format_only= !filters.is_empty() && without_filters(query,filters).is_empty()
+    if format_only {
+        let label=format_plural(terms[0].value)
+        html.push("<h1>No matching $label</h1><p>Try another format</p>")
+    } else if query.trim()=="" {html.push("<h1>No results</h1>")}
+    else {
+        html.push(r#"<h1 aria-describedby="empty-query">No results</h1>"#)
+        let style=if std.text.char_count(query)>48 {" class=\"long-query\""} else {""}
+        html.push("<p id=\"empty-query\"$style><bdi>${escape(query)}</bdi></p>")
+    }
+    let edit=""
+    for term in terms {
+        if term.field!="type" || filters.is_empty() {continue}
+        let first=filters[0]
+        let prefix=escape(query[0..first.start].clone())
+        let token=escape(query[first.start..first.end].clone())
+        edit=" data-prefix=\"$prefix\" data-filter=\"$token\""
+        html.push("<p class=\"search-tip\">")
+        if format_only { html.push(format_links(term.value)) }
+        else {
+            let label=format_plural(term.value)
+            let other=escape(without_filters(query,filters))
+            let format=match term.value {"gif"=>"GIF",_=>term.value.clone()}
+            html.push("No matching $label. <a href=\"/search\" data-unfiltered=\"$other\">Remove $format filter</a>")
+        }
+        html.push("</p>")
+        break
+    }
+    if filters.is_empty() {html.push(r#"<p class="search-tip">Check the spelling or try another term.</p>"#)}
+    html.push("<form><button name=\"action\" value=\"focus-search\"$edit>Edit search</button><a href=\"/\" title=\"Show all posts\">Browse latest memes</a></form></section>")
+    html
+}
+
+priv fn format_plural(kind:str) -> str {
+    match kind {"image"=>"images","gif"=>"GIFs",_=>"videos"}
+}
+
+priv fn format_name(kind:str) -> str {
+    match kind {"image"=>"Images","gif"=>"GIFs",_=>"Videos"}
+}
+
+priv fn refinement_label(raw:str) -> str {
+    let colon=raw.find(":") ?? return raw.clone()
+    let prefix=if std.text.ascii_lower_str(raw).starts_with("tag:") {"#"} else {"@"}
+    let value=raw[colon+1..].clone()
+    if value.starts_with("\"") && value.ends_with("\"") && value.len()>=2 {
+        value=value[1..value.len()-1].clone().replace("\\\"","\"").replace("\\\\","\\")
+    }
+    if value.starts_with(prefix) {value} else {"$prefix$value"}
+}
+
+// Keep a primary query in the heading. A removal drops only the selected
+// original clause, except repeated type filters which form a single choice.
+priv fn search_heading(query:str,terms:Vec<Clause>,parts:QueryParts,show_count:bool) -> str {
+    if query.trim()=="" {return "<h1>Latest memes</h1>"}
+    let title=without_filters(query,parts.refinements)
+    let chips=""
+    let format=""
+    for term in terms {
+        if term.field=="type" {format=format_name(term.value);break}
+    }
+    let only_refinements=title==""
+    if only_refinements && parts.filters.len()==parts.refinements.len() {
+        return "<h1 class=\"search-heading\">Browse ${format_plural(terms[0].value)}</h1>"
+    }
+    else {
+        for range in parts.refinements {
+            let raw=query[range.start..range.end].clone()
+            let media=std.text.ascii_lower_str(raw).starts_with("type:")
+            if media && range.start!=parts.filters[0].start {continue}
+            if !media && title=="" {title=raw.clone();continue}
+            let label=if media {format.clone()} else {escape(refinement_label(raw))}
+            let other=if media {without_filters(query,parts.filters)} else {without_filters(query,[range])}
+            chips.push("<a href=\"/search\" data-unfiltered=\"${escape(other)}\" aria-label=\"Remove $label filter\"><bdi>$label</bdi>")
+            chips.push(r#"<svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 4 8 8m0-8-8 8"/></svg></a>"#)
+        }
+    }
+    let summary=show_count || chips!=""
+    let description=if summary {r#" aria-describedby="result-summary""#} else {""}
+    let html="<h1 class=\"search-heading\"$description><span>Results for</span> <bdi>${escape(title)}</bdi></h1>"
+    if summary {
+        html.push(r#"<div id="result-summary" class="search-filters">"#)
+        if show_count {html.push(r#"<p class="result-count">Posts <span id="post-count"></span></p>"#)}
+        html.push("$chips</div>")
+    }
+    html
+}
+
+test "search headings preserve literal queries and scope empty guidance to format filters" {
+    let parts=QueryParts {filters:[],refinements:[]}
+    let terms:Vec<Clause> = std.json.decode(parse_with_parts("type:image",false,mut parts))?
+    assert search_heading("type:image",terms,parts,false).contains(">Browse images<")
+    assert search_empty("type:image",terms,parts.filters).contains("No matching images")
+    let plain:Vec<Clause> = std.json.decode(parse_search("ocean"))?
+    assert !search_empty("ocean",plain,[]).contains("type:")
+    let simple=QueryParts {filters:[],refinements:[]}
+    assert search_heading("<ocean>",plain,simple,true).contains("&lt;ocean&gt;")
+}
+
+test "one-click refinement removal preserves quoted occurrences and Unicode" {
+    let query=r#"🌲 title:"type:gif ocean" TYPE:"gif" type:gif"#
+    let parts=QueryParts {filters:[],refinements:[]}
+    assert parse_with_parts(query,false,mut parts).starts_with("[")
+    assert without_filters(query,parts.filters)==r#"🌲 title:"type:gif ocean""#
+}
+
+test "title hierarchy retains original clauses and evidence stays focused" {
+    let query=r#"type:image title:"Morning & night" tag:studio"#
+    let parts=QueryParts {filters:[],refinements:[]}
+    let terms:Vec<Clause> = std.json.decode(parse_with_parts(query,false,mut parts))?
+    let html=search_heading(query,terms,parts,true)
+    assert html.contains("Morning &amp; night") && html.contains("Remove Images filter")
+    assert html.contains("Remove #studio filter") && html.contains("type:image title:&quot;Morning &amp; night&quot;")
+    let tag=tag_excerpt("Tag","cats, studio, art",terms[2],terms)
+    assert tag.contains("<mark>studio</mark>") && !tag.contains("cats")
+    let ocr:Vec<Clause> = std.json.decode(parse_search("ocr:quiet"))?
+    let snippet=excerpt("Text in image","ocr","A quiet morning.\nFooter",ocr[0],ocr)
+    assert snippet.contains("<mark>quiet</mark>") && !snippet.contains("Footer")
+}
+
+test "filter chips preserve primary wording, quoted filters and repeated media clauses" {
+    let query=r#"Type:gif author:"Moon & lake" 🌲 type:gif"#
+    let parts=QueryParts {filters:[],refinements:[]}
+    let terms:Vec<Clause> = std.json.decode(parse_with_parts(query,false,mut parts))?
+    let html=search_heading(query,terms,parts,true)
+    assert html.contains("<bdi>🌲</bdi>")
+    assert html.contains("data-unfiltered=\"author:&quot;Moon &amp; lake&quot; 🌲\"")
+    assert html.contains("data-unfiltered=\"Type:gif  🌲 type:gif\"")
+    assert html.split("Remove GIFs filter").len()==2
+}

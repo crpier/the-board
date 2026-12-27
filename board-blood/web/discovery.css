@@ -1,0 +1,561 @@
+/* Keep the field's footprint even when the phone editor covers the header. */
+nav form[role="search"] {
+  height: 44px;
+  flex-wrap: nowrap;
+}
+nav form[role="search"] input {
+  caret-color: var(--mint);
+  text-overflow: ellipsis;
+  border-color: #535b67;
+  background-color: #1b1e24;
+}
+nav form[role="search"] input[data-clipped]:focus {
+  mask-image:
+    linear-gradient(90deg, transparent 2.45rem, #000e 2.5rem, transparent 3.625rem),
+    linear-gradient(black, black);
+  mask-clip: content-box, border-box;
+  mask-composite: exclude;
+}
+nav form[role="search"] input::-webkit-search-cancel-button {
+  margin-left: 0.625rem;
+}
+nav form[role="search"] input:focus {
+  outline: none;
+  border-color: var(--mint);
+  box-shadow: 0 0 0 3px #8ceac520;
+  background-color: #15191e;
+}
+nav form[role="search"] input[aria-invalid] {
+  border-color: #ffada6;
+  box-shadow: 0 0 0 3px #ffada620;
+}
+nav #search-note {
+  position: absolute;
+}
+nav .search-done {
+  display: none;
+}
+nav #suggestions,
+nav #search-note:not(:empty) {
+  position: absolute;
+  inset: calc(100% + 0.5rem) 0 auto;
+  z-index: 4;
+  background: #20242b;
+  border: 1px solid #474f59;
+  border-radius: 0.875rem;
+  --top-edge: transparent;
+  --bottom-edge: transparent;
+  box-shadow:
+    inset 0 13px 10px -12px var(--top-edge),
+    inset 0 -13px 10px -12px var(--bottom-edge),
+    0 16px 40px #0007,
+    0 4px 10px #0004;
+  padding: 0.3125rem;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #636b77 transparent;
+  max-height: min(25rem, 49svh, var(--search-space, 100vh));
+  scroll-padding-block: 0.375rem;
+}
+nav #suggestions[data-above] {
+  --top-edge: #8ceac58f;
+}
+nav #suggestions[data-below] {
+  --bottom-edge: #8ceac58f;
+}
+nav #suggestions[data-below]::after {
+  content: "";
+  display: block;
+  position: sticky;
+  bottom: -0.375rem;
+  height: 1.5rem;
+  margin-top: -1.5rem;
+  background: linear-gradient(transparent, #20242b);
+  pointer-events: none;
+}
+nav #suggestions:not([data-group=""]) {
+  scroll-padding-top: 2.5rem;
+}
+nav #suggestions:not([data-group=""])::before {
+  position: sticky;
+  top: -0.375rem;
+  z-index: 1;
+  background: #20242b;
+  box-shadow: 0 0.25rem 0.375rem #20242bcc;
+
+  content: attr(data-group);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  padding: 0.375rem 0.8125rem 0.25rem;
+  color: var(--muted);
+  font-size: 0.84375rem;
+  font-weight: 500;
+}
+nav #suggestions:not([data-group=""]) [role="option"] + [role="option"] {
+  border-top: 1px solid #ffffff0f;
+}
+nav #suggestions [role="option"] span,
+.search-people .profile bdi {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+nav #suggestions [aria-selected="true"] span {
+  -webkit-line-clamp: unset;
+}
+nav:has(#search-note:not(:empty)) + main > h1 {
+  opacity: 0;
+}
+nav:has(#suggestions:not([hidden])) + main > .search-heading {
+  opacity: 0.28;
+}
+nav #search-note:not(:empty) {
+  padding: 0.8125rem 1rem;
+  color: var(--ink);
+  font-size: 0.9375rem;
+}
+nav [aria-invalid] ~ #search-note:not(:empty) {
+  color: #ffbbb3;
+  border-color: #895b5d;
+}
+nav #suggestions [role="option"][aria-selected] {
+  display: flex;
+  box-sizing: border-box;
+  min-height: 46px;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--ink);
+  font-size: 0.96875rem;
+  font-weight: 500;
+  padding: 0.5625rem 0.8125rem;
+  border-radius: 0.5625rem;
+  background: transparent;
+}
+nav #suggestions small {
+  color: #c1c6ce;
+  font-size: 0.84375rem;
+  font-weight: 400;
+  flex: none;
+}
+@media (hover: hover) {
+  nav #suggestions [role="option"]::after {
+    content: "Tab ↹" / "";
+    flex: none;
+    border: 1px solid #639385;
+    border-radius: 0.375rem;
+    padding-inline: 0.375rem;
+    font-size: 0.75rem;
+    line-height: 1.6;
+  }
+  nav #suggestions [aria-selected="false"]::after {
+    visibility: hidden;
+  }
+  nav #suggestions [role="option"] small {
+    margin-left: auto;
+  }
+  nav #suggestions[data-pointer] [role="option"][aria-selected="false"]:hover {
+    background: #3a4651;
+  }
+}
+nav #suggestions [role="option"][aria-selected="true"],
+nav #suggestions [role="option"]:active {
+  color: var(--mint);
+  background: #2a433f;
+  box-shadow: inset 3px 0 var(--mint);
+}
+nav #suggestions [aria-selected="true"] small {
+  color: #c9ede2;
+}
+@media (width < 840px) {
+  nav form[role="search"] {
+    position: static;
+  }
+  nav form[role="search"]:focus-within::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background: #121418;
+  }
+  nav form[role="search"]:focus-within input,
+  nav form[role="search"]:focus-within .search-done {
+    display: grid;
+    position: absolute;
+    z-index: 3;
+    top: calc(50% - 22px);
+    left: 0.5rem;
+    width: 44px;
+    color: var(--ink);
+    border-radius: 0.75rem;
+  }
+  nav form[role="search"]:focus-within input {
+    left: 3.75rem;
+    width: calc(100% - 4.5rem);
+    font-size: 1rem;
+  }
+  nav #suggestions,
+  nav #search-note:not(:empty) {
+    inset: 100% 0.75rem auto;
+    max-width: 29rem;
+    margin-inline: auto;
+  }
+}
+@media (512px <= width < 840px) {
+  nav #suggestions,
+  nav #search-note:not(:empty) {
+    inset-inline: 3.75rem 0.75rem;
+    margin-inline: 0;
+    box-sizing: border-box;
+  }
+}
+
+/* Search outline keeps the same reading edge as cards. */
+main > h1.search-heading:first-of-type {
+  padding-block: 1.375rem 1rem;
+  font-size: clamp(1.5rem, 4vw, 2rem);
+  letter-spacing: -0.035em;
+}
+#app main h1.search-heading[tabindex="-1"]:focus-visible {
+  text-decoration: none;
+}
+#app main h1.search-heading[tabindex="-1"]:focus-visible > bdi {
+  text-decoration: underline var(--mint) 2px;
+  text-underline-offset: 0.2em;
+}
+.search-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin: -0.375rem 0 0.875rem;
+}
+.search-filters a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  gap: 0.3125rem;
+  padding-inline: 0.5625rem;
+  max-width: 100%;
+  box-sizing: border-box;
+  background: #222c30;
+  color: #cef2e5;
+  border-radius: 0.875rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+.search-filters a:is(:hover, :focus-visible) {
+  background: #314840;
+}
+.search-filters svg {
+  flex: none;
+  width: 1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 1.6;
+}
+.search-heading span {
+  display: block;
+  margin-bottom: 0.3125rem;
+  letter-spacing: 0;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+.search-filters .result-count {
+  display: flex;
+  margin: 0 0.25rem 0 0;
+  min-height: 44px;
+  gap: 0.5rem;
+  align-items: center;
+}
+.search-filters #post-count {
+  padding-inline: 0.5rem;
+  box-sizing: border-box;
+  background: #253936;
+  color: var(--mint);
+  font-weight: 600;
+}
+main .search-group,
+.search-people h2 {
+  font-size: 1.1875rem;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
+  margin-block: 1.375rem 0.8125rem;
+}
+.search-people h2 {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.search-people,
+.search-people > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.search-people {
+  align-items: center;
+  justify-content: space-between;
+}
+.search-people > div {
+  width: 100%;
+}
+.no-previews {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 1rem;
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid #34383d;
+}
+.no-previews a {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  color: var(--mint);
+  text-underline-offset: 0.25em;
+}
+.search-people .search-jump {
+  background: #20342f;
+  border-radius: 0.75rem;
+  padding-inline: 0.75rem;
+  font-weight: 500;
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.9375rem;
+  text-decoration: none;
+}
+.search-jump span {
+  display: grid;
+  place-items: center;
+  min-width: 1.5rem;
+  min-height: 1.5rem;
+  padding-inline: 0.375rem;
+  box-sizing: border-box;
+  border-radius: 1rem;
+  background: #35544c;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.search-people .search-jump:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.search-people .profile {
+  gap: 0.625rem;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 2rem;
+  background: var(--surface);
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 600;
+  padding: 0.3125rem 0.75rem 0.3125rem 0.3125rem;
+}
+nav .search-done svg,
+.search-people svg,
+.search-state svg {
+  width: 1.125rem;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  color: var(--mint);
+}
+.search-people .profile:hover {
+  border-color: var(--mint);
+  background: #223330;
+}
+.search-people .profile:hover svg {
+  translate: 2px;
+}
+.search-heading ~ article .match {
+  margin: 0.75rem 0 1rem;
+  border-left: 2px solid #568c7b;
+  padding-inline-start: 0.8125rem;
+  color: #d3d8df;
+  line-height: 1.55;
+}
+.search-heading ~ article .match strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+.search-heading ~ article mark {
+  box-shadow: 0 0 0 0.075em #8ceac526;
+  background: #8ceac526;
+  color: #9af9d3;
+  box-decoration-break: clone;
+}
+.search-state {
+  margin-block: clamp(2rem, 8svh, 5rem);
+  text-align: center;
+  text-wrap: pretty;
+}
+.search-state svg {
+  width: 2.25rem;
+  background: #20342f;
+  padding: 0.8125rem;
+  border-radius: 50%;
+}
+.search-state h1 {
+  font-size: 1.875rem;
+  letter-spacing: -0.035em;
+  margin: 0.625rem 0;
+}
+.search-state p {
+  margin: 0.5rem auto;
+  color: var(--muted);
+  max-width: 42ch;
+}
+.search-state :is(bdi, code) {
+  color: var(--ink);
+}
+.search-state code {
+  white-space: nowrap;
+}
+.search-state form {
+  margin-top: 1.5rem;
+  justify-content: center;
+  gap: 0.5rem;
+}
+.search-state :is(button, a) {
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  min-height: 44px;
+  border-radius: 0.75rem;
+  text-decoration: none;
+  padding-inline: 1rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.search-state p a {
+  padding-inline: 0.625rem;
+  background: #20342f;
+}
+.search-state .long-query {
+  text-align: start;
+  font-size: 0.9375rem;
+  word-break: break-all;
+}
+.search-formats {
+  display: inline-flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.search-formats [aria-current] {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 0.625rem;
+  border-radius: 0.75rem;
+  box-shadow: inset 0 0 0 1px #6b9b8a;
+  color: var(--ink);
+  text-decoration: underline var(--mint) 2px;
+  text-underline-offset: 0.25em;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.search-state .search-tip {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  min-height: 44px;
+}
+.search-state[data-search-error] {
+  margin-top: max(5.5rem, 8svh);
+}
+.search-state button {
+  background: var(--mint);
+  color: #121418;
+  border: 0;
+}
+.search-state button:hover {
+  background: #adffdf;
+}
+.search-state a:hover {
+  background: var(--surface);
+}
+@media (width < 640px) {
+  .search-people,
+  .search-filters,
+  .search-state {
+    margin-inline: var(--gutter);
+  }
+}
+#content-matches:target {
+  position: relative;
+  color: var(--mint);
+}
+#content-matches:target::before {
+  content: "";
+  position: absolute;
+  inset: -0.35rem -0.625rem;
+  border-inline-start: 3px solid currentColor;
+  border-radius: 0.25rem;
+  background: linear-gradient(90deg, #8ceac516, transparent);
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #content-matches:target {
+    animation: search-target 440ms ease-out;
+  }
+  @keyframes search-target {
+    from {
+      text-shadow: 0 0 12px #8ceac58f;
+    }
+    to {
+      text-shadow: 0 0 12px transparent;
+    }
+  }
+  nav .search-done svg {
+    transition: translate 150ms ease-out;
+    @starting-style {
+      translate: 4px;
+    }
+  }
+
+  nav form[role="search"] input {
+    transition:
+      box-shadow 140ms,
+      border-color 140ms,
+      background-color 140ms;
+  }
+  nav #suggestions,
+  nav #search-note:not(:empty) {
+    transition: translate 150ms cubic-bezier(0.2, 0.75, 0.3, 1);
+    @starting-style {
+      translate: 0 -4px;
+    }
+  }
+  nav #suggestions [role="option"],
+  .search-people .profile,
+  .search-state :is(button, a) {
+    transition:
+      background-color 100ms,
+      border-color 100ms,
+      color 100ms;
+  }
+  .search-people svg {
+    transition: translate 130ms ease-out;
+  }
+  .search-heading ~ article mark {
+    transition: background-color 240ms ease-out;
+    @starting-style {
+      background-color: transparent;
+    }
+  }
+}
