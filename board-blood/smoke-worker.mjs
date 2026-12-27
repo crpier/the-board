@@ -27,7 +27,7 @@ const options = {
 };
 
 const title = "Today's example; ☀";
-const image = "../scripts/browser/fixtures/ceramics-cat.webp";
+const image = "./fixtures/ceramics-cat.webp";
 
 function seed(destination) {
   const db = new DatabaseSync(":memory:");

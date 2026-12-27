@@ -6,6 +6,12 @@ builds the native executable. `pnpm preview` serves the current build without
 rebuilding. `pnpm test:lint` verifies the lint rules on synthetic snippets.
 Vite+ supplies formatting and linting, not the web application runtime.
 
+## Verification
+
+Installation does not configure Git hooks. Run `pnpm format:check` and
+`pnpm lint` before committing. Run `pnpm validate:merge` before merging to
+include the builds, tests and Chromium checks.
+
 ## Strict lint policy
 
 Oxlint's correctness category is enabled at error severity, alongside the existing

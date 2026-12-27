@@ -35,7 +35,7 @@ modules to browser APIs and Cloudflare. A public gateway forwards to a private
 Worker with D1, private R2, an upload queue and a native Blood media processor.
 Existing indexed text is searchable. Production does not run AI inference.
 
-- [Product behavior and permissions](docs/product-overview.md)
+- [Product behavior and permissions](docs/product-overview.md) and [glossary](GLOSSARY.md)
 - [Browser, Worker, preview and offline import](board-blood/README.md)
 - [Production operations and recovery](board-blood/cutover.md)
 - [PWA sharing and device checks](docs/pwa-sharing.md)

@@ -10,7 +10,7 @@ Define how commits and pull requests should read in this repo.
 - Use present tense and imperative mood.
 - Write commit messages around intent, not file-by-file narration.
 - Keep unrelated changes out of the same commit when practical.
-- Respect commit-time automation such as Husky hooks and fix failures before committing.
+- Run `pnpm format:check` and `pnpm lint` before committing.
 - Don't use conventional commits
 
 ## Branching and merge flow
