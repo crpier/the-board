@@ -275,3 +275,25 @@ test "editor wire starts without draft data and round trips the session" {
     let loaded:DetailUpdate=std.json.decode(details_event(["details-event",std.json.encode(opened.session),input.replace("open","loaded")]))?
     assert loaded.session.phase=="edit"
 }
+
+test "detail controls have unique handles in the mounted dialog" {
+    let html=edit_dialog()
+    let controls:Vec<DetailNode> = [.fields,.title,.save,.cancel,.reload,.message,.conflict,.heading,.comparisonTitle,
+        .saved,.local,.accept,.mine,.note,.discard,.draftTitle,.draftTags,.keep]
+    for node in controls {
+        assert html.split("data-detail=${std.json.encode(node)}").len()==2
+    }
+}
+
+test "tag composition postpones diagnostics without allowing an invalid save" {
+    let state=DetailSession {phase:"edit"}
+    let input=DetailInput {event:.typing,local:Details {title:"new",tags:"\"unfinished"},composing:true}
+    let typing=detail_step(state,input)
+    assert typing.timer.is_none() && typing.invalid==.Some(false)
+    input.composing=false
+    assert detail_step(state,input).timer.is_some()
+    input.event=.blur
+    assert detail_step(state,input).invalid==.Some(true)
+    input.event=.submit
+    assert detail_step(state,input).effect==.none
+}

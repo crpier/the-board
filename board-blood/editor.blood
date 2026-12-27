@@ -162,32 +162,32 @@ priv fn editor_action(mut v:web.View<u32>, action:str, label:str) {
 
 priv fn detail_conflicts(mut v:web.View<u32>) {
     v.div { v =>
-        v.id("conflicts")
+        v.id("conflicts"); v.data("detail","conflict")
         v.hidden(true)
         v.text("\n        ")
         v.strong { v =>
             v.tabindex("-1")
-            v.aria("describedby","compare-note")
+            v.aria("describedby","compare-note"); v.data("detail","comparisonTitle")
             v.text("The saved details changed")
         }
         v.text("\n        ")
         v.div { v =>
-            v.class("comparison")
+            v.class("comparison"); v.data("detail","comparison")
             v.tabindex("0")
             v.text("\n          ")
-            v.div { v => v.span { v => v.text("Latest") }; v.el("bdi") { _ => () } }
+            v.div { v => v.span { v => v.text("Latest") }; v.el("bdi") { v => v.data("detail","saved") } }
             v.text("\n          ")
-            v.div { v => v.span { v => v.text("My edit") }; v.el("bdi") { v => v.class("changed") } }
+            v.div { v => v.span { v => v.text("My edit") }; v.el("bdi") { v => v.class("changed"); v.data("detail","local") } }
             v.text("\n        ")
         }
         v.text("\n        ")
-        v.p { v => v.id("compare-note") }
+        v.p { v => v.id("compare-note"); v.data("detail","note") }
         v.text("\n        ")
         v.div { v =>
             v.class("edit-actions")
-            v.button { v => v.type_attr("button"); v.attr("value","latest"); v.text("Use latest") }
+            v.button { v => v.type_attr("button"); v.attr("value","latest"); v.data("detail","accept"); v.text("Use latest") }
             v.text("\n          ")
-            v.button { v => v.type_attr("button"); v.attr("value","mine"); v.text("Keep my changes") }
+            v.button { v => v.type_attr("button"); v.attr("value","mine"); v.data("detail","mine"); v.text("Keep my changes") }
         }
         v.text("\n      ")
     }
@@ -196,7 +196,7 @@ priv fn detail_conflicts(mut v:web.View<u32>) {
 priv fn detail_discard(mut v:web.View<u32>) {
     v.div { v =>
         v.hidden(true)
-        v.id("discard-edit")
+        v.id("discard-edit"); v.data("detail","discard")
         v.role("group")
         v.aria("labelledby","discard-title")
         v.text("\n        ")
@@ -206,14 +206,14 @@ priv fn detail_discard(mut v:web.View<u32>) {
         v.text("\n        ")
         v.dl { v =>
             v.dt { v => v.text("Title") }
-            v.dd { v => v.attr("dir","auto") }
+            v.dd { v => v.data("detail","draftTitle"); v.attr("dir","auto") }
             v.dt { v => v.text("Tags") }
-            v.dd { v => v.attr("dir","auto") }
+            v.dd { v => v.data("detail","draftTags"); v.attr("dir","auto") }
         }
         v.text("\n        ")
         v.div { v =>
             v.class("edit-actions")
-            editor_action(mut v,"keep","Keep editing")
+            v.button { v => v.attr("value","keep"); v.data("detail","keep"); v.text("Keep editing") }
             editor_action(mut v,"discard","Discard changes")
         }
         v.text("\n      ")
@@ -228,7 +228,7 @@ priv fn edit_dialog() -> str {
         v.aria("labelledby","details-title")
         v.text("\n      ")
         v.h2 { v =>
-            v.id("details-title")
+            v.id("details-title"); v.data("detail","heading")
             v.tabindex("-1")
             v.bool_attr("autofocus",true)
             editor_icon(mut v,"M13 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-6M17 3a2.8 2.8 0 0 1 4 4L12 16l-5 1 1-5zM15 5l4 4",false)
@@ -237,17 +237,17 @@ priv fn edit_dialog() -> str {
         v.text("\n      ")
         v.form { v =>
             v.fieldset { v =>
-                v.disabled(true)
+                v.disabled(true); v.data("detail","fields")
                 v.text("\n        ")
                 v.label { v =>
                     v.text("Title")
-                    v.input { v => v.name_attr("title"); v.placeholder("Add a title") }
+                    v.input { v => v.name_attr("title"); v.data("detail","title"); v.placeholder("Add a title") }
                 }
                 v.text("\n        ")
                 v.label { v =>
                     v.text("Tags")
                     v.input { v =>
-                        v.name_attr("tags")
+                        v.name_attr("tags"); v.data("detail","tags")
                         v.placeholder("Comma-separated tags")
                         v.aria("describedby","details-note")
                     }
@@ -257,15 +257,15 @@ priv fn edit_dialog() -> str {
             v.text("\n      ")
             detail_conflicts(mut v)
             v.text("\n      ")
-            v.p { v => v.role("status"); v.id("details-note"); v.text("Loading current details…") }
+            v.p { v => v.role("status"); v.id("details-note"); v.data("detail","message"); v.text("Loading current details…") }
             v.text("\n      ")
             v.div { v =>
                 v.class("edit-actions")
-                v.button { v => v.type_attr("button"); v.attr("value","cancel"); v.text("Cancel") }
+                v.button { v => v.type_attr("button"); v.attr("value","cancel"); v.data("detail","cancel"); v.text("Cancel") }
                 v.text("\n        ")
-                v.button { v => v.type_attr("button"); v.attr("value","reload"); v.hidden(true); v.text("Try again") }
+                v.button { v => v.type_attr("button"); v.attr("value","reload"); v.data("detail","reload"); v.aria("describedby","details-note"); v.hidden(true); v.text("Try again") }
                 v.button { v =>
-                    v.attr("value","save")
+                    v.attr("value","save"); v.data("detail","save")
                     v.aria("describedby","details-note")
                     v.disabled(true)
                     v.text("Save")
@@ -281,11 +281,11 @@ priv fn edit_dialog() -> str {
 
 test "details initially locks inputs and only Save submits the form" {
     let html=edit_dialog()
-    assert html.contains("<form><fieldset disabled>")
+    assert html.contains("<form><fieldset disabled ")
     for action in ["latest","mine","cancel","reload"] {
         assert html.contains("<button type=\"button\" value=\"$action\"")
     }
-    assert html.contains(r#"<button value="save" aria-describedby="details-note" disabled>Save</button>"#)
+    assert html.contains(r#"<button value="save" data-detail="save" aria-describedby="details-note" disabled>Save</button>"#)
     assert html.contains("</form>\n      <div hidden id=\"discard-edit\"")
 }
 

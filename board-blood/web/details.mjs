@@ -7,40 +7,13 @@ export async function details(board, article, mutate, visit, checkViewer) {
   article.insertAdjacentHTML("beforeend", board("edit-dialog", ""));
   const dialog = article.querySelector("dialog");
   const form = dialog.querySelector("form");
-  const fields = form.querySelector("fieldset");
-  const cancel = dialog.querySelector('[value="cancel"]');
-  const save = form.querySelector('[value="save"]');
-  const message = dialog.querySelector("[role=status]");
-  const conflict = dialog.querySelector("#conflicts");
-  const discard = dialog.querySelector("#discard-edit");
-  const { title, tags } = form.elements;
-  const reload = form.querySelector('[value="reload"]');
-  const [saved, local] = conflict.querySelectorAll("bdi");
-  const [draftTitle, draftTags] = discard.querySelectorAll("dd");
 
-  const nodes = {
-    fields,
-    title,
-    save,
-    cancel,
-    reload,
-    message,
-    conflict,
-    discard,
-    saved,
-    local,
-    draftTitle,
-    draftTags,
-    focused: title,
-    heading: dialog.querySelector("h2"),
-    comparisonTitle: conflict.querySelector("strong"),
-    note: conflict.querySelector("#compare-note"),
-    accept: conflict.querySelector('[value="latest"]'),
-    mine: conflict.querySelector('[value="mine"]'),
-    keep: discard.querySelector("button"),
-  };
+  const nodes = Object.fromEntries(
+    Array.from(dialog.querySelectorAll("[data-detail]"), (node) => [node.dataset.detail, node]),
+  );
 
-  reload.setAttribute("aria-describedby", message.id);
+  const { title, tags } = nodes;
+  nodes.focused = title;
   let session = {};
   let timer;
 
@@ -112,7 +85,7 @@ export async function details(board, article, mutate, visit, checkViewer) {
       JSON.stringify({
         event,
         local: { title: title.value, tags: tags.value },
-        cancelFocused: document.activeElement === cancel,
+        cancelFocused: document.activeElement === nodes.cancel,
         ...extra,
       }),
     );
@@ -137,9 +110,9 @@ export async function details(board, article, mutate, visit, checkViewer) {
     title.readOnly = tags.readOnly = update.freeze;
     applyControls(nodes, update.controls);
     form.inert = session.confirming;
-    fields.inert = !conflict.hidden;
+    nodes.fields.inert = !nodes.conflict.hidden;
 
-    if (update.focus === "comparisonTitle") conflict.querySelector(".comparison").scrollTop = 0;
+    if (update.focus === "comparisonTitle") nodes.comparison.scrollTop = 0;
     nodes[update.focus]?.focus({ preventScroll: update.focus === "heading" });
 
     if (update.timer)
