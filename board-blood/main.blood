@@ -72,6 +72,8 @@ pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
         "studio" => studio_event(args),
         "template-intent" => template_intent(args),
         "creator-image" => creator_image(args),
+        "creator-key" => creator_key(args),
+        "canvas-view" => canvas_view(args),
         "compose" => compose(args),
         "target" => layer_target(args),
         "publication" => publication_event(args),

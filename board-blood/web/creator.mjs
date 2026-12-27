@@ -59,8 +59,15 @@ function drawText(board, ctx, layer, metrics, index) {
   if (metrics[index]?.text !== text) metrics[index] = { text, ...measureCaption(board, ctx, text) };
   const { words, space } = metrics[index];
 
-  const { size, anchor, stroke, first, step, lines, y, height } = JSON.parse(
-    board("lettering", JSON.stringify(layer), words, space, String(ctx.canvas.height)),
+  const { size, anchor, stroke, baselines, panorama, lines, y, height } = JSON.parse(
+    board(
+      "lettering",
+      JSON.stringify(layer),
+      words,
+      space,
+      String(ctx.canvas.height),
+      String(ctx.canvas.width),
+    ),
   );
 
   layer.y = y;
@@ -74,20 +81,13 @@ function drawText(board, ctx, layer, metrics, index) {
   ctx.fillStyle = layer.color;
   ctx.lineWidth = stroke;
 
-  if (ctx.canvas.width > 3 * ctx.canvas.height) {
-    // On panoramas the box can span the whole image even for one word.
-    // Crop the detail to the painted lines, not the empty part of the box.
-    const ink = Math.max(0, ...lines.map((line) => ctx.measureText(line).width));
-    const extent = Math.min(width, Math.ceil(ink + 2 * stroke));
-    const slack = width - extent;
-    metrics[index].crop = {
-      x: layer.x + (align === "center" ? slack / 2 : align === "right" ? slack : 0),
-      width: extent || width,
-    };
+  if (panorama) {
+    metrics[index].ink = Math.max(0, ...lines.map((line) => ctx.measureText(line).width));
+    metrics[index].stroke = stroke;
   }
 
   for (const [i, line] of lines.entries()) {
-    const baseline = first + i * step;
+    const baseline = baselines[i];
     ctx.strokeText(line, anchor, baseline, width);
     ctx.fillText(line, anchor, baseline, width);
   }
@@ -224,24 +224,29 @@ export function setupCanvas(board, browser) {
 
   transition("reset");
 
-  function resizeHandle() {
-    if (!base || outline.hidden) return;
+  function projectCanvas() {
     const box = canvas.getBoundingClientRect();
+    const measured = metrics[state.selected];
 
-    if (!box.width || !box.height) return;
-    const radius = matchMedia("(pointer: coarse)").matches ? 22 : 16;
-    outline.querySelector("span").hidden =
+    const view = JSON.parse(
       board(
-        "target",
+        "canvas-view",
         JSON.stringify(state),
-        "handle",
-        String(Math.ceil((radius * canvas.width) / box.width)),
-        String(Math.ceil((radius * canvas.height) / box.height)),
-      ) !== "resize";
+        String(measured?.ink ?? 0),
+        String(measured?.stroke ?? 0),
+        String(box.width),
+        String(box.height),
+        String(matchMedia("(pointer: coarse)").matches),
+      ),
+    );
+
+    outline.querySelector("span").hidden = !view.handle;
+
+    return view;
   }
 
   const observer = new ResizeObserver(() => {
-    resizeHandle();
+    if (base && !outline.hidden) projectCanvas();
     // Rotating a phone may move the inspector into its own scrollport.
     const active = document.activeElement;
     const inspector = active?.closest("#composition .inspector");
@@ -258,23 +263,15 @@ export function setupCanvas(board, browser) {
 
   // Sample the flattened artwork, never the selection chrome. Keep this
   // secondary view out of pointer routing, focus order and the export path.
-  function magnify(layer) {
-    const portrait = canvas.height > 3 * canvas.width;
-    const panorama = canvas.width > 3 * canvas.height;
-    const small = Math.max(canvas.width, canvas.height) <= 240;
-    detail.parentElement.hidden = !layer || !(portrait || panorama || small);
+  function magnify(plan) {
+    detail.parentElement.hidden = !plan;
 
-    if (detail.parentElement.hidden) return;
-    detail.parentElement.classList.toggle("horizontal", panorama);
-    detail.parentElement.classList.toggle("small", small && !panorama && !portrait);
-    const { y, height } = layer;
-    const { x, width } = panorama && !layer.image ? metrics[state.selected].crop : layer;
-    const scale = Math.min(720 / width, 240 / height);
-    detail.width = Math.max(1, Math.round(width * scale));
-    detail.height = Math.max(1, Math.round(height * scale));
-    detail
-      .getContext("2d")
-      .drawImage(canvas, x, y, width, height, 0, 0, detail.width, detail.height);
+    if (!plan) return;
+    detail.parentElement.classList.toggle("horizontal", plan.horizontal);
+    detail.parentElement.classList.toggle("small", plan.small);
+    detail.width = plan.width;
+    detail.height = plan.height;
+    detail.getContext("2d").drawImage(canvas, ...plan.source, 0, 0, detail.width, detail.height);
   }
 
   function draw() {
@@ -290,47 +287,30 @@ export function setupCanvas(board, browser) {
     }
 
     const layer = state.layers[state.selected];
-    workspace.classList.toggle(
-      "centered",
-      Boolean(layer && Math.abs(2 * layer.x + layer.width - state.width) <= 1),
-    );
+    const view = projectCanvas();
+    workspace.classList.toggle("centered", view.centered);
     selected.hidden = outline.hidden = !layer;
-    magnify(layer);
+    magnify(view.detail);
+    dimensions.textContent = view.dimensions;
+    workspace.ariaLabel = `Meme canvas, ${view.dimensions}`;
+    dimensions.dataset.layer = view.count;
+    layerPicker.hidden = !view.picker;
 
-    dimensions.textContent = layer
-      ? `X ${layer.x} · Y ${layer.y} · ${layer.width} × ${layer.height}`
-      : `${state.width} × ${state.height} px`;
-    workspace.ariaLabel = `Meme canvas, ${dimensions.textContent}`;
-    const count = layer ? `${state.selected + 1}/${state.layers.length}` : "";
-    dimensions.dataset.layer = count;
-    layerPicker.hidden = state.layers.length <= 2;
-
-    if (!layerPicker.hidden && layerPicker.firstElementChild.textContent !== count)
-      layerPicker.firstElementChild.textContent = count;
+    if (view.picker && layerPicker.firstElementChild.textContent !== view.count)
+      layerPicker.firstElementChild.textContent = view.count;
 
     if (!layer) return;
-    Object.assign(outline.style, {
-      left: `${(layer.x * 100) / state.width}%`,
-      top: `${(layer.y * 100) / state.height}%`,
-      width: `${(layer.width * 100) / state.width}%`,
-      height: `${(layer.height * 100) / state.height}%`,
-    });
+    Object.assign(outline.style, view.outline);
 
     for (const name of ["x", "y", "width"]) field(name).value = String(layer[name]);
-    resizeHandle();
   }
 
-  // Keep the positional name stable for keyboard navigation while the
-  // strip shows a compact preview of the authored caption.
-  function labelLayer(index, name = chooser.children[index].dataset.name) {
+  function labelLayer(label, index) {
     const button = chooser.children[index];
-    const text = state.layers[index].text.trim();
-    button.dataset.name = name;
-    button.ariaLabel = button.title = text ? `${name}: ${text}` : name;
-    button.lastChild.textContent = text ? `${index + 1}. ${text}` : name.replace(/ caption$/, "");
-    const option = layerSelect.options[index];
-
-    if (option) option.text = `Layer ${button.title}`;
+    button.dataset.name = label.name;
+    button.ariaLabel = button.title = label.title;
+    button.lastChild.textContent = label.preview;
+    layerSelect.options[index].text = label.option;
   }
 
   function update(action, a = "", b = "", ...extra) {
@@ -358,19 +338,15 @@ export function setupCanvas(board, browser) {
       return;
     }
 
-    if (action === "style" || change.options.length) {
-      scaleLabel.textContent = field("scale").ariaValueText = `${current.scale}%`;
-    }
+    if (change.scale) scaleLabel.textContent = field("scale").ariaValueText = change.scale;
 
-    if (!change.options.length) {
-      if (action === "style") labelLayer(state.selected);
+    if (change.label) labelLayer(change.label, state.selected);
 
-      return;
-    }
+    if (!change.options.length) return;
 
     const refocus = chooser.contains(document.activeElement);
-    previous.disabled = state.selected === 0;
-    next.disabled = state.selected === state.layers.length - 1;
+    previous.disabled = change.first;
+    next.disabled = change.last;
 
     // Retain the strip and its focus/scroll position through selection,
     // numeric edits and every keyboard repeat. Only rebuild on structural edits.
@@ -403,13 +379,13 @@ export function setupCanvas(board, browser) {
     change.options.forEach((label, index) => {
       const button = chooser.children[index];
       button.ariaPressed = String(index === state.selected);
-      labelLayer(index, label);
+      labelLayer(label, index);
     });
     layerSelect.selectedIndex = state.selected;
-    layerSelect.ariaLabel = `Choose layer, ${state.selected + 1} of ${state.layers.length}`;
+    layerSelect.ariaLabel = change.picker;
     const active = chooser.children[state.selected];
 
-    if (refocus || ["remove", "duplicate", "previous", "next"].includes(action)) focus(active);
+    if (refocus || change.refocus) focus(active);
 
     if (
       active.offsetLeft < chooser.scrollLeft ||
@@ -604,9 +580,7 @@ export function setupCanvas(board, browser) {
         "Discard composition",
         effect,
         undefined,
-        effect === "local"
-          ? "All layers and publish details will be lost. This can’t be undone."
-          : undefined,
+        studio.warning || undefined,
       );
 
       if (
@@ -623,76 +597,67 @@ export function setupCanvas(board, browser) {
       return;
     }
 
-    if (effect === "copy") {
-      const request = studio.ticket;
+    const { ticket: request, output } = studio;
 
-      try {
-        await navigator.clipboard.write([new ClipboardItem({ "image/png": exportFile() })]);
-      } catch {
-        if (transition("cancel", request) === "ignore" || !form.isConnected) return;
-        focus(panel.querySelector('[value="copy"]'));
-        throw Error("Couldn’t copy. Use Download PNG to save the image.");
-      }
+    if (!output) return;
+    const control = panel.querySelector(`[value="${effect}"]`);
+    let file;
 
-      if (transition("finish", request) === "ignore" || !form.isConnected) return;
-      feedback("Image copied");
-      focus(panel.querySelector('[value="copy"]'));
-
-      return;
-    }
-
-    if (effect === "download" || effect === "details") {
-      const request = studio.ticket;
-      let file;
-
-      const preparing = setTimeout(() => {
+    const preparing =
+      output.preparing &&
+      setTimeout(() => {
         if (studio.ticket === request && form.isConnected) {
           if (document.activeElement === document.body) workspace.focus({ preventScroll: true });
-          feedback("Preparing image…");
+          feedback(output.preparing);
         }
       }, 100);
 
-      try {
-        file = await exportFile();
-      } catch (error) {
-        if (transition("cancel", request) !== "ignore" && form.isConnected) {
-          focus(panel.querySelector(`[value="${effect}"]`));
-          throw error;
-        }
-
-        return;
-      } finally {
-        clearTimeout(preparing);
-
-        if (studio.ticket === request) feedback();
+    try {
+      if (output.clipboard)
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": exportFile() })]);
+      else file = await exportFile();
+    } catch (error) {
+      if (transition("cancel", request) !== "ignore" && form.isConnected) {
+        focus(control);
+        throw output.failure ? Error(output.failure) : error;
       }
 
-      if (transition("finish", request) === "ignore" || !form.isConnected) return;
+      return;
+    } finally {
+      clearTimeout(preparing);
 
-      if (effect === "download") {
-        const anchor = document.createElement("a");
-        anchor.download = "meme.png";
-        anchor.href = URL.createObjectURL(file);
-        anchor.click();
-        feedback("PNG download started");
-        focus(panel.querySelector('[value="download"]'));
-        setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
-      } else {
-        snapshot = file;
-        submission = crypto.randomUUID();
-        const preview = details.querySelector("img");
-
-        if (preview.src) URL.revokeObjectURL(preview.src);
-        preview.src = URL.createObjectURL(snapshot);
-
-        if (
-          details.getBoundingClientRect().top < 72 ||
-          getComputedStyle(workspace.parentElement).position === "sticky"
-        )
-          details.scrollIntoView({ block: "start" });
-        focus(field("title"));
-      }
+      if (preparing && studio.ticket === request) feedback();
     }
+
+    if (transition("finish", request) === "ignore" || !form.isConnected) return;
+
+    if (output.download) {
+      const anchor = document.createElement("a");
+      anchor.download = output.download;
+      anchor.href = URL.createObjectURL(file);
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
+    }
+
+    if (!studio.review) {
+      feedback(output.success);
+
+      return focus(control);
+    }
+
+    snapshot = file;
+    submission = crypto.randomUUID();
+    const preview = details.querySelector("img");
+
+    if (preview.src) URL.revokeObjectURL(preview.src);
+    preview.src = URL.createObjectURL(snapshot);
+
+    if (
+      details.getBoundingClientRect().top < 72 ||
+      getComputedStyle(workspace.parentElement).position === "sticky"
+    )
+      details.scrollIntoView({ block: "start" });
+    focus(field("title"));
   }
 
   form.onclick = (event) => {
@@ -787,6 +752,7 @@ export function setupCanvas(board, browser) {
       field("align").value,
       String(field("uppercase").checked),
       field("scale").value,
+      chooser.children[state.selected].dataset.name,
     );
   };
 
@@ -794,16 +760,18 @@ export function setupCanvas(board, browser) {
     if (studio.locked || event.isComposing || event.altKey || event.metaKey || event.ctrlKey)
       return;
 
-    if (event.key === "Escape" && dragging) {
-      event.preventDefault();
-      stopDrag(true);
-    } else if (
-      state.layers.length &&
-      ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "+", "-", "="].includes(event.key)
-    ) {
-      event.preventDefault();
-      update("key", event.key, event.shiftKey);
-    }
+    const action = board(
+      "creator-key",
+      event.key,
+      String(Boolean(dragging)),
+      String(state.layers.length),
+    );
+
+    if (action === "ignore") return;
+    event.preventDefault();
+
+    if (action === "cancel") stopDrag(true);
+    else update(action, event.key, event.shiftKey);
   };
 
   workspace.onpointerdown = (event) => {
@@ -941,9 +909,9 @@ export function setupCanvas(board, browser) {
 
   void loadTemplate();
 
-  function advance(event, value = "") {
+  function advance(event, value = "", detail = "") {
     publication = JSON.parse(
-      board("publication", event, JSON.stringify(publication?.state) ?? "", value),
+      board("publication", event, JSON.stringify(publication.state), value, detail),
     );
 
     return publication;
@@ -979,47 +947,33 @@ export function setupCanvas(board, browser) {
         return;
       }
 
-      const metadata = JSON.parse(request);
-      const meme = new FormData();
+      const plan = JSON.parse(request);
+      const files = { snapshot, original };
+      pending = { entry: globalThis.navigation?.currentEntry };
 
-      for (const [key, value] of Object.entries(metadata.meme)) meme.set(key, value);
-      meme.set("file", snapshot, "meme.png");
-      let template;
+      for (const { operation, fields, file, filename } of plan.forms) {
+        const body = new FormData();
 
-      if (metadata.template) {
-        template = new FormData();
-        template.set("file", original, "base");
-        template.set("name", metadata.template);
-        template.set("submission", submission);
+        for (const [key, value] of fields) body.set(key, value);
+
+        if (file) body.set("file", files[file], filename);
+        pending[operation] = body;
       }
 
-      pending = { publish: meme, template, entry: globalThis.navigation?.currentEntry };
-      advance("start", String(Boolean(template)));
+      publication = plan.publication;
     }
 
     details.disabled = true;
     message.textContent = "";
     message.focus({ preventScroll: true });
     const work = publication;
-    const errors = [];
 
-    async function send({ operation, steps }) {
-      const fields = pending[operation];
-      const token = new FormData();
-      token.set("submission", submission);
-      fields.set("creator", "1");
-
-      for (const { action, upload, lookup, timeout } of steps) {
-        // The transfer plan distinguishes a receipt lookup from a new
-        // upload. Keep the same status target through both phases.
-        publish.textContent = lookup ? "Checking…" : "Publishing…";
-        message.textContent = lookup
-          ? "Checking whether your upload was saved…"
-          : operation === "template"
-            ? "Saving your template…"
-            : "Sending the finished image…";
+    async function send({ steps }) {
+      for (const { action, form, lookup, timeout, label, message: status } of steps) {
+        publish.textContent = label;
+        message.textContent = status;
         const request = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-        const result = await transfer(action, upload ? fields : token, request);
+        const result = await transfer(action, pending[form], request);
         signal.throwIfAborted();
         const reply = board("upload-reply", action, String(lookup), JSON.stringify(result));
 
@@ -1045,6 +999,7 @@ export function setupCanvas(board, browser) {
           const recovery = advance(
             "failed",
             `${task.operation}:${error.upload ?? error.status ?? error.name}`,
+            String(error.message),
           );
 
           if (recovery.unlock) {
@@ -1057,8 +1012,6 @@ export function setupCanvas(board, browser) {
 
             return;
           }
-
-          errors.push(recovery.message || `${task.label}: ${error.message}`);
         }
       }
 
@@ -1074,7 +1027,7 @@ export function setupCanvas(board, browser) {
         return post;
       }
 
-      message.textContent = errors.join("\n");
+      message.textContent = next.errors;
 
       if (next.message) {
         const receipt = document.createElement("strong");

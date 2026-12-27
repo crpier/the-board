@@ -12,12 +12,14 @@ priv struct Studio {
     priv locked: bool,
     priv editing: bool,
     priv pick: bool,
+    priv output: Option<StudioOutput>,
+    priv warning: str,
 }
 
 priv fn studio_event(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
     let s:Studio=if args[2]=="" {
-        Studio {ticket:0,base:false,review:false,work:"",effect:"",locked:false,editing:false,pick:true}
+        Studio {ticket:0,base:false,review:false,work:"",effect:"",locked:false,editing:false,pick:true,output:.None,warning:""}
     } else {std.json.decode(args[2]) ?? return "invalid"}
     let action=args[1]
     s.effect="ignore"
@@ -68,7 +70,49 @@ priv fn studio_event(args:Vec<str>) -> str {
     s.locked=s.work!=""
     s.editing=s.base && !s.review
     s.pick= !s.locked && !s.review
+    s.output=if s.locked {studio_output(s.effect)} else {.None}
+    s.warning=if s.effect=="local" {discard_warning} else {""}
     std.json.encode(s)
+}
+
+priv const discard_warning:str="All layers and publish details will be lost. This can’t be undone."
+
+@derive(std.Json)
+priv struct StudioOutput {
+    priv clipboard: bool,
+    priv preparing: str,
+    priv failure: str,
+    priv success: str,
+    priv download: str,
+}
+
+// Clipboard writes must start in the user gesture. Other outputs can
+// show a delayed notice while the browser encodes the PNG.
+priv fn studio_output(effect:str) -> Option<StudioOutput> {
+    match effect {
+        "copy" => .Some(StudioOutput {clipboard:true,preparing:"",download:"",success:"Image copied",
+            failure:"Couldn’t copy. Use Download PNG to save the image."}),
+        "download" => .Some(StudioOutput {clipboard:false,preparing:"Preparing image…",download:"meme.png",
+            success:"PNG download started",failure:""}),
+        "details" => .Some(StudioOutput {clipboard:false,preparing:"Preparing image…",download:"",success:"",failure:""}),
+        _ => .None,
+    }
+}
+
+test "studio exports only start once per ticket" {
+    let args:Vec<str> = ["studio","base","","","editable"]
+    for action in ["base","finish","copy","copy"] {
+        args[1]=action.clone()
+        let next:Studio=std.json.decode(studio_event(args))?
+        if next.effect=="copy" {
+            let .Some(plan)=next.output else {assert false;return}
+            assert plan.clipboard && plan.preparing==""
+        } else {assert next.output.is_none()}
+        args[2]=std.json.encode(next)
+        args[3]="${next.ticket}"
+    }
+    let last:Studio=std.json.decode(args[2])?
+    assert last.effect=="ignore" && last.work=="copy"
 }
 
 test "creator review freezes retries and skip requires a meme receipt" {

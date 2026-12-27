@@ -42,7 +42,18 @@ priv struct CreatorRequest {
 }
 
 @derive(std.Json)
-priv struct CreatorSubmission { priv meme: MemeFields, priv template: str }
+priv struct CreatorForm {
+    priv operation: str,
+    priv fields: Vec<Vec<str>>,
+    priv file: str,
+    priv filename: str,
+}
+
+@derive(std.Json)
+priv struct CreatorSubmission {
+    priv forms: Vec<CreatorForm>,
+    priv publication: Pending,
+}
 
 priv fn creator_request(raw:str) -> str {
     let request:CreatorRequest=std.json.decode(raw) ?? return "Incomplete publication."
@@ -55,7 +66,21 @@ priv fn creator_request(raw:str) -> str {
     if request.local && request.contribute && (template=="" || template.len()>120) {
         return "Enter a template name up to 120 bytes."
     }
-    std.json.encode(CreatorSubmission {meme,template})
+    // Freeze both uploads and the lookup token under one submission ID.
+    // Only the browser holds the actual files; retries reuse the same forms.
+    let forms:Vec<CreatorForm> = []
+    forms.push(CreatorForm {operation:"receipt",fields:[["submission",meme.submission.clone()]],file:"",filename:""})
+    forms.push(CreatorForm {operation:"publish",file:"snapshot",filename:"meme.png",fields:[
+        ["title",meme.title],["tags",meme.tags],["visibility",meme.visibility],
+        ["submission",meme.submission.clone()],["creator","1"],
+    ]})
+    let requested=template!=""
+    if requested {
+        forms.push(CreatorForm {operation:"template",file:"original",filename:"base",fields:[
+            ["name",template],["submission",meme.submission],["creator","1"],
+        ]})
+    }
+    std.json.encode(CreatorSubmission {forms,publication:publication_plan(new_publication(requested))})
 }
 
 priv fn creator_image(args:Vec<str>) -> str {
@@ -75,9 +100,12 @@ priv fn creator_image(args:Vec<str>) -> str {
 test "a library base cannot be republished as a template" {
     let raw=r#"{"title":"  New ","tags":"red,red","visibility":"hidden","submission":"test","size":128,"local":false,"contribute":true,"name":"Base"}"#
     let result:CreatorSubmission=std.json.decode(creator_request(raw))?
-    assert result.template=="" && result.meme.title=="New" && result.meme.tags=="red"
+    assert result.forms.len()==2 && !result.publication.state.requested
+    assert result.forms[1].fields[0][1]=="New" && result.forms[1].fields[1][1]=="red"
     let local:CreatorSubmission=std.json.decode(creator_request(raw.replace("false","true")))?
-    assert local.template=="Base" && local.meme.visibility=="hidden"
+    assert local.forms.len()==3 && local.publication.state.requested
+    assert local.forms[2].fields[0][1]=="Base" && local.forms[1].fields[2][1]=="hidden"
+    assert local.forms[2].fields[1][1]==local.forms[0].fields[0][1]
 }
 
 // Each submission has two independent receipts. Never resend an accepted
@@ -85,35 +113,40 @@ test "a library base cannot be republished as a template" {
 @derive(std.Json)
 priv struct CreatorStep {
     priv action: str,
-    priv upload: bool,
+    priv form: str,
+    priv label: str,
+    priv message: str,
     priv lookup: bool,
     priv timeout: u64,
 }
 @derive(std.Json)
 priv struct CreatorTransfer {
     priv operation: str,
-    priv label: str,
     priv steps: Vec<CreatorStep>,
 }
 
 priv fn creator_steps(operation:str,retry:bool) -> CreatorTransfer {
     let resume=if operation=="publish" {"resume-meme"} else {"resume-template"}
-    let label=if operation=="publish" {"Meme"} else {"Template"}
+    let message=if operation=="publish" {"Sending the finished image…"} else {"Saving your template…"}
     let steps: Vec<CreatorStep> = []
-    if retry {steps.push(CreatorStep {action:resume.clone(),upload:false,lookup:true,timeout:30000})}
-    steps.push(CreatorStep {action:operation.clone(),upload:true,lookup:false,timeout:300000})
-    steps.push(CreatorStep {action:resume,upload:false,lookup:false,timeout:30000})
-    CreatorTransfer {operation:operation.clone(),label,steps}
+    if retry {
+        steps.push(CreatorStep {action:resume.clone(),form:"receipt",lookup:true,timeout:30000,
+            label:"Checking…",message:"Checking whether your upload was saved…"})
+    }
+    steps.push(CreatorStep {action:operation.clone(),form:operation.clone(),lookup:false,timeout:300000,
+        label:"Publishing…",message:message.clone()})
+    steps.push(CreatorStep {action:resume,form:"receipt",lookup:false,timeout:30000,label:"Publishing…",message})
+    CreatorTransfer {operation:operation.clone(),steps}
 }
 
 test "creator retries check the matching receipt before transmitting bytes" {
     let first=creator_steps("publish",false).steps
-    assert first.len()==2 && first[0].upload && first[0].action=="publish"
-    assert !first[1].lookup && !first[1].upload && first[1].action=="resume-meme"
+    assert first.len()==2 && first[0].form=="publish" && first[0].action=="publish"
+    assert !first[1].lookup && first[1].form=="receipt" && first[1].action=="resume-meme"
     let retry=creator_steps("template",true).steps
     assert retry.len()==3 && retry[0].lookup && retry[0].action=="resume-template"
-    assert retry[1].upload && retry[1].timeout==300000 && retry[1].action=="template"
-    assert !retry[2].lookup && !retry[2].upload && retry[2].timeout==30000
+    assert retry[1].form=="template" && retry[1].timeout==300000 && retry[1].action=="template"
+    assert !retry[2].lookup && retry[2].form=="receipt" && retry[2].timeout==30000
     assert retry[2].action=="resume-template"
 }
 
@@ -124,6 +157,7 @@ priv struct Publication {
     priv saved: bool,
     priv attempted: bool,
     priv failure: str,
+    priv errors: str,
 }
 @derive(std.Json)
 priv struct Pending {
@@ -134,13 +168,18 @@ priv struct Pending {
     priv label: str,
     priv unlock: bool,
     priv message: str,
+    priv errors: str,
     priv state: Publication,
 }
 
+priv fn new_publication(requested:bool) -> Publication {
+    Publication {post:false,requested,saved:false,attempted:false,failure:"",errors:""}
+}
+
 priv fn publication_event(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
+    if args.len()!=4 && args.len()!=5 {return "invalid"}
     let state:Publication=if args[1]=="start" {
-        Publication {post:false,requested:args[3]=="true",saved:false,attempted:false,failure:""}
+        new_publication(args[3]=="true")
     } else {std.json.decode(args[2]) ?? return "invalid"}
     state.failure=""
     match args[1] {
@@ -151,11 +190,24 @@ priv fn publication_event(args:Vec<str>) -> str {
         "settled"=>{state.attempted=true},
         _=>return "invalid",
     }
-    publication(std.json.encode(state))
+    let plan=publication_plan(move state)
+    if args[1]=="failed" && !plan.unlock {
+        let label=if plan.state.failure.starts_with("publish:") {"Meme"} else {"Template"}
+        let error=if plan.message=="" && args.len()==5 {"$label: ${args[4]}"} else {plan.message.clone()}
+        if plan.state.errors!="" {plan.state.errors.push("\n")}
+        plan.state.errors.push(error)
+    }
+    // A retry starts a fresh status report, but retains both receipts.
+    if args[1]=="settled" {plan.errors=std.mem.take(mut plan.state.errors)}
+    std.json.encode(plan)
 }
 
 priv fn publication(json:str) -> str {
     let p:Publication=std.json.decode(json) ?? return "invalid"
+    std.json.encode(publication_plan(move p))
+}
+
+priv fn publication_plan(move p:Publication) -> Pending {
     // A later rejection cannot rule out acceptance of an earlier request.
     let unlock= !p.attempted && !p.post && !p.saved && p.failure=="publish:uncommitted"
     let template=p.requested && !p.saved && !unlock
@@ -173,11 +225,11 @@ priv fn publication(json:str) -> str {
         else if p.post {"Meme accepted."} else if p.saved {"Template saved."} else {""}
     let discard=p.attempted && !transfers.is_empty() && !unlock
     let mode=if unlock {"editable"} else if p.post && template {"skippable"} else {"pending"}
-    std.json.encode(Pending {mode,transfers,skip:p.post && template,discard,label,unlock,message,state:p})
+    Pending {mode,transfers,skip:p.post && template,discard,label,unlock,message,errors:"",state:p}
 }
 
 test "discard is available after an uncertain submission until all receipts arrive" {
-    let p=Publication {post:false,requested:true,saved:false,attempted:false,failure:""}
+    let p=new_publication(true)
     let initial:Pending=std.json.decode(publication(std.json.encode(p)))?
     assert !initial.discard
     p.attempted=true
@@ -190,13 +242,13 @@ test "discard is available after an uncertain submission until all receipts arri
 }
 
 test "creator retries only the missing receipt" {
-    let pending:Pending=std.json.decode(publication(r#"{"post":true,"requested":true,"saved":false,"attempted":true,"failure":""}"#))?
+    let pending:Pending=std.json.decode(publication(r#"{"post":true,"requested":true,"saved":false,"attempted":true,"failure":"","errors":""}"#))?
     assert pending.message=="Meme accepted."
     assert pending.skip && pending.transfers.len()==1 && pending.transfers[0].operation=="template"
-    let other:Pending=std.json.decode(publication(r#"{"post":false,"requested":true,"saved":true,"attempted":true,"failure":""}"#))?
+    let other:Pending=std.json.decode(publication(r#"{"post":false,"requested":true,"saved":true,"attempted":true,"failure":"","errors":""}"#))?
     assert other.message=="Template saved."
     assert !other.skip && other.transfers.len()==1 && other.transfers[0].operation=="publish"
-    let p=Publication {post:false,requested:true,saved:false,attempted:false,failure:"template:uncommitted"}
+    let p=Publication {post:false,requested:true,saved:false,attempted:false,failure:"template:uncommitted",errors:""}
     let template_error:Pending=std.json.decode(publication(std.json.encode(p)))?
     assert !template_error.unlock
     p.failure="publish:uncommitted"
@@ -243,8 +295,8 @@ priv struct Measured {
 priv struct Lettering {
     priv size: f64,
     priv anchor: f64,
-    priv first: f64,
-    priv step: f64,
+    priv baselines: Vec<f64>,
+    priv panorama: bool,
     priv stroke: f64,
     priv lines: Vec<str>,
     priv y: u64,
@@ -288,7 +340,7 @@ test "caption measurement preserves emoji clusters, accents and trailing blank l
 // Canvas supplies advances in thousandths of an em. Keep wrapping and
 // baseline placement in source coordinates for both preview and download.
 priv fn lettering(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
+    if args.len()!=5 && args.len()!=6 {return "invalid"}
     let layer:Layer=std.json.decode(args[1]) ?? return "invalid"
     let words: Vec<Measured> = std.json.decode(args[2]) ?? return "invalid"
     let space=std.num.parse_u64(args[3]) ?? 0
@@ -339,7 +391,10 @@ priv fn lettering(args:Vec<str>) -> str {
     if layer.align=="right" {anchor+=layer.width.to_f64()}
     let font=step/1.15
     let stroke=if font<12.0 {1.0} else {font*0.09}
-    std.json.encode(Lettering { size:font,anchor,first,step,stroke,lines,y,height })
+    let baselines:Vec<f64> = []
+    for i in 0..lines.len() {baselines.push(first+i.to_f64()*step)}
+    let panorama=args.len()==6 && (std.num.parse_u64(args[5]) ?? 0)>3*canvas
+    std.json.encode(Lettering { size:font,anchor,baselines,panorama,stroke,lines,y,height })
 }
 
 test "caption layout keeps explicit blank lines and centers the text" {
@@ -415,6 +470,10 @@ priv fn layer_target(args:Vec<str>) -> str {
         }
         return "none"
     }
+    resize_target(state,x,y)
+}
+
+priv fn resize_target(state:Composition,x:u64,y:u64) -> str {
     if state.selected>=state.layers.len() {return "none"}
     let layer=state.layers[state.selected]
     if layer.width<2*x || layer.height<2*y {return "none"}
@@ -511,18 +570,31 @@ test "one pixel resize does not replace the original image aspect" {
 @derive(std.Json)
 priv struct CompositionUpdate {
     priv state: Composition,
-    priv options: Vec<str>,
+    priv options: Vec<LayerLabel>,
+    priv label: Option<LayerLabel>,
+    priv scale: str,
+    priv picker: str,
+    priv refocus: bool,
+    priv first: bool,
+    priv last: bool,
     priv focus: bool,
     priv release: str,
 }
 
 // Dragging or typing must leave the active controls intact. Duplicate image
 // layers share a bitmap until the last reference is removed.
-priv fn layer_update(move state:Composition,action:str,move removed:str) -> str {
-    let options: Vec<str> = []
+priv fn layer_update(move state:Composition,args:Vec<str>,move removed:str) -> str {
+    let action=args[2]
+    let options: Vec<LayerLabel> = []
+    let label:Option<LayerLabel> = .None
+    let index=state.selected
+    let n=state.layers.len()
     let release=move removed
     match action {
-        "style" | "drag" | "stretch"=>(),
+        "drag" | "stretch"=>(),
+        "style"=>{
+            if index<n && args.len()==10 {label=.Some(layer_label(index,state.layers[index],args[9].clone()))}
+        },
         _=>{
             let images=Set.new<str>()
             for layer in state.layers {
@@ -531,12 +603,16 @@ priv fn layer_update(move state:Composition,action:str,move removed:str) -> str 
                     else if layer.y < state.height/3 {"Top caption"}
                     else if layer.y + layer.height > 2*state.height/3 {"Bottom caption"}
                     else {"Center caption"}
-                options.push("${options.len()+1}. $kind")
+                let i=options.len()
+                options.push(layer_label(i,layer,"${i+1}. $kind"))
             }
         },
     }
     let focus=action=="caption" || action=="pair"
-    std.json.encode(CompositionUpdate {state,options,focus,release})
+    let refocus=action=="remove" || action=="duplicate" || action=="previous" || action=="next"
+    let picker="Choose layer, ${index+1} of $n"
+    let scale=if index<n && (action=="style" || !options.is_empty()) {"${state.layers[index].scale}%"} else {""}
+    std.json.encode(CompositionUpdate {state,options,label,scale,picker,refocus,first:index==0,last:index+1==n,focus,release})
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {
@@ -546,7 +622,7 @@ test "duplicate image layers retain their bitmap until the last removal" {
         args[2]=action.clone()
         let change:CompositionUpdate=std.json.decode(compose(args))?
         if change.state.layers.is_empty() {assert change.release=="bitmap"}
-        else {assert change.release=="" && change.options[0]=="1. Image"}
+        else {assert change.release=="" && change.options[0].name=="1. Image"}
         args[1]=std.json.encode(change.state)
     }
 }
@@ -585,7 +661,7 @@ test "inserted image fits the free space in a landscape caption pair" {
     state.layers.push(layer.clone())
     state.selected=2
     let copy:CompositionUpdate=std.json.decode(compose(["compose",std.json.encode(state),"duplicate","",""]))?
-    assert copy.options[3]=="4. Image copy"
+    assert copy.options[3].name=="4. Image copy"
     assert copy.state.layers[3].x==layer.x+layer.width/2
     assert layer_target(["target",std.json.encode(copy.state),"handle","22","22"])=="resize"
 }
@@ -645,15 +721,15 @@ priv fn compose(args: Vec<str>) -> str {
             "remove" => {
                 let removed=state.layers.remove(i) ?? return "Invalid layer."
                 state.selected = if i > 0 { i-1 } else { 0 }
-                return layer_update(move state,action,removed.image)
+                return layer_update(move state,args,removed.image)
             },
             _ => {
-                if action=="style" && args.len()!=9 {return "Invalid style."}
+                if action=="style" && args.len()!=9 && args.len()!=10 {return "Invalid style."}
                 edit_layer(mut state.layers[i],args,w,h)
             },
         }
     }
-    layer_update(move state,action,"")
+    layer_update(move state,args,"")
 }
 
 priv fn settled_pixel(raw:str,previous:u64,extent:u64) -> u64 {
@@ -817,4 +893,14 @@ priv fn composition_form() -> str {
         </div>
       </fieldset>
     </form>"#
+}
+
+
+test "creator reports both failures once and looks up receipts on retry" {
+    let state=new_publication(true)
+    let first:Pending=std.json.decode(publication_event(["publication","failed",std.json.encode(state),"publish:400","Invalid title"]))?
+    let second:Pending=std.json.decode(publication_event(["publication","failed",std.json.encode(first.state),"template:503","Unavailable"]))?
+    let retry:Pending=std.json.decode(publication_event(["publication","settled",std.json.encode(second.state),""]))?
+    assert retry.errors=="Meme: Invalid title\nTemplate unconfirmed. We’ll check on retry."
+    assert retry.state.errors=="" && retry.transfers[0].steps[0].label=="Checking…"
 }
