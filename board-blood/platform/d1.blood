@@ -1,0 +1,43 @@
+namespace blood_web
+
+@derive(std.Json)
+pub struct D1Template {
+    pub sql: str,
+    pub slots: Vec<str>,
+}
+
+priv fn slot_byte(b: u8) -> bool {
+    b == 95 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+// Static templates only, never request text. Reserve :[A-Za-z0-9_]+ even
+// inside literals and comments; do not mix with positional parameters.
+// D1 consumes a parameter for every occurrence, including repeated names.
+pub fn d1_template(source: str) -> D1Template {
+    let sql = ""
+    let slots: Vec<str> = []
+    let start: u64 = 0
+    while start < source.len() {
+        let colon = source.find_from(":", start) ?? break
+        let end = colon + 1
+        while end < source.len() && slot_byte(source.byte(end)) { end += 1 }
+        sql.push(source[start..colon])
+        if end == colon + 1 { sql.push(":") }
+        else {
+            slots.push(source[colon+1..end].clone())
+            sql.push("?")
+        }
+        start = end
+    }
+    sql.push(source[start..source.len()])
+    D1Template { sql, slots }
+}
+
+test "D1 templates keep occurrence order and non-slot colons" {
+    let template = d1_template("SELECT :id, 'é:', :old_ID2, :id")
+    assert template.sql == "SELECT ?, 'é:', ?, ?"
+    assert template.slots.len() == 3
+    assert template.slots[0] == "id" && template.slots[1] == "old_ID2" && template.slots[2] == "id"
+    assert d1_template("SELECT 1").slots.is_empty()
+    assert d1_template("trailing:").sql == "trailing:"
+}

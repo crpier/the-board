@@ -74,30 +74,12 @@ priv fn statement_plan(action:str,q:str,tags:str) -> str {
     prepare_statement(move plan)
 }
 
-// Only scan Board SQL constants, never request text. The template convention
-// reserves :name for a binding (including repeated references). D1 accepts
-// positional parameters, so retain every occurrence in source order.
 priv fn prepare_statement(move plan:StatementPlan) -> str {
     let source=query(plan.action)
     if source.is_empty() {return ""}
-    let start:u64=0
-    while start<source.len() {
-        let colon=source.find_from(":",start) ?? break
-        let end=colon+1
-        while end<source.len() {
-            let b=source.byte(end)
-            if !(b==95 || (b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122)) {break}
-            end+=1
-        }
-        plan.sql.push(source[start..colon])
-        if end==colon+1 {plan.sql.push(":")}
-        else {
-            plan.slots.push(source[colon+1..end].clone())
-            plan.sql.push("?")
-        }
-        start=end
-    }
-    plan.sql.push(source[start..source.len()])
+    let template=blood_web.d1_template(source)
+    plan.sql=std.mem.take(mut template.sql)
+    plan.slots=std.mem.take(mut template.slots)
     std.json.encode(plan)
 }
 

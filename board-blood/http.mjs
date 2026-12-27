@@ -1,3 +1,4 @@
+import { bindD1, r2Response } from "./platform/cloudflare.mjs";
 import boundary from "./server/boundary.json" with { type: "json" };
 
 const fail = (status) => new Response(null, { status });
@@ -15,13 +16,7 @@ export function statement(db, board, action, values) {
 
   if (plan.action === "template") bindings.digest ??= null;
 
-  const params = slots.map((key) => {
-    if (!Object.hasOwn(bindings, key)) throw Error(`Missing ${key}`);
-
-    return bindings[key];
-  });
-
-  return db.prepare(sql).bind(...params);
+  return bindD1(db, { sql, slots }, bindings);
 }
 
 async function media(request, env, query, board, resource) {
@@ -55,26 +50,18 @@ async function media(request, env, query, board, resource) {
 
   if (!object) return fail(404);
 
-  const plan = board(
-    "storage-delivery",
-    object.size,
-    range,
-    object.range ? JSON.stringify(object.range) : "",
-    read,
-    object.httpMetadata?.contentType ?? "",
-  );
+  return r2Response(object, () => {
+    const plan = board(
+      "storage-delivery",
+      object.size,
+      range,
+      object.range ? JSON.stringify(object.range) : "",
+      read,
+      object.httpMetadata?.contentType ?? "",
+    );
 
-  if (plan === "invalid") {
-    await object.body?.cancel?.();
-
-    return fail(502);
-  }
-
-  const delivery = JSON.parse(plan);
-
-  if (!delivery.body) await object.body?.cancel?.();
-
-  return new Response(delivery.body ? object.body : null, delivery);
+    return plan === "invalid" ? { status: 502, body: false } : JSON.parse(plan);
+  });
 }
 
 export async function handle(request, env, board, user, context) {
