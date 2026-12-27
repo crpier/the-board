@@ -12,16 +12,15 @@ priv struct QueueTotals {
     priv privateChoices:u64,
 }
 
+@derive(Copy,std.Json)
+priv enum QueueNode { bulk, mixed, jump, submit }
+
 @derive(std.Json)
 priv struct QueueView {
     priv text:str,
     priv html:str,
     priv pressed:str,
-    priv bulk:bool,
-    priv jump:bool,
-    priv prompt:str,
-    priv publish:str,
-    priv submit:bool,
+    priv controls:Vec<blood_web.Control<QueueNode>> = [],
     priv sending:str,
 }
 
@@ -43,17 +42,19 @@ priv fn queue_view(total:QueueTotals,handoff:bool,cards:u64) -> QueueView {
     let blocked=total.rows-ready
     let view=QueueView {
         text:"",html:"",pressed:"",
-        bulk:total.adjustable>0 && total.rows>=2,
-        jump:total.rows>=3,
-        prompt:"Choose from $cards files",
-        publish:if total.rows>1 {"Publish $ready"} else {"Publish"},
-        submit:ready>0,
         sending:if ready>1 {"batch"} else {"single"},
     }
     if total.adjustable>0 {
         if total.privateChoices==total.adjustable {view.pressed="hidden"}
         else if total.privateChoices==0 {view.pressed="public"}
     }
+    let publish=if total.rows>1 {"Publish $ready"} else {"Publish"}
+    view.controls=[
+        blood_web.Control {target:.bulk,hidden:.Some(total.adjustable==0 || total.rows<2)},
+        blood_web.Control {target:.mixed,hidden:.Some(view.pressed!="")},
+        blood_web.Control {target:.jump,hidden:.Some(total.rows<3)},
+        blood_web.Control {target:.submit,hidden:.Some(ready==0),text:.Some(publish)},
+    ]
     if total.rows==0 || total.rows==total.accepted {
         if total.rows>0 {view.text="Local cleanup pending"}
         else if handoff && cards==0 {view.text="No pending files in this share. Go back to manual upload."}
@@ -78,7 +79,10 @@ test "empty handoffs distinguish no files from visible receipts" {
     total.rows=1
     total.accepted=1
     let cleanup=queue_view(total,true,1)
-    assert cleanup.text=="Local cleanup pending" && !cleanup.submit && !cleanup.bulk
+    assert cleanup.text=="Local cleanup pending"
+    for node in cleanup.controls {
+        if node.target is .bulk || node.target is .submit {assert node.hidden is .Some(true)}
+    }
 }
 
 // A completed upload is still awaiting the server receipt. Never describe a
@@ -110,4 +114,73 @@ test "transfer feedback distinguishes a draft from a batch awaiting confirmation
     assert progress.label=="Uploading 50%" && progress.summary==""
     assert draft_preview(["draft-preview","video/webm","1"]).contains("playsinline")
     assert preview_media("image/png","<name>").contains("&lt;name&gt;")
+}
+
+@derive(Copy,std.Json)
+priv enum UploadNode { pick, link, manual, heading }
+
+// Each UTF-16 code unit contributes at least one UTF-8 byte. One extra
+// unit is enough to detect overflow without copying unbounded input.
+@derive(std.Json)
+priv struct UploadMount {
+    priv rows:u64=batch_rows,
+    priv titleUnits:u64,
+    priv chipUnits:u64=chip_units,
+    priv fallback:str,
+    priv focusError:str,
+    priv settle:CardMotion,
+    priv highlight:CardMotion,
+    priv controls:Vec<blood_web.Control<UploadNode>>,
+}
+
+priv fn batch_limits(handoff:bool) -> str {
+    let controls:Vec<blood_web.Control<UploadNode>> = [
+        blood_web.Control {target:.pick,hidden:.Some(handoff)},
+        blood_web.Control {target:.manual,hidden:.Some(handoff)},
+        blood_web.Control {target:.link,hidden:.Some(!handoff)},
+    ]
+    if handoff {controls.push(blood_web.Control {target:.heading,text:.Some("Phone share")})}
+    // Keep motion within the gap between controls even with tall previews.
+    // A full-distance transition would sweep the survivor over hit targets.
+    let settle=CardMotion {index:0,frames:Map.new(),options:MotionOptions {duration:170,easing:"cubic-bezier(.2,.8,.2,1)"}}
+    settle.frames.insert("transform",["translateY(8px)","none"])
+    let highlight=CardMotion {index:1,frames:Map.new(),options:MotionOptions {duration:360,easing:"ease-out"}}
+    highlight.frames.insert("color",["var(--mint)","var(--ink)"])
+    std.json.encode(UploadMount {
+        settle,highlight,
+        controls,titleUnits:title_bytes+1,
+        fallback:if handoff {"#manual-link"} else {"#pick input"},
+        focusError:r#"[data-phase="error"] a, [data-retry]:not([hidden]), [data-cleanup]"#,
+    })
+}
+
+// Cards include accepted receipts, so their indices need not match active
+// entries. Rebuild only on an insertion or deletion, in bounded chunks.
+priv fn jump_files(args:Vec<str>) -> str {
+    if args.len()<4 || args.len()>batch_rows+3 {return "invalid"}
+    let offset=std.num.parse_u64(args[1]) ?? return "invalid"
+    let total=std.num.parse_u64(args[2]) ?? return "invalid"
+    if offset>total || args.len()-3>total-offset {return "invalid"}
+    let v=web.View.new<u32>()
+    if offset==0 {
+        v.option { v =>
+            v.bool_attr("disabled",true)
+            v.bool_attr("selected",true)
+            v.text("Choose from $total files")
+        }
+    }
+    for i in 3..args.len() {
+        let label="${offset+(i-2)} · ${args[i]}"
+        v.option { v => v.attr("data-position","${offset+(i-2)} of $total"); v.text(label) }
+    }
+    v.render_html(.Static)
+}
+
+test "phone mounts and jump options use card positions, including prior receipts" {
+    let mount:UploadMount=std.json.decode(batch_limits(true))?
+    assert mount.fallback=="#manual-link" && mount.rows==batch_rows && mount.titleUnits==301
+    let first=jump_files(["jump-files","0","129","<first>"])
+    assert first.contains("Choose from 129 files") && first.contains("1 · &lt;first&gt;")
+    let last=jump_files(["jump-files","128","129","final"])
+    assert last.contains("129 · final") && !last.contains("Choose")
 }

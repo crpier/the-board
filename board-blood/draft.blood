@@ -1,131 +1,413 @@
 namespace board_blood
 
 @derive(Copy,std.Json)
-priv enum DraftNode { fieldset, reload, cleanup }
+priv enum DraftNode { fieldset, reload, cleanup, form, next, hint, message }
 
-// The persisted metadata and file come from one transaction. Do not mix
-// fresh DOM values with an older revision, even if autofill changed a field.
-priv fn draft_publish(args:Vec<str>) -> str {
-    if args.len()!=6 {return "block:Invalid draft."}
-    let guard=draft_guard(args[1],args[2],false)
-    if guard!="ok" {return "block:$guard"}
-    if args[5]!="true" {return "block:Saved file unavailable. Reload the draft."}
-    let saved:DraftMetadata=std.json.decode(args[3]) ?? return "Invalid draft."
-    let current:DraftMetadata=std.json.decode(args[4]) ?? return "Invalid draft."
-    if current.title!=saved.title || current.tagsText!=saved.tagsText || current.visibility!=saved.visibility {
-        return "Draft has unsaved changes. Edit the draft and try again."
-    }
-    let fields=MemeFields {title:saved.title,tags:saved.tagsText,visibility:saved.visibility,submission:args[1].clone()}
-    let error=prepare_meme(mut fields)
-    if error=="Title is too long." {return "title:$error"}
-    if error=="Tags are too long." || error=="Close quoted tags before saving." {return "tags:$error"}
-    if error!="ok" {return error}
-    std.json.encode(fields)
+@derive(Copy,std.Json)
+priv enum DraftField { file, tags, title }
+
+@derive(std.Json)
+priv struct DraftIssue { priv field:DraftField, priv text:str }
+
+// A retry after acceptance can only clear the stored revision, never post it.
+@derive(std.Json)
+priv struct DraftReceipt {
+    priv result:AcceptedUpload,
+    priv filename:str,
+    priv audience:str,
 }
 
-test "draft submission uses the verified revision and rejects an unsaved audience" {
-    let args: Vec<str> = std.json.decode(r#"["draft-publish","rev","rev","","","true"]"#)?
-    args[3]=r#"{"title":"  Saved ","tagsText":"a, A","visibility":"hidden"}"#
-    args[4]=args[3].clone()
-    let fields:MemeFields=std.json.decode(draft_publish(args))?
-    assert fields.title=="Saved" && fields.tags=="a" && fields.visibility=="hidden" && fields.submission=="rev"
-    args[4]=args[3].replace("hidden","public")
-    assert draft_publish(args).starts_with("Draft has unsaved")
-    args[2]="newer"
-    assert draft_publish(args).starts_with("block:The draft changed")
-    args[2]="rev"
-    args[5]="false"
-    assert draft_publish(args).starts_with("block:Saved file")
+@derive(std.Json)
+priv enum DraftStage {
+    Loading
+    Editing
+    Flushing
+    Reading
+    Publishing {filename:str, audience:str}
+    Cleaning
 }
 
-// IndexedDB writes run in order. A failure blocks the remaining snapshots
-// until the owner reloads the draft or retries post-publication cleanup.
 @derive(std.Json)
 priv struct DraftState {
-    priv writes: u64,
-    priv failed: bool,
-    priv submitting: bool,
-    priv cleanup: bool,
-    priv busy: bool,
-    priv warn: bool,
-    priv effect: str,
-    priv controls: Vec<blood_web.Control<DraftNode>> = [],
-    priv retry: bool,
-    priv message: str,
-    priv announce: bool,
-    priv hint: str,
+    priv writes:u64=0,
+    priv failed:bool=false,
+    priv stage:DraftStage = .Editing,
+    priv followReceipt:bool=false,
+    priv receipt:Option<DraftReceipt> = .None,
 }
 
+@derive(std.Json)
+priv struct DraftPlan {
+    priv state:DraftState,
+    priv busy:bool=false,
+    priv warn:bool=false,
+    priv effect:str="",
+    priv controls:Vec<blood_web.Control<DraftNode>> = [],
+    priv phase:Option<str> = .None,
+    priv issue:Option<DraftIssue> = .None,
+    priv fields:Option<MemeFields> = .None,
+    priv html:str="",
+    priv focus:str="",
+    priv prompt:str="",
+}
+
+priv fn DraftPlan.announce(mut plan:DraftPlan,phase:str,text:str,hint:str) {
+    plan.phase=.Some(phase.clone())
+    plan.controls.push(blood_web.Control {target:.message,text:.Some(text.clone())})
+    plan.controls.push(blood_web.Control {target:.hint,text:.Some(hint.clone())})
+}
+
+priv fn DraftPlan.block(mut plan:DraftPlan,message:str) {
+    plan.state.failed=true
+    plan.announce("error",message,"")
+}
+
+// The metadata and File come from one transaction. Never mix live DOM
+// values with an older revision, even if autofill changed just one field.
+@derive(std.Json)
+priv struct DraftCheck {
+    priv revision:str,
+    priv stored:str,
+    priv saved:DraftMetadata,
+    priv current:DraftMetadata,
+    priv filename:Option<str>,
+}
+
+priv fn DraftPlan.verify(mut plan:DraftPlan,raw:str) {
+    plan.state.stage=.Editing
+    let check:DraftCheck=std.json.decode(raw) ?? return plan.block("Invalid draft.")
+    if check.revision=="" || check.revision!=check.stored {
+        return plan.block("The draft changed. Reload before publishing.")
+    }
+    let .Some(filename)=check.filename else {return plan.block("Saved file unavailable. Reload the draft.")}
+    let current=check.current
+    let saved=check.saved
+    if current.title!=saved.title || current.tagsText!=saved.tagsText || current.visibility!=saved.visibility {
+        return plan.announce("error","Draft has unsaved changes. Edit the draft and try again.","File saved locally")
+    }
+    let visibility=match saved.visibility {.hidden=>"hidden",.public=>"public"}
+    let fields=MemeFields {title:saved.title.clone(),tags:saved.tagsText.clone(),visibility,submission:check.revision.clone()}
+    let error=prepare_meme(mut fields)
+    let field:DraftField=match error {
+        "ok"=>{
+            plan.state.stage=.Publishing {filename,audience:fields.visibility.clone()}
+            plan.fields=.Some(move fields)
+            plan.effect="publish"
+            return
+        },
+        "Title is too long."=>.title,
+        "Tags are too long." | "Close quoted tags before saving."=>.tags,
+        _=>return plan.announce("error",error,"File saved locally"),
+    }
+    plan.issue=.Some(DraftIssue {field,text:error})
+    plan.announce("","","File saved locally")
+}
+
+priv fn DraftPlan.finish(mut plan:DraftPlan) {
+    let .Some(receipt)=plan.state.receipt else {return}
+    plan.state.stage=.Editing
+    let retry=plan.state.failed
+    let mode=if retry {"draft-error"} else {"draft"}
+    plan.html=receipt_html(receipt.result,mode,receipt.filename,receipt.audience)
+    plan.controls.push(blood_web.Control {target:.form,hidden:.Some(true)})
+    plan.controls.push(blood_web.Control {target:.next,hidden:.Some(retry)})
+    if !retry {plan.state.receipt=.None}
+}
+
+// Writes can settle while submit is waiting. The host passes the *latest*
+// state, not the snapshot that started the effect. Never post after a failed
+// write, or overwrite its error with a later completion announcement.
 priv fn draft_event(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let state:DraftState=if args[1]=="restore" {
-        DraftState {writes:0,failed:false,submitting:false,cleanup:false,busy:false,warn:false,effect:"",retry:false,message:"",announce:false,hint:""}
-    } else {std.json.decode(args[2]) ?? return "invalid"}
-    state.effect="ok"
-    state.message=""
-    match args[1] {
-        "restore"=>(),
+    if args.len()<5 {return "invalid"}
+    let event=args[1]
+    let state:DraftState=if event=="loading" || event=="restore" {DraftState {}}
+        else {std.json.decode(args[2]) ?? return "invalid"}
+    let plan=DraftPlan {state}
+    let value=args[4]
+    let focus=if args.len()>5 {args[5].clone()} else {""}
+    match event {
+        "loading"=>{plan.state.stage=.Loading;plan.effect="restore"},
+        "restore-error"=>{plan.state.stage=.Editing;plan.block(value)},
+        "restore"=>plan.announce("","",value),
+        "new"=>{
+            plan.controls.push(blood_web.Control {target:.form,hidden:.Some(false)})
+            plan.controls.push(blood_web.Control {target:.next,hidden:.Some(true)})
+            plan.announce("","","")
+            plan.focus="file"
+        },
+        "reload"=>{plan.prompt="Drop unsaved edits and reload";plan.effect="confirmReload"},
+        "discard"=>{plan.prompt="Discard draft";plan.effect="confirmDiscard"},
+        "confirmReload" if value=="true"=>{plan.state.stage=.Loading;plan.effect="restore"},
+        "confirmDiscard" if value=="true"=>plan.effect="discarded",
         "discarded"=>{
-            if !state.warn {state.effect="discarded";state.message="Draft discarded"}
+            if !plan.state.failed && plan.state.writes==0 && plan.state.stage is .Editing {
+                plan.announce("discarded","Draft discarded","")
+            }
+            if !plan.state.failed && focus=="discard" {plan.focus="discard"}
         },
-        "failed"=>{state.failed=true},
-        "enqueue"=>{state.writes+=1;if !state.cleanup {state.message="Saving draft…"}},
+        "failed"=>plan.block(value),
+        "enqueue"=>{
+            plan.state.writes+=1
+            if !(plan.state.stage is .Cleaning) {plan.announce("ok","Saving draft…","Saving locally…")}
+        },
         "written"=>{
-            if state.writes==0 {return "invalid"}
-            state.writes-=1
-            if state.writes==0 && !state.failed && !state.cleanup {state.effect="saved";state.message="Draft saved"}
+            if plan.state.writes==0 {return "invalid"}
+            plan.state.writes-=1
+            if plan.state.writes==0 && !plan.state.failed && !(plan.state.stage is .Cleaning) {
+                plan.announce("saved","Draft saved","File saved locally")
+            }
         },
-        "submit"=>{
-            if state.busy || state.failed {state.effect="ignore"}
-            else if args[3]!="true" {state.effect="choose";state.message="Choose a file."}
-            else {state.submitting=true}
+        "submit" if plan.state.stage is .Editing && !plan.state.failed && value=="true"=>{
+            if args[3]!="true" {plan.issue=.Some(DraftIssue {field:.file,text:"Choose a file."})}
+            else {plan.state.stage=.Flushing;plan.effect="flush"}
         },
-        "cleanup"=>{
-            if state.cleanup || (!state.submitting && !state.retry) {state.effect="ignore"}
-            else {state.failed=false;state.cleanup=true}
+        "flush" if plan.state.stage is .Flushing=>{
+            if plan.state.failed {plan.state.stage=.Editing}
+            else if plan.state.writes>0 {plan.effect="flush"}
+            else {plan.state.stage=.Reading;plan.effect="read"}
         },
-        "cleaned"=>{
-            state.cleanup=false
-            state.retry=state.failed
-            state.effect=if state.failed {"draft-error"} else {"draft"}
+        "read" if plan.state.stage is .Reading=>plan.verify(value),
+        "read-error"=>{plan.state.stage=.Editing;plan.block(value)},
+        "publish-error" | "publish"=>{
+            if plan.state.stage is .Publishing {filename,audience} {
+                let result:Option<AcceptedUpload> = if event=="publish" {confirmed_upload(value)} else {.None}
+                if result is .Some(receipt) {
+                    plan.state.followReceipt=focus=="message"
+                    plan.state.receipt=.Some(DraftReceipt {result:receipt.clone(),filename:filename.clone(),audience:audience.clone()})
+                    plan.state.stage=.Cleaning
+                    plan.effect="clear"
+                } else {
+                    plan.state.stage=.Editing
+                    plan.phase=.Some("error")
+                    plan.html=transfer_error_html(if event=="publish" {unconfirmed_upload} else {value})
+                }
+            }
         },
-        "settled"=>{state.submitting=false},
-        _=>return "invalid",
+        "retry" if !(plan.state.stage is .Cleaning) && plan.state.receipt.is_some()=>{
+            plan.state.failed=false
+            plan.state.followReceipt=focus=="message"
+            plan.state.stage=.Cleaning
+            plan.effect="clear"
+        },
+        "clear" if plan.state.stage is .Cleaning=>plan.finish(),
+        "clear-error"=>{plan.state.failed=true;plan.finish()},
+        _=>(),
     }
-    state.busy=state.submitting || state.cleanup
-    state.warn=state.busy || state.failed || state.writes>0
-    state.controls=[
-        blood_web.Control {target:.fieldset,disabled:.Some(state.busy || state.failed)},
-        blood_web.Control {target:.reload,hidden:.Some(!state.failed || state.retry),disabled:.Some(state.busy)},
-        blood_web.Control {target:.cleanup,hidden:.Some(!state.retry),disabled:.Some(state.busy)},
-    ]
-    state.announce=state.message!="" && state.effect!="choose"
-    state.hint=if state.writes>0 {"Saving locally…"} else if state.effect=="saved" {"File saved locally"} else {""}
-    std.json.encode(state)
+    if event=="clear" || event=="clear-error" {
+        if plan.state.followReceipt && (focus=="message" || focus=="body") {plan.focus="receipt"}
+        plan.state.followReceipt=false
+    }
+    // A pending draft read locks only the detailed form, not the quick queue.
+    plan.busy=!(plan.state.stage is .Editing || plan.state.stage is .Loading)
+    plan.warn=plan.busy || plan.state.failed || plan.state.writes>0
+    let retry=plan.state.receipt.is_some()
+    let locked=!(plan.state.stage is .Editing)
+    plan.controls.push(blood_web.Control {target:.fieldset,disabled:.Some(locked || plan.state.failed)})
+    plan.controls.push(blood_web.Control {target:.reload,hidden:.Some(!plan.state.failed || retry),disabled:.Some(locked)})
+    plan.controls.push(blood_web.Control {target:.cleanup,hidden:.Some(!retry || plan.state.stage is .Cleaning),disabled:.Some(locked)})
+    std.json.encode(plan)
 }
 
-test "only a successful last write may announce draft discard" {
-    let args:Vec<str> = ["draft-event","restore","","false"]
-    for event in ["restore","enqueue","discarded","written","discarded","failed","discarded"] {
-        args[1]=event.clone()
-        args[2]=draft_event(args)
-        let state:DraftState=std.json.decode(args[2])?
-        if event=="discarded" {assert (state.message=="Draft discarded")==!state.warn}
+test "draft publication checks revision, live audience and field errors before POST" {
+    let saved=DraftMetadata {title:"  Saved ",tagsText:"a, A",visibility:.hidden}
+    let check=DraftCheck {revision:"rev",stored:"rev",saved:saved.clone(),current:saved,filename:.Some("sample")}
+    let plan=DraftPlan {state:DraftState {stage:.Reading}}
+    plan.verify(std.json.encode(check))
+    let .Some(fields)=plan.fields else {assert false;return}
+    assert fields.title=="Saved" && fields.tags=="a" && fields.visibility=="hidden" && fields.submission=="rev"
+    check.current.visibility=.public
+    plan=DraftPlan {state:DraftState {stage:.Reading}}
+    plan.verify(std.json.encode(check))
+    assert plan.effect=="" && plan.state.stage is .Editing && !plan.state.failed && plan.fields.is_none()
+    check.current.visibility=.hidden
+    check.saved.tagsText="\"open"
+    check.current.tagsText="\"open"
+    plan.verify(std.json.encode(check))
+    assert plan.issue.is_some() && plan.effect==""
+    check.stored="newer"
+    plan.verify(std.json.encode(check))
+    assert plan.state.failed
+    check.stored="rev"
+    check.filename=.None
+    plan=DraftPlan {state:DraftState {stage:.Reading}}
+    plan.verify(std.json.encode(check))
+    assert plan.state.failed && plan.effect==""
+}
+
+test "failed writes block queued publication and discard announcements" {
+    let state=DraftState {}
+    for event in ["enqueue","submit","failed","written","flush","discarded"] {
+        let plan:DraftPlan=std.json.decode(draft_event(["draft-event",event.clone(),std.json.encode(state),"true","true"]))?
+        if event=="submit" {assert plan.effect=="flush"}
+        if event=="flush" || event=="discarded" {assert plan.warn && plan.effect=="" && plan.phase.is_none()}
+        state=plan.state
     }
 }
 
-test "failed draft cleanup permits cleanup retry but blocks publication" {
-    let args: Vec<str> = std.json.decode(r#"["draft-event","restore","","true"]"#)?
-    for event in ["restore","submit","cleanup","enqueue","failed","written","cleaned","settled","submit"] {
-        args[1]=event.clone()
-        args[2]=draft_event(args)
+test "failed draft cleanup only permits retrying cleanup with the original receipt" {
+    let state=DraftState {stage:.Publishing {filename:"<sample>",audience:"hidden"}}
+    let accepted=r#"{"id":"post","processing":false}"#
+    for event in ["publish","enqueue","failed","written","clear","submit","retry","enqueue","written","clear"] {
+        let plan:DraftPlan=std.json.decode(draft_event(["draft-event",event.clone(),std.json.encode(state),"true",accepted.clone()]))?
+        if event=="publish" || event=="retry" {assert plan.effect=="clear" && plan.busy}
+        if event=="submit" {assert plan.warn && !plan.busy && plan.effect==""}
+        if event=="clear" {
+            assert plan.html.contains("/meme/post")
+            assert plan.html.contains("cleanup failed")==plan.warn
+        }
+        state=plan.state
     }
-    let state:DraftState=std.json.decode(args[2])?
-    assert state.warn && !state.busy && state.effect=="ignore"
-    for event in ["cleanup","enqueue","written","cleaned"] {
-        args[1]=event.clone()
-        args[2]=draft_event(args)
+    assert !state.failed && state.receipt.is_none()
+}
+
+test "only a confirmed reload blocks the form while reading" {
+    let state=std.json.encode(DraftState {failed:true})
+    let args:Vec<str> = ["draft-event","confirmReload",state,"true","false"]
+    let cancel:DraftPlan=std.json.decode(draft_event(args))?
+    assert cancel.effect=="" && cancel.warn
+    args[4]="true"
+    let reload:DraftPlan=std.json.decode(draft_event(args))?
+    assert reload.effect=="restore" && reload.state.failed
+    args[1]="restore"
+    let restored:DraftPlan=std.json.decode(draft_event(args))?
+    assert !restored.warn && !restored.state.failed
+}
+
+test "an unconfirmed draft reply cannot clear the file or enable cleanup retry" {
+    let state=DraftState {stage:.Publishing {filename:"photo",audience:"public"}}
+    for reply in ["", "{}", r#"{"id":"../other","processing":false}"#] {
+        let plan:DraftPlan=std.json.decode(draft_event(["draft-event","publish",std.json.encode(state),"true",reply.clone()]))?
+        assert !plan.busy && plan.state.receipt.is_none() && plan.effect==""
+        assert plan.html.contains("Publication not confirmed") && plan.html.contains("Check my posts")
     }
-    let done:DraftState=std.json.decode(args[2])?
-    assert !done.warn && done.effect=="draft"
+}
+
+@derive(Copy,Eq,std.Json)
+priv enum DraftAudience { public, hidden }
+@derive(std.Json)
+priv struct DraftMetadata { priv title: str, priv tagsText: str, priv visibility: DraftAudience }
+@derive(std.Json)
+priv struct DraftRecord { priv revision: str, priv metadata: DraftMetadata, priv file:Option<DraftFile> }
+@derive(std.Json)
+priv struct DraftFile { priv name: str, priv type: str, priv size: u64, priv lastModified: i64 }
+
+@derive(std.Json)
+priv struct RestoredDraft {
+    priv revision:str,
+    priv metadata:DraftMetadata,
+    priv open:bool,
+    priv hint:str,
+    priv file:Option<DraftFile>,
+}
+
+// A damaged audience must never silently become public on restore. Only a
+// completely absent pair of records can default to an empty public draft.
+priv fn draft_snapshot(args:Vec<str>) -> str {
+    let invalid="Saved draft metadata is unreadable. Nothing was overwritten."
+    let missing="Saved file unavailable or damaged. Keep your original."
+    if args.len()!=3 {return invalid}
+    if args[1]=="" && args[2]=="null" {
+        let metadata=DraftMetadata {title:"",tagsText:"",visibility:.public}
+        return std.json.encode(RestoredDraft {revision:"",metadata,open:false,hint:"",file:.None})
+    }
+    let row:DraftRecord=std.json.decode(args[1]) ?? return invalid
+    if row.revision=="" {return invalid}
+    let body:Option<BlobInfo> = std.json.decode(args[2]) ?? return missing
+    if row.file is .Some(file) {
+        if !matches_blob(body,file.type,file.size) {return missing}
+        let check=file_error(file.type,"${file.size}")
+        if check!="ok" {return check}
+    } else {
+        // Option decodes an absent field as None. A valid deletion explicitly
+        // stores null; don't accept a truncated record as a deletion.
+        std.json.Cursor.new(args[1]).field("file") ?? return invalid
+        if body.is_some() {return missing}
+    }
+    let open=row.file.is_some() || row.metadata.title!="" || row.metadata.tagsText!="" || row.metadata.visibility is .hidden
+    let hint=if row.file.is_some() {"Restored from this device"} else {""}
+    std.json.encode(RestoredDraft {revision:row.revision,metadata:row.metadata,open,hint,file:row.file})
+}
+
+@derive(std.Json)
+priv struct DraftEdit {
+    priv expected:Option<str>,
+    priv current:Option<str>,
+    priv revision:str,
+    priv metadata:DraftMetadata,
+    priv file:Option<DraftFile>,
+    priv unchanged:bool,
+}
+
+@derive(Copy,std.Json)
+priv enum BlobWrite { keep, put, delete }
+@derive(std.Json)
+priv struct DraftCommit { priv record:DraftRecord, priv action:BlobWrite }
+
+// IndexedDB owns File identity. Match the saved revision before choosing
+// whether this commit needs to touch the potentially large blob.
+priv fn draft_write(raw:str) -> str {
+    let invalid="Invalid draft."
+    let edit:DraftEdit=std.json.decode(raw) ?? return invalid
+    let expected=edit.expected ?? ""
+    if expected!=(edit.current ?? "") {return "Draft changed in another window. Reload to use the saved version."}
+    if edit.revision=="" || !valid_submission(edit.revision) {return invalid}
+    let action:BlobWrite=match edit.file {
+        .None => {
+            std.json.Cursor.new(raw).field("file") ?? return invalid
+            BlobWrite.delete
+        },
+        .Some(info) => {
+            let check=file_error(info.type,"${info.size}")
+            if check!="ok" {return check}
+            if edit.unchanged && expected!="" {.keep} else {.put}
+        },
+    }
+    let record=DraftRecord {revision:edit.revision,metadata:edit.metadata,file:edit.file}
+    std.json.encode(DraftCommit {record,action})
+}
+
+test "draft restore validates audience, file metadata and stored bytes together" {
+    let args:Vec<str> = ["draft-snapshot","","null"]
+    let empty:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    assert !empty.open && empty.metadata.visibility is .public
+    let hidden=r#"{"revision":"r","metadata":{"title":"","tagsText":"","visibility":"hidden"},"file":null}"#
+    args[1]=hidden.replace("hidden","unknown")
+    assert !draft_snapshot(args).starts_with("{")
+    args[1]=hidden.replace(r#","file":null"#,"")
+    assert !draft_snapshot(args).starts_with("{")
+    args[1]=hidden.clone()
+    let saved:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    assert saved.open && saved.file.is_none()
+    args[2]=r#"{"type":"image/png","size":100}"#
+    assert !draft_snapshot(args).starts_with("{")
+    args[1]=hidden.replace("null",r#"{"name":"a.png","type":"image/png","size":100,"lastModified":123}"#)
+    let restored:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    assert restored.open && restored.hint!="" && restored.file.is_some()
+    for blob in ["null","{}",r#"{"type":"image/jpeg","size":100}"#,r#"{"type":"image/png","size":99}"#] {
+        args[2]=blob.clone()
+        assert !draft_snapshot(args).starts_with("{")
+    }
+}
+
+test "metadata edits keep the blob, discard retains a revision and stale writes fail" {
+    let metadata=DraftMetadata {title:"Test",tagsText:"",visibility:.hidden}
+    let edit=DraftEdit {expected:.Some("a"),current:.Some("a"),revision:"b",metadata,file:.None,unchanged:true}
+    let raw=std.json.encode(edit)
+    assert draft_write(raw.replace(r#","file":null"#,""))=="Invalid draft."
+    let discard:DraftCommit=std.json.decode(draft_write(raw))?
+    assert discard.action is .delete && discard.record.revision=="b" && discard.record.file.is_none()
+    assert std.json.encode(discard.record).contains(r#""file":null"#)
+    edit.file=.Some(DraftFile {name:"a.png",type:"image/png",size:100,lastModified:123})
+    let kept:DraftCommit=std.json.decode(draft_write(std.json.encode(edit)))?
+    assert kept.action is .keep
+    edit.unchanged=false
+    let replaced:DraftCommit=std.json.decode(draft_write(std.json.encode(edit)))?
+    assert replaced.action is .put
+    edit.current=.Some("newer")
+    assert draft_write(std.json.encode(edit)).starts_with("Draft changed")
+    edit.current=.None
+    edit.expected=.None
+    edit.unchanged=true
+    let initial:DraftCommit=std.json.decode(draft_write(std.json.encode(edit)))?
+    assert initial.action is .put
 }

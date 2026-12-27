@@ -1,0 +1,31 @@
+namespace board_blood
+
+priv fn receipt_html(result:AcceptedUpload,mode:str,filename:str,audience:str) -> str {
+    upload_receipt(["upload-receipt",result.id.clone(),"${result.processing}",mode.clone(),filename.clone(),audience.clone()])
+}
+
+// The host supplies the signed-in navigation destination if available.
+priv fn transfer_error_html(message:str) -> str {
+    "${escape(message)} <a data-opener>Check my posts</a>"
+}
+
+// A processing link may already have changed while IndexedDB was deleting
+// the shared file. Only append recovery controls; never replay the receipt.
+priv fn cleanup_warning() -> str {
+    let v=web.View.new<u32>()
+    v.span { v =>
+        v.class("cleanup-warning")
+        v.text("Local copy still on this device. Retry cleanup without publishing again.")
+    }
+    v.button { v =>
+        v.attr("type","button")
+        v.bool_attr("data-cleanup",true)
+        v.text("Retry local cleanup")
+    }
+    v.small { v =>
+        v.hidden(true)
+        v.bool_attr("data-cleaned",true)
+        v.text("Local copy removed")
+    }
+    v.render_html(.Static)
+}

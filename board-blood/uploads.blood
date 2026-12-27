@@ -4,12 +4,6 @@ priv const title_bytes:u64=300
 priv const batch_rows:u64=128
 priv const chip_units:u64=4096
 
-// Each UTF-16 code unit contributes at least one UTF-8 byte. One extra
-// unit is enough to detect overflow without copying unbounded input.
-priv fn batch_limits() -> str {
-    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1},\"chipUnits\":$chip_units}"
-}
-
 @derive(std.Json)
 priv struct MemeFields {
     priv title: str,
@@ -36,15 +30,15 @@ priv fn validate_metadata(title:str,tags:str) -> str {
 priv struct UploadStatus { priv busy: bool, priv warn: bool, priv allow: bool }
 
 priv fn upload_status(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
+    if args.len()!=6 {return "invalid"}
     let sending=args[1]=="true"
     let busy=sending || args[2]=="true"
-    let warn=sending || args[3]!="true" && args[4]!="0"
+    let warn=sending || args[5]=="true" || args[3]!="true" && args[4]!="0"
     std.json.encode(UploadStatus {busy,warn,allow:!busy})
 }
 
 test "quick uploads and detailed publication share a lock but only manual picks warn while idle" {
-    let args: Vec<str> = std.json.decode(r#"["upload-status","false","false","false","1"]"#)?
+    let args: Vec<str> = std.json.decode(r#"["upload-status","false","false","false","1","false"]"#)?
     let manual:UploadStatus=std.json.decode(upload_status(args))?
     assert manual.allow && manual.warn
     args[3]="true"
@@ -62,15 +56,20 @@ test "quick uploads and detailed publication share a lock but only manual picks 
 // Keep accepted receipts through a failed local delete. A failed manual
 // removal instead restores the original file and its prior retry settings.
 @derive(std.Json)
+priv enum RowStage {
+    Idle
+    Verifying {fields:TransferFields}
+    Publishing {fields:TransferFields}
+    Forgetting
+}
+
+@derive(std.Json)
 priv struct QueueRow {
     priv valid: bool,
     priv audience: str,
     priv failedTitle: str,
-    priv focus: str="",
-    priv feedback: str="",
     priv accepted: bool,
-    priv cleaning: bool,
-    priv effect: str,
+    priv stage:RowStage = .Idle,
 }
 
 // Removing one file can move the next Remove button under the pointer.
@@ -113,84 +112,184 @@ test "remove treats a stationary second tap as one gesture, not a second file" {
     assert removal_gesture(std.json.encode(last),std.json.encode(hit))=="remove"
 }
 
+// A row owns at most one outstanding host effect. Only the verified receipt
+// transition can mark a phone share accepted and release the File handle.
+@derive(std.Json)
+priv enum RowCommand {
+    Accept { html:str, mark:bool }
+    Release { feedback:str, animate:bool }
+    Restore { message:str, frozen:bool }
+    Retry { html:str }
+    Cleanup { html:str }
+    Lock { disabled:bool }
+}
+
+@derive(std.Json)
+priv struct RowPlan {
+    priv state:QueueRow,
+    priv commands:Vec<RowCommand> = [],
+    priv effect:str="",
+    priv focus:str="",
+    priv done:bool=false,
+}
+
+priv fn RowPlan.release(mut plan:RowPlan,name:str,external:bool) {
+    plan.done=true
+    if plan.state.accepted {
+        plan.focus="a, h3, button:not([hidden])"
+        plan.commands.push(.Cleanup {html:""})
+    } else {
+        let feedback=if external {"$name was already cleared in another window."} else {"Removed $name"}
+        plan.commands.push(.Release {feedback,animate:!external})
+        plan.focus="h3"
+    }
+}
+
+priv fn RowPlan.forget(mut plan:RowPlan) {
+    plan.state.stage=.Forgetting
+    plan.commands.push(.Lock {disabled:true})
+    plan.effect="forget"
+}
+
+@derive(std.Json)
+priv struct TransferFields {
+    priv visibility:str,
+    priv title:str,
+    priv submission:str,
+}
+
+priv fn RowPlan.retry(mut plan:RowPlan,fields:TransferFields,message:str) {
+    // Retry the same submission, including a deliberately empty title.
+    plan.state.stage=.Idle
+    plan.state.audience=fields.visibility.clone()
+    plan.state.failedTitle=fields.title.clone()
+    plan.commands.push(.Retry {html:transfer_error_html(message)})
+}
+
+priv fn RowPlan.published(mut plan:RowPlan,fields:TransferFields,reply:str,name:str,shared:bool) {
+    let .Some(result)=confirmed_upload(reply) else {return plan.retry(fields,unconfirmed_upload)}
+    plan.state.valid=false
+    plan.state.accepted=true
+    plan.state.audience=""
+    plan.state.failedTitle=""
+    plan.state.stage=.Idle
+    plan.commands.push(.Accept {html:receipt_html(result,"queue",name,fields.visibility),mark:shared})
+    if shared {plan.forget()} else {plan.done=true}
+}
+
+priv fn RowPlan.deletion(mut plan:RowPlan,event:str,name:str) {
+    match event {
+        "forget"=>{
+            plan.state.stage=.Idle
+            plan.release(name,false)
+        },
+        "forget-error"=>{
+            plan.state.stage=.Idle
+            if plan.state.accepted {
+                plan.commands.push(.Cleanup {html:cleanup_warning()})
+                plan.focus="[data-cleanup]"
+            } else {
+                plan.commands.push(.Restore {message:"Couldn’t remove the local file. Try again.",frozen:plan.state.audience!=""})
+                plan.focus="a, h3, button:not([hidden])"
+            }
+        },
+        _=>(),
+    }
+}
+
 priv fn queue_event(args:Vec<str>) -> str {
     if args.len()==4 && args[1]=="remove-gesture" {return removal_gesture(args[2],args[3])}
     if args.len()!=6 {return "invalid"}
     let row:QueueRow=std.json.decode(args[2]) ?? return "invalid"
-    row.effect="ignore"
-    if args[1]=="absent" && !row.cleaning {
-        // Another tab finished cleanup while this review was detached.
-        row.effect=if row.accepted {"receipt"} else {"release"}
-    } else if row.cleaning {
-        if args[1]=="cleaned" || args[1]=="blocked" {
-            row.cleaning=false
-            row.effect=if args[1]=="cleaned" {if row.accepted {"receipt"} else {"release"}}
-                else if row.accepted {"share-error"} else {"restore"}
+    let event=args[1]
+    let shared=args[3]!=""
+    let name=args[4]
+    let value=args[5]
+    let plan=RowPlan {state:row}
+    match plan.state.stage.clone() {
+        .Forgetting=>plan.deletion(event,name),
+        .Verifying {fields}=>match event {
+            "verify" if value=="true"=>{
+                plan.state.stage=.Publishing {fields:fields.clone()}
+                plan.effect="publish"
+            },
+            "verify"=>plan.release(name,true),
+            "verify-error"=>plan.retry(fields,value),
+            _=>(),
+        },
+        .Publishing {fields}=>match event {
+            "publish"=>plan.published(fields,value,name,shared),
+            "publish-error"=>plan.retry(fields,value),
+            _=>(),
+        },
+        .Idle=>match event {
+            "absent"=>plan.release(name,true),
+            "remove" if !plan.state.accepted=>{
+                if shared {plan.forget()} else {plan.release(name,false)}
+            },
+            "cleanup" if plan.state.accepted && shared=>plan.forget(),
+            "send" if plan.state.valid && !plan.state.accepted=>{
+                let fields:TransferFields=std.json.decode(value) ?? return "invalid"
+                if shared {plan.state.stage=.Verifying {fields};plan.effect="verify"}
+                else {plan.state.stage=.Publishing {fields};plan.effect="publish"}
+            },
+            _=>(),
+        },
+    }
+    std.json.encode(plan)
+}
+
+test "phone cleanup preserves accepted receipts and restores failed manual removals" {
+    let fields=r#"{"visibility":"hidden","title":"","submission":"phone"}"#
+    let args:Vec<str> = ["queue-event","",std.json.encode(queue_row(true)),"phone","<one>",""]
+    for event in ["remove","forget-error","send","verify","publish","forget-error","send","cleanup","forget"] {
+        args[1]=event.clone()
+        args[5]=match event {"send"=>fields.clone(),"verify"=>"true","publish"=>r#"{"id":"post","processing":true}"#,_=>""}
+        let plan:RowPlan=std.json.decode(queue_event(args))?
+        if event=="send" {assert (plan.effect=="verify")==!plan.state.accepted}
+        if event=="forget-error" {
+            assert !plan.done && plan.state.valid!=plan.state.accepted
+            assert (plan.focus=="[data-cleanup]")==plan.state.accepted
         }
-    } else if args[1]=="failed" && row.valid && !row.accepted {
-        // Freeze both fields for idempotent retry, including an empty title.
-        row.audience=args[4].clone()
-        row.failedTitle=args[5].clone()
-        row.effect="retry"
-    } else if args[1]=="remove" || args[1]=="accepted" && row.valid || args[1]=="cleanup" && row.accepted {
-        if args[1]=="accepted" {row.accepted=true;row.valid=false;row.audience="";row.failedTitle=""}
-        row.cleaning=args[3]!=""
-        row.effect=if row.cleaning {"forget"} else if row.accepted {"receipt"} else {"release"}
+        if event=="publish" {assert plan.effect=="forget" && std.json.encode(plan.commands).contains("&lt;one&gt;")}
+        if event=="cleanup" {assert plan.effect=="forget" && plan.commands.len()==1}
+        if event=="forget" {assert plan.done && plan.state.accepted}
+        args[2]=std.json.encode(plan.state)
     }
-    row.focus=match row.effect {
-        "share-error"=>"[data-cleanup]",
-        "release"=>"h3",
-        _=>"a, h3, button:not([hidden])",
-    }
-    row.feedback=match row.effect {
-        "restore"=>"Couldn’t remove the local file. Try again.",
-        "release"=>if args[1]=="absent" {"${args[4]} was already cleared in another window."} else {"Removed ${args[4]}"},
-        _=>"",
-    }
-    std.json.encode(row)
-}
-
-test "cleanup failure keeps accepted files out of publication and restores unsubmitted removals" {
-    let args: Vec<str> = ["queue-event","",std.json.encode(queue_row(true)),"phone","",""]
-    for event in ["remove","blocked","accepted","blocked","failed","cleanup","cleaned"] {
-        args[1]=event.clone()
-        args[2]=queue_event(args)
-        let row:QueueRow=std.json.decode(args[2])?
-        if event=="blocked" && !row.accepted {assert row.valid && row.effect=="restore"}
-        if event=="blocked" && row.accepted {assert !row.valid && row.effect=="share-error"}
-        if event=="failed" {assert row.effect=="ignore"}
-        if event=="cleanup" {assert row.effect=="forget"}
-        if event=="cleaned" {assert row.effect=="receipt" && row.accepted}
-    }
-}
-
-test "external cleanup preserves accepted links and drops unpublished previews" {
-    let args: Vec<str> = ["queue-event","absent",std.json.encode(queue_row(true)),"phone","",""]
-    let removed:QueueRow=std.json.decode(queue_event(args))?
-    assert removed.effect=="release"
-    for event in ["accepted","blocked","absent"] {
-        args[1]=event.clone()
-        args[2]=queue_event(args)
-    }
-    let accepted:QueueRow=std.json.decode(args[2])?
-    assert accepted.effect=="receipt" && !accepted.valid
+    args[1]="absent"
+    let accepted:RowPlan=std.json.decode(queue_event(args))?
+    assert accepted.done && accepted.state.accepted && accepted.focus!="h3"
+    args[1]="send"
+    args[2]=std.json.encode(queue_row(true))
+    args[5]=fields
+    let pending:RowPlan=std.json.decode(queue_event(args))?
+    args[2]=std.json.encode(pending.state)
+    args[1]="publish"
+    args[5]=r#"{"id":"post","processing":true}"#
+    let early:RowPlan=std.json.decode(queue_event(args))?
+    assert early.commands.is_empty() && !early.done
+    args[1]="verify"
+    args[5]="false"
+    let absent:RowPlan=std.json.decode(queue_event(args))?
+    assert absent.done && absent.focus=="h3" && absent.effect==""
 }
 
 @derive(std.Json)
 priv struct Transfer {
     priv index: u64,
-    priv title: str,
-    priv visibility: str,
-    priv submission: str,
+    priv fields:TransferFields,
 }
+
+@derive(std.Json)
+priv struct TitleIssue { priv index:u64, priv text:str }
+
 @derive(std.Json)
 priv struct Batch {
     priv transfers: Vec<Transfer>,
     priv view: QueueView,
     priv adjustable: Vec<u64>,
     priv totals: QueueTotals,
-    priv errors: Vec<u64>,
-    priv hints: Vec<str>,
+    priv issues:Vec<TitleIssue>,
 }
 
 // Once all chunks are frozen, progress only needs the position and total.
@@ -250,8 +349,7 @@ priv fn batch(args: Vec<str>) -> str {
     if total.hidden>total.ready || total.ready>total.rows || total.accepted>total.rows-total.ready ||
         total.adjustable>total.rows || total.privateChoices>total.adjustable ||
         total.rows>std.u64.MAX-batch_rows {return "invalid"}
-    let errors: Vec<u64> = []
-    let hints: Vec<str> = []
+    let issues:Vec<TitleIssue> = []
     let adjustable: Vec<u64> = []
     let i:u64=5
     while i<args.len() {
@@ -263,7 +361,7 @@ priv fn batch(args: Vec<str>) -> str {
         let submission=args[i+2]
         i+=4
         if row.accepted {total.accepted+=1;continue}
-        if !row.valid || row.cleaning {continue}
+        if !row.valid || !(row.stage is .Idle) {continue}
         // A title correction must not silently bypass a batch audience choice.
         let fresh=row.audience=="" && args[1]==""
         if fresh {
@@ -272,8 +370,7 @@ priv fn batch(args: Vec<str>) -> str {
             if choice=="hidden" {total.privateChoices+=1}
         }
         if title.len()>title_bytes {
-            errors.push(index)
-            hints.push(title_hint(title))
+            issues.push(TitleIssue {index,text:title_hint(title)})
             continue
         }
         if fresh || (args[1]==submission && row.audience!="") {
@@ -281,12 +378,12 @@ priv fn batch(args: Vec<str>) -> str {
             if audience=="hidden" || audience=="public" {
                 total.ready+=1
                 if audience=="hidden" {total.hidden+=1}
-                transfers.push(Transfer {index,title,visibility:audience,submission:submission.clone()})
+                transfers.push(Transfer {index,fields:TransferFields {title,visibility:audience,submission:submission.clone()}})
             }
         }
     }
     let view=queue_view(total,args[3]=="true",cards)
-    std.json.encode(Batch {transfers,view,adjustable,totals:total,errors,hints})
+    std.json.encode(Batch {transfers,view,adjustable,totals:total,issues})
 }
 
 @derive(std.Json)
@@ -375,20 +472,31 @@ test "batch skips invalid files and keeps separate settings in pick order" {
         "","","",std.json.encode(row),"public","same","two",valid]
     let result:Batch=std.json.decode(batch(args))?
     assert result.transfers.len()==2 && result.transfers[1].index==2
-    assert result.transfers[0].visibility=="hidden" && result.transfers[1].submission=="two"
+    assert result.transfers[0].fields.visibility=="hidden" && result.transfers[1].fields.submission=="two"
     assert result.view.text=="2 ready · 1 public · 1 signed-in only\n1 file needs attention"
-    assert result.view.pressed=="" && result.view.jump && result.view.bulk
+    assert result.view.pressed==""
+    for node in result.view.controls {assert node.hidden is .Some(false)}
     assert result.view.html.contains("class=\"attention\"")
-    let failure:Vec<str> = ["queue-event","failed",args[8].clone(),"","hidden","original"]
-    args[8]=queue_event(failure)
+    let failure:Vec<str> = ["queue-event","send",args[8].clone(),"","image.png",
+        r#"{"visibility":"hidden","title":"original","submission":"one"}"#]
+    let sending:RowPlan=std.json.decode(queue_event(failure))?
+    failure[1]="publish-error"
+    failure[2]=std.json.encode(sending.state)
+    failure[5]="<offline>"
+    let failed:RowPlan=std.json.decode(queue_event(failure))?
+    assert std.json.encode(failed.commands).contains("&lt;offline&gt;")
+    args[8]=std.json.encode(failed.state)
     args[5]="public"
     let fresh:Batch=std.json.decode(batch(args))?
     assert fresh.transfers.len()==1 && fresh.adjustable[0]==2
-    assert fresh.view.pressed=="public" && fresh.view.publish=="Publish 1"
+    assert fresh.view.pressed=="public"
+    for node in fresh.view.controls {
+        if node.target is .submit {assert node.text is .Some(label) && label=="Publish 1"}
+    }
     args[1]="one"
     let retry:Batch=std.json.decode(batch(args))?
-    assert retry.transfers.len()==1 && retry.transfers[0].visibility=="hidden" && retry.adjustable.is_empty()
-    assert retry.transfers[0].title=="original"
+    assert retry.transfers.len()==1 && retry.transfers[0].fields.visibility=="hidden" && retry.adjustable.is_empty()
+    assert retry.transfers[0].fields.title=="original"
     args[1]=""
     args[2]=std.json.encode(QueueTotals {rows:128,ready:127,hidden:1,accepted:0,adjustable:127,privateChoices:1})
     let more:Batch=std.json.decode(batch(args))?
@@ -396,8 +504,8 @@ test "batch skips invalid files and keeps separate settings in pick order" {
     args[14]=""
     for i in 0..76 {args[14].push("🌲")}
     let blocked:Batch=std.json.decode(batch(args))?
-    assert blocked.transfers.is_empty() && blocked.errors[0]==130
-    assert blocked.hints[0]=="Remove the last character."
+    assert blocked.transfers.is_empty() && blocked.issues[0].index==130
+    assert blocked.issues[0].text=="Remove the last character."
     assert blocked.adjustable.len()==1 && blocked.adjustable[0]==130
 }
 
@@ -417,64 +525,256 @@ priv fn file_error(mime: str, size: str) -> str {
     "ok"
 }
 
-priv fn share_error(args: Vec<str>) -> str {
-    if args.len() < 4 || args.len() % 2 != 0 { return "Choose at least one file." }
-    let pending = std.num.parse_u64(args[1]) ?? 262144000
-    let bytes: u64 = 0
-    let i: u64 = 2
-    while i < args.len() {
-        let error = file_error(args[i],args[i+1])
-        if error != "ok" { return error }
-        bytes += std.num.parse_u64(args[i+1]) ?? 0
-        if bytes > 104857600 { return "Share at most 100 MB at once." }
-        i += 2
+@derive(Copy)
+priv enum UploadMode { Quick, Detailed }
+
+priv fn upload_picker(mut v:web.View<u32>,mode:UploadMode) {
+    v.label { v =>
+        if mode is .Quick {
+            v.class("picker"); v.id("pick")
+            v.svg("0 0 24 24") { v =>
+                v.aria_hidden()
+                v.svg_path("M4 14v4q0 2 2 2h12q2 0 2-2v-4")
+                v.svg_path("M12 15V3m-5 5 5-5 5 5")
+            }
+            v.strong { v => v.text("Add one or more files") }
+            v.small { v => v.class("desktop"); v.text("Drop images, GIFs or videos anywhere") }
+            v.small { v => v.class("mobile"); v.text("Images, GIFs or videos") }
+            v.span { v => v.text("Choose files") }
+        } else {
+            v.class("file-button")
+            v.span { v => v.text("Choose draft file") }
+        }
+        v.input { v =>
+            v.type_attr("file")
+            if mode is .Quick {
+                v.aria_label("Choose files"); v.bool_attr("multiple",true)
+            } else {
+                v.name_attr("file"); v.aria("describedby","draft-file-error")
+            }
+            v.attr("accept","image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime")
+        }
     }
-    if pending > 262144000 - bytes { return "Remove pending shares before adding more. Limit: 250 MB." }
-    "ok"
 }
 
-priv fn upload_page() -> str {
-    r#"<h1>Quick upload</h1>
-    <a id="manual-link" href="/upload" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12H3m8-8-8 8 8 8"/></svg>Back to manual upload</a>
-    <section id="queue">
-      <label class="picker" id="pick">
-        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 14v4q0 2 2 2h12q2 0 2-2v-4"/><path d="M12 15V3m-5 5 5-5 5 5"/></svg>
-        <strong>Add one or more files</strong><small class="desktop">Drop images, GIFs or videos anywhere</small><small class="mobile">Images, GIFs or videos</small>
-        <span>Choose files</span><input aria-label="Choose files" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"></label>
-      <fieldset hidden><legend>Set audience for all <span hidden>Current: Mixed</span></legend>
-        <button type="button" value="public"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3q-8 9 0 18 8-9 0-18"/></svg>Public</button>
-        <button type="button" value="hidden"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>Signed-in only</button>
-      </fieldset>
-      <label id="jump-file" hidden>Jump to file<select></select></label>
-      <div id="items"></div>
-      <span class="sr-only" role="status" data-removed></span>
-      <div class="publish-bar"><button id="submit-queue" hidden aria-describedby="batch-summary">Publish</button><p tabindex="-1" role="status" id="batch-summary"></p></div>
-    </section>
-    <div id="share-error" hidden><p role="alert">Couldn’t read pending phone shares. No files were removed.</p><button type="button">Retry reading shares</button></div>
-    <div id="share-cleanup" hidden><p role="alert">Some accepted files still need local cleanup.</p><button type="button">Retry shared file cleanup</button></div>
-    <section id="pending" hidden><h2>Pending phone shares</h2></section>
-    <details id="manual"><summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4H6q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-6M10 14l1-4 8-8 3 3-8 8-4 1Z"/></svg><span>Upload with details<small>One file · Tags · Autosaved draft</small></span></summary>
-      <form id="draft"><fieldset disabled>
-        <label class="file-button"><span>Choose draft file</span><input aria-describedby="draft-file-error" type="file" name="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"></label>
-        <span id="draft-file-error" role="alert" hidden></span>
-        <div id="draft-file"><div><output></output><small aria-hidden="true"></small></div></div>
-        <label>Title<input name="title" aria-describedby="draft-title-error" placeholder="Optional"></label>
-        <span id="draft-title-error" role="alert" hidden></span>
-        <div><label for="draft-tags">Tags</label><div class="tokens"><input id="draft-tags" aria-describedby="draft-tag-tip draft-tags-error" name="tags" placeholder="Add tags"></div><small id="draft-tag-tip">Add tags with Enter or commas. Quote tags containing commas.</small><span id="draft-tags-error" role="alert" hidden></span></div>
-        <label>Audience<select name="visibility"><option value="public">Public</option><option value="hidden">Signed-in only</option></select></label>
-        <button value="publish">Publish with details</button><button type="button" id="discard">Discard draft</button>
-      </fieldset></form>
-      <p role="status" tabindex="-1"></p>
-      <button id="new-draft" hidden>New detailed upload <small>Default: Public</small></button>
-      <button id="reload-draft" hidden>Reload saved draft</button>
-      <button id="retry-cleanup" hidden>Retry local cleanup</button>
-    </details>
-    <a class="create-link" data-opener href="/create"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 17l5-5 4 4 5-6 4 5"/><circle cx="9" cy="9" r="1"/></svg><span>Create a meme<small>From an image or template</small></span></a>
-    <details id="privacy"><summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6l8-3 8 3v6q0 6-8 10-8-4-8-10ZM9 12l2 2 4-5"/></svg>Local storage and privacy</summary>
-      <p><strong>Keep your originals.</strong> Clearing site data or running low on space can remove local files.</p>
-      <p><strong>Anyone using this browser profile can read local files.</strong> This browser stores one draft per account and pending phone shares locally, without encryption, sync or backup.</p>
-      <p><strong>Quick picks stay in this tab.</strong> Wait for “Draft saved” before leaving a detailed upload.</p>
-    </details>"#
+@derive(Copy)
+priv enum UploadAudience { Public, SignedIn }
+
+priv fn audience_choice(mut v:web.View<u32>,audience:UploadAudience,bulk:bool) {
+    let value=if audience is .Public {"public"} else {"hidden"}
+    let label=if audience is .Public {"Public"} else {"Signed-in only"}
+    if !bulk {
+        v.option { v => v.attr("value",value); v.text(label) }
+        return
+    }
+    v.button { v =>
+        v.type_attr("button"); v.attr("value",value)
+        v.svg("0 0 24 24") { v =>
+            v.aria_hidden()
+            if audience is .Public {
+                v.svg_circle { v => v.attr("cx","12"); v.attr("cy","12"); v.attr("r","9") }
+                v.svg_path("M3 12h18M12 3q-8 9 0 18 8-9 0-18")
+            } else {
+                v.svg_rect { v =>
+                    v.attr("x","5"); v.attr("y","10")
+                    v.width_attr("14"); v.height_attr("11"); v.attr("rx","3")
+                }
+                v.svg_path("M8 10V7a4 4 0 0 1 8 0v3m-4 5v2")
+            }
+        }
+        v.text(label)
+    }
+}
+
+priv fn upload_audience(mut v:web.View<u32>,mode:UploadMode) {
+    v.label { v =>
+        v.text("Audience")
+        v.select { v =>
+            if mode is .Detailed {v.name_attr("visibility")}
+            audience_choice(mut v,.Public,false)
+            audience_choice(mut v,.SignedIn,false)
+        }
+    }
+}
+
+priv fn upload_queue(mut v:web.View<u32>) {
+    v.section { v =>
+        v.id("queue")
+        upload_picker(mut v,.Quick)
+        v.fieldset { v =>
+            v.hidden(true)
+            v.legend { v =>
+                v.text("Set audience for all ")
+                v.span { v => v.hidden(true); v.text("Current: Mixed") }
+            }
+            audience_choice(mut v,.Public,true)
+            audience_choice(mut v,.SignedIn,true)
+        }
+        v.label { v =>
+            v.id("jump-file"); v.hidden(true); v.text("Jump to file")
+            v.select { _ => }
+        }
+        v.div { v => v.id("items") }
+        v.span { v => v.class("sr-only"); v.role("status"); v.bool_attr("data-removed",true) }
+        v.div { v =>
+            v.class("publish-bar")
+            v.button { v =>
+                v.id("submit-queue"); v.hidden(true)
+                v.aria("describedby","batch-summary"); v.text("Publish")
+            }
+            v.p { v => v.tabindex("-1"); v.role("status"); v.id("batch-summary") }
+        }
+    }
+}
+
+priv fn share_retry(mut v:web.View<u32>,id:str,message:str,label:str) {
+    v.div { v =>
+        v.id(id); v.hidden(true)
+        v.p { v => v.role("alert"); v.text(message) }
+        v.button { v => v.type_attr("button"); v.text(label) }
+    }
+}
+
+priv fn draft_error(mut v:web.View<u32>,id:str) {
+    v.span { v => v.id(id); v.role("alert"); v.hidden(true) }
+}
+
+priv fn upload_title(mut v:web.View<u32>,mode:UploadMode,id:str) {
+    v.label { v =>
+        v.text("Title")
+        v.input { v =>
+            v.aria("describedby",id)
+            v.name_attr("title")
+            v.placeholder("Optional")
+        }
+        if mode is .Quick {
+            v.span { v =>
+                v.class("title-hint")
+                v.span { v =>
+                    v.id(id); v.bool_attr("data-title-error",true)
+                    v.role("alert"); v.hidden(true)
+                }
+            }
+        }
+    }
+    if mode is .Detailed {draft_error(mut v,id)}
+}
+
+priv fn draft_tags(mut v:web.View<u32>) {
+    v.div { v =>
+        v.label { v => v.attr("for","draft-tags"); v.text("Tags") }
+        v.div { v =>
+            v.class("tokens")
+            v.input { v =>
+                v.id("draft-tags"); v.aria("describedby","draft-tag-tip draft-tags-error")
+                v.name_attr("tags"); v.placeholder("Add tags")
+            }
+        }
+        v.small { v =>
+            v.id("draft-tag-tip")
+            v.text("Add tags with Enter or commas. Quote tags containing commas.")
+        }
+        draft_error(mut v,"draft-tags-error")
+    }
+}
+
+priv fn draft_form(mut v:web.View<u32>) {
+    v.form { v =>
+        v.id("draft")
+        v.fieldset { v =>
+            v.disabled(true)
+            upload_picker(mut v,.Detailed)
+            draft_error(mut v,"draft-file-error")
+            v.div { v =>
+                v.id("draft-file")
+                v.div { v =>
+                    v.el("output") { _ => }
+                    v.small { v => v.aria_hidden() }
+                }
+            }
+            upload_title(mut v,.Detailed,"draft-title-error")
+            draft_tags(mut v)
+            upload_audience(mut v,.Detailed)
+            v.button { v => v.attr("value","publish"); v.text("Publish with details") }
+            v.button { v => v.type_attr("button"); v.id("discard"); v.text("Discard draft") }
+        }
+    }
+}
+
+priv fn upload_icon(mut v:web.View<u32>,path:str) {
+    v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path(path) }
+}
+
+priv fn detailed_upload(mut v:web.View<u32>) {
+    v.details { v =>
+        v.id("manual")
+        v.summary { v =>
+            upload_icon(mut v,"M12 4H6q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-6M10 14l1-4 8-8 3 3-8 8-4 1Z")
+            v.span { v =>
+                v.text("Upload with details")
+                v.small { v => v.text("One file · Tags · Autosaved draft") }
+            }
+        }
+        draft_form(mut v)
+        v.p { v => v.role("status"); v.tabindex("-1") }
+        v.button { v =>
+            v.id("new-draft"); v.hidden(true); v.text("New detailed upload ")
+            v.small { v => v.text("Default: Public") }
+        }
+        v.button { v => v.id("reload-draft"); v.hidden(true); v.text("Reload saved draft") }
+        v.button { v => v.id("retry-cleanup"); v.hidden(true); v.text("Retry local cleanup") }
+    }
+}
+
+priv fn creator_link(mut v:web.View<u32>) {
+    v.a("/create") { v =>
+        v.class("create-link"); v.bool_attr("data-opener",true)
+        v.svg("0 0 24 24") { v =>
+            v.aria_hidden()
+            v.svg_rect { v =>
+                v.attr("x","3"); v.attr("y","4")
+                v.width_attr("18"); v.height_attr("16"); v.attr("rx","3")
+            }
+            v.svg_path("M3 17l5-5 4 4 5-6 4 5")
+            v.svg_circle { v => v.attr("cx","9"); v.attr("cy","9"); v.attr("r","1") }
+        }
+        v.span { v =>
+            v.text("Create a meme")
+            v.small { v => v.text("From an image or template") }
+        }
+    }
+}
+
+priv fn privacy_note(mut v:web.View<u32>,warning:str,detail:str) {
+    v.p { v => v.strong { v => v.text(warning) }; v.text(detail) }
+}
+
+priv fn upload_page(mut v:web.View<u32>) {
+    v.h1 { v => v.text("Quick upload") }
+    v.a("/upload") { v =>
+        v.id("manual-link"); v.hidden(true)
+        upload_icon(mut v,"M21 12H3m8-8-8 8 8 8")
+        v.text("Back to manual upload")
+    }
+    upload_queue(mut v)
+    share_retry(mut v,"share-error","Couldn’t read pending phone shares. No files were removed.","Retry reading shares")
+    share_retry(mut v,"share-cleanup","Some accepted files still need local cleanup.","Retry shared file cleanup")
+    v.section { v =>
+        v.id("pending"); v.hidden(true)
+        v.h2 { v => v.text("Pending phone shares") }
+    }
+    detailed_upload(mut v)
+    creator_link(mut v)
+    v.details { v =>
+        v.id("privacy")
+        v.summary { v =>
+            upload_icon(mut v,"M4 6l8-3 8 3v6q0 6-8 10-8-4-8-10ZM9 12l2 2 4-5")
+            v.text("Local storage and privacy")
+        }
+        privacy_note(mut v,"Keep your originals."," Clearing site data or running low on space can remove local files.")
+        privacy_note(mut v,"Anyone using this browser profile can read local files."," This browser stores one draft per account and pending phone shares locally, without encryption, sync or backup.")
+        privacy_note(mut v,"Quick picks stay in this tab."," Wait for “Draft saved” before leaving a detailed upload.")
+    }
 }
 
 // Keep the existing wire format (including the chip expansion budget).
@@ -512,63 +812,41 @@ priv fn draft_preview(args:Vec<str>) -> str {
 }
 
 priv fn queue_row(valid:bool) -> QueueRow {
-    QueueRow {valid,audience:"",failedTitle:"",accepted:false,cleaning:false,effect:""}
+    QueueRow {valid,audience:"",failedTitle:"",accepted:false}
 }
 
 @derive(std.Json)
 priv struct QueueItem { priv html:str, priv state:QueueRow }
 
-priv fn queue_fields(mut v:web.View<u32>,id:str) {
-    v.label { v =>
-        v.text("Title")
-        v.input { v =>
-            v.aria("describedby",id)
-            v.name_attr("title")
-            v.placeholder("Optional")
-        }
-        v.span { v =>
-            v.class("title-hint")
-            v.span { v =>
-                v.id(id)
-                v.bool_attr("data-title-error",true)
-                v.role("alert")
-                v.hidden(true)
-            }
-        }
-    }
-    v.label { v =>
-        v.text("Audience")
-        v.select { v =>
-            v.option { v => v.attr("value","public"); v.text("Public") }
-            v.option { v => v.attr("value","hidden"); v.text("Signed-in only") }
-        }
-    }
-}
-
 priv fn queue_item(args: Vec<str>) -> str {
     if args.len() != 5 { return "Missing file." }
     let error=file_error(args[2],args[3])
     let v=web.View.new<u32>()
-    v.h3 { v =>
-        v.tabindex("-1")
-        v.el("bdi") { v => v.text(args[1]) }
-    }
-    if args[3]=="unavailable" {
-        v.p { v => v.role("alert"); v.text("Shared file unavailable. Remove it and share it again.") }
-    } else if error!="ok" {
-        v.p { v => v.role("alert"); v.text(error) }
-        v.small { v => v.text("Choose JPEG, PNG, WebP, GIF, MP4, MOV or WebM.") }
-    } else {
-        draw_preview_media(mut v,args[2],args[1])
-        queue_fields(mut v,"title-error-${args[4]}")
-    }
-    v.button { v => v.type_attr("button"); v.text("Remove") }
-    v.p { v => v.role("status"); v.tabindex("-1") }
-    v.button { v =>
-        v.type_attr("button")
-        v.bool_attr("data-retry",true)
-        v.hidden(true)
-        v.text("Retry file")
+    v.article { v =>
+        v.aria_label(args[1])
+        v.aria("live","polite")
+        v.h3 { v =>
+            v.tabindex("-1")
+            v.el("bdi") { v => v.text(args[1]) }
+        }
+        if args[3]=="unavailable" {
+            v.p { v => v.role("alert"); v.text("Shared file unavailable. Remove it and share it again.") }
+        } else if error!="ok" {
+            v.p { v => v.role("alert"); v.text(error) }
+            v.small { v => v.text("Choose JPEG, PNG, WebP, GIF, MP4, MOV or WebM.") }
+        } else {
+            draw_preview_media(mut v,args[2],args[1])
+            upload_title(mut v,.Quick,"title-error-${args[4]}")
+            upload_audience(mut v,.Quick)
+        }
+        v.button { v => v.type_attr("button"); v.text("Remove") }
+        v.p { v => v.role("status"); v.tabindex("-1") }
+        v.button { v =>
+            v.type_attr("button")
+            v.bool_attr("data-retry",true)
+            v.hidden(true)
+            v.text("Retry file")
+        }
     }
     std.json.encode(QueueItem {html:upload_html(v),state:queue_row(error=="ok")})
 }
@@ -658,6 +936,7 @@ test "draft chips append only new escaped tags and delete by normalized position
 test "queue markup, eligibility and detailed previews agree on file validation" {
     let item:QueueItem=std.json.decode(queue_item(["queue-item","<file>","image/png","1","sample"]))?
     assert item.state.valid && item.html.contains("&lt;file&gt;")
+    assert item.html.starts_with(r#"<article aria-label="&lt;file&gt;" aria-live="polite">"#) && item.html.ends_with("</article>")
     assert item.html.contains("aria-describedby=\"title-error-sample\"")
     assert item.html.contains("id=\"title-error-sample\"")
     assert preview_media("image/png","a'&\".jpg")==r#"<img alt="a'&amp;&quot;.jpg">"#
@@ -666,4 +945,18 @@ test "queue markup, eligibility and detailed previews agree on file validation" 
     assert !missing.state.valid && !missing.html.contains("<input")
     assert draft_preview(["draft-preview","","1"]).contains("Unsupported media format.")
     assert draft_preview(["draft-preview","",""]).contains("Choose draft file")
+}
+
+test "only quick picks allow multiple files and the saved draft starts locked" {
+    let page=render(["view","upload","viewer","0","",""])
+    let pickers=page.split(r#"type="file""#)
+    assert pickers.len()==3
+    assert pickers[1].contains(" multiple ") && !pickers[2].contains(" multiple ")
+    assert pickers[1].contains(r#"<form id="draft"><fieldset disabled>"#)
+    assert pickers[2].contains(r#"aria-describedby="draft-file-error""#)
+    assert pickers[2].contains(r#"<select name="visibility">"#)
+    let item:QueueItem=std.json.decode(queue_item(["queue-item","file","image/png","1","sample"]))?
+    assert !item.html.contains(r#"name="visibility""#)
+    let options=r#"<option value="public">Public</option><option value="hidden">Signed-in only</option>"#
+    assert item.html.contains(options) && pickers[2].contains(options)
 }

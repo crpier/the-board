@@ -1,5 +1,5 @@
 import { bridge } from "./bridge.mjs";
-import { receive } from "./storage.mjs";
+import { receive, storagePlan } from "./storage.mjs";
 
 async function save(request) {
   let board;
@@ -7,18 +7,15 @@ async function save(request) {
   try {
     board = bridge(await WebAssembly.compileStreaming(fetch("/creator.wasm")));
     const mime = request.headers.get("content-type") ?? "";
-    const raw = board("share-policy", mime, Boolean(request.body));
-
-    if (!raw.startsWith("{")) throw Error(raw);
-    const policy = JSON.parse(raw);
-    let bytes = 0;
+    const policy = storagePlan(board, "share-policy", mime, Boolean(request.body));
+    let remaining = policy.limit;
 
     const stream = request.body.pipeThrough(
       new TransformStream({
         transform(chunk, controller) {
-          bytes += chunk.byteLength;
+          remaining -= chunk.byteLength;
 
-          if (bytes > policy.limit) throw Error(policy.overflow);
+          if (remaining < 0) throw Error(policy.overflow);
           controller.enqueue(chunk);
         },
       }),
@@ -28,6 +25,7 @@ async function save(request) {
     const files = form.getAll(policy.field);
 
     if (!files.every((file) => file instanceof File)) throw Error(policy.invalid);
+
     const destination = await receive(files, board);
 
     return new Response(null, {

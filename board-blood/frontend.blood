@@ -680,7 +680,7 @@ priv fn render(args:Vec<str>) -> str {
         else if route=="about" {house_rules(mut v)}
         else if route=="settings" {settings_page(mut v,viewer,args[4])}
         else if route=="invalid" {invalid_search(mut v,args)}
-        else if route=="upload" {v.raw_html(web.SafeHtml.raw_trusted(upload_page()))}
+        else if route=="upload" {upload_page(mut v)}
         else if route=="create" {creator(mut v,args[4],viewer,is_admin,args[5])}
         else if route=="duplicates" && is_admin {comparison_queue(mut v,args[4],viewer)}
         else if route=="users" {

@@ -1,5 +1,5 @@
-import { applyControls } from "../platform/dom.mjs";
-import { delay, runEffects } from "../platform/effects.mjs";
+import { applyControls, focusTarget } from "../platform/dom.mjs";
+import { bindCommands, delay, runEffects } from "../platform/effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 import { browser } from "./runtime.mjs";
 import {
@@ -11,14 +11,22 @@ import {
   writeDraft,
 } from "./storage.mjs";
 
-// Keep motion inside the gap between controls even for tall previews. A
-// full-distance transition would sweep the survivor over live hit targets.
-function settle(element) {
-  if (element?.isConnected && matchMedia("(prefers-reduced-motion: no-preference)").matches)
-    element.animate([{ transform: "translateY(8px)" }, { transform: "none" }], {
-      duration: 170,
-      easing: "cubic-bezier(.2,.8,.2,1)",
-    });
+const motion = matchMedia("(prefers-reduced-motion: no-preference)");
+
+function animate(element, { frames, options }) {
+  if (element?.isConnected && motion.matches) element.animate(frames, options);
+}
+
+function releasePreview(card) {
+  const media = card.querySelector("img,video");
+
+  if (!media) return;
+  URL.revokeObjectURL(media.src);
+  media.remove();
+}
+
+function disable(root, disabled) {
+  for (const control of root.querySelectorAll("input,button,select")) control.disabled = disabled;
 }
 
 // Keep the live region stable while each transfer changes phase. Transport
@@ -39,28 +47,8 @@ function transfer(board, note, summary, position = "", total = "") {
   return update;
 }
 
-function showError(note, text) {
-  note.dataset.phase = "error";
-  note.textContent = text;
-}
-
-// Reuse the signed-in navigation destination for ambiguous network outcomes.
-function showTransferError(note, text) {
-  showError(note, text);
-  const posts = document.querySelector('#menu a[href^="/profile/"]');
-
-  if (!posts) return;
-  const link = document.createElement("a");
-  link.href = posts.href;
-  link.textContent = "Check my posts";
-  link.dataset.opener = "";
-  note.append(" ", link);
-}
-
 function reveal(control, block = "nearest") {
-  if (!control?.isConnected) return;
-  control.focus({ preventScroll: true });
-  control.scrollIntoView({ block });
+  if (control?.isConnected) focusTarget(control, block);
 }
 
 // A retained queue may be detached during navigation. Watch the live link,
@@ -69,10 +57,10 @@ function receipts(board, viewer, main, signal) {
   const pending = new Set();
   let poll = { effect: "" };
 
-  function advance(plan, outcome) {
+  function advance({ effect }, outcome) {
     poll = board.plan(
       "receipt-poll",
-      plan.effect,
+      effect,
       outcome,
       pending.size,
       main.isConnected,
@@ -82,13 +70,11 @@ function receipts(board, viewer, main, signal) {
     return poll;
   }
 
-  function schedule() {
-    if (!poll.effect && pending.size)
-      void runEffects(advance(poll, "ok"), { wait, batch }, advance, signal);
-  }
+  function watch(root) {
+    for (const link of root.querySelectorAll("[data-upload-progress]")) pending.add(link);
 
-  function wait({ ms }) {
-    return delay(ms, signal);
+    if (!poll.effect && pending.size)
+      void runEffects(advance(poll, "ok"), effects, advance, signal);
   }
 
   async function check(link, timeoutMs) {
@@ -100,10 +86,10 @@ function receipts(board, viewer, main, signal) {
     });
 
     if (!response.ok) return;
-    const update = board("upload-progress", viewer, id, await response.text());
+    const update = board.plan("upload-progress", viewer, id, await response.text());
 
     if (!update || signal.aborted || !link.isConnected) return;
-    const { status, label, path, failed } = JSON.parse(update);
+    const { status, label, path, failed } = update;
     const state = link.parentElement.querySelector("[data-upload-state]");
 
     if (state) {
@@ -118,55 +104,67 @@ function receipts(board, viewer, main, signal) {
     pending.delete(link);
   }
 
-  function batch({ parallel, timeoutMs }) {
-    const links = [];
+  const effects = {
+    wait: ({ ms }) => delay(ms, signal),
+    batch({ take, timeoutMs }) {
+      // Rotate before starting the reads. The plan caps take at the
+      // initial size, so re-inserted links cannot be visited twice.
+      const reads = [];
+      let remaining = take;
 
-    for (const link of pending) {
-      if (!link.isConnected) pending.delete(link);
-      else links.push(link);
+      for (const link of pending) {
+        if (!remaining--) break;
+        pending.delete(link);
 
-      if (links.length === parallel) break;
-    }
+        if (!link.isConnected) continue;
+        pending.add(link);
+        reads.push(check(link, timeoutMs));
+      }
 
-    // Rotate before starting reads. Only confirmed terminal replies leave the set.
-    for (const link of links) {
-      pending.delete(link);
-      pending.add(link);
-    }
-
-    return Promise.allSettled(links.map((link) => check(link, timeoutMs)));
-  }
+      return Promise.allSettled(reads);
+    },
+  };
 
   return {
-    show(element, result, mode, name = "", audience = "") {
-      delete element.dataset.phase;
-      element.innerHTML = board(
-        "upload-receipt",
-        result.id,
-        Boolean(result.processing),
-        mode,
-        name,
-        audience,
-      );
-      const link = element.querySelector("[data-upload-progress]");
+    resume: () => watch(main),
+    show(element, html, phase) {
+      element.innerHTML = html;
 
-      if (link) pending.add(link);
-      schedule();
-    },
-    resume() {
-      // A failed job may have been retried on its separate progress page.
-      for (const link of main.querySelectorAll("[data-upload-progress]")) pending.add(link);
-      schedule();
+      if (phase === "error") {
+        const link = element.querySelector("a[data-opener]");
+        const posts = document.querySelector('#menu a[href^="/profile/"]');
+
+        if (posts) link.href = posts.href;
+        else link.remove();
+        element.dataset.phase = phase;
+
+        return;
+      }
+
+      delete element.dataset.phase;
+      watch(element);
     },
   };
 }
 
-function accepted(board, reply) {
-  const result = board("upload-reply", "manual", "false", reply);
+function post(publish, file, metadata, update) {
+  const fields = new FormData();
 
-  if (!result.startsWith("{")) throw Error(result);
+  for (const [key, value] of Object.entries(metadata)) fields.set(key, value);
+  fields.set("file", file);
 
-  return JSON.parse(result);
+  return publish(fields, update);
+}
+
+// Read cancellation prevents new sends, but an in-flight publish must still
+// record acceptance and complete local cleanup even after disposal.
+function runUpload(start, handlers, advance, signal) {
+  return runEffects(start, handlers, ({ effect }, outcome, value) => {
+    if (signal.aborted && ["verify", "read", "flush", "restore"].includes(effect))
+      return { effect: "" };
+
+    return outcome === "ok" ? advance(effect, value) : advance(`${effect}-error`, value.message);
+  });
 }
 
 function draft(board, owner, publish, signal, status, receipt, limits) {
@@ -176,10 +174,7 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
   const message = document.querySelector("#manual [role=status]");
   const output = form.querySelector("output");
   const saveHint = form.querySelector("#draft-file small");
-  const input = form.elements.namedItem("file");
-  const title = form.elements.namedItem("title");
-  const tags = form.elements.namedItem("tags");
-  const visibility = form.elements.namedItem("visibility");
+  const { file: input, title, tags, visibility } = form.elements;
   const tokens = form.querySelector(".tokens");
 
   function fieldIssue(control, text = "") {
@@ -227,7 +222,7 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
     const neighbor = chip.nextElementSibling;
     chip.remove();
 
-    if (neighbor !== tags) settle(neighbor);
+    if (neighbor !== tags) animate(neighbor, limits.settle);
     fieldIssue(tags);
     reveal(tags);
     void persist();
@@ -248,23 +243,10 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
   const reload = document.querySelector("#reload-draft");
   const cleanup = document.querySelector("#retry-cleanup");
   const next = document.querySelector("#new-draft");
-  next.onclick = () => {
-    form.hidden = false;
-    next.hidden = true;
-    message.replaceChildren();
-    reveal(input);
-  };
-
+  next.onclick = () => advance("new");
   let revision, file, savedFile;
 
-  function clearPreview() {
-    const media = form.querySelector("#draft-file :is(img,video)");
-
-    if (!media) return;
-    URL.revokeObjectURL(media.src);
-    media.remove();
-  }
-
+  const clearPreview = () => releasePreview(form);
   signal.addEventListener("abort", clearPreview, { once: true });
 
   function preview(selected) {
@@ -291,7 +273,7 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
   }
 
   let pending = Promise.resolve();
-  let state;
+  let latest;
 
   const metadata = () => ({
     title: title.value,
@@ -299,87 +281,80 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
     visibility: visibility.value,
   });
 
-  function advance(event) {
-    state = board.plan("draft-event", event, JSON.stringify(state) ?? "", Boolean(file));
+  const nodes = { fieldset, reload, cleanup, form, next, message, hint: saveHint };
 
-    applyControls({ fieldset, reload, cleanup }, state.controls);
+  const discard = form.querySelector("#discard");
 
-    if (state.announce) {
-      saveHint.textContent = state.hint;
-      message.dataset.phase = state.effect;
+  const focus = new Map([
+    [cleanup, "message"],
+    [message, "message"],
+    [document.body, "body"],
+    [discard, "discard"],
+  ]);
 
-      if (message.textContent !== state.message) message.textContent = state.message;
-    }
+  function advance(event, value = "") {
+    const plan = board.plan(
+      "draft-event",
+      event,
+      JSON.stringify(latest?.state) ?? "",
+      Boolean(file),
+      value,
+      focus.get(document.activeElement) ?? "",
+    );
 
-    return state.effect;
-  }
+    latest = plan;
+    applyControls(nodes, plan.controls);
 
-  advance("restore");
+    if (plan.phase) message.dataset.phase = plan.phase;
+    else if (plan.phase === "") delete message.dataset.phase;
 
-  function block(error) {
-    manual.open = true;
-    saveHint.textContent = "";
-    advance("failed");
-    showError(message, error.message);
+    if (plan.state.failed) manual.open = true;
+
+    if (plan.issue) fieldIssue(form.elements.namedItem(plan.issue.field), plan.issue.text);
+
+    if (plan.html) receipt.show(message, plan.html, plan.phase);
+
+    if (plan.focus === "receipt") reveal(message.querySelector("a"));
+    else if (plan.focus) reveal(input, plan.focus === "file" ? "nearest" : "center");
+
+    return plan;
   }
 
   async function restore() {
-    fieldset.disabled = true;
-    reload.disabled = true;
-    cleanup.hidden = true;
+    const saved = await readDraft(board, owner);
 
-    try {
-      const saved = await readDraft(board, owner);
+    if (signal.aborted) return;
+    savedFile = saved.file;
 
-      if (signal.aborted) return;
-      savedFile = saved.file;
-
-      if (saved.open) {
-        manual.dataset.restored = "";
-        manual.open = true;
-      }
-
-      revision = saved.revision;
-      input.value = "";
-      title.value = saved.metadata.title;
-      tags.value = saved.metadata.tagsText;
-      clearTokens();
-      commitTokens();
-      visibility.value = saved.metadata.visibility;
-      preview(savedFile);
-      saveHint.textContent = saved.hint;
-      delete message.dataset.phase;
-      message.textContent = "";
-      advance("restore");
-      const visit = performance.getEntriesByType("navigation")[0];
-
-      if (
-        manual.open &&
-        visit?.type === "reload" &&
-        visit.name === location.href &&
-        !scrollY &&
-        document.activeElement === document.body
-      )
-        reveal(manual.querySelector("summary"), "start");
-    } catch (error) {
-      block(error);
-    } finally {
-      reload.disabled = false;
+    if (saved.open) {
+      manual.dataset.restored = "";
+      manual.open = true;
     }
+
+    revision = saved.revision;
+    input.value = "";
+    title.value = saved.metadata.title;
+    tags.value = saved.metadata.tagsText;
+    clearTokens();
+    commitTokens();
+    visibility.value = saved.metadata.visibility;
+    preview(savedFile);
+
+    const visit = performance.getEntriesByType("navigation")[0];
+
+    if (
+      manual.open &&
+      visit?.type === "reload" &&
+      visit.name === location.href &&
+      !scrollY &&
+      document.activeElement === document.body
+    )
+      reveal(manual.querySelector("summary"), "start");
+
+    return saved.hint;
   }
 
-  reload.onclick = async () => {
-    if (await confirmAction(browser, "Drop unsaved edits and reload")) await restore();
-  };
-
-  void restore();
-  window.addEventListener(
-    "beforeunload",
-    (event) => {
-      if (state.warn) event.preventDefault();
-    },
-    { signal },
-  );
+  const confirm = ({ prompt }) => confirmAction(browser, prompt);
 
   function persist() {
     const data = metadata();
@@ -387,11 +362,11 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
     advance("enqueue");
     pending = pending
       .then(async () => {
-        if (state.failed) return;
+        if (latest.state.failed) return;
         revision = await writeDraft(board, owner, revision, data, snapshot, savedFile);
         savedFile = snapshot;
       })
-      .catch(block)
+      .catch((error) => advance("failed", error.message))
       .finally(() => advance("written"));
 
     return pending;
@@ -411,113 +386,59 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
     await persist();
   }
 
-  form.querySelector("#discard").onclick = async () => {
-    if (!(await confirmAction(browser, "Discard draft"))) return;
-    await clear();
-    advance("discarded");
+  function run(event) {
+    let snapshot;
 
-    if (!state.failed && document.activeElement === form.querySelector("#discard"))
-      reveal(input, "center");
-  };
+    const effects = {
+      confirmReload: confirm,
+      confirmDiscard: confirm,
+      restore,
+      discarded: clear,
+      flush: () => pending.then(() => ""),
+      async read() {
+        const current = await readDraft(board, owner);
+        snapshot = current.file;
 
+        return JSON.stringify({
+          revision,
+          stored: current.revision,
+          saved: current.metadata,
+          current: metadata(),
+          filename: snapshot?.name ?? null,
+        });
+      },
+      async publish({ fields }) {
+        const update = transfer(board, message);
+        reveal(message);
+
+        return post(publish, snapshot, fields, update);
+      },
+      clear,
+    };
+
+    return runUpload(advance(event, status().allow), effects, advance, signal);
+  }
+
+  void run("loading");
+  reload.onclick = () => run("reload");
+  discard.onclick = () => run("discard");
+  cleanup.onclick = () => run("retry");
   form.onsubmit = (event) => {
     event.preventDefault();
     event.stopPropagation();
-
-    if (!status().allow) return;
-
-    const effect = advance("submit");
-
-    if (effect === "choose") fieldIssue(input, state.message);
-
-    if (effect !== "ok") return;
-
-    let issue,
-      transferring = false;
-
-    void pending
-      .then(async () => {
-        if (state.failed || signal.aborted) return;
-        const current = await readDraft(board, owner).catch(block);
-
-        if (!current || signal.aborted) return;
-
-        const decision = board(
-          "draft-publish",
-          revision ?? "",
-          current.revision ?? "",
-          JSON.stringify(current.metadata) ?? "",
-          JSON.stringify(metadata()),
-          Boolean(current.file),
-        );
-
-        if (decision.startsWith("block:")) return block(Error(decision.slice(6)));
-
-        if (decision.startsWith("tags:") || decision.startsWith("title:")) {
-          issue = decision;
-
-          return;
-        }
-
-        if (!decision.startsWith("{")) throw Error(decision);
-        const update = transfer(board, message);
-        reveal(message);
-        const fields = new FormData();
-
-        for (const [key, value] of Object.entries(JSON.parse(decision))) fields.set(key, value);
-        fields.set("file", current.file);
-
-        transferring = true;
-
-        const result = accepted(board, await publish(fields, update));
-
-        const filename = current.file.name;
-        const audience = fields.get("visibility");
-
-        async function finish() {
-          const focused = document.activeElement === message || document.activeElement === cleanup;
-
-          if (advance("cleanup") === "ignore") return;
-          await clear();
-          const mode = advance("cleaned");
-          form.hidden = true;
-          next.hidden = state.retry;
-          receipt.show(message, result, mode, filename, audience);
-
-          if (!state.retry) cleanup.onclick = null;
-
-          if (focused && [document.body, message, cleanup].includes(document.activeElement))
-            reveal(message.querySelector("a"));
-        }
-
-        cleanup.onclick = finish;
-        await finish();
-      })
-      .catch((error) => {
-        if (transferring) showTransferError(message, error.message);
-        else showError(message, error.message);
-      })
-      .finally(() => {
-        advance("settled");
-
-        if (!issue) return;
-        const [name, text] = issue.split(":");
-        saveHint.textContent = "File saved locally";
-        message.textContent = "";
-        fieldIssue(form.elements.namedItem(name), text);
-      });
+    void run("submit");
   };
 
-  return () => state.busy;
+  return () => latest;
 }
 
 export function uploads(board, viewer, selection, publish, initial = [], scope = "blood") {
   const controller = new AbortController();
   const { signal } = controller;
   const main = document.querySelector("main");
-  const limits = board.plan("batch-limits", "");
+  const limits = board.plan("batch-limits", selection.handoff);
   const receipt = receipts(board, viewer, main, signal);
-  let writing = () => false;
+  let writing = () => ({ busy: false, warn: false });
   const queue = document.querySelector("#queue");
   const items = queue.querySelector("#items");
   const count = queue.querySelector(".publish-bar [role=status]");
@@ -532,8 +453,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     const card = items.children[fileList.selectedIndex - 1];
     const heading = card?.querySelector("h3");
 
-    if (heading)
-      heading.dataset.position = `${fileList.selectedIndex} of ${items.childElementCount}`;
+    if (heading) heading.dataset.position = fileList.selectedOptions[0].dataset.position;
     reveal(heading || card?.querySelector("a"), "start");
     fileList.selectedIndex = 0;
   };
@@ -541,7 +461,9 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   let sending = false;
 
   function status() {
-    return board.plan("upload-status", sending, writing(), handoff, entries.size);
+    const { busy, warn } = writing();
+
+    return board.plan("upload-status", sending, busy, handoff, entries.size, warn);
   }
 
   function plan(rows, retry = "") {
@@ -572,8 +494,8 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       transfers.push(...part.transfers);
       adjustable.push(...part.adjustable);
 
-      for (const [position, index] of part.errors.entries()) {
-        rows[index].error.textContent = part.hints[position];
+      for (const { index, text } of part.issues) {
+        rows[index].error.textContent = text;
         rows[index].error.hidden = false;
         rows[index].title.ariaInvalid = "true";
       }
@@ -589,145 +511,123 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     for (const button of bulk.querySelectorAll("button"))
       button.ariaPressed = String(view.pressed === button.value);
 
-    bulk.querySelector("legend span").hidden = !!view.pressed;
-    jump.hidden = !view.jump;
+    applyControls({ bulk, jump, submit, mixed: bulk.querySelector("legend span") }, view.controls);
 
-    if (view.jump && fileList.length !== items.childElementCount + 1) {
-      const prompt = new Option(view.prompt);
-      prompt.disabled = true;
-      fileList.replaceChildren(
-        prompt,
-        ...Array.from(
-          items.children,
-          (card, index) => new Option(`${index + 1} · ${card.ariaLabel}`),
-        ),
-      );
+    if (!jump.hidden && fileList.length !== items.childElementCount + 1) {
+      const names = Array.from(items.children, (card) => card.ariaLabel);
+      fileList.replaceChildren();
+
+      for (let i = 0; i < names.length; i += limits.rows) {
+        const options = board("jump-files", i, names.length, ...names.slice(i, i + limits.rows));
+        fileList.insertAdjacentHTML("beforeend", options);
+      }
+
       fileList.selectedIndex = 0;
     }
 
     if (count.textContent !== view.text) count.innerHTML = view.html;
-    submit.hidden = !view.submit;
-    submit.textContent = view.publish;
-    bulk.hidden = !view.bulk;
   }
 
-  function advance(row, event, value = "", title = "") {
-    row.state = board.plan(
-      "queue-event",
-      event,
-      JSON.stringify(row.state) ?? "",
-      row.id ?? "",
-      value,
-      title,
-    );
-
-    return row.state.effect;
-  }
-
-  function release(row, effect) {
-    if (effect === "receipt") {
-      // A phone share already has a live link by the time deletion finishes.
-      // Keep that node (and any poll result) rather than replaying acceptance.
-      const retry = row.card.querySelector("[data-cleanup]");
-
-      if (retry) {
-        retry.remove();
-        row.card.querySelector(".cleanup-warning").remove();
-        row.card.querySelector("[data-cleaned]").hidden = false;
-      } else if (!row.card.querySelector(".upload-receipt")) {
-        receipt.show(row.card, row.result, "queue", row.name, row.publishedTo);
-      }
-    } else if (effect === "release") {
-      const media = row.card.querySelector("img,video");
-
-      if (media) URL.revokeObjectURL(media.src);
-      row.card.remove();
+  const command = bindCommands({
+    Accept({ html, mark }, row) {
+      if (mark) markAccepted(row.id);
+      releasePreview(row.card);
+      row.file = row.title = row.select = row.error = null;
+      receipt.show(row.card, html);
+    },
+    Release({ feedback, animate: move }, { card }) {
+      const survivor = card.nextElementSibling;
+      releasePreview(card);
+      card.remove();
       fileList.replaceChildren();
-    } else return;
-    entries.delete(row);
-  }
+      queue.querySelector("[data-removed]").textContent = feedback;
 
-  async function finish(row, event, result) {
+      if (move) {
+        animate(survivor, limits.settle);
+
+        if (entries.size > 1) animate(count, limits.highlight);
+      }
+    },
+    Restore({ message, frozen }, row) {
+      disable(row.card, sending);
+
+      if (frozen) row.title.disabled = row.select.disabled = true;
+      const note = row.card.querySelector("[role=status]");
+      note.dataset.phase = "error";
+      note.textContent = message;
+    },
+    Retry({ html }, { card }) {
+      card.querySelector("[data-retry]").hidden = false;
+      receipt.show(card.querySelector("[role=status]"), html, "error");
+    },
+    Cleanup({ html }, row) {
+      const node = row.card.querySelector(".upload-receipt");
+      let retry = node.querySelector("[data-cleanup]");
+
+      if (html) {
+        if (!retry) node.querySelector("a").insertAdjacentHTML("beforebegin", html);
+        retry = node.querySelector("[data-cleanup]");
+        retry.disabled = false;
+        retry.onclick = () => runRow(row, "cleanup");
+      } else if (retry) {
+        retry.remove();
+        node.querySelector(".cleanup-warning").remove();
+        node.querySelector("[data-cleaned]").hidden = false;
+      }
+    },
+    Lock({ disabled }, { card }) {
+      disable(card, disabled);
+    },
+  });
+
+  function runRow(row, event, metadata, update) {
     const { card, id } = row;
     const focused = card.contains(document.activeElement);
     const neighbor = card.nextElementSibling || card.previousElementSibling;
-    let effect = advance(row, event, row.name);
 
-    if (effect === "ignore") return;
-
-    if (result) {
-      row.result = result;
-      URL.revokeObjectURL(card.querySelector("img,video").src);
-      row.file = null;
-      row.select = null;
-      row.title = row.error = null;
-
-      if (effect === "forget") receipt.show(card, result, "queue", row.name, row.publishedTo);
-    }
-
-    if (effect === "forget") {
-      for (const control of card.querySelectorAll("input,button,select")) control.disabled = true;
-      refresh();
-
-      try {
-        await forgetShare(id);
-        effect = advance(row, "cleaned", row.name);
-      } catch {
-        effect = advance(row, "blocked");
-      }
-    }
-
-    const survivor = effect === "release" ? card.nextElementSibling : null;
-
-    if (effect === "share-error") {
-      if (!card.querySelector("[data-cleanup]"))
-        receipt.show(card, row.result, effect, row.name, row.publishedTo);
-      const retry = card.querySelector("[data-cleanup]");
-      retry.disabled = false;
-      retry.onclick = () => finish(row, "cleanup");
-    } else if (effect === "restore") {
-      for (const control of card.querySelectorAll("input,button,select"))
-        control.disabled = sending;
-
-      if (row.state.audience) row.title.disabled = row.select.disabled = true;
-      showError(card.querySelector("[role=status]"), row.state.feedback);
-    } else {
-      if (effect === "release")
-        queue.querySelector("[data-removed]").textContent = row.state.feedback;
-      release(row, effect);
-    }
-
-    refresh();
-    settle(survivor);
-
-    if (
-      effect === "release" &&
-      entries.size &&
-      matchMedia("(prefers-reduced-motion: no-preference)").matches
-    )
-      count.animate([{ color: "var(--mint)" }, { color: "var(--ink)" }], {
-        duration: 360,
-        easing: "ease-out",
-      });
-
-    if (focused && document.activeElement === document.body) {
-      const target = card.isConnected ? card : neighbor;
-      reveal(
-        target?.querySelector(row.state.focus) ||
-          (handoff ? main.querySelector("#manual-link") : pick.querySelector("input")),
+    function step(action, value = "") {
+      const plan = board.plan(
+        "queue-event",
+        action,
+        JSON.stringify(row.state),
+        id ?? "",
+        row.name,
+        value,
       );
+
+      row.state = plan.state;
+
+      for (const change of plan.commands) command(change, row);
+
+      if (plan.done) entries.delete(row);
+
+      if (plan.commands.length && event !== "absent") refresh();
+
+      if (plan.focus && focused && document.activeElement === document.body) {
+        const target = card.isConnected ? card : neighbor;
+        reveal(target?.querySelector(plan.focus) || main.querySelector(limits.fallback));
+      }
+
+      return plan;
     }
+
+    return runUpload(
+      step(event, JSON.stringify(metadata)),
+      {
+        verify: async () => Boolean(await stillPending(board, id, mode, receiptId)),
+        publish: ({ state }) => post(publish, row.file, state.stage.Publishing.fields, update),
+        forget: () => forgetShare(id),
+      },
+      step,
+      signal,
+    );
   }
 
   // Keep only pointer samples, never a removed File or detached node.
   let lastRemove = "";
-  queue.addEventListener(
-    "pointercancel",
-    () => {
-      lastRemove = "";
-    },
-    { signal },
-  );
+  queue.onpointercancel = () => {
+    lastRemove = "";
+  };
 
   function remove(row, event) {
     const hit = JSON.stringify({
@@ -745,12 +645,19 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     }
 
     lastRemove = hit;
-    void finish(row, "remove");
+    void runRow(row, "remove");
   }
 
-  function add(file, id, name = file.name) {
-    const card = document.createElement("article");
+  items.oninput = ({ target }) => {
+    if (target.matches("input")) {
+      target.ariaInvalid = null;
+      target.closest("article").querySelector("[data-title-error]").hidden = true;
+    }
 
+    refresh();
+  };
+
+  function add(file, id, name = file.name) {
     const { html, state } = board.plan(
       "queue-item",
       name,
@@ -759,18 +666,16 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       crypto.randomUUID(),
     );
 
-    card.innerHTML = html;
-    card.ariaLabel = name;
-    card.setAttribute("aria-live", "polite");
+    items.insertAdjacentHTML("beforeend", html);
+    const card = items.lastElementChild;
     const media = card.querySelector("img,video");
-    const select = card.querySelector("select");
 
     const row = {
       file,
       state,
       id,
       card,
-      select,
+      select: card.querySelector("select"),
       title: card.querySelector("input"),
       error: card.querySelector("[data-title-error]"),
       name,
@@ -781,23 +686,11 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
     if (media) media.src = URL.createObjectURL(file);
 
-    if (select) select.onchange = refresh;
-
-    if (row.title) {
-      row.title.oninput = () => {
-        row.error.hidden = true;
-        row.title.ariaInvalid = null;
-        refresh();
-      };
-    }
-
     card.querySelector("button").onclick = (event) => remove(row, event);
     card.querySelector("[data-retry]").onclick = () => {
       if (row.error && !row.error.hidden) return reveal(row.title);
       void send(row.submission);
     };
-
-    items.append(card);
   }
 
   function addFiles(files) {
@@ -830,10 +723,10 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     const progress = source?.querySelector("[role=status]") || count;
 
     if (track && !source) count.focus({ preventScroll: true });
-    const detailed = main.querySelector('#draft [value="publish"]');
 
-    if (detailed) detailed.disabled = true;
-    const controls = queue.querySelectorAll("input,button,select");
+    const controls = main.querySelectorAll(
+      '#draft [value="publish"], #queue :is(input,button,select)',
+    );
 
     for (const control of controls) control.disabled = true;
 
@@ -843,51 +736,18 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       const { transfers, view } = plan(rows, retry);
       queue.dataset.sending = view.sending;
 
-      for (const [position, { index, ...metadata }] of transfers.entries()) {
+      for (const [position, { index, fields }] of transfers.entries()) {
         if (signal.aborted) break;
         const row = rows[index];
-        const fields = new FormData();
-        fields.set("file", row.file);
-
-        for (const [key, value] of Object.entries(metadata)) fields.set(key, value);
         const note = row.card.querySelector("[role=status]");
-        const again = row.card.querySelector("[data-retry]");
-        again.hidden = !retry;
         const update = transfer(board, note, count, position, transfers.length);
 
         if (track && progress === note) note.focus({ preventScroll: true });
-
-        let result;
-
-        try {
-          if (row.id) {
-            const pending = await stillPending(board, row.id, mode, receiptId);
-
-            if (signal.aborted) break;
-
-            if (!pending) {
-              release(row, advance(row, "absent", row.name));
-              main.querySelector("[data-removed]").textContent = row.state.feedback;
-              continue;
-            }
-          }
-
-          result = accepted(board, await publish(fields, update));
-        } catch (error) {
-          again.hidden = advance(row, "failed", metadata.visibility, metadata.title) !== "retry";
-          showTransferError(note, error.message);
-          continue;
-        }
-
-        if (row.id) markAccepted(row.id);
-        row.publishedTo = metadata.visibility;
-        await finish(row, "accepted", result);
+        await runRow(row, "send", fields, update);
       }
     } finally {
       sending = false;
       delete queue.dataset.sending;
-
-      if (detailed) detailed.disabled = false;
 
       for (const control of controls) control.disabled = false;
 
@@ -897,7 +757,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       refresh();
 
       if (focused) {
-        const failed = '[data-phase="error"] a, [data-retry]:not([hidden]), [data-cleanup]';
+        const failed = limits.focusError;
         reveal(
           source?.querySelector(`${failed}, a`) ||
             items.querySelector(failed) ||
@@ -916,11 +776,15 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     },
     { signal },
   );
-  pick.hidden = handoff;
-  main.querySelector("#manual-link").hidden = !handoff;
-
-  if (handoff) main.querySelector("h1").textContent = "Phone share";
-  document.querySelector("#manual").hidden = handoff;
+  applyControls(
+    {
+      pick,
+      link: main.querySelector("#manual-link"),
+      heading: main.querySelector("h1"),
+      manual: main.querySelector("#manual"),
+    },
+    limits.controls,
+  );
 
   if (!handoff) {
     pick.querySelector("input").onchange = (event) => {
@@ -940,11 +804,12 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
   function updateLink(link) {
     const url = new URL(location.href);
-    url.searchParams.delete("share");
-    url.searchParams.delete("shared");
+    const incoming = new URL(link.href).searchParams;
 
-    for (const [key, value] of new URL(link.href).searchParams) {
-      if (key === "share" || key === "shared") url.searchParams.set(key, value);
+    for (const key of ["share", "shared"]) {
+      url.searchParams.delete(key);
+
+      if (incoming.has(key)) url.searchParams.set(key, incoming.get(key));
     }
 
     link.href = url.href;
@@ -995,7 +860,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     queue.inert = false;
 
     if (handoff) {
-      for (const index of plan.remove) release(rows[index], advance(rows[index], "absent"));
+      for (const index of plan.remove) void runRow(rows[index], "absent");
 
       for (const { file, id, name } of received) add(file, id, name);
       refresh();
@@ -1022,12 +887,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     dispose() {
       controller.abort();
 
-      for (const row of entries) {
-        const media = row.card.querySelector("img,video");
-
-        if (media) URL.revokeObjectURL(media.src);
-      }
-
+      for (const row of entries) releasePreview(row.card);
       entries.clear();
     },
   };
