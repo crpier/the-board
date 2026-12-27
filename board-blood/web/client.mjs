@@ -107,9 +107,8 @@ let { id, q, stream: discovery } = page;
 // so that events never serialize DOM nodes, files, or response bodies.
 let state;
 
-function dispatch(event, value = "", extra = "", visit = state?.visit ?? 0) {
-  const next = board.plan("app", event, JSON.stringify(state) ?? "", visit, value, extra);
-
+function dispatch(event) {
+  const next = board.plan("app", JSON.stringify(event), JSON.stringify(state) ?? "");
   state = next.state;
 
   return next.effect;
@@ -240,7 +239,7 @@ async function navigate(initial = [], direction = 0, published) {
     }
   } finally {
     finish?.();
-    dispatch("mounted", "", "", visit);
+    dispatch({ Mounted: { visit } });
   }
 }
 
@@ -373,7 +372,7 @@ async function appendPage(after, signal, mounted) {
 }
 
 function activity() {
-  return JSON.stringify({
+  return {
     visible: !document.hidden,
     refresh: page.refresh || Boolean(app.querySelector("[data-poll-ms]")),
     retained: Boolean(creator || queues.size),
@@ -386,7 +385,7 @@ function activity() {
     ),
     playing: [...app.querySelectorAll("video")].some((video) => !video.paused),
     typing: app.querySelector("nav input")?.value !== q,
-  });
+  };
 }
 
 async function load(initial = [], background = false, published) {
@@ -463,7 +462,7 @@ async function load(initial = [], background = false, published) {
       JSON.stringify(state),
       ticket,
       JSON.stringify(result),
-      background ? activity() : "",
+      background ? JSON.stringify(activity()) : "",
     );
 
     state = next.state;
@@ -480,7 +479,7 @@ async function load(initial = [], background = false, published) {
     await runEffects({ effect }, handlers, advance, signal);
   } catch (error) {
     if (signal.aborted) return;
-    const effect = dispatch("read-error", generation, background, visit);
+    const effect = dispatch({ ReadError: { generation, background, visit } });
 
     if (effect === "retry") return retryPage(() => void navigate(initial).catch(showError));
 
@@ -609,7 +608,7 @@ async function mountPage({
   clipboard.abort();
   clipboard = new AbortController();
   tails = [];
-  dispatch("render", viewer, admin);
+  dispatch({ Render: { viewer, admin } });
 
   if (mount.redirect) return location.replace(mount.redirect);
 
@@ -925,7 +924,8 @@ function offerUndo({ notice, duration, undo }, id) {
   };
 
   restoreButton.onclick = async () => {
-    if (dispatch("restore-start", owner, Boolean(activeQueue?.busy())) === "ignore") return;
+    if (dispatch({ Restore: { owner, transferring: Boolean(activeQueue?.busy()) } }) === "ignore")
+      return;
     clearTimeout(undoTimer);
     progress?.cancel();
     countdown.remove();
@@ -957,7 +957,7 @@ function offerUndo({ notice, duration, undo }, id) {
       applyControls(nodes, board.plan("restore-feedback", "failed", error.message));
       startDeadline();
     } finally {
-      dispatch("written", "", "", visit);
+      dispatch({ Written: { visit } });
     }
   };
 
@@ -1069,7 +1069,7 @@ async function mutate(action, id, fields) {
   }
 
   if (destinationSignal.aborted) return;
-  const feedback = dispatch("feedback", owner, action);
+  const feedback = dispatch({ Feedback: { owner } });
 
   if (feedback === "ignore") return;
 
@@ -1189,7 +1189,7 @@ async function submit(event) {
   }
 
   if (effect === "append") {
-    if (dispatch("page-start") === "ignore") return;
+    if (dispatch("pageStart") === "ignore") return;
     const { generation, visit } = state;
     const finish = beginAccountWrite(button);
     button.disabled = true;
@@ -1203,7 +1203,7 @@ async function submit(event) {
         showError(error);
       }
     } finally {
-      dispatch("page-end", generation, "", visit);
+      dispatch({ PageEnd: { generation, visit } });
       button.disabled = false;
       finish?.();
     }
@@ -1338,7 +1338,7 @@ async function commitForm(form, button, action, effect) {
     output.hidden = false;
     output.textContent = error.message;
   } finally {
-    dispatch("written", "", "", visit);
+    dispatch({ Written: { visit } });
 
     if (lease.lock === "sending") {
       button.removeAttribute("aria-busy");
@@ -1428,7 +1428,7 @@ const refreshNotice = document.createTextNode("");
 
 async function refresh() {
   const { visit } = state;
-  const mode = dispatch("refresh", activity());
+  const mode = dispatch({ Refresh: { activity: activity() } });
 
   if (mode === "wait") return;
   const { signal } = journey;
@@ -1447,14 +1447,16 @@ async function refresh() {
 
       if (!response.ok) throw Error("Viewer unavailable");
       const { viewer, admin } = await response.json();
-      const source = dispatch("viewer-response", version, activity(), visit);
+      const source = dispatch({ Viewer: { visit, generation: version, activity: activity() } });
 
       if (!signal.aborted && source !== "ignore") reconcile(viewer, admin, source);
     }
   } catch {
     outcome = "error";
   } finally {
-    const result = dispatch("refreshed", version, outcome, visit);
+    const result = dispatch({
+      Refreshed: { visit, generation: version, failed: outcome === "error" },
+    });
 
     if (!signal.aborted && result !== "ignore") {
       if (result === "clear") refreshNotice.remove();

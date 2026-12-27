@@ -222,11 +222,8 @@ await test("only the current audible autoplay can fall back, and explicit Play i
 await test("old visits cannot release a newer save, page or refresh", () => {
   let state;
 
-  function send(event, value = "", extra = "", visit = state?.visit ?? 0) {
-    const result = JSON.parse(
-      browser("app", event, JSON.stringify(state) ?? "", String(visit), value, extra),
-    );
-
+  function send(event) {
+    const result = JSON.parse(browser("app", JSON.stringify(event), JSON.stringify(state) ?? ""));
     state = result.state;
 
     return result.effect;
@@ -236,16 +233,16 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   send("write");
   send("navigate");
   send("read");
-  send("render", "viewer", "1");
-  send("mounted");
-  send("page-start");
+  send({ Render: { viewer: "viewer", admin: 1 } });
+  send({ Mounted: { visit: state.visit } });
+  send("pageStart");
   send("read");
-  send("page-start");
-  send("page-end", "1");
+  send("pageStart");
+  send({ PageEnd: { visit: state.visit, generation: 1 } });
   assert.equal(state.paging, true);
-  send("page-end", "2");
+  send({ PageEnd: { visit: state.visit, generation: 2 } });
   send("write");
-  assert.equal(send("written", "", "", 0), "ignore");
+  assert.equal(send({ Written: { visit: 0 } }), "ignore");
   assert.equal(state.busy, true);
 
   const activity = {
@@ -259,8 +256,8 @@ await test("old visits cannot release a newer save, page or refresh", () => {
     typing: false,
   };
 
-  const idle = JSON.stringify(activity);
-  const editing = JSON.stringify({ ...activity, interacting: true });
+  const idle = activity;
+  const editing = { ...activity, interacting: true };
 
   function receive(status, activity, background = true) {
     const { visit, generation, pages } = state;
@@ -271,7 +268,7 @@ await test("old visits cannot release a newer save, page or refresh", () => {
         JSON.stringify(state),
         JSON.stringify({ visit, generation, pages, route: "profile", background }),
         JSON.stringify({ Response: { status } }),
-        activity,
+        JSON.stringify(activity),
       ),
     );
 
@@ -282,18 +279,27 @@ await test("old visits cannot release a newer save, page or refresh", () => {
 
   assert.equal(receive(404, idle), "");
   assert.equal(state.loaded, true);
-  send("written");
+  send({ Written: { visit: state.visit } });
   assert.equal(receive(404, editing), "");
   assert.equal(state.loaded, true);
-  assert.equal(send("refresh", editing), "identity");
-  assert.equal(send("viewer-response", "1", editing), "ignore");
-  assert.equal(send("viewer-response", "2", editing), "secondary");
+  assert.equal(send({ Refresh: { activity: editing } }), "identity");
+  assert.equal(
+    send({ Viewer: { visit: state.visit, generation: 1, activity: editing } }),
+    "ignore",
+  );
+  assert.equal(
+    send({ Viewer: { visit: state.visit, generation: 2, activity: editing } }),
+    "secondary",
+  );
   send("write");
-  assert.equal(send("viewer-response", "2", editing), "ignore");
-  send("written");
-  send("refreshed", "", "", 0);
-  assert.equal(send("refresh", idle), "wait");
-  send("refreshed");
+  assert.equal(
+    send({ Viewer: { visit: state.visit, generation: 2, activity: editing } }),
+    "ignore",
+  );
+  send({ Written: { visit: state.visit } });
+  send({ Refreshed: { visit: 0, generation: 2, failed: false } });
+  assert.equal(send({ Refresh: { activity: idle } }), "wait");
+  send({ Refreshed: { visit: state.visit, generation: 2, failed: false } });
   assert.equal(receive(404, "", false), "missing");
   assert.equal(state.account, "viewer");
   assert.equal(

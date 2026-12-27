@@ -159,9 +159,8 @@ priv struct Activity {
     priv typing: bool,
 }
 
-priv fn refresh_mode(state:Application,raw:str) -> str {
+priv fn refresh_mode(state:Application,a:Activity) -> str {
     if !state.loaded || state.busy || state.paging {return "wait"}
-    let a:Activity=std.json.decode(raw) ?? return "wait"
     if !a.visible || a.transferring || a.navigating {return "wait"}
     if a.refresh && !a.interacting && !a.playing && !a.typing {return "content"}
     if state.account!="" || a.retained {return "identity"}
@@ -172,20 +171,20 @@ test "identity can change while the user is editing but refresh waits for writes
     let state=initial_application()
     let a=Activity {visible:true,refresh:true,retained:false,transferring:false,
         navigating:false,interacting:false,playing:false,typing:false}
-    assert refresh_mode(state,std.json.encode(a))=="wait"
+    assert refresh_mode(state,a)=="wait"
     state.loaded=true
-    assert refresh_mode(state,std.json.encode(a))=="content"
+    assert refresh_mode(state,a)=="content"
     a.interacting=true
-    assert refresh_mode(state,std.json.encode(a))=="wait"
+    assert refresh_mode(state,a)=="wait"
     state.account="owner"
-    assert refresh_mode(state,std.json.encode(a))=="identity"
+    assert refresh_mode(state,a)=="identity"
     a.transferring=true
-    assert refresh_mode(state,std.json.encode(a))=="wait"
+    assert refresh_mode(state,a)=="wait"
     a.transferring=false
     a.interacting=false
     state.paging=true
-    assert refresh_mode(state,std.json.encode(a))=="wait"
+    assert refresh_mode(state,a)=="wait"
     state.paging=false
     state.pages=2
-    assert refresh_mode(state,std.json.encode(a))=="content"
+    assert refresh_mode(state,a)=="content"
 }

@@ -29,9 +29,9 @@ priv struct PageCommand {
     priv reset:bool = false,
 }
 
-priv fn receive_page(state:Application,ticket:ReadTicket,result:PageResult,activity:str) -> PageCommand {
+priv fn receive_page(state:Application,ticket:ReadTicket,result:PageResult,activity:Activity) -> PageCommand {
     let next = PageCommand {state:state.clone()}
-    if state.visit != ticket.visit || state.generation != ticket.generation {return next}
+    if !current_read(state,ticket.visit,ticket.generation) {return next}
     match result {
         .Response {status} => {
             next.effect = match status {
@@ -80,7 +80,7 @@ priv fn receive_page(state:Application,ticket:ReadTicket,result:PageResult,activ
     next
 }
 
-priv fn replay_page(mut next:PageCommand,ticket:ReadTicket,depth:u64,ids:Vec<str>,activity:str) {
+priv fn replay_page(mut next:PageCommand,ticket:ReadTicket,depth:u64,ids:Vec<str>,activity:Activity) {
     if next.state.pages != ticket.pages || refresh_mode(next.state,activity) != "content" {return}
     // The twenty-first row proves there's another page; it must not be
     // consumed as the cursor or the first post on that page would be lost.
@@ -95,7 +95,13 @@ priv fn page_result(args:Vec<str>) -> str {
     let state:Application = std.json.decode(args[1]) ?? return "invalid"
     let ticket:ReadTicket = std.json.decode(args[2]) ?? return "invalid"
     let result:PageResult = std.json.decode(args[3]) ?? return "invalid"
-    std.json.encode(receive_page(state,ticket,result,args[4]))
+    let activity:Activity = std.json.decode(args[4]) ?? inactive_page()
+    std.json.encode(receive_page(state,ticket,result,activity))
+}
+
+priv fn inactive_page() -> Activity {
+    Activity {visible:false,refresh:false,retained:false,transferring:false,
+        navigating:false,interacting:false,playing:false,typing:false}
 }
 
 test "refresh checks identity before deciding whether to replace an active page" {
@@ -104,15 +110,15 @@ test "refresh checks identity before deciding whether to replace an active page"
     state.account = "viewer"
     let ticket = ReadTicket {visit:0,generation:0,pages:1,background:true,route:"feed"}
     let content = PageResult.Content {viewer:"other",admin:0,ids:[]}
-    let changed = receive_page(state,ticket,content,"")
+    let changed = receive_page(state,ticket,content,inactive_page())
     assert changed.reset && changed.effect == "remount"
-    let role = receive_page(state,ticket,.Content {viewer:"viewer",admin:1,ids:[]},"")
+    let role = receive_page(state,ticket,.Content {viewer:"viewer",admin:1,ids:[]},inactive_page())
     assert !role.reset && role.effect == "remount"
     ticket.background = false
-    let foreground = receive_page(state,ticket,content,"")
+    let foreground = receive_page(state,ticket,content,inactive_page())
     assert foreground.reset && foreground.effect == "mount"
     ticket.visit = 1
-    let stale = receive_page(state,ticket,.Response {status:401},"")
+    let stale = receive_page(state,ticket,.Response {status:401},inactive_page())
     assert stale.effect == "" && stale.state.account == "viewer"
 }
 
@@ -125,20 +131,20 @@ test "a refresh uses the twentieth row and stops when the mounted page changes" 
     let ticket = ReadTicket {visit:0,generation:0,pages:2,background:true,route:"feed"}
     let ids:Vec<str> = []
     for i in 1..=20 {ids.push("p$i")}
-    let short = receive_page(state,ticket,.Content {viewer:"",admin:0,ids:ids.clone()},std.json.encode(activity))
+    let short = receive_page(state,ticket,.Content {viewer:"",admin:0,ids:ids.clone()},activity)
     assert short.effect == "mount"
     ids.push("lookahead")
     let first = PageResult.Content {viewer:"",admin:0,ids:ids.clone()}
-    let more = receive_page(state,ticket,first,std.json.encode(activity))
+    let more = receive_page(state,ticket,first,activity)
     assert more.effect == "more" && more.cursor == "p20"
     let tail = PageResult.Appended {depth:2,ids}
-    assert receive_page(state,ticket,tail,std.json.encode(activity)).effect == "mount"
+    assert receive_page(state,ticket,tail,activity).effect == "mount"
     state.pages = 3
-    assert receive_page(state,ticket,tail,std.json.encode(activity)).effect == ""
+    assert receive_page(state,ticket,tail,activity).effect == ""
     state.pages = 2
     activity.typing = true
-    assert receive_page(state,ticket,tail,std.json.encode(activity)).effect == ""
+    assert receive_page(state,ticket,tail,activity).effect == ""
     activity.typing = false
     state.generation = 1
-    assert receive_page(state,ticket,first,std.json.encode(activity)).effect == ""
+    assert receive_page(state,ticket,first,activity).effect == ""
 }

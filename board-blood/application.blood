@@ -23,146 +23,174 @@ priv fn initial_application() -> Application {
 }
 
 @derive(std.Json)
-priv struct Transition { priv state: Application, priv effect: str }
+priv enum TabEvent {
+    init
+    navigate
+    Mounted {visit:u64}
+    read
+    ReadError {visit:u64, generation:u64, background:bool}
+    Render {viewer:str, admin:u64}
+    append
+    pageStart
+    PageEnd {visit:u64, generation:u64}
+    write
+    Restore {owner:str, transferring:bool}
+    Written {visit:u64}
+    Feedback {owner:str}
+    Refresh {activity:Activity}
+    Viewer {visit:u64, generation:u64, activity:Activity}
+    Refreshed {visit:u64, generation:u64, failed:bool}
+}
+
+@derive(std.Json)
+priv struct Transition {
+    priv state:Application,
+    priv effect:str,
+}
+
+// Only a read belonging to this visit and generation may update its view.
+// A write instead survives a page refresh but never a change of visit.
+priv fn current_read(state:Application, visit:u64, generation:u64) -> bool {
+    state.visit == visit && state.generation == generation
+}
+
+priv fn update_tab(mut state:Application,event:TabEvent) -> str {
+    match event {
+        .init => (),
+        .navigate => {
+            state.visit += 1
+            state.mounting = true
+            state.paging = false
+            state.checking = false
+            state.loaded = false
+            state.writes = 0
+            state.pages = 1
+        },
+        .Mounted {visit} => {
+            if state.visit != visit {return "ignore"}
+            state.mounting = false
+        },
+        .read => {
+            state.generation += 1
+            state.paging = false
+            return "request"
+        },
+        .ReadError {visit,generation,background} => {
+            if !current_read(state,visit,generation) {return "ignore"}
+            if !background && !state.loaded {return "retry"}
+            return "report"
+        },
+        .Render {viewer,admin} => {
+            state.account = viewer.clone()
+            state.role = admin
+            state.loaded = true
+            state.pages = 1
+        },
+        .append => {state.pages += 1},
+        .pageStart => {
+            if state.paging || state.busy {return "ignore"}
+            state.paging = true
+        },
+        .PageEnd {visit,generation} => {
+            if !current_read(state,visit,generation) {return "ignore"}
+            state.paging = false
+        },
+        .write => {state.writes += 1},
+        .Restore {owner,transferring} => {
+            if state.busy || state.paging || transferring {return "ignore"}
+            if state.account == "" || state.account != owner {return "ignore"}
+            state.writes += 1
+        },
+        .Written {visit} => {
+            if state.visit != visit {return "ignore"}
+            if state.writes > 0 {state.writes -= 1}
+        },
+        .Feedback {owner} => {
+            if !state.loaded || state.account != owner {return "ignore"}
+            return "page"
+        },
+        .Refresh {activity} => {
+            if state.checking {return "wait"}
+            let mode = refresh_mode(state,activity)
+            if mode != "wait" {state.checking = true}
+            return mode
+        },
+        .Viewer {visit,generation,activity} => {
+            if !current_read(state,visit,generation) || refresh_mode(state,activity) == "wait" {
+                return "ignore"
+            }
+            return "secondary"
+        },
+        .Refreshed {visit,generation,failed} => {
+            if state.visit != visit {return "ignore"}
+            // Release this visit's check, but never let a superseded read
+            // announce a failure or erase feedback from its replacement.
+            state.checking = false
+            if state.generation != generation {return "ignore"}
+            if failed {return "Couldn’t refresh. Retrying…"}
+            return "clear"
+        },
+    }
+    "ok"
+}
+
+priv fn transition(move state:Application,event:TabEvent) -> Transition {
+    let effect = update_tab(mut state,event)
+    state.busy = state.mounting || state.writes > 0
+    Transition {state:move state,effect}
+}
 
 priv fn application(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let event=args[1]
-    let state:Application=if event=="init" {initial_application()} else {
+    if args.len() != 3 {return "invalid"}
+    let event:TabEvent = std.json.decode(args[1]) ?? return "invalid"
+    let state:Application = if event is .init {initial_application()} else {
         std.json.decode(args[2]) ?? return "invalid"
     }
-    let visit=std.num.parse_u64(args[3]) ?? return "invalid"
-    let effect="ok"
-    if visit!=state.visit {effect="ignore"}
-    else {
-        match event {
-            "init"=>(),
-            "navigate"=>{
-                state.visit+=1
-                state.mounting=true
-                state.paging=false
-                state.checking=false
-                state.loaded=false
-                state.writes=0
-                state.pages=1
-            },
-            "mounted"=>{state.mounting=false},
-            "read"=>{state.generation+=1;state.paging=false;effect="request"},
-            "read-error"=>{
-                effect=if args[4]!="${state.generation}" {"ignore"}
-                    else if args[5]!="true" && !state.loaded {"retry"}
-                    else {"report"}
-            },
-            "render"=>{
-                state.account=args[4].clone()
-                state.role=std.num.parse_u64(args[5]) ?? return "invalid"
-                state.loaded=true
-                state.pages=1
-            },
-            "append"=>{state.pages+=1},
-            "page-start"=>{
-                if state.paging || state.busy {effect="ignore"} else {state.paging=true}
-            },
-            "page-end"=>{if args[4]=="${state.generation}" {state.paging=false}},
-            "write"=>{state.writes+=1},
-            "restore-start"=>{
-                if state.busy || state.paging || state.account=="" || state.account!=args[4] || args[5]=="true" {
-                    effect="ignore"
-                } else {state.writes+=1}
-            },
-            "written"=>{if state.writes>0 {state.writes-=1}},
-            "feedback"=>{
-                effect=if !state.loaded || state.account!=args[4] {"ignore"}
-                    else {"page"}
-            },
-            "refresh"=>{
-                effect=if state.checking {"wait"} else {refresh_mode(state,args[4])}
-                if effect!="wait" {state.checking=true}
-            },
-            "viewer-response"=>{
-                effect=if args[4]!="${state.generation}" || refresh_mode(state,args[5])=="wait" {
-                    "ignore"
-                } else {"secondary"}
-            },
-            "refreshed"=>{
-                // Release this visit's check, but never let a superseded read
-                // announce a failure or erase feedback from its replacement.
-                state.checking=false
-                effect=if args[4]!="${state.generation}" {"ignore"}
-                    else if args[5]=="error" {"Couldn’t refresh. Retrying…"}
-                    else {"clear"}
-            },
-            _=>return "invalid",
-        }
-    }
-    state.busy=state.mounting || state.writes>0
-    std.json.encode(Transition {state,effect})
+    std.json.encode(transition(move state,event))
 }
 
 test "a late read cannot offer retry for a newer visit" {
-    let state=initial_application()
-    let args:Vec<str> = ["app","read-error",std.json.encode(state),"0","0","false"]
-    let retry:Transition=std.json.decode(application(args))?
-    assert retry.effect=="retry"
-    state.generation=1
-    args[2]=std.json.encode(state)
-    let late:Transition=std.json.decode(application(args))?
-    assert late.effect=="ignore"
+    let state = initial_application()
+    let error = TabEvent.ReadError {visit:0,generation:0,background:false}
+    assert transition(state.clone(),error).effect == "retry"
+    state.generation = 1
+    assert transition(move state,error).effect == "ignore"
 }
 
 test "undo belongs to the deleting account and waits for active transfers" {
-    let args: Vec<str> = std.json.decode(r#"["app","restore-start","","0","owner","false"]"#)?
-    let state=initial_application()
-    state.account="other"
-    args[2]=std.json.encode(state)
-    let changed:Transition=std.json.decode(application(args))?
-    assert changed.effect=="ignore" && !changed.state.busy
-    state.account="owner"
-    args[2]=std.json.encode(state)
-    args[5]="true"
-    let busy:Transition=std.json.decode(application(args))?
-    assert busy.effect=="ignore"
-    args[5]="false"
-    let start:Transition=std.json.decode(application(args))?
-    assert start.effect=="ok" && start.state.writes==1 && start.state.busy
+    let state = initial_application()
+    state.account = "other"
+    let restore = TabEvent.Restore {owner:"owner",transferring:false}
+    let changed = transition(state.clone(),restore)
+    assert changed.effect == "ignore" && !changed.state.busy
+    state.account = "owner"
+    let busy = transition(state.clone(),.Restore {owner:"owner",transferring:true})
+    assert busy.effect == "ignore"
+    let start = transition(move state,restore)
+    assert start.effect == "ok" && start.state.writes == 1 && start.state.busy
 }
 
 test "late completions cannot unlock a later visit or a concurrent write" {
-    let args: Vec<str> = std.json.decode(r#"["app","navigate","","0","",""]"#)?
-    args[2]=std.json.encode(initial_application())
-    let first:Transition=std.json.decode(application(args))?
-    assert first.state.visit==1 && first.state.busy
-    args[2]=std.json.encode(first.state)
-    args[1]="mounted"
-    let stale:Transition=std.json.decode(application(args))?
-    assert stale.effect=="ignore" && stale.state.mounting
-    args[3]="1"
-    for event in ["mounted","write","write","written"] {
-        args[1]=event.clone()
-        let next:Transition=std.json.decode(application(args))?
-        args[2]=std.json.encode(next.state)
-    }
-    let state:Application=std.json.decode(args[2])?
-    assert state.busy && state.writes==1 && !state.mounting
+    let first = transition(initial_application(),.navigate)
+    assert first.state.visit == 1 && first.state.busy
+    let stale = transition(first.state.clone(),.Mounted {visit:0})
+    assert stale.effect == "ignore" && stale.state.mounting
+    let state = first.state.clone()
+    let events:Vec<TabEvent> = [.Mounted {visit:1},.write,.write,.Written {visit:1}]
+    for event in events {state = transition(state.clone(),event).state.clone()}
+    assert state.busy && state.writes == 1 && !state.mounting
 }
 
-
 test "a superseded refresh releases only its own visit and cannot post feedback" {
-    let state=initial_application()
-    state.visit=2
-    state.generation=3
-    state.checking=true
-    let args:Vec<str> = ["app","refreshed",std.json.encode(state),"1","3","error"]
-    let prior:Transition=std.json.decode(application(args))?
-    assert prior.state.checking && prior.effect=="ignore"
-    args[3]="2"
-    args[4]="2"
-    let stale:Transition=std.json.decode(application(args))?
-    assert !stale.state.checking && stale.effect=="ignore"
-    args[4]="3"
-    let failed:Transition=std.json.decode(application(args))?
+    let state = initial_application()
+    state.visit = 2
+    state.generation = 3
+    state.checking = true
+    let prior = transition(state.clone(),.Refreshed {visit:1,generation:3,failed:true})
+    assert prior.state.checking && prior.effect == "ignore"
+    let stale = transition(state.clone(),.Refreshed {visit:2,generation:2,failed:true})
+    assert !stale.state.checking && stale.effect == "ignore"
+    let failed = transition(state.clone(),.Refreshed {visit:2,generation:3,failed:true})
     assert !failed.state.checking && failed.effect.contains("Retrying")
-    args[5]="ok"
-    let success:Transition=std.json.decode(application(args))?
-    assert success.effect=="clear"
+    assert transition(move state,.Refreshed {visit:2,generation:3,failed:false}).effect == "clear"
 }
