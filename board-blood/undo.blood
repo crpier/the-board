@@ -1,0 +1,254 @@
+namespace board_blood
+
+// A restore may outlive its notice. Only the current mount can deliver
+// outcomes, and only a pending restore can open a fresh reading window.
+@derive(Copy,std.Json,std.Eq)
+priv enum UndoPhase { running, held, restoring, closed }
+
+@derive(Copy,std.Json)
+priv struct UndoSlot {
+    priv phase:UndoPhase = .held,
+    priv duration:u64,
+    priv remaining:u64,
+    priv started:u64 = 0,
+    priv hover:bool = false,
+    priv pointer:Option<i64> = .None,
+    priv focused:bool = false,
+    priv handoff:bool = false,
+}
+
+@derive(std.Json)
+priv enum UndoEvent {
+    Offer {duration:u64, confirmation:bool},
+    Hover {inside:bool, kind:str},
+    Press {id:i64, primary:bool, button:i64},
+    Release {id:i64},
+    Blur,
+    Focus {action:bool},
+    Leave {inside:bool},
+    Key {key:str, repeat:bool, composing:bool},
+    Restore,
+    Pending,
+    Failed {message:str},
+    Restored {id:str},
+    Dismiss,
+    Expire,
+}
+
+@derive(Copy,std.Json)
+priv struct UndoSite {
+    priv now:u64,
+    priv owned:bool = false,
+    priv body:bool = false,
+    priv reduced:bool = false,
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum UndoFocus { none, action, page }
+
+@derive(Copy,std.Json,std.Eq)
+priv enum UndoTimer { unchanged, run, pause, remove }
+
+@derive(Copy,std.Json)
+priv enum RestoreNode { action, message }
+
+@derive(std.Json)
+priv struct UndoMotion {
+    priv frames:Map<str,Vec<str>>,
+    priv options:MotionOptions,
+}
+
+priv fn undo_motion(property:str,from:str,to:str,options:MotionOptions) -> UndoMotion {
+    let frames:Map<str,Vec<str>> = Map.new()
+    frames.insert(property.clone(),[from.clone(),to.clone()])
+    UndoMotion {frames,options:options.clone()}
+}
+
+@derive(std.Json)
+priv struct UndoPlan {
+    priv slot:UndoSlot,
+    priv controls:Vec<blood_web.Control<RestoreNode>> = [],
+    priv timer:UndoTimer = .unchanged,
+    priv countdown:Option<UndoMotion> = .None,
+    priv fade:Option<UndoMotion> = .None,
+    priv focus:UndoFocus = .none,
+    priv targets:Vec<str> = [],
+    priv prevent:bool = false,
+    priv restore:bool = false,
+}
+
+priv fn UndoPlan.feedback(mut plan:UndoPlan,pending:bool,message:str) {
+    plan.controls = [
+        blood_web.Control {target:.action,ariaDisabled:.Some(pending)},
+        blood_web.Control {target:.message,text:.Some(message.clone())},
+    ]
+}
+
+priv fn UndoPlan.close(mut plan:UndoPlan,site:UndoSite,restored:Option<str>) {
+    plan.slot.phase = .closed
+    plan.timer = .remove
+    if restored is .Some(id) {
+        if !site.owned && !site.body {return}
+        if valid_submission(id) {
+            plan.targets.push("article[data-post=\"$id\"] :is(h2,h3) a")
+        }
+        plan.targets.push(".review-report a,.review-empty")
+    } else {
+        if site.owned {plan.focus = .page}
+        if !site.reduced {
+            plan.fade = .Some(undo_motion("opacity","1","0",MotionOptions {duration:110,easing:"ease-out"}))
+        }
+    }
+}
+
+// Only the first hold pauses the clock. Only the last release restarts it.
+// Track holds even while restoring so a failed request respects current input.
+priv fn UndoPlan.sync_clock(mut plan:UndoPlan,site:UndoSite,fresh:bool) {
+    let slot = plan.slot
+    if slot.phase == .restoring || slot.phase == .closed {return}
+    let held = slot.hover || slot.pointer.is_some() || slot.focused
+    if fresh {
+        plan.slot.remaining = slot.duration
+        if !site.reduced {
+            plan.countdown = .Some(undo_motion("scale","1 1","0 1",MotionOptions {
+                duration:slot.duration,easing:"linear",fill:"forwards",
+            }))
+        }
+    } else if held == (slot.phase == .held) {return}
+    if held {
+        if !fresh {
+            let elapsed = std.num.max(site.now,slot.started) - slot.started
+            plan.slot.remaining -= std.num.min(elapsed,slot.remaining)
+        }
+        plan.slot.phase = .held
+        plan.timer = .pause
+    } else {
+        plan.slot.phase = .running
+        plan.slot.started = site.now
+        plan.timer = .run
+    }
+}
+
+priv fn undo_step(slot:UndoSlot,event:UndoEvent,site:UndoSite) -> UndoPlan {
+    let plan = UndoPlan {slot}
+    if slot.phase == .closed {return plan}
+    let fresh = false
+    match event {
+        .Offer {duration,confirmation} => {
+            plan.slot = UndoSlot {duration,remaining:duration,handoff:confirmation || site.body}
+            if site.body {plan.focus = .action}
+            fresh = true
+        },
+        .Hover {inside,kind} => {if kind == "mouse" {plan.slot.hover = inside}},
+        .Press {id,primary,button} => {
+            if primary && button == 0 {plan.slot.pointer = .Some(id)}
+        },
+        .Release {id} => {if slot.pointer == .Some(id) {plan.slot.pointer = .None}},
+        .Blur => {plan.slot.pointer = .None},
+        .Focus {action} => {
+            // Focus returned by a dialog isn't deliberate keyboard input.
+            if !slot.handoff || !action {plan.slot.focused = true}
+            plan.slot.handoff = false
+        },
+        .Leave {inside} => {plan.slot.focused = inside},
+        .Key {key,repeat,composing} => {
+            plan.prevent = key == "Enter" && (repeat || composing)
+            if key == " " && !composing {plan.slot.focused = true}
+        },
+        .Restore => {plan.restore = slot.phase != .restoring},
+        .Pending => {
+            plan.slot.phase = .restoring
+            plan.timer = .remove
+            plan.feedback(true,"Restoring…")
+        },
+        .Failed {message} => {
+            if slot.phase != .restoring {return plan}
+            plan.feedback(false,message)
+            plan.slot.phase = .held
+            fresh = true
+        },
+        .Restored {id} => {if slot.phase == .restoring {plan.close(site,.Some(id.clone()))}},
+        .Dismiss => plan.close(site,.None),
+        .Expire => {if slot.phase == .running {plan.close(site,.None)}},
+    }
+    plan.sync_clock(site,fresh)
+    plan
+}
+
+@derive(std.Json)
+priv struct UndoInput {
+    priv event:UndoEvent,
+    priv slot:UndoSlot = UndoSlot {duration:0,remaining:0},
+    priv site:UndoSite,
+}
+
+priv fn undo_update(raw:str) -> str {
+    let input:UndoInput = std.json.decode(raw) ?? return "invalid"
+    std.json.encode(undo_step(input.slot,input.event,input.site))
+}
+
+test "undo counts only unattended time across overlapping pointer and keyboard holds" {
+    let slot = UndoSlot {duration:8000,remaining:8000,phase:.running}
+    let hover = undo_step(slot,.Hover {inside:true,kind:"mouse"},UndoSite {now:2000})
+    assert hover.timer == .pause && hover.slot.remaining == 6000
+    let press = undo_step(hover.slot,.Press {id:7,primary:true,button:0},UndoSite {now:3000})
+    let leave = undo_step(press.slot,.Hover {inside:false,kind:"mouse"},UndoSite {now:4000})
+    assert leave.timer == .unchanged && leave.slot.remaining == 6000
+    let other = undo_step(leave.slot,.Release {id:8},UndoSite {now:5000})
+    assert other.slot.phase == .held
+    let focus = undo_step(other.slot,.Focus {action:true},UndoSite {now:6000})
+    let release = undo_step(focus.slot,.Release {id:7},UndoSite {now:7000})
+    assert release.timer == .unchanged
+    let resume = undo_step(release.slot,.Leave {inside:false},UndoSite {now:9000})
+    assert resume.timer == .run && resume.slot.started == 9000 && resume.slot.remaining == 6000
+}
+
+test "undo ignores confirmation focus and unrelated pointers, not deliberate keyboard input" {
+    let raw = r#"{"event":{"Offer":{"duration":8000,"confirmation":true}},"site":{"now":0}}"#
+    let offer:UndoPlan = std.json.decode(undo_update(raw))?
+    assert offer.countdown.is_some() && offer.timer == .run
+    let site = UndoSite {now:100,owned:true}
+    let focus = undo_step(offer.slot,.Focus {action:true},site)
+    assert !focus.slot.handoff && focus.timer == .unchanged
+    let hover = undo_step(focus.slot,.Hover {inside:true,kind:"touch"},site)
+    let secondary = undo_step(hover.slot,.Press {id:2,primary:false,button:0},site)
+    assert secondary.slot.phase == .running
+    let press = undo_step(secondary.slot,.Press {id:7,primary:true,button:0},site)
+    assert press.timer == .pause && press.slot.remaining == 7900
+    let blur = undo_step(press.slot,.Blur,site)
+    assert blur.timer == .run && blur.slot.pointer.is_none()
+    assert undo_step(blur.slot,.Key {key:"Enter",repeat:true,composing:false},site).prevent
+    assert undo_step(blur.slot,.Key {key:"Enter",repeat:false,composing:true},site).prevent
+    let space = undo_step(blur.slot,.Key {key:" ",repeat:false,composing:false},site)
+    assert !space.prevent && space.timer == .pause
+    assert undo_step(space.slot,.Expire,site).slot.phase == .held
+}
+
+test "undo restores once and a failed restore renews the window under current holds" {
+    let site = UndoSite {now:8000,owned:true}
+    let pending = undo_step(UndoSlot {duration:8000,remaining:20},.Pending,site)
+    assert pending.timer == .remove && pending.controls[0].ariaDisabled == .Some(true)
+    assert !undo_step(pending.slot,.Restore,site).restore
+    let hover = undo_step(pending.slot,.Hover {inside:true,kind:"mouse"},site)
+    assert hover.timer == .unchanged
+    let retry = undo_step(hover.slot,.Failed {message:"Retry"},site)
+    assert retry.timer == .pause && retry.slot.remaining == 8000
+    assert retry.controls[0].ariaDisabled == .Some(false) && retry.controls[1].text == .Some("Retry")
+    let success = undo_step(pending.slot,.Restored {id:"post"},site)
+    assert success.slot.phase == .closed && success.fade.is_none() && success.targets.len() == 2
+    site.owned = false
+    assert undo_step(pending.slot,.Restored {id:"post"},site).targets.is_empty()
+    let dismissed = undo_step(pending.slot,.Dismiss,site)
+    assert dismissed.fade.is_some() && dismissed.timer == .remove
+    let late = undo_step(dismissed.slot,.Failed {message:"Retry"},site)
+    assert late.timer == .unchanged && late.controls.is_empty()
+}
+
+test "undo retains the deadline and focus handoff without motion" {
+    let site = UndoSite {now:0,body:true,reduced:true}
+    let event:UndoEvent = .Offer {duration:8000,confirmation:false}
+    let offer = undo_step(UndoSlot {duration:0,remaining:0},event,site)
+    assert offer.timer == .run && offer.countdown.is_none() && offer.focus == .action
+    let expired = undo_step(offer.slot,.Expire,UndoSite {now:8000,owned:true,reduced:true})
+    assert expired.focus == .page && expired.timer == .remove && expired.fade.is_none()
+}

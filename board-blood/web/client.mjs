@@ -739,7 +739,7 @@ async function mountPage({
 
   closeSuggestions = attachSuggestions(app, board);
   if (mount.suffix) app.querySelector("#return").after(mount.suffix);
-  if (mount.warm) warmNext(board, id, page.random);
+  if (mount.warm) void warmNext(board, id, page.random);
 
   const poll = app.querySelector("[data-poll-ms]");
 
@@ -820,11 +820,10 @@ async function write(action, id, fields, { progress, signal, owner = state.accou
 }
 
 // One account-scoped slot survives internal navigation and status updates.
-let undoTimer;
+let removeUndo;
 
 function dismissUndo() {
-  clearTimeout(undoTimer);
-  document.querySelector("#undo-notice")?.remove();
+  removeUndo?.();
 }
 
 function offerUndo({ notice, duration, undo }, id) {
@@ -833,141 +832,120 @@ function offerUndo({ notice, duration, undo }, id) {
   const template = document.createElement("template");
   template.innerHTML = notice;
   const toast = template.content.firstElementChild;
-  const [restoreButton, dismiss] = toast.querySelectorAll("button");
+  const [action, dismiss] = toast.querySelectorAll("button");
+  const nodes = { action, message: toast.querySelector("span") };
+  const line = toast.querySelector("i");
+  const scope = new AbortController();
+  const { signal } = scope;
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  let slot, timer, progress, fade;
 
-  function closeNotice() {
-    const owned = toast.contains(document.activeElement);
-    clearTimeout(undoTimer);
-    countdown.remove();
+  removeUndo = function dispose() {
+    if (removeUndo === dispose) removeUndo = undefined;
+    scope.abort();
+    clearTimeout(timer);
+    progress?.cancel();
+    fade?.cancel();
+    toast.remove();
+  };
 
-    if (owned) {
-      document.activeElement.blur();
-      focusDestination(app);
-    }
+  function send(event) {
+    if (signal.aborted) return;
 
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return toast.remove();
-    toast.inert = true;
-    toast.animate([{ opacity: 1 }, { opacity: 0 }], {
-      duration: 110,
-      easing: "ease-out",
-    }).onfinish = () => toast.remove();
-  }
-
-  const countdown = toast.querySelector("i");
-  const nodes = { action: restoreButton, message: toast.querySelector("span") };
-
-  let clock, progress;
-
-  function updateDeadline(event, value = false) {
-    const running = clock?.running;
-    clock = board.plan(
-      "notice",
-      event,
-      clock ? JSON.stringify(clock) : String(duration),
-      Math.floor(performance.now()),
-      value,
-    );
-
-    if (!countdown.isConnected || (running === clock.running && event !== "retry")) return;
-    clearTimeout(undoTimer);
-
-    if (!clock.running) return progress?.pause();
-    progress?.play();
-    undoTimer = setTimeout(closeNotice, clock.remaining);
-  }
-
-  // Touch has no hover. A press begun before expiry must survive until
-  // the button receives its click, even when Undo already has focus.
-  toast.onpointerdown = (event) => {
-    if (!event.isPrimary || event.button !== 0) return;
-    updateDeadline("press");
-    const controller = new AbortController();
-
-    const release = (end) => {
-      if (end.type !== "blur" && end.pointerId !== event.pointerId) return;
-      controller.abort();
-      updateDeadline("release");
+    const site = {
+      now: Math.floor(performance.now()),
+      owned: toast.contains(document.activeElement),
+      body: document.activeElement === document.body,
+      reduced: motion.matches,
     };
 
-    for (const type of ["pointerup", "pointercancel", "blur"])
-      window.addEventListener(type, release, { signal: controller.signal });
-  };
+    const plan = board.plan("notice", JSON.stringify({ event, slot, site }));
+    slot = plan.slot;
+    applyControls(nodes, plan.controls);
 
-  toast.onpointerenter = (event) => {
-    if (event.pointerType === "mouse") updateDeadline("enter");
-  };
-
-  toast.onpointerleave = () => updateDeadline("leave");
-  toast.addEventListener("focusout", (event) =>
-    updateDeadline("blur", toast.contains(event.relatedTarget)),
-  );
-
-  function startDeadline() {
-    toast.append(countdown);
-
-    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      progress = countdown.animate([{ scale: "1 1" }, { scale: "0 1" }], {
-        duration,
-        fill: "forwards",
-      });
-      progress.pause();
+    if (plan.countdown) {
+      toast.append(line);
+      progress = line.animate(plan.countdown.frames, plan.countdown.options);
     }
 
-    if (clock) updateDeadline("retry", duration);
-    else
-      updateDeadline("start", Boolean(document.querySelector("dialog[data-confirmation][open]")));
+    if (plan.timer !== "unchanged") {
+      clearTimeout(timer);
+
+      if (plan.timer === "remove") {
+        progress?.cancel();
+        progress = undefined;
+        line.remove();
+      } else if (plan.timer === "pause") progress?.pause();
+      else {
+        progress?.play();
+        timer = setTimeout(() => send("Expire"), slot.remaining);
+      }
+    }
+
+    if (slot.phase === "closed") {
+      scope.abort();
+
+      if (plan.fade) {
+        toast.inert = true;
+        fade = toast.animate(plan.fade.frames, plan.fade.options);
+        fade.onfinish = removeUndo;
+      } else dismissUndo();
+    }
+
+    if (plan.focus === "action") focusTarget(action);
+    else if (plan.focus === "page") {
+      document.activeElement.blur();
+      focusDestination(app);
+    } else if (plan.targets.length) {
+      focusTarget(plan.targets.map((selector) => app.querySelector(selector)).find(Boolean));
+    }
+
+    return plan;
   }
 
-  dismiss.onclick = closeNotice;
-  restoreButton.onkeydown = (event) => {
-    if (event.key === "Enter" && (event.repeat || event.isComposing)) event.preventDefault();
+  toast.onpointerdown = ({ pointerId: id, isPrimary: primary, button }) =>
+    send({ Press: { id, primary, button } });
+
+  for (const type of ["pointerup", "pointercancel"])
+    window.addEventListener(type, ({ pointerId: id }) => send({ Release: { id } }), { signal });
+  window.addEventListener("blur", () => send("Blur"), { signal });
+  toast.onpointerenter = (event) => send({ Hover: { inside: true, kind: event.pointerType } });
+  toast.onpointerleave = (event) => send({ Hover: { inside: false, kind: event.pointerType } });
+  toast.addEventListener("focusout", (event) =>
+    send({ Leave: { inside: toast.contains(event.relatedTarget) } }),
+  );
+  toast.addEventListener("focusin", (event) =>
+    send({ Focus: { action: event.target === action } }),
+  );
+  dismiss.onclick = () => send("Dismiss");
+  action.onkeydown = (event) => {
+    const { key, repeat, isComposing: composing } = event;
+
+    if (send({ Key: { key, repeat, composing } })?.prevent) event.preventDefault();
   };
 
-  restoreButton.onclick = async () => {
-    if (dispatch({ Restore: { owner, transferring: Boolean(activeQueue?.busy()) } }) === "ignore")
+  action.onclick = async () => {
+    if (
+      !send("Restore")?.restore ||
+      dispatch({Restore:{owner,transferring:Boolean(activeQueue?.busy())}}) === "ignore"
+    )
       return;
-    clearTimeout(undoTimer);
-    progress?.cancel();
-    countdown.remove();
-    applyControls(nodes, board.plan("restore-feedback", "pending", ""));
     const { visit } = state;
+    send("Pending");
 
     try {
       await mutate(undo, id, new FormData());
-
-      if (toast.isConnected) {
-        const owned =
-          toast.contains(document.activeElement) || document.activeElement === document.body;
-
-        dismissUndo();
-
-        if (owned) {
-          const destination =
-            app.querySelector(`article[data-post="${CSS.escape(id)}"] :is(h2,h3) a`) ||
-            app.querySelector(".review-report a,.review-empty");
-
-          if (destination) {
-            if (!destination.matches("a")) destination.tabIndex = -1;
-            destination.focus({ preventScroll: true });
-          }
-        }
-      }
+      send({ Restored: { id } });
     } catch (error) {
-      if (!toast.isConnected) return;
-      applyControls(nodes, board.plan("restore-feedback", "failed", error.message));
-      startDeadline();
+      send({ Failed: { message: error.message } });
     } finally {
       dispatch({ Written: { visit } });
     }
   };
 
   document.body.append(toast);
-
-  if (document.activeElement === document.body) restoreButton.focus({ preventScroll: true });
-  startDeadline();
-  toast.addEventListener("focusin", (event) =>
-    updateDeadline("focus", event.target === restoreButton),
-  );
+  const confirmation = Boolean(document.querySelector("dialog[data-confirmation][open]"));
+  send({ Offer: { duration, confirmation } });
 }
 
 async function mutate(action, id, fields) {
