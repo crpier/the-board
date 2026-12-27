@@ -308,13 +308,7 @@ export function dragCard(card, offset, y, canStep) {
   card.dataset.commit = commit;
   card.style.setProperty(
     "--drag-y",
-    browser(
-      "drag-marker",
-      String(y),
-      String(innerHeight),
-      String(card.offsetHeight),
-      String(card.getBoundingClientRect().top),
-    ),
+    browser("drag-marker", y, innerHeight, card.offsetHeight, card.getBoundingClientRect().top),
   );
 }
 

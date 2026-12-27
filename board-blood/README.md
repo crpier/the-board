@@ -121,7 +121,11 @@ private. JSON field names remain part of the interface with the host.
 
 `frontend.blood` builds HTML for the feed, post, profile, search, settings,
 creator, upload and admin pages. `backend.blood` builds parameterized D1
-statements including visibility, ownership, report and undo rules. `main.blood`
+statements including visibility, ownership, report and undo rules. For app
+reads, writes and jobs, `statement` returns SQL with positional placeholders,
+ordered slot names and derived values together. Reserve `:name` for slots in
+Board SQL templates. Each occurrence consumes one parameter. The host checks
+for missing bindings and supplies values to D1, never to the SQL text. `main.blood`
 provides a bounded UTF-8 call interface. The Blood workspace builds separate
 entry points around the same library. Browsing uses `dist/board.wasm`.
 Post HTML uses only public, ready metadata, even for signed-in requests.
@@ -198,10 +202,19 @@ Upload and creator transfers bind to the account that started them.
 ### Host responsibilities
 
 The document initializes one browser dispatcher in `web/runtime.mjs`.
-`board.plan(...)` converts scalar arguments to the Blood string protocol
-and decodes structured replies. Callers explicitly serialize record snapshots.
+`web/bridge.mjs` converts scalar arguments to strings for both `board(...)`
+and `board.plan(...)`. The latter decodes structured replies. Native objects
+are rejected; callers explicitly serialize record snapshots.
 Use the raw dispatcher for HTML, text and mixed success/error replies.
 Worker requests and separate canvas instances never share browser state.
+
+`controls.blood` describes changes to existing elements by local name.
+`web/controls.mjs` binds only the nodes the caller supplies. An omitted or
+null property leaves the element alone; false and empty text clear state.
+Keep `ariaDisabled` separate from `disabled` when a pending action must
+stay focusable. The adapter updates text, not HTML, and skips unchanged
+live text. Account hints, draft recovery, crop saves, creator publication
+and media retries all use this contract.
 
 Keep decisions that can be tested with plain records in Blood. The host
 executes those decisions and owns the resources for each operation:
@@ -420,6 +433,11 @@ tab-local files detached until a fresh read confirms their owner.
 
 ### Storage maintenance
 
+`jobs.blood` selects the page query and outcome writes for reclamation and
+explicit fingerprint backfill. `jobs.mjs` runs the storage operation per row;
+a storage failure does not skip later rows, but a database error stops the
+page. Scheduled maintenance does not implicitly start a backfill.
+
 Storage maintenance checks up to 32 retired keys per invocation. Failed
 deletes retry after one hour without extending upload tickets. An optional
 `MEDIA_SCAN=dedicated` also lists up to 256 objects per invocation, resumes
@@ -512,7 +530,10 @@ reloading the saved draft. Quick upload stays available during recovery.
 Blood checks the displayed draft against the stored revision, title, raw tags
 and audience before publishing the stored file. An unsaved browser autofill
 change or malformed quoted tag stops the transfer and keeps the editor open.
-Creator and detailed upload share the same metadata validation.
+Adding tag chips preserves the exact CSV. Only removing a chip rewrites
+that list. Incomplete quotes and pastes too large for a bounded chip preview
+stay in the text field. Creator and detailed upload share the same metadata
+validation.
 Blood snapshots the ordered transfer list with each file's title, receipt
 and audience in groups of 128, carrying the audience counts between groups.
 Blood supplies the browser's group size and title read limit. File drops

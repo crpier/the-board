@@ -157,7 +157,7 @@ export function warmNext(board, id, random) {
   result
     .then((row) => {
       if (!row || signal.aborted) return;
-      const plan = board("preload", id, row.id ?? "", row.kind ?? "", String(row.revision ?? ""));
+      const plan = board("preload", id, row.id ?? "", row.kind ?? "", row.revision ?? "");
 
       if (plan === "skip") return;
       const { video, source } = JSON.parse(plan);
