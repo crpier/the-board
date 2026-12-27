@@ -165,7 +165,7 @@ priv struct RecoveryPage {
     priv title:str="",
     priv login:str="",
     priv browse:bool=true,
-    priv reset:bool=false,
+    priv prevent_scroll:bool=false,
 }
 
 priv fn unavailable_page() -> str {
@@ -194,27 +194,51 @@ priv fn unavailable_page() -> str {
     v.render_html(.Static)
 }
 
-priv fn recovery_page(args:Vec<str>) -> str {
-    if args.len()!=8 {return "invalid"}
-    match args[1] {
-        "missing"=>std.json.encode(RecoveryPage {browse:false,focus:"h1",title:"The Board",html:unavailable_page()}),
-        "signin"=>std.json.encode(RecoveryPage {reset:true,login:login_destination(args[3]),
-            html:render(["view","signin","","0","[]",args[2].clone()])}),
-        "invalid-search"=>std.json.encode(RecoveryPage {focus:"input[type=search]",
-            html:render(["view","invalid",args[4].clone(),args[5].clone(),"[]",args[6].clone(),args[7].clone()])}),
-        _=>"invalid",
+priv enum PageFailure {
+    Missing
+    Challenge {route:str, target:str}
+    InvalidSearch {query:str, reason:str}
+}
+
+// Recovery is part of the read result. Render it under the reconciled
+// identity, never an identity supplied by a later host callback.
+priv fn recover_page(mut next:PageCommand,failure:PageFailure) {
+    next.state.loaded=false
+    next.state.pages=1
+    let page=match failure {
+        .Missing=>{
+            next.effect="missing"
+            RecoveryPage {browse:false,focus:"h1",prevent_scroll:true,title:"The Board",html:unavailable_page()}
+        },
+        .Challenge {route,target}=>{
+            next.effect="signin"
+            next.state.account=""
+            next.state.role=0
+            next.reset=true
+            RecoveryPage {login:login_destination(target),html:render(["view","signin","","0","[]",route.clone()])}
+        },
+        .InvalidSearch {query,reason}=>{
+            next.effect="correction"
+            let html=render(["view","invalid",next.state.account.clone(),"${next.state.role}","[]",query.clone(),reason.clone()])
+            RecoveryPage {focus:"input[type=search]",html}
+        },
     }
+    next.recovery=.Some(page)
 }
 
 test "a missing page keeps editors but never displays previous viewer details" {
-    let args:Vec<str> = ["recovery-page","missing","upload","/upload","prior-viewer","1","","blocked"]
-    let missing:RecoveryPage=std.json.decode(recovery_page(args))?
-    assert !missing.browse && !missing.reset && !missing.html.contains("prior-viewer")
-    args[1]="signin"
-    let signin:RecoveryPage=std.json.decode(recovery_page(args))?
-    assert signin.reset && signin.login=="/upload" && !signin.html.contains("prior-viewer")
-    args[1]="invalid-search"
-    args[7]="<error>"
-    let search:RecoveryPage=std.json.decode(recovery_page(args))?
+    let state=initial_application()
+    state.account="prior-viewer"
+    state.role=1
+    let next=PageCommand {state}
+    recover_page(mut next,.Missing)
+    let .Some(missing)=next.recovery.clone() else {assert false;return}
+    assert !missing.browse && !next.reset && !missing.html.contains("prior-viewer")
+    recover_page(mut next,.InvalidSearch {query:"bad",reason:"<error>"})
+    let .Some(search)=next.recovery.clone() else {assert false;return}
     assert search.browse && search.html.contains("&lt;error&gt;")
+    recover_page(mut next,.Challenge {route:"upload",target:"/upload"})
+    let .Some(signin)=next.recovery.clone() else {assert false;return}
+    assert next.reset && signin.login=="/upload" && !signin.html.contains("prior-viewer")
+    assert next.state.role==0 && next.state.account==""
 }

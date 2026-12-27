@@ -254,7 +254,7 @@ await test("old visits cannot release a newer save, page or refresh", () => {
         "page-result",
         JSON.stringify(state),
         JSON.stringify({ visit, generation, pages, route: "profile", background }),
-        JSON.stringify({ Response: { status } }),
+        JSON.stringify({ Response: { status, target: "/profile/viewer" } }),
         JSON.stringify(activity),
       ),
     );

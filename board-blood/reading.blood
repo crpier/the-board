@@ -60,7 +60,7 @@ priv fn replay_cursor(raw:str) -> str {
     "null"
 }
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct AnchorSample {
     priv height:f64,
     priv viewport:f64,

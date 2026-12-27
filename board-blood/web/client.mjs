@@ -416,7 +416,7 @@ async function load(initial = [], background = false, published) {
     async request() {
       response = await fetch(`${start.path}?${search}`, { signal: readSignal(signal) });
 
-      return { Response: { status: response.status } };
+      return { Response: { status: response.status, target: location.pathname + location.search } };
     },
     async render() {
       payload = await response.json();
@@ -446,9 +446,9 @@ async function load(initial = [], background = false, published) {
     "invalid-search": async () => {
       const { viewer, admin, error } = await response.json();
 
-      return { Correction: { viewer, admin, reason: error } };
+      return { Correction: { viewer, admin, query: q, reason: error } };
     },
-    correction: ({ reason }) => recoveryPage({ effect: "invalid-search", reason }),
+    correction: recoveryPage,
     remount() {
       document.querySelector("#crop")?.close();
       void navigate().catch(showError);
@@ -505,26 +505,11 @@ async function editorAssets(adapter, signal) {
   return { host, module };
 }
 
-function recoveryPage({ effect, reason = "" }) {
-  const recovery = board.plan(
-    "recovery-page",
-    effect,
-    route,
-    location.pathname + location.search,
-    state.account,
-    state.role,
-    q,
-    reason,
-  );
-
-  browsing?.release();
-  closeSuggestions?.();
+function recoveryPage({ recovery }) {
+  releaseView();
   clipboard.abort();
-  restore.abort();
   delete app.dataset.restoring;
   snapshot = null;
-
-  if (recovery.reset) clearEditors();
 
   if (!recovery.browse) document.querySelector("#crop")?.close();
   app.innerHTML = recovery.html;
@@ -541,7 +526,8 @@ function recoveryPage({ effect, reason = "" }) {
 
   status.replaceChildren();
 
-  if (recovery.focus) app.querySelector(recovery.focus).focus({ preventScroll: !recovery.browse });
+  if (recovery.focus)
+    app.querySelector(recovery.focus).focus({ preventScroll: recovery.prevent_scroll });
   document.title = recovery.title || app.querySelector("h1").textContent;
 }
 

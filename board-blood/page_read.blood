@@ -60,9 +60,9 @@ test "a speculative editor download does not authorize composition reuse" {
 
 @derive(std.Json)
 priv enum PageResult {
-    Response {status:u64}
+    Response {status:u64, target:str}
     Content {viewer:str, admin:u64, ids:Vec<str>}
-    Correction {viewer:str, admin:u64, reason:str}
+    Correction {viewer:str, admin:u64, query:str, reason:str}
     Appended {depth:u64, ids:Vec<str>}
 }
 
@@ -71,7 +71,7 @@ priv struct PageCommand {
     priv state:Application,
     priv effect:str = "",
     priv cursor:str = "",
-    priv reason:str = "",
+    priv recovery:Option<RecoveryPage> = .None,
     priv reset:bool = false,
 }
 
@@ -79,37 +79,25 @@ priv fn receive_page(state:Application,ticket:ReadTicket,result:PageResult,activ
     let next = PageCommand {state:state.clone()}
     if !current_read(state,ticket.visit,ticket.generation) {return next}
     match result {
-        .Response {status} => {
-            next.effect = match status {
-                401 => "signin",
-                404 => "missing",
-                400 if ticket.route == "search" && !ticket.background => "invalid-search",
-                200 => "render",
-                _ => "error",
-            }
-            // Even while editing, check a successful refresh for a viewer
-            // change. Authentication failures always revoke mounted controls.
+        .Response {status,target} => {
+            // Authentication failures revoke controls even during an edit.
+            // A successful refresh still needs to check the viewer.
             if ticket.background && status != 401 && status != 200 && refresh_mode(state,activity) != "content" {
-                next.effect = ""
                 return next
             }
-            if status == 401 || status == 404 {
-                next.state.loaded = false
-                next.state.pages = 1
-            }
-            if status == 401 {
-                next.state.account = ""
-                next.state.role = 0
+            match status {
+                401 => recover_page(mut next,.Challenge {route:ticket.route.clone(),target:target.clone()}),
+                404 => recover_page(mut next,.Missing),
+                400 if ticket.route == "search" && !ticket.background => {next.effect="invalid-search"},
+                200 => {next.effect="render"},
+                _ => {next.effect="error"},
             }
         },
-        .Correction {viewer,admin,reason} => {
+        .Correction {viewer,admin,query,reason} => {
             next.reset = state.account != "" && viewer != state.account
             next.state.account = viewer.clone()
             next.state.role = admin
-            next.state.loaded = false
-            next.state.pages = 1
-            next.effect = "correction"
-            next.reason = reason.clone()
+            recover_page(mut next,.InvalidSearch {query:query.clone(),reason:reason.clone()})
         },
         .Content {viewer,admin,ids} => {
             let source:SessionSource = if ticket.background {.Secondary} else {.Mount}
@@ -164,7 +152,7 @@ test "refresh checks identity before deciding whether to replace an active page"
     let foreground = receive_page(state,ticket,content,inactive_page())
     assert foreground.reset && foreground.effect == "mount"
     ticket.visit = 1
-    let stale = receive_page(state,ticket,.Response {status:401},inactive_page())
+    let stale = receive_page(state,ticket,.Response {status:401,target:"/"},inactive_page())
     assert stale.effect == "" && stale.state.account == "viewer"
 }
 
