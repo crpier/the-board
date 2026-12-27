@@ -1125,7 +1125,7 @@ await test("template search pages have stable boundaries for tied timestamps", (
 await test("template reports retain their target, deletion revokes access, undo is scoped", () => {
   const { run } = setup();
   const data = { id: "t", name: "Base", key: "template.png", kind: "image" };
-  assert.equal(run("template", "a", data), 1);
+  assert.equal(run("template", "a", { ...data, submission: null, digest: null }), 1);
   const rows = run("create", "b", { q: "base" });
   assert.match(
     browser("view", "create", "b", "0", JSON.stringify(rows), ""),
@@ -2046,6 +2046,7 @@ await test("verified duplicates use separate public and signed-in representative
   assert.equal(
     run("publish", "b", {
       id: "added",
+      submission: null,
       title: "New",
       tags: "",
       kind: "image",

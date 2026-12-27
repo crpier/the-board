@@ -1,39 +1,30 @@
 import { bindD1, r2Response } from "./platform/cloudflare.mjs";
 import boundary from "./server/boundary.json" with { type: "json" };
 
-const respond = (response) => new Response(response.body, response);
-
 export function statement(db, board, action, values) {
   const raw = board("statement", action, values.q ?? "", values.tags ?? "", values.ai_tags ?? "");
 
   if (!raw.startsWith("{")) throw Error(raw);
 
-  return bind(db, JSON.parse(raw), values);
-}
+  const plan = JSON.parse(raw);
 
-function bind(db, { sql, slots, ...plan }, values) {
-  const bindings = { submission: null, ...values, ...plan, boundary };
-
-  if (plan.action === "template") bindings.digest ??= null;
-
-  return bindD1(db, { sql, slots }, bindings);
+  return bindD1(db, plan, { ...values, ...plan, boundary });
 }
 
 export async function handle(request, env, board, user, context) {
   const { pathname, searchParams, origin } = new URL(request.url);
   const viewer = user?.viewer || "";
-  const admin = user?.admin || 0;
 
-  const first = ({ statement, bindings }) =>
-    bindD1(env.DB, statement, { ...bindings, viewer }).first();
+  const bind = ({ statement, bindings }) =>
+    bindD1(env.DB, statement, { ...bindings, viewer, boundary, now: Date.now() });
 
-  const route = board.plan(
+  let command = board.plan(
     "http",
     JSON.stringify({
       method: request.method,
       path: pathname,
       viewer,
-      admin,
+      admin: user?.admin || 0,
       origin,
       legacy: env.LEGACY_SHARE_ORIGIN ?? "",
       app: URL.parse(env.APP_ORIGIN ?? "")?.origin ?? "",
@@ -51,164 +42,125 @@ export async function handle(request, env, board, user, context) {
     }),
   );
 
-  if (route.reply) return respond(route.reply.response);
-
-  if (route.media) {
-    const { lookup, access } = route.media;
-    const row = await first(lookup);
-    const step = board.plan("media-read", JSON.stringify(access), JSON.stringify(row ?? null));
-
-    if (step.reply) return respond(step.reply.response);
-
-    const { key, read } = step.fetch;
-    const object = await env.MEDIA.get(key, read.partial ? { range: request.headers } : {});
-
-    return r2Response(object ?? {}, () => {
-      const metadata = object && {
-        size: object.size,
-        range: object.range,
-        mime: object.httpMetadata?.contentType,
-      };
-
-      return board.plan("storage-delivery", JSON.stringify(read), JSON.stringify(metadata ?? null));
-    });
-  }
-
-  if (route.preview) {
-    const { lookup, page, response } = route.preview;
-
-    const [row, html] = await Promise.all([
-      lookup ? first(lookup) : null,
-      page.shell ? env.ASSETS.fetch(new URL(page.shell, request.url).href) : null,
-    ]);
-
-    const meta = board("unfurl", JSON.stringify(page), JSON.stringify(row ?? null));
-    const body = html ? (await html.text()).replace("<title>The Board</title>", () => meta) : meta;
-
-    return new Response(body, response);
-  }
-
-  if (route.read) {
-    const { response, payload, params, group } = route.read;
-
-    const statements = route.read.statements.map((plan) =>
-      bind(env.DB, plan, { ...params, viewer, now: Date.now() }),
-    );
-
-    const [posts, creators] =
-      statements.length > 1 ? await env.DB.batch(statements) : [await statements[0]?.all()];
-
-    const people = group
-      ? board.plan("search-people", JSON.stringify(creators.results))
-      : creators?.results;
-
-    return Response.json({ ...payload, rows: posts?.results ?? [], people }, response);
-  }
-
-  const { plan, invalid } = route.write;
-  let form;
-
-  try {
-    form = await request.formData();
-  } catch {
-    return respond(invalid);
-  }
-
-  const fields = [];
-  let characters = 0;
-  let files = 0;
-
-  for (const [key, value] of form) {
-    if (value instanceof File) {
-      files++;
-      continue;
-    }
-
-    characters += key.length + value.length;
-    fields.push(key, value);
-
-    if (fields.length > 2 * plan.fields || characters > plan.characters) return respond(invalid);
-  }
-
-  const file = form.get("file");
-
-  let command = board.plan(
-    "prepare-write",
-    JSON.stringify(plan),
-    viewer,
-    files,
-    file instanceof File,
-    crypto.randomUUID(),
-    ...fields,
-  );
-
-  const sql = ({ statement, flow, bindings }) =>
-    bind(env.DB, statement, { ...flow.data, ...bindings, viewer, now: Date.now() });
-
-  async function store({ flow: data }) {
-    try {
-      await env.MEDIA.put(data.key, file.stream(), {
-        sha256: data.digest,
-        httpMetadata: { contentType: data.mime },
-      });
-      const saved = await env.MEDIA.get(data.key);
-
-      const verify = (digest) =>
-        board("stored-bytes", data.digest, file.size, saved?.size ?? "", digest);
-
-      let state = verify("");
-
-      if (state === "hash") state = verify(await digestHex(saved.body));
-      else await saved?.body?.cancel?.();
-
-      if (state !== "verified") {
-        await env.MEDIA.delete(data.key);
-      }
-
-      return [state];
-    } catch {
-      // The retirement record covers abandoned bytes. Never set this header
-      // after attempting the SQL write: its outcome could be unknown.
-      return ["failed"];
-    }
-  }
+  let file;
 
   const effects = {
-    first: async (step) => [JSON.stringify((await sql(step).first()) ?? null), Date.now()],
-    run: async (step) => [(await sql(step).run()).meta.changes],
+    form: async ({ fields, characters }) => {
+      const form = await request.formData();
+      const text = [];
+      let files = 0;
+
+      for (const [key, value] of form) {
+        if (value instanceof File) files++;
+        else {
+          characters -= key.length + value.length;
+
+          if (text.length >= 2 * fields || characters < 0) return [null];
+          text.push(key, value);
+        }
+      }
+
+      file = form.get("file");
+
+      return [files, file instanceof File, crypto.randomUUID(), ...text];
+    },
+    first: async ({ query }) => [JSON.stringify((await bind(query).first()) ?? null), Date.now()],
+    run: async ({ query }) => [(await bind(query).run()).meta.changes],
     inspect: async () => {
       const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
 
-      return [file.type, file.size, bytes.toHex(), crypto.randomUUID(), crypto.randomUUID()];
+      return [file.type, file.size, bytes.toHex(), crypto.randomUUID()];
     },
-    hash: async ({ flow }) => {
-      if (flow.still && board.still(new Uint8Array(await file.arrayBuffer())) !== file.type)
+    classify: async () => [board.still(new Uint8Array(await file.arrayBuffer()))],
+    hash: async () => [await digestHex(file.stream())],
+    verify: async ({ key, size }) => {
+      const object = await env.MEDIA.get(key);
+
+      if (!object || (size !== null && object.size !== size)) {
+        await object?.body?.cancel?.();
+
         return [""];
+      }
 
-      return [await digestHex(file.stream())];
+      return [await digestHex(object.body)];
     },
-    verify: async ({ flow }) => {
-      const object = await env.MEDIA.get(flow.ticket.key);
+    store: async ({ key, options }) => {
+      await env.MEDIA.put(key, file.stream(), options);
 
-      return [object ? await digestHex(object.body) : "", crypto.randomUUID()];
+      return [null];
     },
-    store,
-    delete: async ({ flow }) => {
-      await env.MEDIA.delete(flow.key);
+    delete: async ({ key }) => {
+      await env.MEDIA.delete(key);
 
-      return ["ok"];
+      return [null];
+    },
+    fetch: async ({ key, read }) => {
+      const object = await env.MEDIA.get(key, read.partial ? { range: request.headers } : {});
+
+      return r2Response(object ?? {}, () => {
+        const metadata = object && {
+          size: object.size,
+          range: object.range,
+          mime: object.httpMetadata?.contentType,
+        };
+
+        return board.plan(
+          "storage-delivery",
+          JSON.stringify(read),
+          JSON.stringify(metadata ?? null),
+        );
+      });
+    },
+    preview: async ({ lookup, page, response }) => {
+      const [row, html] = await Promise.all([
+        lookup ? bind(lookup).first() : null,
+        page.shell ? env.ASSETS.fetch(new URL(page.shell, request.url).href) : null,
+      ]);
+
+      const meta = board("unfurl", JSON.stringify(page), JSON.stringify(row ?? null));
+
+      const body = html
+        ? (await html.text()).replace("<title>The Board</title>", () => meta)
+        : meta;
+
+      return new Response(body, response);
+    },
+    read: async ({ statements, payload, response, group }) => {
+      const batch = statements.map(bind);
+
+      const [posts, creators] =
+        batch.length > 1 ? await env.DB.batch(batch) : [await batch[0]?.all()];
+
+      const people = group
+        ? board.plan("search-people", JSON.stringify(creators.results))
+        : creators?.results;
+
+      return Response.json({ ...payload, rows: posts?.results ?? [], people }, response);
+    },
+    reply: ({ response }) => {
+      if (response.wake && env.OPTIMIZER && env.UPLOADS)
+        context.waitUntil(env.UPLOADS.send(response.wake));
+
+      return new Response(response.body, response);
     },
   };
 
-  while (command.effect) {
-    const facts = await effects[command.effect](command);
-    command = board.plan("write-event", JSON.stringify(command.flow), ...facts);
+  for (;;) {
+    const [[effect, step]] = Object.entries(command);
+
+    if (!step.next) return effects[effect](step);
+    let facts;
+
+    try {
+      facts = await effects[effect](step);
+    } catch (error) {
+      if (!step.failure) throw error;
+
+      return new Response(step.failure.body, step.failure);
+    }
+
+    command = board.plan("http-event", JSON.stringify(step.next), ...facts);
   }
-
-  if (command.wake && env.OPTIMIZER && env.UPLOADS)
-    context.waitUntil(env.UPLOADS.send(command.wake));
-
-  return new Response(command.body, command);
 }
 
 async function digestHex(body) {

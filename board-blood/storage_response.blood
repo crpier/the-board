@@ -123,3 +123,21 @@ test "missing, malformed, HEAD and unsatisfiable reads do not transfer the strea
     let outside=storage_delivery(args)
     assert outside.status==416 && !outside.body && outside.headers.get("Content-Range")?=="bytes */4"
 }
+
+@derive(std.Json)
+priv struct PutMetadata { priv contentType:str }
+
+@derive(std.Json)
+priv struct PutOptions { priv sha256:str, priv httpMetadata:PutMetadata }
+
+priv fn put_options(flow:WriteFlow) -> PutOptions {
+    PutOptions {sha256:flow.digest.clone(),httpMetadata:PutMetadata {contentType:flow.mime.clone()}}
+}
+
+// Retirement covers abandoned bytes even if immediate cleanup failed. This
+// header is safe only before attempting a commit, never on a D1 exception.
+priv fn uncommitted() -> HttpReply {
+    let response=HttpReply {status:502}
+    response.headers.insert("X-Board-Upload","uncommitted")
+    response
+}

@@ -313,28 +313,26 @@ test "write fields reject ambiguous audiences and ignore storage parameters" {
     assert match parse_fields("publish","owner",fields.view_of()) { .Ok(_)=>false, .Err(reason)=>reason=="400" }
 }
 
-priv fn receipt_state(args:Vec<str>) -> str {
-    // A resume request only queries an existing receipt for the same
-    // account and submission. A retransmission must also match its bytes.
-    if args.len()==3 && args[1]=="resume" {
-        return match args[2] {"deleted"=>"conflict","ready"=>"ready",_=>"processing"}
-    }
-    if args.len()!=4 || args[1]=="" || args[1]!=args[2] || args[3]=="deleted" {return "conflict"}
-    if args[3]=="ready" {"ready"} else {"processing"}
+// A resume request only queries an existing receipt for the same
+// account and submission. A retransmission must also match its bytes.
+priv fn receipt_state(row:SubmissionReceipt,retransmit:Option<str>) -> CommitOutcome {
+    if row.status=="deleted" {return .conflict}
+    if retransmit is .Some(hash) && (hash=="" || hash!=(row.digest ?? "")) {return .conflict}
+    if row.status=="ready" {.ready} else {.processing}
 }
 
 test "submission retries require matching bytes and a retained post" {
     assert valid_submission("draft_42-file") && valid_submission("")
     assert !valid_submission("bad key") && !valid_submission("no/slash")
-    let args: Vec<str> = std.json.decode(r#"["receipt-state","abc","abc","processing"]"#)?
-    assert receipt_state(args)=="processing"
-    args[3]="ready"
-    assert receipt_state(args)=="ready"
-    args[2]="different"
-    assert receipt_state(args)=="conflict"
-    args[2]="abc"
-    args[3]="deleted"
-    assert receipt_state(args)=="conflict"
+    let row=SubmissionReceipt {id:"item",status:"processing",digest:.Some("abc")}
+    assert receipt_state(row,.Some("abc")) is .processing
+    row.status="ready"
+    assert receipt_state(row,.Some("abc")) is .ready
+    assert receipt_state(row,.Some("different")) is .conflict
+    assert receipt_state(row,.None) is .ready
+    row.status="deleted"
+    assert receipt_state(row,.Some("abc")) is .conflict
+    assert receipt_state(row,.None) is .conflict
 }
 
 test "write plans preserve crop identity and only stage ordinary posts" {

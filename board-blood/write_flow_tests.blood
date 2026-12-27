@@ -1,0 +1,83 @@
+namespace board_blood
+
+// Exercise the serialized continuation boundary used by the Worker. Only
+// pass the facts a native operation would supply; never the previous query.
+priv fn resume_http(next:HttpNext,facts:Vec<str>) -> HttpPlan fails {std.json.Bad} {
+    let args:Vec<str> = ["http-event",std.json.encode(next)]
+    for fact in facts {args.push(fact.clone())}
+    std.json.decode(http_event(args)?)?
+}
+
+priv fn post_form(action:str) -> HttpNext fails {std.Malformed} {
+    let req=example_request("/api/$action")
+    req.viewer="owner"
+    req.method="POST"
+    req.optimized=true
+    req.length="100"
+    let .form {next,..}=route_request(req) else {fail std.Malformed {at:0}}
+    next
+}
+
+test "write preparation reports changed account before a missing upload" {
+    let form=post_form("publish")?
+    let fields:Vec<str> = ["0","false","uuid","expectedAccount","other","visibility","public"]
+    assert resume_http(form,fields)? is .reply {response:HttpReply {status:409,..}}
+    fields[3]="file"
+    assert resume_http(form,fields)? is .reply {response:HttpReply {status:400,..}}
+    fields[3]="expectedAccount"
+    fields[4]="owner"
+    assert resume_http(form,fields)? is .reply {response:HttpReply {status:400,..}}
+    fields[0]="1"
+    fields[1]="true"
+    assert resume_http(form,fields)? is .inspect {..}
+}
+
+test "a restore racing publication checks the winning receipt without waking a second job" {
+    let start=resume_http(post_form("resume-meme")?,["0","false","uuid","submission","item"])?
+    let .first {query:receipt,next}=start else {assert false;return}
+    let .first {next:lookup,..}=resume_http(next,["null"])? else {assert false;return}
+    let ticket=CreatorTicket {key:.Some("old"),digest:"abc",kind:"image",mime:"image/png",title:"",name:"",tags:"",visibility:"hidden"}
+    let .verify {key:"old",failure:.None,next:verify,..}=resume_http(lookup,[std.json.encode(ticket)])? else {assert false;return}
+    let .run {query:detach,next:race}=resume_http(verify,[""])? else {assert false;return}
+    assert (detach.bindings.get("key")? ?? "")=="old"
+    let .first {query:winner,next:check}=resume_http(race,["0"])? else {assert false;return}
+    assert winner.statement.sql==receipt.statement.sql
+    let reply=resume_http(check,[r#"{"id":"other","status":"processing","digest":null}"#])?
+    let .reply {response}=reply else {assert false;return}
+    assert response.status==200 && response.wake=="" && (response.body ?? "").contains("other")
+    assert resume_http(check,["null"])? is .reply {response:HttpReply {status:409,..}}
+}
+
+test "uncommitted failure replies stop at the storage boundary, never the SQL commit" {
+    let hash="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let form=post_form("publish")?
+    let start=resume_http(form,["1","true","post","visibility","public","key","spoof","id","spoof"])?
+    let .inspect {next:inspect}=start else {assert false;return}
+    let image=resume_http(inspect,["image/png","42","89504e470d0a1a0a0000000d","new"])?
+    let .classify {next:classify}=image else {assert false;return}
+    assert resume_http(classify,["image/jpeg"])? is .reply {response:HttpReply {status:400,..}}
+    let .hash {next:hashed}=resume_http(classify,["image/png"])? else {assert false;return}
+    let .run {query:retire,next:retired}=resume_http(hashed,[hash.clone()])? else {assert false;return}
+    assert (retire.bindings.get("key")? ?? "")=="memes/new"
+    let .store {options,next:saved,failure,..}=resume_http(retired,["1"])? else {assert false;return}
+    assert options.sha256==hash && options.httpMetadata.contentType=="image/png"
+    assert failure.status==502 && failure.headers.get("X-Board-Upload")?=="uncommitted"
+    let .verify {size:.Some(42),next:readback,..}=resume_http(saved,["null"])? else {assert false;return}
+    let .delete {failure:.Some(_),next:discard,..}=resume_http(readback,["corrupt"])? else {assert false;return}
+    assert resume_http(discard,["null"])? is .reply {response:HttpReply {status:502,..}}
+    let .run {query:commit,next:result}=resume_http(readback,[hash])? else {assert false;return}
+    assert commit.bindings.get("submission")?.is_none()
+    assert (commit.bindings.get("id")? ?? "")=="post" && !commit.bindings.contains("viewer")
+    assert resume_http(result,["1"])? is .reply {response:HttpReply {status:200,wake:"upload",..}}
+    let .delete {failure:.None,next:lost,..}=resume_http(result,["0"])? else {assert false;return}
+    assert resume_http(lost,["null"])? is .reply {response:HttpReply {status:409,..}}
+}
+
+test "quota refusal binds the edit bucket and cannot reach a write" {
+    let start=resume_http(post_form("correct")?,["0","false","uuid","id","post","operation","spoof"])?
+    let .first {next:reserve,..}=start else {assert false;return}
+    let .first {query,next:retry}=resume_http(reserve,["null"])? else {assert false;return}
+    assert (query.bindings.get("operation")? ?? "")=="edit"
+    let .reply {response}=resume_http(retry,[r#"{"retry":2001}"#,"1000"])? else {assert false;return}
+    assert response.status==429 && response.headers.get("Retry-After")?=="2"
+}

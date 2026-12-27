@@ -48,30 +48,20 @@ priv fn media_lookup(req:HttpRequest,action:str,encoded:str) -> HttpPlan {
         if req.versions.len()!=1 || req.versions[0].is_empty() {return .reply {response:HttpReply {status:404}}}
         access.revision=.Some(req.versions[0].clone())
     }
-    return .media {lookup:resource_lookup(action,key),access}
+    return .first {query:resource_lookup(action,key),next:.media(access)}
 }
 
 @derive(std.Json)
 priv struct MediaRow { priv media_key:str, priv revision:Option<u64> }
 
-@derive(std.Json)
-priv enum StoragePlan {
-    reply {response:HttpReply},
-    fetch {key:str,read:MediaRead},
-}
-
 // Storage always uses the authorized D1 result, never the URL directly.
-priv fn media_read(access:MediaAccess,row:Option<MediaRow>) -> StoragePlan {
+priv fn media_read(access:MediaAccess,row:Option<MediaRow>) -> HttpPlan {
     let .Some(post)=row else {return .reply {response:HttpReply {status:404}}}
     if access.revision is .Some(version) {
         let .Some(revision)=post.revision else {return .reply {response:HttpReply {status:404}}}
         if version!="$revision" {return .reply {response:HttpReply {status:404}}}
     }
     return .fetch {key:post.media_key.clone(),read:access.read.clone()}
-}
-
-priv fn storage_plan(args:Vec<str>) -> str fails {std.json.Bad} {
-    std.json.encode(media_read(std.json.decode(args[1])?,std.json.decode(args[2])?))
 }
 
 @derive(Copy)

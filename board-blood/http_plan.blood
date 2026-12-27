@@ -24,27 +24,57 @@ priv struct HttpReply {
     priv status:u64,
     priv headers:Map<str,str> = Map.new(),
     priv body:Option<str> = .None,
+    @std.Json(omit_empty)
+    priv wake:str="",
+}
+
+// Only the continuation comes back through Wasm. In particular neither SQL
+// nor large read results are part of the state needed to resume a request.
+@derive(std.Json)
+priv enum HttpNext {
+    form {plan:WritePlan,viewer:str},
+    media(MediaAccess),
+    write(WriteFlow),
 }
 
 @derive(std.Json)
 priv enum HttpPlan {
     reply {response:HttpReply},
-    media {lookup:ResourceLookup,access:MediaAccess},
-    preview {response:HttpReply,lookup:Option<ResourceLookup>,page:PreviewPage},
-    read {response:HttpReply,payload:ReadPayload,params:ReadPlan,statements:Vec<StatementPlan>,group:bool},
-    write {plan:WritePlan,invalid:HttpReply},
+    first {query:HttpQuery,next:HttpNext},
+    fetch {key:str,read:MediaRead},
+    preview {response:HttpReply,lookup:Option<HttpQuery>,page:PreviewPage},
+    read {response:HttpReply,payload:ReadPayload,statements:Vec<HttpQuery>,group:bool},
+    form {next:HttpNext,fields:u64,characters:u64,failure:HttpReply},
+    inspect {next:HttpNext},
+    classify {next:HttpNext},
+    hash {next:HttpNext},
+    verify {next:HttpNext,key:str,size:Option<u64>,failure:Option<HttpReply>},
+    store {next:HttpNext,key:str,options:PutOptions,failure:HttpReply},
+    delete {next:HttpNext,key:str,failure:Option<HttpReply>},
+    run {query:HttpQuery,next:HttpNext},
+}
+
+priv fn http_event(args:Vec<str>) -> str fails {std.json.Bad} {
+    if args.len()<3 {return "invalid"}
+    let next:HttpNext=std.json.decode(args[1])?
+    let plan=match next {
+        .form {plan,viewer}=>prepare_write(move plan,viewer,args),
+        .media(access)=>media_read(access,std.json.decode(args[2])?),
+        .write(flow)=>write_event(move flow,args),
+    }
+    std.json.encode(plan)
 }
 
 @derive(std.Json)
-priv struct ResourceLookup {
+priv struct HttpQuery {
     priv statement:blood_web.D1Template,
-    priv bindings:Map<str,str>,
+    priv bindings:Map<str,Option<str>> = Map.new(),
 }
 
-priv fn resource_lookup(action:str,value:str) -> ResourceLookup {
-    let bindings:Map<str,str> = Map.new()
-    bindings.insert(if action=="media" {"key"} else {"id"},value.clone())
-    ResourceLookup {statement:blood_web.d1_template(query(action)),bindings}
+priv fn resource_lookup(action:str,value:str) -> HttpQuery {
+    let lookup=HttpQuery {statement:blood_web.d1_template(query(action))}
+    lookup.bindings.insert(if action=="media" {"key"} else {"id"},.Some(value.clone()))
+    lookup
 }
 
 @derive(std.Json)
@@ -66,7 +96,7 @@ priv fn preview_response(req:HttpRequest,id:str) -> HttpPlan {
     let origin=if legacy {req.app.clone()} else {req.origin.clone()}
     let page=PreviewPage {id:id.clone(),origin}
     if !legacy {page.shell=.Some("/")}
-    let lookup:Option<ResourceLookup> = if id!="" {.Some(resource_lookup("unfurl",id))} else {.None}
+    let lookup:Option<HttpQuery> = if id!="" {.Some(resource_lookup("unfurl",id))} else {.None}
     return .preview {response,lookup,page}
 }
 
@@ -107,6 +137,27 @@ priv struct ReadPayload {
     priv error:str="",
 }
 
+priv fn read_query(move plan:StatementPlan,params:ReadPlan) -> HttpQuery {
+    let statement=blood_web.D1Template {sql:plan.sql,slots:plan.slots}
+    let read=HttpQuery {statement}
+    for key in read.statement.slots {
+        if read.bindings.contains(key) {continue}
+        let value=match key {
+            "cursor"=>params.cursor.clone(),
+            "id"=>params.id.clone(),
+            "q"=>params.q.clone(),
+            "names"=>plan.names.clone(),
+            "terms"=>plan.terms.clone(),
+            "format_filter"=>plan.format_filter.clone(),
+            // Only the native adapter can bind viewer, clock and the
+            // precomputed Unicode boundary table. Unknown slots fail there.
+            _=>continue,
+        }
+        read.bindings.insert(key.clone(),.Some(value))
+    }
+    read
+}
+
 priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> HttpPlan {
     let params=read_parameters(action,request.params)
     let payload=ReadPayload {viewer:request.viewer.clone(),admin:request.admin}
@@ -114,7 +165,7 @@ priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> HttpPlan {
     let response=HttpReply {status:200}
     response.headers.insert("Cache-Control","private, no-store")
     response.headers.insert("Content-Type","application/json")
-    let statements:Vec<StatementPlan> = []
+    let statements:Vec<HttpQuery> = []
     if lookup {
         for key in [action.clone(),params.secondary.clone()] {
             if key=="" {continue}
@@ -125,12 +176,12 @@ priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> HttpPlan {
                     response.body=.Some(std.json.encode(payload))
                     return .reply {response}
                 },
-                .Ok(statement)=>statements.push(statement),
+                .Ok(statement)=>statements.push(read_query(move statement,params)),
             }
         }
     }
     let group=params.secondary=="people"
-    return .read {response,payload,params,statements,group}
+    return .read {response,payload,statements,group}
 }
 
 priv fn route_request(req:HttpRequest) -> HttpPlan {
@@ -148,7 +199,8 @@ priv fn route_request(req:HttpRequest) -> HttpPlan {
         .read=>api_read(req,action,true),
         .write(policy)=>{
             let plan=write_plan(action,policy,req.optimized,req.length) ?? return .reply {response:HttpReply {status:413}}
-            return .write {plan,invalid:HttpReply {status:400}}
+            return .form {fields:plan.fields,characters:plan.characters,failure:HttpReply {status:400},
+                next:.form {plan,viewer:req.viewer.clone()}}
         },
     }
 }
@@ -166,7 +218,7 @@ priv fn example_request(path:str) -> HttpRequest {
 test "HTTP plans gate writes and fully validate search before requesting D1" {
     let req=example_request("/api/search")
     let .read {group,statements,..}=route_request(req) else {assert false;return}
-    assert group && statements.len()==2 && statements[1].action=="people"
+    assert group && statements.len()==2 && statements[1].bindings.contains("names")
     req.params.q="bad:field"
     let .reply {response:bad}=route_request(req) else {assert false;return}
     let error:ReadPayload=std.json.decode(bad.body ?? "")?
@@ -180,18 +232,18 @@ test "HTTP plans gate writes and fully validate search before requesting D1" {
 
 test "HTTP media routes decode keys once and authorize exact post revisions before storage" {
     let req=example_request("/media/post/%2B+%252F")
-    let .media {lookup:legacy,..}=route_request(req) else {assert false;return}
-    assert legacy.bindings.get("key")?=="post/++%2F"
+    let .first {query:legacy,..}=route_request(req) else {assert false;return}
+    assert (legacy.bindings.get("key")? ?? "")=="post/++%2F"
     req.versions=["0"]
     req.range="bytes=0-9"
-    let .media {lookup,access}=route_request(req) else {assert false;return}
-    assert lookup.bindings.get("id")?=="++%2F" && access.read is .partial {..}
+    let .first {query:lookup,next:.media(access)}=route_request(req) else {assert false;return}
+    assert (lookup.bindings.get("id")? ?? "")=="++%2F" && access.read is .partial {..}
     let row=MediaRow {media_key:"approved",revision:.Some(0)}
     assert media_read(access,.Some(row.clone())) is .fetch {key:"approved",..}
     row.revision=.Some(1)
     assert media_read(access,.Some(row)) is .reply {response:HttpReply {status:404,..}}
     req.method="HEAD"
-    assert route_request(req) is .media {access:MediaAccess {read:.head,..},..}
+    assert route_request(req) is .first {next:.media(MediaAccess {read:.head,..}),..}
     req.versions=["0","0"]
     assert route_request(req) is .reply {response:HttpReply {status:404,..}}
     req.path="/source/%ff"

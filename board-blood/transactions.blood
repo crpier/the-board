@@ -1,6 +1,6 @@
 namespace board_blood
 
-// Both R2 writes and offline inventory checks verify the exact object.
+// Offline inventory checks verify the exact object.
 // The host can skip hashing a missing or truncated response.
 priv fn stored_bytes(args:Vec<str>) -> str {
     if args.len()!=5 || !valid_hash(args[1]) || args[2]!=args[3] ||
@@ -23,24 +23,28 @@ test "verification requires both byte count and the expected digest" {
 
 // A repeat transfer must match the ticket before we touch storage. A failed
 // read never reaches the verification step and leaves the ticket intact.
-priv fn staged_object(resume:bool,expected:str,incoming:str,actual:str) -> str {
-    if !resume && expected!="" && expected!=incoming {return "conflict"}
-    if actual=="absent" {return if resume {"missing"} else {"continue"}}
-    if expected=="" {return "conflict"}
-    if actual=="read" {return "read"}
-    if actual!=expected {return "detach"}
-    if resume {"resume"} else {"staged"}
+priv enum TicketBytes { absent, unread, checked(str) }
+@derive(Copy)
+priv enum TicketDecision { verify, detach, restore, fresh, finish(CommitOutcome) }
+
+priv fn staged_object(resume:bool,expected:str,incoming:str,bytes:TicketBytes) -> TicketDecision {
+    if !resume && expected!="" && expected!=incoming {return .finish(.conflict)}
+    if bytes is .absent {return if resume {.finish(.missing)} else {.fresh}}
+    if expected=="" {return .finish(.conflict)}
+    let .checked(actual)=bytes else {return .verify}
+    if actual!=expected {return .detach}
+    if resume {.restore} else {.finish(.staged)}
 }
 
 test "creator retries verify the existing object before reserving another transfer" {
-    assert staged_object(false,"abc","different","read")=="conflict"
-    assert staged_object(false,"abc","abc","read")=="read"
-    assert staged_object(false,"abc","abc","abc")=="staged"
-    assert staged_object(true,"abc","","abc")=="resume"
-    assert staged_object(true,"abc","","")=="detach"
-    assert staged_object(true,"abc","","absent")=="missing"
-    assert staged_object(false,"abc","abc","absent")=="continue"
-    assert staged_object(false,"abc","different","absent")=="conflict"
+    assert staged_object(false,"abc","different",.unread) is .finish(.conflict)
+    assert staged_object(false,"abc","abc",.unread) is .verify
+    assert staged_object(false,"abc","abc",.checked("abc")) is .finish(.staged)
+    assert staged_object(true,"abc","",.checked("abc")) is .restore
+    assert staged_object(true,"abc","",.checked("")) is .detach
+    assert staged_object(true,"abc","",.absent) is .finish(.missing)
+    assert staged_object(false,"abc","abc",.absent) is .fresh
+    assert staged_object(false,"abc","different",.absent) is .finish(.conflict)
 }
 
 @derive(std.Json)
@@ -63,16 +67,18 @@ test "quota retries round up and stay positive across a window boundary" {
 // Each operation either continues to the next step or returns a response.
 @derive(Copy,std.Json)
 priv enum WriteStep {
-    inspect, hash, accepted, receipt, restore, reuse, verify, detach,
-    reserve, retry, retire, store, commit, delete, crop_receipt,
+    inspect, classify, hash, accepted, receipt, restore, reuse, verify, detach,
+    reserve, retry, retire, store, readback, discard, commit, delete, crop_receipt,
 }
+
+@derive(Copy,std.Json)
+priv enum CommitOutcome { submission, staged, missing, accepted, ready, processing, expired, conflict }
 
 @derive(std.Json)
 priv struct Transaction {
     priv steps: Vec<WriteStep>,
     priv conflict: Vec<WriteStep>,
-    priv success: str,
-    priv wake: str,
+    priv success: CommitOutcome,
     priv sql: str,
 }
 
@@ -123,6 +129,7 @@ priv fn plan_transaction(plan:WritePlan,creator:bool,resume:bool,submitted:bool)
     if plan.upload {
         steps.push(.retire)
         steps.push(.store)
+        steps.push(.readback)
         // Only a new, unreferenced object can be dropped on a lost race.
         // Staged creator objects remain covered by delayed retirement.
         if !creator {conflict.push(.delete)}
@@ -131,36 +138,20 @@ priv fn plan_transaction(plan:WritePlan,creator:bool,resume:bool,submitted:bool)
     if plan.sql=="crop" {conflict.push(.crop_receipt)}
     if receipt {conflict.push(.receipt)}
     if creator {conflict.push(.reuse)}
-    let success=if creator {"staged"} else if plan.sql=="crop-upload" {"submission"}
-        else if plan.processing {"processing"} else {"ready"}
+    let success:CommitOutcome=if creator {.staged} else if plan.sql=="crop-upload" {.submission}
+        else if plan.processing {.processing} else {.ready}
     let sql=if creator {"creator-store"} else if resume {"resume-${plan.sql}"} else {plan.sql.clone()}
-    // D1 is the durable queue; only wake the optimizer after a successful commit.
-    let wake=if success=="processing" {"upload"} else {""}
-    .Some(Transaction {steps,conflict,success,sql,wake})
-}
-
-priv fn transaction_result(state:str,post:str,uuid:str) -> str {
-    let id=std.json.encode(post)
-    match state {
-        "submission"=>"{\"submission\":${std.json.encode(uuid)}}",
-        "staged"=>"{\"staged\":true}",
-        "missing"=>"{\"missing\":true}",
-        "accepted"=>"{\"id\":$id}",
-        "ready"=>"{\"id\":$id,\"processing\":false}",
-        "processing"=>"{\"id\":$id,\"processing\":true}",
-        "expired"=>"410",
-        _=>"409",
-    }
+    .Some(Transaction {steps,conflict,success,sql})
 }
 
 test "creator staging and resumption never delete a referenced object" {
     let upload=write_plan("template",.template,true,"100") ?? fail std.Malformed {at:0}
     let stage:Transaction=plan_transaction(upload,true,false,true) ?? fail std.Malformed {at:0}
-    assert std.json.encode(stage.steps)==r#"["inspect","hash","receipt","reuse","reserve","retire","store","commit"]"#
-    assert stage.sql=="creator-store" && stage.success=="staged"
+    assert std.json.encode(stage.steps)==r#"["inspect","hash","receipt","reuse","reserve","retire","store","readback","commit"]"#
+    assert stage.sql=="creator-store" && stage.success is .staged
     assert std.json.encode(stage.conflict)==r#"["receipt","reuse"]"#
     let retry=write_plan("resume-template",.resume,true,"100") ?? fail std.Malformed {at:0}
     let resume:Transaction=plan_transaction(retry,false,true,true) ?? fail std.Malformed {at:0}
     assert std.json.encode(resume.steps)==r#"["accepted","restore","commit"]"#
-    assert resume.sql=="resume-template" && resume.success=="ready"
+    assert resume.sql=="resume-template" && resume.success is .ready
 }
