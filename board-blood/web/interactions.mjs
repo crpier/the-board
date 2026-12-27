@@ -1,14 +1,7 @@
 import { applyControls, focusTarget } from "../platform/dom.mjs";
 import { bindCommands, runEffects } from "../platform/effects.mjs";
 import { modalChoice } from "../platform/modal.mjs";
-import {
-  cardAt,
-  cardPlace,
-  animateDisclosure,
-  stepMotion,
-  dragCard,
-  releaseCard,
-} from "./motion.mjs";
+import { cardAt, cardPlace, stepMotion, dragCard, releaseCard } from "./motion.mjs";
 import { cancelStep, discovering, nextPost } from "./navigation.mjs";
 import { preference } from "./preferences.mjs";
 import { attachPlayer } from "./video.mjs";
@@ -252,35 +245,35 @@ export function browse(app, board, route, routeBusy) {
     const feedback = cards[0].querySelector(".media-status");
     const retry = feedback.querySelector("button");
 
-    function update(event) {
-      const plan = board.plan(
-        "media-feedback",
-        event,
-        cards[0].dataset.kind,
-        media.complete,
-        media.naturalWidth,
-        !feedback.hidden && retry.hidden,
-        matchMedia("(prefers-reduced-motion: reduce)").matches,
-      );
+    const nodes = { status: feedback, label: feedback.querySelector("span"), retry };
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-      applyControls(
-        { status: feedback, label: feedback.querySelector("span"), retry },
-        plan.controls,
-      );
+    function update({ type }) {
+      const picture = {
+        event: type,
+        kind: first.kind,
+        complete: media.complete,
+        width: media.naturalWidth,
+        hidden: feedback.hidden,
+        retryHidden: retry.hidden,
+        reduced: reduced.matches,
+      };
 
-      if (plan.reload === "image") media.setAttribute("src", media.src);
+      const plan = board.plan("media-feedback", JSON.stringify({ Picture: picture }));
+
+      applyControls(nodes, plan.controls);
+
+      if (plan.reload) media.setAttribute("src", media.src);
 
       if (plan.fade) media.animate(plan.fade.frames, plan.fade.options);
     }
 
-    const observe = () => update("observe");
-    media.addEventListener("load", () => update("load"), { signal });
-    media.addEventListener("error", observe, { signal });
-    retry.onclick = () => update("retry");
-    observe();
+    media.addEventListener("load", update, { signal });
+    media.addEventListener("error", update, { signal });
+    retry.onclick = () => update({ type: "retry" });
+    update({ type: "observe" });
   }
 
-  const videos = [...app.querySelectorAll("article[data-post] video")];
   let playback;
   let blockedClick;
   const random = app.querySelector('a[href="/random"]');
@@ -301,55 +294,52 @@ export function browse(app, board, route, routeBusy) {
   const header = app.querySelector("nav");
   const mobile = matchMedia("(max-width:639px)");
   const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-  let openMenu;
 
-  function attachCard(card) {
-    const gif = card.querySelector(".gif");
+  const attachMedia = bindCommands({
+    Video: ({ selector }, { card, index }) => attachVideo(card.querySelector(selector), index),
+    Gif: ({ selector }, { card }) => installGif(board, card.querySelector(selector), signal),
+  });
 
-    if (gif) installGif(board, gif, signal);
+  function attachCard(card, index) {
     const time = card.querySelector("time");
     const created = new Date(Number(time.dataset.ms));
+    const plan = board.plan("card-attach", Date.now(), time.dataset.ms, card.dataset.kind);
     time.dateTime = created.toISOString();
     time.title = date.format(created);
-    time.textContent = board("post-age", Math.max(0, Date.now() - created.getTime()));
+    time.textContent = plan.age;
     labelCard(board, card);
-    const menu = card.querySelector(".commands");
+
+    if (plan.media) attachMedia(plan.media, { card, index });
+
     const trigger = card.querySelector(".overflow");
 
     if (!trigger) return;
+    const menu = card.querySelector(".commands");
+    trigger.popoverTargetElement = menu;
 
     function positionMenu() {
-      const box = trigger.getBoundingClientRect();
-
-      const right = innerWidth - box.right;
-      Object.assign(menu.style, board.plan("action-menu", box.top, box.bottom, right, innerHeight));
+      const { top, bottom, right } = trigger.getBoundingClientRect();
+      const anchor = { top, bottom, right, width: innerWidth, height: innerHeight };
+      Object.assign(menu.style, board.plan("action-menu", JSON.stringify(anchor)));
     }
 
-    animateDisclosure(menu);
-    trigger.popoverTargetElement = menu;
-    menu.onbeforetoggle = (event) => {
-      if (event.newState === "open") {
-        openMenu = positionMenu;
+    menu.onbeforetoggle = ({ newState }) => {
+      if (newState === "open") {
         positionMenu();
-      } else if (openMenu === positionMenu) openMenu = null;
+        window.addEventListener("resize", positionMenu, { signal });
+        window.addEventListener("scroll", positionMenu, { passive: true, signal });
+      } else {
+        window.removeEventListener("resize", positionMenu);
+        window.removeEventListener("scroll", positionMenu);
+      }
     };
 
-    menu.onclick = (event) => {
-      if (
-        menu.matches(":popover-open") &&
-        event.target.closest("button,a") &&
-        !event.target.closest("[data-report]")
-      )
-        menu.hidePopover();
+    menu.onclick = ({ target }) => {
+      if (target.closest(plan.dismiss)) menu.hidePopover();
     };
   }
 
   mobile.addEventListener("change", () => header.classList.remove("away"), { signal });
-  const reposition = () => openMenu?.();
-  window.addEventListener("resize", reposition, { signal });
-  window.addEventListener("scroll", reposition, { passive: true, signal });
-
-  for (const card of cards) attachCard(card);
 
   app.querySelector("#shortcuts").onclick = () => {
     document.body.insertAdjacentHTML("beforeend", board("shortcuts", ""));
@@ -358,77 +348,76 @@ export function browse(app, board, route, routeBusy) {
     dialog.showModal();
   };
 
-  function playEvent(event, video, attempt = "", measurements = []) {
-    if (signal.aborted || !videos.length) return;
-
-    const plan = board.plan(
-      "playback",
-      event,
-      JSON.stringify(playback) ?? "",
-      videos.indexOf(video),
-      video?.paused,
-      video?.muted,
-      preference("audio") ?? "",
-      attempt,
-      ...measurements,
-    );
-
-    playback = plan.state;
-
-    if (plan.select) send({ Playing: { index: indexOfCard(video) } });
-    videos[plan.pause]?.pause();
-
-    if (event !== "depart") controls[plan.pause]?.playback();
-    const next = videos[playback.owner];
-
-    if (!next || plan.action === "keep") return;
-
-    if (plan.action !== "play") next.muted = plan.action === "muted";
-    const ticket = playback.attempt;
-    next.play().catch((error) => {
-      // pause() may reject the promise before its queued pause event.
-      if (error?.name === "AbortError") return;
-
-      if (plan.action === "audible" && !next.error) playEvent("rejected", next, ticket);
-    });
-    // Native play/pause events can lag a rapid keyboard handoff by a frame.
-    controls[playback.owner].playback();
-  }
-
-  function autoplay(event, target = null) {
-    if (!videos.length) return;
-    const measurements = [String(innerWidth), String(innerHeight)];
-
-    for (const video of videos) {
-      const { left, top, right, bottom } = video.closest(".player").getBoundingClientRect();
-      measurements.push(String(left), String(top), String(right), String(bottom));
-    }
-
-    playEvent(event, target, "", measurements);
-  }
-
+  // Card indices are append-only for the lifetime of this mount.
+  const players = new Map();
   const observer = new IntersectionObserver(() => autoplay("observe"), { threshold: [0, 0.6, 1] });
   window.addEventListener("resize", () => autoplay("observe"), { signal });
 
-  const controls = [];
+  const applyPlayback = bindCommands({
+    Select: ({ index }) => send({ Playing: { index } }),
+    Pause: ({ index }) => players.get(index).video.pause(),
+    Refresh: ({ index }) => players.get(index).controls.playback(),
+    Play({ index, muted, fallback }) {
+      const { video } = players.get(index);
 
-  function shareSound(plan) {
-    preference("video-volume", plan.level);
+      if (muted != null) video.muted = muted;
+      video.play().catch((error) => {
+        if (fallback == null) return;
+        const { paused, muted } = video;
 
-    for (const player of controls) player.setSound(plan);
+        const failure = {
+          index,
+          attempt: fallback,
+          paused,
+          muted,
+          failed: !!video.error,
+          error: error?.name ?? "",
+        };
+
+        playEvent({ Rejected: failure });
+      });
+    },
+  });
+
+  function playEvent(event) {
+    if (signal.aborted || !players.size) return;
+    const plan = board.plan("playback", JSON.stringify(playback) ?? "", JSON.stringify(event));
+    playback = plan.state;
+
+    for (const effect of plan.effects) applyPlayback(effect);
   }
 
-  function attachVideo(video) {
-    observer.observe(video.closest(".player"));
+  function autoplay(reason, index = -1) {
+    if (!players.size) return;
+    const bounds = [];
 
-    const player = attachPlayer(board, video, signal, () => playEvent("toggle", video), shareSound);
+    for (const [card, { frame }] of players) {
+      const { left, top, right, bottom } = frame.getBoundingClientRect();
+      bounds.push({ index: card, left, top, right, bottom });
+    }
 
-    controls.push(player);
-    video.addEventListener("play", () => playEvent("playing", video), { signal });
-    video.addEventListener("pause", () => playEvent("paused", video), { signal });
+    const viewport = { width: innerWidth, height: innerHeight };
+    const audio = preference("audio") ?? "";
+    playEvent({ Layout: { reason, index, ...viewport, players: bounds, audio } });
   }
 
-  for (const video of videos) attachVideo(video);
+  function shareSound(change) {
+    preference("video-volume", change.level);
+
+    for (const { controls } of players.values()) controls.setSound(change);
+  }
+
+  function attachVideo(video, index) {
+    const frame = video.closest(".player");
+    observer.observe(frame);
+    const report = (event) => () => playEvent({ [event]: { index, paused: video.paused } });
+    const controls = attachPlayer(board, video, signal, report("Toggle"), shareSound);
+    players.set(index, { video, controls, frame });
+    video.addEventListener("play", report("Playing"), { signal });
+    video.addEventListener("pause", report("Paused"), { signal });
+  }
+
+  cards.forEach(attachCard);
 
   const arrows = app.querySelectorAll("[data-step]");
   const move = stepMotion(cards, signal);
@@ -463,7 +452,7 @@ export function browse(app, board, route, routeBusy) {
     },
     Header: ({ hidden }) => header.classList.toggle("away", hidden),
     Restore: ({ y }) => scrollTo(0, y),
-    Autoplay: ({ reason, index }) => autoplay(reason, cards[index]?.querySelector("video")),
+    Autoplay: ({ reason, index }) => autoplay(reason, index),
     Focus: ({ index }) => focusTarget(title(index)),
     Move({ index, inset, gesture }) {
       move(cards[index], header.offsetHeight + inset, gesture);
@@ -537,7 +526,7 @@ export function browse(app, board, route, routeBusy) {
       const { target } = event;
 
       const editing = Boolean(target.closest(mount.editing) || target.isContentEditable);
-      const active = videos[playback?.owner];
+      const active = players.get(playback?.owner)?.video;
 
       const input = {
         key: editing ? "" : event.key,
@@ -559,7 +548,7 @@ export function browse(app, board, route, routeBusy) {
           Key: {
             input,
             focused: indexOfCard(document.activeElement),
-            playing: active && !active.paused ? indexOfCard(active) : -1,
+            playing: active && !active.paused ? playback.owner : -1,
           },
         },
         event,
@@ -619,13 +608,7 @@ export function browse(app, board, route, routeBusy) {
     for (const card of nodes) {
       if (!card.matches("article[data-post]")) continue;
       cards.push(card);
-      attachCard(card);
-      const video = card.querySelector("video");
-
-      if (video) {
-        videos.push(video);
-        attachVideo(video);
-      }
+      attachCard(card, cards.length - 1);
     }
 
     send({ Append: collection() });
@@ -633,7 +616,7 @@ export function browse(app, board, route, routeBusy) {
 
   function release() {
     cancelStep();
-    playEvent("depart");
+    playEvent("Depart");
     controller.abort();
     cancelAnimationFrame(frame);
     observer.disconnect();

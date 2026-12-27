@@ -7,111 +7,156 @@ priv fn post_media(id:str,revision:u64) -> str {
     "/media/post/$id?v=$revision"
 }
 
+@derive(Copy,std.Json,std.Eq)
+priv enum PostMedia { image, gif, video }
+
+priv fn post_media_kind(raw:str) -> Option<PostMedia> {
+    match raw {"video"=>.Some(.video),"gif"=>.Some(.gif),"image"=>.Some(.image),_=>.None}
+}
+
+// Bind only the controls rendered by card_media. The popover remains native:
+// a report submit must keep its draft and validation feedback visible.
+@derive(std.Json)
+priv enum MediaBinding { Video {selector:str}, Gif {selector:str} }
+
+@derive(std.Json)
+priv struct CardAttachment {
+    priv age:str,
+    priv media:Option<MediaBinding>,
+    priv dismiss:str=".commands:popover-open :is(button,a):not([data-report] *)",
+}
+
+priv fn card_attachment(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let now=std.num.parse_u64(args[1]) ?? 0
+    let created=std.num.parse_u64(args[2]) ?? now
+    let age=post_age(if created<now {now-created} else {0})
+    let media:Option<MediaBinding> = match post_media_kind(args[3]) {
+        .Some(.video)=>.Some(.Video {selector:"video"}),
+        .Some(.gif)=>.Some(.Gif {selector:".gif"}),
+        .Some(.image) | .None=>.None,
+    }
+    std.json.encode(CardAttachment {age,media})
+}
+
+test "future posts mount as now and gifs never install a video transport" {
+    let gif:CardAttachment=std.json.decode(card_attachment(["card-attach","120000","120001","gif"]))?
+    assert gif.age=="now" && gif.media is .Some(.Gif {..})
+    let video:CardAttachment=std.json.decode(card_attachment(["card-attach","120000","60000","video"]))?
+    assert video.age=="1m ago" && video.media is .Some(.Video {..})
+}
+
 @derive(std.Json)
 priv struct Preload { priv video:bool, priv source:str }
 
 // A speculative read must never construct a URL for a missing revision,
 // a repeated post, or a candidate the renderer does not understand.
-priv fn preload(args:Vec<str>) -> str {
-    if args.len()!=5 || args[2]=="" || args[2]==args[1] || !valid_submission(args[2]) {return "skip"}
-    let video=args[3]=="video"
-    if !video && args[3]!="gif" && args[3]!="image" {return "skip"}
-    let revision=std.num.parse_u64(args[4]) ?? return "skip"
-    std.json.encode(Preload {video,source:post_media(args[2],revision)})
+priv fn preload_candidate(current:str,id:str,kind:PostMedia,revision:u64) -> Option<Preload> {
+    if id==current || id=="" || !valid_submission(id) {return .None}
+    .Some(Preload {video:kind==.video,source:post_media(id,revision)})
 }
+
+priv fn preload(args:Vec<str>) -> str {
+    if args.len()!=5 {return "skip"}
+    let .Some(kind)=post_media_kind(args[3]) else {return "skip"}
+    let revision=std.num.parse_u64(args[4]) ?? return "skip"
+    let .Some(plan)=preload_candidate(args[1],args[2],kind,revision) else {return "skip"}
+    std.json.encode(plan)
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum MediaEvent { observe, load, error, retry, waiting, fullscreen }
+
+@derive(Copy,std.Json)
+priv enum MediaSample {
+    Picture {event:MediaEvent,kind:PostMedia,complete:bool,width:u64,hidden:bool,retryHidden:bool,reduced:bool},
+    Video {event:MediaEvent,ready:u64,failed:bool},
+}
+
+@derive(Copy,std.Eq)
+priv enum FrameStatus { Pending, Ready, Failed, Buffering }
 
 @derive(std.Json)
-priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str, priv fade:Option<CardMotion>, priv dismiss:u64, priv controls:Vec<blood_web.Control<MediaNode>> = [] }
+priv struct MediaFeedback {
+    priv message:str="Loading media…",
+    priv reload:bool=false,
+    priv fade:Option<CardMotion> = .None,
+    priv dismiss:u64=0,
+    priv controls:Vec<blood_web.Control<MediaNode>> = [],
+}
 
 priv fn media_feedback(args:Vec<str>) -> str {
-    if args.len()!=5 && args.len()!=7 {return "invalid"}
-    let video=args[2]=="video"
-    let fade=args.len()==7 && args[1]=="load" && args[2]=="image" && args[5]=="true" && args[6]=="false"
-    if video {return std.json.encode(video_feedback(args[1],std.num.parse_u64(args[3]) ?? 0,args[4]=="true"))}
-    let complete=args[3]=="true"
-    std.json.encode(media_status(args[1],MediaState {video:false,fade,ready:complete,failed:complete && args[4]=="0"}))
-}
-
-@derive(Copy)
-priv struct MediaState {
-    priv video:bool, priv ready:bool, priv failed:bool, priv buffering:bool=false, priv fade:bool=false,
-}
-
-priv fn video_feedback(event:str,ready:u64,failed:bool) -> MediaFeedback {
-    media_status(event,MediaState {video:true,ready:ready>=2,failed,buffering:ready==2 && !failed})
-}
-
-priv fn media_status(event:str,state:MediaState) -> MediaFeedback {
-    let video=state.video
-    let plan=MediaFeedback {message:"Loading media…",retry:false,reload:"",fade:.None,dismiss:0}
-    if state.fade {
-        let frames:Map<str,Vec<str>> = Map.new()
-        frames.insert("opacity",["0.42","1"])
-        plan.fade=.Some(CardMotion {index:0,frames,options:MotionOptions {duration:125,easing:"ease-out"}})
+    if args.len()!=2 {return "invalid"}
+    let sample:MediaSample=std.json.decode(args[1]) ?? return "invalid"
+    let plan=match sample {
+        .Video {event,ready,failed}=>video_feedback(event,ready,failed),
+        .Picture {event,kind,complete,width,hidden,retryHidden,reduced}=>{
+            let status:FrameStatus=if !complete {.Pending} else if width==0 {.Failed} else {.Ready}
+            let plan=media_status(event,kind,status)
+            if event==.load && kind==.image && !hidden && retryHidden && !reduced {
+                let frames:Map<str,Vec<str>> = Map.new()
+                frames.insert("opacity",["0.42","1"])
+                plan.fade=.Some(CardMotion {index:0,frames,options:MotionOptions {duration:125,easing:"ease-out"}})
+            }
+            plan
+        },
     }
-    if event=="fullscreen" {plan.message="Fullscreen unavailable";plan.dismiss=2500}
-    else if event=="waiting" {
+    std.json.encode(plan)
+}
+
+priv fn video_feedback(event:MediaEvent,ready:u64,failed:bool) -> MediaFeedback {
+    // A decoded frame can remain available after a video error.
+    let status:FrameStatus=if failed {.Failed} else if ready<2 {.Pending} else if ready==2 {.Buffering} else {.Ready}
+    media_status(event,.video,status)
+}
+
+priv fn media_status(event:MediaEvent,kind:PostMedia,status:FrameStatus) -> MediaFeedback {
+    let plan=MediaFeedback {}
+    match event {
+        .fullscreen=>return MediaFeedback {message:"Fullscreen unavailable",dismiss:2500},
         // Waiting can arrive after buffered playback has already recovered.
-        plan.message=if state.buffering {"Buffering…"} else {""}
+        .waiting=>return MediaFeedback {message:if status==.Buffering {"Buffering…"} else {""}},
+        .retry=>{plan.reload=true},
+        .observe | .load | .error=>match status {
+            .Failed=>{plan.message="Media unavailable."},
+            .Ready | .Buffering=>{plan.message=""},
+            .Pending=>(),
+        },
     }
-    else if event=="retry" {
-        plan.reload=if video {"video"} else {"image"}
-    } else {
-        // A decoded frame can remain available after a video error.
-        if state.failed {plan.retry=true;plan.message="Media unavailable."}
-        else if state.ready {plan.message=""}
-    }
-    if event!="fullscreen" && event!="waiting" {
-        // Unlike an image reload, a video retry stays in the tab order.
-        let pending=plan.reload=="video"
-        plan.controls=[
-            blood_web.Control {target:.status,hidden:.Some(plan.message=="")},
-            blood_web.Control {target:.label,text:.Some(plan.message.clone())},
-            blood_web.Control {target:.retry,hidden:.Some(!plan.retry && !pending),ariaDisabled:if video {.Some(pending)} else {.None}},
-        ]
-    }
+    // Unlike an image reload, a video retry stays in the tab order.
+    let pending=plan.reload && kind==.video
+    let retry=status==.Failed && !plan.reload
+    plan.controls=[
+        blood_web.Control {target:.status,hidden:.Some(plan.message=="")},
+        blood_web.Control {target:.label,text:.Some(plan.message.clone())},
+        blood_web.Control {target:.retry,hidden:.Some(!retry && !pending),ariaDisabled:if kind==.video {.Some(pending)} else {.None}},
+    ]
     plan
 }
 
 test "media retry distinguishes broken images from pending frames and late video errors" {
-    let args:Vec<str> = ["media-feedback","observe","gif","true","0"]
-    let broken:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert broken.retry && broken.reload==""
-    args[1]="retry"
-    let retry:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert !retry.retry && retry.reload=="image"
-    assert retry.controls[2].hidden ?? false
-    args[2]="video"
-    let restart:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert !(restart.controls[2].hidden ?? true) && (restart.controls[2].ariaDisabled ?? false)
-    args[1]="observe"
-    args[2]="video"
-    args[3]="1"
-    args[4]="false"
-    let pending:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert pending.message!="" && !pending.retry
-    args[3]="2"
-    let ready:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert ready.message==""
-    args[4]="true"
-    let failed:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert failed.retry
+    let broken=media_status(.error,.gif,.Failed)
+    assert broken.controls[2].hidden==.Some(false) && !broken.reload
+    let retry=media_status(.retry,.gif,.Failed)
+    assert retry.reload && retry.controls[2].hidden==.Some(true)
+    let restart=video_feedback(.retry,0,true)
+    assert restart.controls[2].hidden==.Some(false) && restart.controls[2].ariaDisabled==.Some(true)
+    let pending=video_feedback(.observe,1,false)
+    assert pending.message!="" && pending.controls[2].hidden==.Some(true)
+    assert video_feedback(.observe,2,false).message==""
+    assert video_feedback(.observe,2,true).controls[2].hidden==.Some(false)
 }
 
 test "only a pending still fades in, respecting reduced motion" {
-    let args:Vec<str> = ["media-feedback","load","image","true","500","true","false"]
-    let ready:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert ready.fade.is_some()
-    args[6]="true"
-    let reduced:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert reduced.fade.is_none()
+    for reduced in [true,false] {
+        let sample=MediaSample.Picture {event:.load,kind:.image,complete:true,width:500,hidden:false,retryHidden:true,reduced}
+        let plan:MediaFeedback=std.json.decode(media_feedback(["media-feedback",std.json.encode(sample)]))?
+        assert plan.fade.is_none()==reduced
+    }
 }
 
 test "a queued wait cannot cover a recovered player or duplicate startup feedback" {
-    for state in ["0","1","2","3","4"] {
-        let plan:MediaFeedback=std.json.decode(media_feedback(["media-feedback","waiting","video",state.clone(),"false"]))?
-        assert (plan.message!="")== (state=="2")
-    }
+    for ready in 0..=4 {assert (video_feedback(.waiting,ready,false).message!="")== (ready==2)}
 }
 
 test "preloading requires a distinct post and known media revision" {
@@ -263,70 +308,101 @@ test "movement respects focused controls and clamps the last card" {
     assert card_step("previous",2,0,3)==1
 }
 
-@derive(std.Json)
-priv struct Sound {
-    priv level: f64,
-    priv percent: str,
-    priv muted: bool,
-    priv apply: bool,
-    priv share: bool,
-    priv preference: str,
-    priv feedback: str,
-    priv label: str,
-    priv icon: str,
+@derive(Copy,std.Json,std.Eq)
+priv enum AudioConsent { on, off }
+
+priv fn audio_consent(session:str) -> Option<AudioConsent> {
+    match session {"on"=>.Some(.on),"off"=>.Some(.off),_=>.None}
 }
 
-priv fn sound_plan(action:str, raw:str, muted:bool, saved:str, session:str) -> Sound {
-    let remembered=std.num.parse_f64(saved) ?? 0.75
-    if !(remembered>=0.0 && remembered<=1.0) {remembered=0.75}
-    let level=if action=="init" {remembered} else {std.num.parse_f64(raw) ?? remembered}
-    if !(level>=0.0 && level<=1.0) {level=remembered}
-    let silent=level==0.0 || (if action=="init" {session!="on"} else {muted})
-    // Muted autoplay is not a request for silence. Explicit mute and zero volume are.
-    let activate=action=="play" && muted && level>0.0 && session!="off"
-    if activate {silent=false}
-    if action=="toggle" {
-        if level==0.0 {level=0.75}
-        silent= !silent
-    } else if action=="volume" {silent=level==0.0}
-    // The browser also emits volumechange after programmatic mute changes.
-    // Only explicit input changes session consent; propagate a new level once.
-    let explicit=activate || action=="toggle" || action=="volume"
+@derive(Copy,std.Eq)
+priv enum SoundAction { init, play, toggle, preview, volume, sync, shared }
+
+// A native level change is not consent. Omit mute entirely so every other
+// player keeps its own muted state, including muted autoplay fallbacks.
+@derive(Copy,std.Json)
+priv struct SoundBroadcast { priv level:f64, priv muted:Option<bool> }
+
+@derive(std.Json)
+priv struct Sound {
+    priv level:f64,
+    priv percent:str,
+    priv muted:bool,
+    priv apply:bool,
+    priv share:Option<SoundBroadcast>,
+    priv preference:Option<AudioConsent>,
+    priv feedback:str,
+    priv label:str,
+    priv icon:str,
+}
+
+priv fn volume_level(raw:str,fallback:f64) -> f64 {
+    let value=std.num.parse_f64(raw) ?? return fallback
+    if value>=0.0 && value<=1.0 {value} else {fallback}
+}
+
+priv fn sound_plan(action:SoundAction,raw:str,muted:bool,saved:str,session:str) -> Sound {
+    let remembered=volume_level(saved,0.75)
+    let level=if action==.init {remembered} else {volume_level(raw,remembered)}
+    let consent=audio_consent(session)
+    let silent=level==0.0 || muted
+    let explicit=false
+    match action {
+        .init=>{silent=level==0.0 || consent!=.Some(.on)},
+        .play=>{
+            // Muted autoplay is not a request for silence. Explicit mute and zero volume are.
+            if muted && level>0.0 && consent!=.Some(.off) {silent=false;explicit=true}
+        },
+        .toggle=>{
+            if level==0.0 {level=0.75}
+            silent= !silent
+            explicit=true
+        },
+        .volume=>{silent=level==0.0;explicit=true},
+        .preview | .shared | .sync=>(),
+    }
+    let preference:Option<AudioConsent> = if !explicit {.None} else if silent {.Some(.off)} else {.Some(.on)}
+    let share:Option<SoundBroadcast> = if explicit {.Some(SoundBroadcast {level,muted:.Some(silent)})}
+        else if (action==.sync || action==.play) && level!=remembered {.Some(SoundBroadcast {level,muted:.None})}
+        else {.None}
     let percent=(level*100.0+0.5).to_u64()
-    Sound {level,percent:"$percent%",muted:silent,apply:explicit || action=="init",
-        share:explicit || (action!="shared" && action!="preview" && level!=remembered),
-        preference:if !explicit {""} else if silent {"off"} else {"on"},
-        feedback:if action=="preview" && muted && level>0.0 {"Release to unmute · $percent%"}
-            else if silent && level>0.0 {"Muted · saved $percent%"} else if silent {"Muted"} else if action=="preview" {"Release for $percent%"} else {"Unmuted · $percent%"},
-        label:if silent {"Unmute"} else {"Mute"},icon:if silent {"muted"} else if level<=0.5 {"quiet"} else {"loud"}}
+    let feedback=if action==.preview && muted && level>0.0 {"Release to unmute · $percent%"}
+        else if silent && level>0.0 {"Muted · saved $percent%"}
+        else if silent {"Muted"}
+        else if action==.preview {"Release for $percent%"}
+        else {"Unmuted · $percent%"}
+    Sound {level,percent:"$percent%",muted:silent,apply:explicit || action==.init || action==.shared,
+        share,preference,feedback,label:if silent {"Unmute"} else {"Mute"},
+        icon:if silent {"muted"} else if level<=0.5 {"quiet"} else {"loud"}}
 }
 
 test "Play enables sound after muted autoplay but respects a deliberate mute or zero volume" {
-    let start=sound_plan("init","1",true,"0.4","")
-    assert start.muted && start.preference==""
-    let play=sound_plan("play","0.4",true,"0.4","")
-    assert play.share && play.percent=="40%"
-    assert !sound_plan("shared","0.4",false,"0.5","").share
-    assert play.apply && !play.muted && play.preference=="on" && play.level==0.4
-    assert !sound_plan("init","1",true,"0.4",play.preference).muted
-    assert !sound_plan("play","0.4",true,"0.4","off").apply
-    assert !sound_plan("play","0",true,"0","").apply
-    assert sound_plan("play","0.4",true,"0.4","on").apply
+    let start=sound_plan(.init,"1",true,"0.4","")
+    assert start.muted && start.preference.is_none()
+    let play=sound_plan(.play,"0.4",true,"0.4","")
+    assert play.percent=="40%" && play.share is .Some(SoundBroadcast {muted:.Some(false),..})
+    assert play.apply && !play.muted && play.preference==.Some(.on) && play.level==0.4
+    assert !sound_plan(.init,"1",true,"0.4","on").muted
+    assert !sound_plan(.play,"0.4",true,"0.4","off").apply
+    assert !sound_plan(.play,"0",true,"0","").apply
+    assert sound_plan(.play,"0.4",true,"0.4","on").apply
 }
 
 test "zero volume restores the session default; a positive slider enables audio" {
-    let preview=sound_plan("preview","0.5",true,"0.75","")
-    assert !preview.apply && !preview.share && preview.preference=="" && preview.feedback=="Release to unmute · 50%"
-    let restored=sound_plan("toggle","0",true,"0","")
-    assert restored.level==0.75 && !restored.muted && restored.preference=="on" && restored.share
-    assert sound_plan("volume","0.1",true,"","").label=="Mute"
-    assert sound_plan("toggle","0.1",false,"","").muted
-    let init=sound_plan("init","1",true,"0.4","")
-    assert init.apply && !init.share && init.level==0.4 && init.preference==""
-    let echo=sound_plan("sync","0.4",true,"0.4","")
-    assert !echo.apply && !echo.share && echo.preference==""
-    let external=sound_plan("sync","0.2",false,"0.4","")
-    assert !external.apply && external.share && external.preference==""
+    let preview=sound_plan(.preview,"0.5",true,"0.75","")
+    assert !preview.apply && preview.share.is_none() && preview.preference.is_none() && preview.feedback=="Release to unmute · 50%"
+    let restored=sound_plan(.toggle,"0",true,"0","")
+    assert restored.level==0.75 && !restored.muted && restored.preference==.Some(.on) && restored.share.is_some()
+    assert sound_plan(.volume,"0.1",true,"","").label=="Mute"
+    assert sound_plan(.toggle,"0.1",false,"","").muted
+    let init=sound_plan(.init,"1",true,"0.4","")
+    assert init.apply && init.share.is_none() && init.level==0.4 && init.preference.is_none()
+    let echo=sound_plan(.sync,"0.4",true,"0.4","")
+    assert !echo.apply && echo.share.is_none() && echo.preference.is_none()
+    let external=sound_plan(.sync,"0.2",false,"0.4","")
+    assert !external.apply && external.preference.is_none()
+    let .Some(change)=external.share else {assert false;return}
+    assert change.level==0.2 && change.muted.is_none()
 }
 
 @derive(std.Json)
@@ -500,132 +576,4 @@ test "media metadata gates seeks and the time display rounds down" {
     let end=timeline("seek","62","61.9")
     assert end.seek && end.position==61.9 && end.label=="1:01 / 1:01"
     assert timeline("progress","59.99","120.2").label=="0:59 / 2:00"
-}
-
-// Player indices are scoped to one mounted list. No selection (-2) allows
-// normal autoplay. A selected still (-1) excludes every player. Only an
-// explicit playback gesture may override the visibility threshold.
-@derive(Copy,std.Json)
-priv struct Playback { priv owner: i64, priv attempt: u64, priv selected: i64, priv manual: bool }
-@derive(std.Json)
-priv struct PlaybackPlan { priv state: Playback, priv pause: i64, priv action: str, priv select: bool }
-
-priv fn playback(args:Vec<str>) -> str {
-    if args.len()<8 {return "invalid"}
-    let state:Playback=if args[2]=="" {Playback {owner:-1,attempt:0,selected:-2,manual:false}}
-        else {std.json.decode(args[2]) ?? return "invalid"}
-    let event=args[1]
-    let target=std.num.parse_i64(args[3]) ?? -1
-    let paused=args[4]=="true"
-    let muted=args[5]=="true"
-    let previous=state.owner
-    let action="keep"
-    let pause:i64= -1
-    let select=false
-    if event=="rejected" {
-        if target>=0 && target==previous && args[7]=="${state.attempt}" && !muted && paused {
-            state.attempt+=1
-            action="muted"
-        }
-    } else if event=="depart" {
-        pause=previous
-        state.owner= -1
-        state.attempt+=1
-        state.selected= -2
-        state.manual=false
-    } else if event=="paused" {
-        if target>=0 && target==previous && paused {state.attempt+=1}
-    } else if event=="toggle" || event=="playing" {
-        if target>=0 && (event=="toggle" || (!paused && target!=previous)) {
-            select=event=="playing" || paused
-            state.attempt+=1
-            state.manual=true
-            state.selected=target
-            state.owner=target
-            if previous!=target {pause=previous}
-            if event=="toggle" {
-                if paused {action="play"} else if previous==target {pause=target}
-            }
-        }
-    } else if event=="step" || event=="scroll" || event=="observe" {
-        if event=="scroll" {
-            state.selected= -2
-            state.manual=false
-        } else if event=="step" {
-            if target!=previous {state.manual=false}
-            state.selected=target
-        }
-        let next=autoplay_owner(args,8,state)
-        if next<0 {state.manual=false}
-        if previous!=next {
-            pause=previous
-            state.owner=next
-            state.attempt+=1
-            if next>=0 {action=if args[6]=="on" {"audible"} else {"muted"}}
-        }
-    }
-    std.json.encode(PlaybackPlan {state,pause,action,select})
-}
-
-test "a selected image holds the playback lock until scroll and stale rejections cannot restart playback" {
-    let args: Vec<str> = std.json.decode(r#"["playback","step","","-1","true","false","on","","800","600","0","0","500","500"]"#)?
-    for event in ["step","observe","scroll","toggle","rejected"] {
-        args[1]=event.clone()
-        if event=="toggle" {args[3]="0";args[4]="false"}
-        if event=="rejected" {args[4]="true";args[7]="1"}
-        let plan:PlaybackPlan=std.json.decode(playback(args))?
-        if event=="observe" {assert plan.state.selected== -1 && plan.state.owner== -1}
-        if event=="scroll" {assert plan.action=="audible" && plan.state.owner==0}
-        if event=="toggle" {assert plan.pause==0}
-        if event=="rejected" {assert plan.action=="keep"}
-        args[2]=std.json.encode(plan.state)
-    }
-}
-
-// Measure coverage and centre from the same layout snapshot. An observer
-// callback may still describe the previous viewport during fast scrolling.
-priv fn autoplay_owner(args:Vec<str>,offset:u64,state:Playback) -> i64 {
-    if args.len()<offset+2 {return -1}
-    let width=std.num.parse_f64(args[offset]) ?? return -1
-    let height=std.num.parse_f64(args[offset+1]) ?? return -1
-    let winner:i64= -1
-    let distance=height*2.0
-    let i=offset+2
-    while i+3<args.len() {
-        let left=std.num.parse_f64(args[i]) ?? width
-        let top=std.num.parse_f64(args[i+1]) ?? height
-        let right=std.num.parse_f64(args[i+2]) ?? 0.0
-        let bottom=std.num.parse_f64(args[i+3]) ?? 0.0
-        let w=std.num.min(width,right)-std.num.max(0.0,left)
-        let h=std.num.min(height,bottom)-std.num.max(0.0,top)
-        let index=((i-offset-2)/4).to_i64()
-        let eligible=w*h*5.0>=(right-left)*(bottom-top)*3.0
-        if (state.selected== -2 || state.selected==index) && w>0.0 && h>0.0 && (state.manual || eligible) {
-            let delta=top+bottom-height
-            if delta<0.0 {delta= -delta}
-            if winner<0 || delta<distance || (delta==distance && index==state.owner) {
-                distance=delta
-                winner=index
-            }
-        }
-        i+=4
-    }
-    winner
-}
-
-test "only the nearest eligible player autoplays" {
-    let args: Vec<str> = std.json.decode(r#"["autoplay","1000","800","-41","350","59","450","0","-40","100","60","0","340","100","440"]"#)?
-    let state=Playback {owner:-1,attempt:0,selected:-2,manual:false}
-    assert autoplay_owner(args,1,state)==2
-    state.selected=0
-    assert autoplay_owner(args,1,state)== -1
-    state.manual=true
-    assert autoplay_owner(args,1,state)==0
-    state.manual=false
-    state.selected= -2
-    args[14]="340"
-    assert autoplay_owner(args,1,state)==1
-    args[8]="-40.01"
-    args[10]="59.99"
-    assert autoplay_owner(args,1,state)== -1
 }

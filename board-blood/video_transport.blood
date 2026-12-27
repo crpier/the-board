@@ -50,7 +50,7 @@ priv struct VideoSample {
     priv retryFocused:bool,
     priv retryPending:bool,
     priv pointer:Option<VideoPointer> = .None,
-    priv shared:Option<Sound> = .None,
+    priv shared:Option<SoundBroadcast> = .None,
 }
 
 @derive(Copy,std.Json,std.Eq)
@@ -92,7 +92,7 @@ priv fn VideoUpdate.fullscreen(mut plan:VideoUpdate,sample:VideoSample) {
 
 priv fn VideoUpdate.status(mut plan:VideoUpdate,sample:VideoSample,retry:bool) {
     if retry && sample.retryPending {return}
-    let result=video_feedback(if retry {"retry"} else {"observe"},sample.ready,sample.failed)
+    let result=video_feedback(if retry {.retry} else {.observe},sample.ready,sample.failed)
     plan.controls=result.controls.clone()
     plan.focus=result.message=="" && sample.retryFocused
     if retry {plan.action=.reload}
@@ -109,11 +109,12 @@ priv fn VideoUpdate.range_input(mut plan:VideoUpdate,event:VideoEvent,sample:Vid
     plan.freeze=range.freeze
     if range.show {plan.adjustment=.Some(range.delay)}
     match range.action {
-        ""=>(),
         "reset"=>{plan.reset=.Some(range.value.clone())},
-        "sync"=>{plan.audio=.Some(sound_plan("sync",sample.volume,sample.muted,saved,session))},
+        "sync"=>{plan.audio=.Some(sound_plan(.sync,sample.volume,sample.muted,saved,session))},
         "seek" | "progress"=>{plan.clock=.Some(timeline(range.action,range.value,sample.duration))},
-        _=>{plan.audio=.Some(sound_plan(range.action,range.value,sample.muted,saved,session))},
+        "volume"=>{plan.audio=.Some(sound_plan(.volume,range.value,sample.muted,saved,session))},
+        "preview"=>{plan.audio=.Some(sound_plan(.preview,range.value,sample.muted,saved,session))},
+        _=>(),
     }
 }
 
@@ -125,7 +126,7 @@ priv fn video_step(sample:VideoSample,saved:str,session:str) -> VideoUpdate {
             plan.playback(sample)
             plan.fullscreen(sample)
             plan.status(sample,false)
-            plan.audio=.Some(sound_plan("init",sample.volume,sample.muted,saved,session))
+            plan.audio=.Some(sound_plan(.init,sample.volume,sample.muted,saved,session))
             plan.clock=.Some(timeline("progress",sample.time,sample.duration))
         },
         .playback | .play=>plan.playback(sample),
@@ -139,7 +140,7 @@ priv fn video_step(sample:VideoSample,saved:str,session:str) -> VideoUpdate {
         .buffering | .denied=>{
             // Recheck the live frame after the delay; a queued wait must not
             // cover a player that has already recovered or failed.
-            let feedback=video_feedback(if event==.buffering {"waiting"} else {"fullscreen"},sample.ready,sample.failed)
+            let feedback=video_feedback(if event==.buffering {.waiting} else {.fullscreen},sample.ready,sample.failed)
             plan.note=.Some(VideoNote {message:feedback.message.clone(),dismiss:feedback.dismiss})
         },
         .pause | .emptied | .timeupdate | .durationchange | .seeked=>{
@@ -154,20 +155,19 @@ priv fn video_step(sample:VideoSample,saved:str,session:str) -> VideoUpdate {
             if sample.failed {plan.status(sample,true);return plan}
             plan.action=.toggle
             plan.cue=event==.picture
-            if sample.paused {plan.audio=.Some(sound_plan("play",sample.volume,sample.muted,saved,session))}
+            if sample.paused {plan.audio=.Some(sound_plan(.play,sample.volume,sample.muted,saved,session))}
         },
         .sound=>{
-            plan.audio=.Some(sound_plan("toggle",sample.volume,sample.muted,saved,session))
+            plan.audio=.Some(sound_plan(.toggle,sample.volume,sample.muted,saved,session))
             plan.adjustment=.Some(700)
         },
-        .volumechange=>{plan.audio=.Some(sound_plan("sync",sample.volume,sample.muted,saved,session))},
+        .volumechange=>{plan.audio=.Some(sound_plan(.sync,sample.volume,sample.muted,saved,session))},
         .shared=>{
             // An implicit level sync must not change this player's consent,
             // and applying a broadcast must never broadcast again.
             let .Some(shared)=sample.shared.clone() else {return plan}
-            let muted=if shared.preference=="" {sample.muted} else {shared.muted}
-            let audio=sound_plan("shared",std.json.encode(shared.level),muted,saved,session)
-            audio.apply=true
+            let muted=shared.muted ?? sample.muted
+            let audio=sound_plan(.shared,std.json.encode(shared.level),muted,saved,session)
             audio.muted=muted
             plan.audio=.Some(move audio)
         },
@@ -204,9 +204,9 @@ test "video gesture retry holds keyboard focus until a frame is available" {
     let .Some(audio)=play.audio.clone() else {assert false;return}
     assert play.cue && play.action==.toggle && audio.apply && !audio.muted
     sample.event=.shared
-    sample.shared=.Some(audio)
+    sample.shared=audio.share
     let .Some(shared)=video_step(sample,"","").audio else {assert false;return}
-    assert !shared.share && shared.apply && !shared.muted
+    assert shared.share.is_none() && shared.apply && !shared.muted
 }
 
 test "video pause synchronizes transport, buffering feedback and clock in one update" {

@@ -151,7 +151,7 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
 
       if (apply && video.muted !== muted) video.muted = muted;
 
-      if (share) shareSound(plan.audio);
+      if (share) shareSound(share);
 
       if (consent) preference("audio", consent);
     }

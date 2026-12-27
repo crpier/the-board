@@ -1,0 +1,203 @@
+namespace board_blood
+
+// A card index is stable across appends. Selecting a still therefore locks
+// out autoplay without a special player index or a second index translation.
+@derive(Copy,std.Json)
+priv enum PlaybackLock { Free, Selected {index:u64}, Manual {index:u64} }
+
+@derive(Copy,std.Json)
+priv struct Playback {
+    priv owner:Option<u64> = .None,
+    priv lock:PlaybackLock = .Free,
+    priv attempt:u64=0,
+}
+
+@derive(Copy,std.Json)
+priv struct PlayerBounds {
+    priv index:u64,
+    priv left:f64, priv top:f64, priv right:f64, priv bottom:f64,
+}
+
+@derive(Copy,std.Json)
+priv enum LayoutChange { observe, scroll, step }
+
+@derive(std.Json)
+priv enum PlaybackEvent {
+    Layout {reason:LayoutChange, index:i64, width:f64, height:f64, players:Vec<PlayerBounds>, audio:str},
+    Toggle {index:u64, paused:bool},
+    Playing {index:u64, paused:bool},
+    Paused {index:u64, paused:bool},
+    Rejected {index:u64, attempt:u64, paused:bool, muted:bool, failed:bool, error:str},
+    Depart,
+}
+
+@derive(Copy,std.Json)
+priv enum PlaybackEffect {
+    Select {index:u64},
+    Pause {index:u64},
+    Play {index:u64, muted:Option<bool>, fallback:Option<u64>},
+    Refresh {index:u64},
+}
+
+@derive(std.Json)
+priv struct PlaybackPlan { priv state:Playback, priv effects:Vec<PlaybackEffect> = [] }
+
+// Measure coverage and centre from the same layout snapshot. An observer
+// callback may still describe the previous viewport during fast scrolling.
+priv fn autoplay_owner(state:Playback,width:f64,height:f64,players:Vec<PlayerBounds>) -> Option<u64> {
+    let winner:Option<u64> = .None
+    let distance=height*2.0
+    for box in players {
+        match state.lock {
+            .Selected {index} | .Manual {index} if index!=box.index=>continue,
+            _=>(),
+        }
+        let w=std.num.min(width,box.right)-std.num.max(0.0,box.left)
+        let h=std.num.min(height,box.bottom)-std.num.max(0.0,box.top)
+        if w<=0.0 || h<=0.0 {continue}
+        let eligible=w*h*5.0>=(box.right-box.left)*(box.bottom-box.top)*3.0
+        if !eligible && !(state.lock is .Manual {..}) {continue}
+        let delta=box.top+box.bottom-height
+        if delta<0.0 {delta= -delta}
+        if winner.is_none() || delta<distance || (delta==distance && state.owner==.Some(box.index)) {
+            distance=delta
+            winner=.Some(box.index)
+        }
+    }
+    winner
+}
+
+priv fn PlaybackPlan.pause(mut plan:PlaybackPlan,refresh:bool) {
+    if plan.state.owner is .Some(index) {
+        plan.effects.push(.Pause {index})
+        if refresh {plan.effects.push(.Refresh {index})}
+    }
+}
+
+priv fn PlaybackPlan.start(mut plan:PlaybackPlan,index:u64,muted:Option<bool>) {
+    // Only audible autoplay can fall back. An explicit gesture must issue
+    // exactly one play even when its promise rejects after a handoff.
+    let fallback:Option<u64> = if muted==.Some(false) {.Some(plan.state.attempt)} else {.None}
+    plan.effects.push(.Play {index,muted,fallback})
+    plan.effects.push(.Refresh {index})
+}
+
+priv fn PlaybackPlan.claim(mut plan:PlaybackPlan,index:u64,toggle:bool,paused:bool) {
+    if !toggle && (paused || plan.state.owner==.Some(index)) {return}
+    if !toggle || paused {plan.effects.push(.Select {index})}
+    if plan.state.owner!=.Some(index) || (toggle && !paused) {plan.pause(true)}
+    plan.state.attempt+=1
+    plan.state.owner=.Some(index)
+    plan.state.lock=.Manual {index}
+    if toggle && paused {plan.start(index,.None)}
+}
+
+priv fn playback_step(state:Playback,event:PlaybackEvent) -> PlaybackPlan {
+    let plan=PlaybackPlan {state}
+    match event {
+        .Toggle {index,paused}=>plan.claim(index,true,paused),
+        .Playing {index,paused}=>plan.claim(index,false,paused),
+        .Paused {index,paused}=>{
+            if paused && state.owner==.Some(index) {plan.state.attempt+=1}
+        },
+        .Rejected {index,attempt,paused,muted,failed,error}=>{
+            // pause() may reject before the queued pause event.
+            if error!="AbortError" && !failed && paused && !muted && state.owner==.Some(index) && state.attempt==attempt {
+                plan.state.attempt+=1
+                plan.start(index,.Some(true))
+            }
+        },
+        .Depart=>{
+            plan.pause(false)
+            plan.state=Playback {attempt:state.attempt+1}
+        },
+        .Layout {reason,index,width,height,players,audio}=>{
+            match reason {
+                .observe=>(),
+                .scroll=>{plan.state.lock=.Free},
+                .step=>{
+                    if index<0 {return plan}
+                    if !(state.lock is .Manual {..}) || state.owner!=.Some(index.to_u64()) {
+                        plan.state.lock=.Selected {index:index.to_u64()}
+                    }
+                },
+            }
+            let next=autoplay_owner(plan.state,width,height,players)
+            if next.is_none() && plan.state.lock is .Manual {index:locked} {
+                plan.state.lock=.Selected {index:locked}
+            }
+            if next!=state.owner {
+                plan.pause(true)
+                plan.state.owner=next
+                plan.state.attempt+=1
+                if next is .Some(target) {plan.start(target,.Some(audio_consent(audio)!=.Some(.on)))}
+            }
+        },
+    }
+    plan
+}
+
+priv fn playback(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let state:Playback=if args[1]=="" {Playback {}} else {std.json.decode(args[1]) ?? return "invalid"}
+    let event:PlaybackEvent=std.json.decode(args[2]) ?? return "invalid"
+    std.json.encode(playback_step(state,event))
+}
+
+test "only the nearest eligible player autoplays; manual selection still requires overlap" {
+    let players:Vec<PlayerBounds> = [PlayerBounds {index:2,left:-41.0,top:350.0,right:59.0,bottom:450.0},
+        PlayerBounds {index:3,left:0.0,top:-40.0,right:100.0,bottom:60.0},
+        PlayerBounds {index:5,left:0.0,top:340.0,right:100.0,bottom:440.0}]
+    assert autoplay_owner(Playback {},1000.0,800.0,players)==.Some(5)
+    assert autoplay_owner(Playback {lock:.Selected {index:2}},1000.0,800.0,players).is_none()
+    let state=Playback {owner:.Some(2),lock:.Manual {index:2}}
+    assert autoplay_owner(state,1000.0,800.0,players)==.Some(2)
+    players[0].right=0.0
+    assert autoplay_owner(state,1000.0,800.0,players).is_none()
+    players[2].bottom=340.0
+    assert autoplay_owner(Playback {},1000.0,800.0,players)==.Some(3)
+    players[1].top= -40.01
+    players[1].bottom=59.99
+    assert autoplay_owner(Playback {},1000.0,800.0,players).is_none()
+}
+
+test "a still locks playback through observation until scroll" {
+    let players:Vec<PlayerBounds> = [PlayerBounds {index:1,left:0.0,top:0.0,right:500.0,bottom:500.0}]
+    let state=Playback {owner:.Some(1)}
+    for reason in [LayoutChange.step,.observe,.scroll] {
+        let plan=playback_step(state,.Layout {reason,index:0,width:800.0,height:600.0,players:players.clone(),audio:"on"})
+        match reason {
+            .step=>{assert plan.effects[0] is .Pause {index:1}},
+            .observe=>{assert plan.effects.is_empty() && plan.state.owner.is_none()},
+            .scroll=>{assert plan.effects[0] is .Play {index:1,muted:.Some(false),fallback:.Some(2)}},
+        }
+        state=plan.state
+    }
+}
+
+test "explicit Play is issued once, with selection and prior transport refreshed before the handoff" {
+    let chosen=playback_step(Playback {owner:.Some(1)},.Toggle {index:0,paused:true})
+    assert chosen.effects.len()==5
+    assert chosen.effects[0] is .Select {index:0}
+    assert chosen.effects[1] is .Pause {index:1}
+    assert chosen.effects[2] is .Refresh {index:1}
+    assert chosen.effects[3] is .Play {index:0,muted:.None,fallback:.None}
+    assert chosen.effects[4] is .Refresh {index:0}
+    assert playback_step(chosen.state,.Playing {index:0,paused:false}).effects.is_empty()
+    assert playback_step(chosen.state,.Playing {index:1,paused:true}).effects.is_empty()
+    let paused=playback_step(chosen.state,.Toggle {index:0,paused:false})
+    assert paused.effects[0] is .Pause {index:0}
+    assert paused.state.lock is .Manual {index:0}
+}
+
+test "paused, failed, aborted and departed attempts cannot restart playback" {
+    let active=Playback {owner:.Some(1),attempt:3}
+    assert playback_step(active,.Rejected {index:1,attempt:3,paused:true,muted:false,failed:true,error:""}).effects.is_empty()
+    assert playback_step(active,.Rejected {index:1,attempt:3,paused:true,muted:false,failed:false,error:"AbortError"}).effects.is_empty()
+    let failure=PlaybackEvent.Rejected {index:1,attempt:3,paused:true,muted:false,failed:false,error:"NotAllowedError"}
+    let paused=playback_step(active,.Paused {index:1,paused:true})
+    assert playback_step(paused.state,failure).effects.is_empty()
+    let departed=playback_step(active,.Depart)
+    assert departed.effects.len()==1 && departed.effects[0] is .Pause {index:1}
+    assert playback_step(departed.state,failure).effects.is_empty()
+}

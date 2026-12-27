@@ -123,35 +123,46 @@ priv struct ActionMenu {
     priv bottom:str,
 }
 
+@derive(Copy,std.Json)
+priv struct MenuAnchor {
+    priv top:f64, priv bottom:f64, priv right:f64,
+    priv width:f64, priv height:f64,
+}
+
 priv fn action_menu(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let top=std.num.parse_f64(args[1]) ?? 0.0
-    let bottom=std.num.parse_f64(args[2]) ?? 0.0
-    let right=std.num.parse_f64(args[3]) ?? 0.0
-    let viewport=std.num.parse_f64(args[4]) ?? 0.0
+    if args.len()!=2 {return "invalid"}
+    let anchor:MenuAnchor=std.json.decode(args[1]) ?? return "invalid"
+    std.json.encode(position_menu(anchor))
+}
+
+priv fn position_menu(box:MenuAnchor) -> ActionMenu {
+    let top=box.top
+    let bottom=box.bottom
+    let right=box.width-box.right
+    let viewport=box.height
     let above=top>viewport-bottom
     // When neither side can fit the expanded report, allow the panel to
     // overlap its trigger rather than hiding the submit or moderation rows.
     let anchor=if above {viewport-top+4.0} else {bottom+4.0}
     let offset=std.num.max(8.0,std.num.min(viewport-350.0,anchor))
     let room=viewport-offset-8.0
-    std.json.encode(ActionMenu {
+    ActionMenu {
         maxHeight:pixels(std.num.max(room,44.0)),
         right:pixels(std.num.max(right,8.0)),
         top:if above {"auto"} else {pixels(offset)},
         bottom:if above {pixels(offset)} else {"auto"},
-    })
+    }
 }
 
 test "post menus open on the roomier side of the trigger" {
-    let box:Vec<str> = ["action-menu","600","644","1","700"]
-    let above:ActionMenu=std.json.decode(action_menu(box))?
+    let box=MenuAnchor {top:600.0,bottom:644.0,right:499.0,width:500.0,height:700.0}
+    let above=position_menu(box)
     assert above.top=="auto" && above.bottom==pixels(104.0) && above.maxHeight==pixels(588.0) && above.right==pixels(8.0)
-    box[1]="50"
-    box[2]="94"
-    let below:ActionMenu=std.json.decode(action_menu(box))?
+    box.top=50.0
+    box.bottom=94.0
+    let below=position_menu(box)
     assert below.bottom=="auto" && below.top==pixels(98.0) && below.maxHeight==pixels(594.0)
-    let landscape:ActionMenu=std.json.decode(action_menu(["action-menu","160","204","10","390"]))?
+    let landscape=position_menu(MenuAnchor {top:160.0,bottom:204.0,right:490.0,width:500.0,height:390.0})
     assert landscape.maxHeight==pixels(342.0) && landscape.top==pixels(40.0)
 }
 

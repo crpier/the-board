@@ -71,7 +71,13 @@ await test("control plans preserve native focusability and unchanged live text",
 
   const status = { hidden: true };
   const nodes = { retry, label, status };
-  applyControls(nodes, browser.plan("media-feedback", "retry", "video", 0, true).controls);
+  applyControls(
+    nodes,
+    browser.plan(
+      "media-feedback",
+      JSON.stringify({ Video: { event: "retry", ready: 0, failed: true } }),
+    ).controls,
+  );
   assert.deepEqual(retry, { disabled: false, hidden: false, ariaDisabled: "true" });
   assert.equal(status.hidden, false);
   assert.throws(
@@ -165,58 +171,39 @@ await test("browser and Worker exports only dispatch their own operations", () =
   assert.throws(() => bridge(wasm)("view", "feed", "", "0", "[]", ""), /Unknown operation/);
 });
 
-await test("only the current audible autoplay can fall back, and explicit Play is issued once", () => {
-  let state = "";
+await test("browser playback wire carries a single-use fallback and stable card indices", () => {
+  const layout = {
+    reason: "observe",
+    index: -1,
+    width: 800,
+    height: 600,
+    audio: "on",
+    players: [{ index: 3, left: 0, top: 210, right: 800, bottom: 410 }],
+  };
 
-  function send(event, index = -1, paused = true, ticket = "") {
-    const result = JSON.parse(
-      browser(
-        "playback",
-        event,
-        state,
-        String(index),
-        String(paused),
-        "false",
-        "on",
-        String(ticket),
-        "800",
-        "600",
-        "0",
-        "0",
-        "800",
-        "200",
-        "0",
-        "210",
-        "800",
-        "410",
-      ),
-    );
+  const first = browser.plan("playback", "", JSON.stringify({ Layout: layout }));
+  const { index, muted, fallback } = first.effects[0].Play;
+  assert.equal(index, 3);
+  assert.equal(muted, false);
 
-    state = JSON.stringify(result.state);
+  const failure = {
+    index,
+    attempt: fallback,
+    paused: true,
+    muted,
+    failed: false,
+    error: "NotAllowedError",
+  };
 
-    return result;
-  }
+  const reject = (state) =>
+    browser.plan("playback", JSON.stringify(state), JSON.stringify({ Rejected: failure }));
 
-  const first = send("observe");
-  assert.equal(first.state.owner, 1);
-  assert.equal(first.action, "audible");
-  assert.equal(send("rejected", 1, true, first.state.attempt).action, "muted");
-  assert.equal(send("rejected", 1, true, first.state.attempt).action, "keep");
-  const chosen = send("toggle", 0);
-  assert.equal(chosen.pause, 1);
-  assert.equal(chosen.action, "play");
-  assert.equal(chosen.select, true);
-  const echo = send("playing", 0, false);
-  assert.equal(echo.action, "keep");
-  assert.equal(echo.select, false);
-  assert.equal(send("playing", 1, true).select, false);
-  assert.equal(send("observe").state.owner, 0);
-  const next = send("scroll");
-  assert.equal(next.state.owner, 1);
-  send("paused", 1);
-  assert.equal(send("rejected", 1, true, next.state.attempt).action, "keep");
-  assert.equal(send("depart").pause, 1);
-  assert.equal(send("rejected", 1, true, next.state.attempt).action, "keep");
+  const retry = reject(first.state);
+  assert.deepEqual(retry.effects, [
+    { Play: { index, muted: true, fallback: null } },
+    { Refresh: { index } },
+  ]);
+  assert.deepEqual(reject(retry.state).effects, []);
 });
 
 await test("old visits cannot release a newer save, page or refresh", () => {

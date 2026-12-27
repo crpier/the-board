@@ -147,7 +147,7 @@ pub fn browser(input:[u8]) -> str {
         "editor-navigation" => editor_navigation(args),
         "editor-deadline" => editor_deadline(args[1]),
         "editor-card" => editor_card(args),
-        "post-age" => post_age(std.num.parse_u64(args[1]) ?? 0),
+        "card-attach" => card_attachment(args),
         "card-labels" => card_labels(args),
         "editor-failure" => editor_failure(args),
         "action-menu" => action_menu(args),
