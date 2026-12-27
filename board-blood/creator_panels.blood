@@ -201,6 +201,8 @@ priv fn studio_shortcut(key:StudioKey,dragging:bool,layers:u64,scope:str) -> Opt
         "ArrowDown" => .Move {dx:0,dy:step},
         "+" | "=" => .Resize {delta:step},
         "-" => .Resize {delta: -step},
+        // On US keyboards Shift+Minus reports the shifted character.
+        "_" if key.shiftKey => .Resize {delta: -step},
         _ => return .None,
     }
     .Some(.Edit {edit})
@@ -220,6 +222,11 @@ test "creator shortcuts respect IME, focus, modifiers and capture" {
     let .Some(.Edit {edit:.Move {dx,dy}})=studio_shortcut(key,false,2,"canvas") else {assert false;return}
     assert dx==10 && dy==0
     assert studio_shortcut(key,false,0,"canvas").is_none()
+    key.key="_"
+    let .Some(.Edit {edit:.Resize {delta}})=studio_shortcut(key,false,2,"canvas") else {assert false;return}
+    assert delta== -10
+    key.shiftKey=false
+    assert studio_shortcut(key,false,2,"canvas").is_none()
     key.key="Escape"
     assert studio_shortcut(key,true,1,"canvas") is .Some(.Release {restore:true})
     key.key="Enter"
