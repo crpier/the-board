@@ -105,8 +105,11 @@ priv fn button(mut v:web.View<u32>,action:str,label:str,id:str) {
     }
 }
 
-priv fn next_page(mut v:web.View<u32>,label:str,id:str) {
-    v.form { v => button(mut v,"next",label,id) }
+priv fn next_page(mut v:web.View<u32>,label:str,id:str,review:bool) {
+    v.form { v =>
+        v.bool_attr("data-account-more",review)
+        button(mut v,"next",label,id)
+    }
 }
 
 // Refresh only metadata when opening the editor. Replacing the whole card
@@ -396,6 +399,7 @@ priv fn account_icon(mut v:web.View<u32>,symbol:str) {
 priv fn review_link(mut v:web.View<u32>,route:str,key:str,label:str) {
     let url=match key {"users"=>"/admin/users", "reports"=>"/admin", _=>"/admin?tab=$key"}
     v.a(url) { v =>
+        account_link(mut v,.Tab(key.clone()))
         if key==route {v.aria("current","page")}
         account_icon(mut v,key)
         if key=="duplicates" {
@@ -452,7 +456,7 @@ priv fn signin_page(mut v:web.View<u32>,intent:str) {
         account_title(mut v,title)
         v.p { v => v.text(note) }
         v.el("a") { v =>
-            v.class("account-primary"); v.href("/login"); v.data("pending","Signing in…")
+            v.class("account-primary"); v.href("/login"); account_link(mut v,.Login)
             v.text("Sign in to continue "); account_icon(mut v,"arrow")
         }
     }
@@ -496,7 +500,7 @@ priv fn settings_page(mut v:web.View<u32>,viewer:str,data:str) {
 
 priv fn review_refresh(mut v:web.View<u32>,url:str,label:str) {
     v.el("a") { v =>
-        v.class("review-refresh"); v.href(url)
+        v.class("review-refresh"); v.href(url); account_link(mut v,.Refresh)
         v.span { v => v.text(label) }
         v.span { v => v.text("Refreshing…") }
     }
@@ -512,7 +516,7 @@ priv fn report_row(mut v:web.View<u32>,r:Report) {
     let title=if r.title=="" {"Untitled post"} else {r.title.clone()}
     let source=if r.meme=="" {"/base/${r.template}"} else {post_media(r.meme,r.revision)}
     v.form { v =>
-        v.class("review-report"); v.bool_attr("data-account-action",true); v.bool_attr("data-page-action",true)
+        v.data("queue-key",r.id); v.class("review-report"); v.bool_attr("data-account-action",true); v.bool_attr("data-page-action",true)
         v.input { v => v.type_attr("hidden"); v.name_attr("report"); v.attr("value",r.id) }
         v.el("a") { v =>
             v.aria("describedby","report-note-${r.id} reason-${r.id}"); v.data("account-return","report-${r.id}"); v.href(link)
@@ -539,7 +543,7 @@ priv fn report_row(mut v:web.View<u32>,r:Report) {
         }
         v.el("output") { v =>
             v.id("report-note-${r.id}"); v.bool_attr("data-write-error",true)
-            v.data("checked","This report is still open."); v.data("replaced","Different report · Previous report no longer listed."); v.hidden(true)
+            v.data("same","This report is still open."); v.data("replaced","Different report · Previous report no longer listed."); v.hidden(true)
         }
         review_refresh(mut v,"/admin","Refresh reports")
     }
@@ -571,7 +575,7 @@ priv fn member_row(mut v:web.View<u32>,user:Member,viewer:str) {
 priv fn retry_index(mut v:web.View<u32>,post:Post) {
     let title=card_title(post)
     v.form { v =>
-        v.class("review-retry"); v.bool_attr("data-account-action",true); v.bool_attr("data-page-action",true)
+        v.data("queue-key",post.id); v.class("review-retry"); v.bool_attr("data-account-action",true); v.bool_attr("data-page-action",true)
         v.strong { v => v.text("Indexing failed · $title") }
         v.button { v =>
             action_attrs(mut v,"reindex",post.id)
@@ -580,7 +584,7 @@ priv fn retry_index(mut v:web.View<u32>,post:Post) {
         }
         v.el("output") { v =>
             v.id("retry-note-${post.id}"); v.bool_attr("data-write-error",true)
-            v.data("checked","Still listed as failed. You can retry indexing.")
+            v.data("same","Still listed as failed. You can retry indexing.")
             v.data("replaced","Previous post no longer listed. Now showing: $title"); v.hidden(true)
         }
         review_refresh(mut v,"/admin?tab=failures","Refresh queue")
@@ -680,13 +684,13 @@ priv fn render(args:Vec<str>) -> str {
             let rows:Vec<Member> = std.json.decode(args[4]) ?? []
             review_header(mut v,route,"Users","At least one account must remain an admin.")
             for i in 0..bounded(rows.len(),20) {member_row(mut v,rows[i],viewer)}
-            if rows.len()>20 {next_page(mut v,"More users",rows[19].id)}
+            if rows.len()>20 {next_page(mut v,"More users",rows[19].id,true)}
         } else if route=="reports" {
             let rows:Vec<Report> = std.json.decode(args[4]) ?? []
             review_header(mut v,route,"Open reports",if rows.is_empty() {""} else {"Open a post or template to review it before taking action."})
             if rows.is_empty() {review_empty(mut v,"No open reports.")}
             for i in 0..bounded(rows.len(),20) {report_row(mut v,rows[i])}
-            if rows.len()>20 {next_page(mut v,"More reports",rows[19].id)}
+            if rows.len()>20 {next_page(mut v,"More reports",rows[19].id,true)}
         } else {feed(mut v,args,route,viewer,is_admin)}
     }
     v.render_html(.Static)
@@ -777,7 +781,7 @@ priv fn feed(mut v:web.View<u32>,args:Vec<str>,route:str,viewer:str,is_admin:boo
         }
         if route=="failures" {retry_index(mut v,rows[i])}
     }
-    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id)}
+    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id,route=="safety" || route=="failures")}
 }
 
 priv fn people_section(mut v:web.View<u32>,people:Vec<Person>,matches:u64) {
@@ -877,7 +881,7 @@ priv fn comparison_queue(mut v:web.View<u32>,data:str,viewer:str) {
             }
         }
     }
-    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id)}
+    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id,true)}
 }
 
 @derive(std.Json)
@@ -1012,7 +1016,7 @@ priv fn creator(mut v:web.View<u32>,data:str,viewer:str,is_admin:bool,q:str) {
         }
         for i in 0..bounded(rows.len(),20) {template_card(mut v,rows[i],rows[i].author==viewer || is_admin)}
     }
-    if rows.len()>20 {next_page(mut v,"More templates",rows[19].id)}
+    if rows.len()>20 {next_page(mut v,"More templates",rows[19].id,false)}
 }
 
 test "detail queries stay out of markup and corrections keep plain text" {

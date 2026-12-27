@@ -1,33 +1,84 @@
 namespace board_blood
 
+// Bind behavior when rendering the link. Layout classes, tab URLs and the
+// order of moderation buttons are not part of the navigation protocol.
+priv enum AccountLink { Tab(str), Refresh, Login }
+
+priv fn account_link(mut v:web.View<u32>,link:AccountLink) {
+    v.bool_attr("data-account-nav",true)
+    match link {
+        .Tab(key) => v.data("account-tab",key),
+        .Refresh => v.bool_attr("data-refresh",true),
+        .Login => {
+            v.data("pending","Signing in…")
+            v.data("pending-delay","150")
+        },
+    }
+}
+
+@derive(Copy,std.Json)
+priv enum ReviewResult { same, replaced }
+
+@derive(std.Json)
+priv struct ReviewLanding {
+    priv index:i64,
+    priv target:str,
+    priv result:Option<ReviewResult> = .None,
+}
+
 // A fresh authorized queue is the only source of destinations. After
 // moderation, prefer the row occupying the old position, then its predecessor.
 // A refresh can instead follow the same report when the queue has shifted.
-@derive(std.Json)
-priv struct ReviewLanding { priv index:i64, priv target:str, priv result:str }
+@derive(Copy)
+priv enum ReviewMove { Field, Write, Comparison, Refresh(i64) }
+
+priv fn review_destination(mode:ReviewMove,position:i64,count:i64) -> ReviewLanding {
+    let index=if count<=0 || position<0 {-1} else {std.num.min(position,count-1)}
+    let target=match mode {.Field=>"input",.Comparison=>"h3 a",.Write | .Refresh(_)=>"a,button"}
+    let landing=ReviewLanding {index,target}
+    if mode is .Refresh(found) {
+        if found>=0 && found<count {
+            landing.index=found
+            landing.result=.Some(.same)
+        } else {landing.result=.Some(.replaced)}
+    }
+    landing
+}
 
 priv fn review_landing(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
-    let mode=args[1]
-    let position=std.num.parse_i64(args[2]) ?? -1
-    let count=std.num.parse_i64(args[3]) ?? 0
-    let match_index=std.num.parse_i64(args[4]) ?? -1
-    let same=mode=="refresh" && match_index>=0 && match_index<count
-    let index=if same {match_index} else if count<=0 || position<0 {-1} else {std.num.min(position,count-1)}
-    let target=match mode {"field"=>"input","comparison"=>"h3 a",_=>"a,button"}
-    let result=if mode!="refresh" {""} else if same {"same"} else {"replaced"}
-    std.json.encode(ReviewLanding {index,target,result})
+    let mode=match args[1] {
+        "refresh"=>ReviewMove.Refresh(std.num.parse_i64(args[4]) ?? -1),
+        "comparison"=>ReviewMove.Comparison,
+        _=>return "invalid",
+    }
+    std.json.encode(review_destination(mode,std.num.parse_i64(args[2]) ?? -1,std.num.parse_i64(args[3]) ?? 0))
 }
 
 test "review focus follows a refreshed report but clamps after removal" {
     let args:Vec<str> = ["review-landing","refresh","5","4","1"]
     let same:ReviewLanding=std.json.decode(review_landing(args))?
-    assert same.index==1 && same.result=="same"
+    assert same.index==1 && same.result is .Some(.same)
     args[4]="-1"
     let replacement:ReviewLanding=std.json.decode(review_landing(args))?
-    assert replacement.index==3 && replacement.result=="replaced"
+    assert replacement.index==3 && replacement.result is .Some(.replaced)
     args[1]="comparison"
     args[3]="0"
     let empty:ReviewLanding=std.json.decode(review_landing(args))?
     assert empty.index== -1 && empty.target=="h3 a"
+}
+
+test "queue bindings use a tab key and report identity independent of the post action" {
+    let v=web.View.new<u32>()
+    review_link(mut v,"reports","reports","Reports")
+    report_row(mut v,Report {id:"r&1",meme:"post",template:"",reason:"spam",details:"",title:"Example",
+        reporter:"Reader",kind:"image",revision:1,visibility:"public"})
+    next_page(mut v,"More reports","r&1",true)
+    let html=v.render_html(.Static)
+    assert html.contains(r#"data-account-tab="reports""#)
+    assert html.contains(r#"data-queue-key="r&amp;1""#)
+    assert html.contains("data-refresh") && html.contains("data-account-more")
+    let browse=web.View.new<u32>()
+    next_page(mut browse,"Next page","post",false)
+    assert !browse.render_html(.Static).contains("data-account-more")
 }

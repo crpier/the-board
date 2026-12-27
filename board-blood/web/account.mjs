@@ -63,17 +63,11 @@ export function reviewLanding(mode, rows, position, match = -1) {
 // Keep live handles here, including the entry identity across a remount.
 export function beginAccountWrite(button) {
   const form = button.form;
+
+  if (!form.matches("[data-account-action], [data-account-more]")) return;
   const field = form.querySelector("#display-name");
-
-  const action = flow(
-    "begin",
-    button.value,
-    !!app.querySelector(".review-head"),
-    form.matches(actions),
-    document.activeElement === field,
-  );
-
-  if (action === "skip") return;
+  const editing = document.activeElement === field;
+  const more = form.hasAttribute("data-account-more");
   const entry = currentEntry();
   const url = location.href;
   const previous = form.previousElementSibling;
@@ -97,10 +91,15 @@ export function beginAccountWrite(button) {
   }
 
   function restore() {
+    const fresh = form.isConnected || more ? [] : rows();
+
     const target = flow(
       "restore",
       JSON.stringify({
-        action,
+        field: editing,
+        more,
+        index,
+        count: fresh.length,
         same_url: location.href === url,
         same_entry: entry === currentEntry(),
         idle: document.activeElement === document.body,
@@ -112,10 +111,10 @@ export function beginAccountWrite(button) {
 
     if (target === "none") return;
 
-    if (target === "form" || target === "feedback") {
+    if (target.Form) {
       focusTarget(field ?? button);
 
-      if (target === "feedback")
+      if (target.Form.feedback)
         (form.querySelector(".review-report .review-refresh") ?? output).scrollIntoView({
           block: "nearest",
         });
@@ -123,10 +122,9 @@ export function beginAccountWrite(button) {
       return;
     }
 
-    const next =
-      target === "appended"
-        ? previous?.nextElementSibling?.querySelector("a,button")
-        : reviewLanding(action, rows(), index).target;
+    const next = target.Row
+      ? fresh[target.Row.index]?.querySelector(target.Row.target)
+      : previous?.nextElementSibling?.querySelector(target.Append.target);
 
     land(next ?? app.querySelector(".review-empty") ?? app.querySelector(".review-head h1"));
   }
@@ -145,12 +143,11 @@ export function beginAccountWrite(button) {
 // Only retain a presentation key, never a DOM node or a stale queue snapshot.
 const origins = new WeakMap();
 const lastReport = new WeakMap();
-const tabOf = (node) => node.closest(".review-tabs a")?.getAttribute("href") ?? "";
+const tabOf = (node) => node.closest("[data-account-tab]")?.dataset.accountTab ?? "";
 
 app.addEventListener("keydown", (event) => {
-  if (!bindings || event.key !== "Enter" || !event.repeat) return;
-
-  if (event.target.closest(bindings.repeat_guard)) event.preventDefault();
+  if (event.key === "Enter" && event.repeat && event.target.closest("[data-queue-key]"))
+    event.preventDefault();
 });
 
 app.addEventListener("focusin", ({ target }) => {
@@ -173,7 +170,7 @@ app.addEventListener("click", (event) => {
     Click: {
       tab,
       keyboard: event.detail === 0,
-      busy: link.matches('.review-refresh[aria-busy="true"]'),
+      busy: link.matches('[data-refresh][aria-busy="true"]'),
       origin: link.dataset.accountReturn ?? "",
       report: report?.dataset.accountReturn ?? "",
       top,
@@ -189,28 +186,28 @@ app.addEventListener("click", (event) => {
 });
 
 globalThis.navigation?.addEventListener("navigate", (event) => {
-  const link = bindings && event.sourceElement?.closest(bindings.links);
+  const link = event.sourceElement?.closest("[data-account-nav]");
 
   if (!link || event.defaultPrevented) return;
 
-  if (link.matches(".review-refresh")) {
+  if (link.hasAttribute("data-refresh")) {
     const row = link.closest(actions);
     const index = rows().indexOf(row);
-    const key = row.querySelector("button").dataset.id;
+    const key = row.dataset.queueKey;
     const top = row.getBoundingClientRect().top;
     navigation.addEventListener(
       "navigatesuccess",
       () => {
         const fresh = rows();
 
-        const match = fresh.findIndex((item) => item.querySelector("button").dataset.id === key);
+        const match = fresh.findIndex((item) => item.dataset.queueKey === key);
         const { row: current, target, result } = reviewLanding("refresh", fresh, index, match);
-        const note = current?.querySelector("output[data-checked]");
+        const note = current?.querySelector("output[data-same]");
 
         if (note) {
           note.hidden = false;
           note.dataset.confirmed = result;
-          note.textContent = result === "same" ? note.dataset.checked : note.dataset.replaced;
+          note.textContent = note.dataset[result];
         }
 
         if (current) scrollBy(0, current.getBoundingClientRect().top - top);
@@ -225,8 +222,8 @@ globalThis.navigation?.addEventListener("navigate", (event) => {
 
   const pending = document.createTextNode(link.dataset.pending ?? "");
 
-  const timer = link.matches(".account-primary")
-    ? setTimeout(() => label.replaceWith(pending), bindings.login_delay)
+  const timer = link.dataset.pendingDelay
+    ? setTimeout(() => label.replaceWith(pending), Number(link.dataset.pendingDelay))
     : undefined;
 
   function restore() {
@@ -272,5 +269,5 @@ new MutationObserver(() => {
 
   if (heading) focusTarget(app.querySelector(".account-panel h1"));
 
-  if (tab) focusTarget(app.querySelector(`.review-tabs a[href="${CSS.escape(tab)}"]`));
+  if (tab) focusTarget(app.querySelector(`[data-account-tab="${CSS.escape(tab)}"]`));
 }).observe(app, { childList: true });
