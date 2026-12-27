@@ -1,5 +1,5 @@
-import { applyControls, focusTarget, listen } from "../platform/dom.mjs";
-import { bindCommands, postForm, readScope } from "../platform/effects.mjs";
+import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
+import { bindCommands, delay, postForm, readScope } from "../platform/effects.mjs";
 import { beginAccountWrite, prepareSettings, reviewLanding, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
@@ -81,28 +81,22 @@ const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
 
 initializeRuntime(board);
 
-function describe(url) {
-  return board.plan("page", url.pathname, JSON.stringify([...url.searchParams]));
-}
+let url, page, route, id, q, discovery;
 
 function currentPage() {
-  const current = new URL(location.href);
-  const page = describe(current);
+  url = new URL(location.href);
+  page = board.plan("page", url.pathname, JSON.stringify([...url.searchParams]));
+  ({ route, id, q, stream: discovery } = page);
 
   if (page.clear.length) {
-    for (const key of page.clear) current.searchParams.delete(key);
-    history.replaceState(history.state, "", current);
+    for (const key of page.clear) url.searchParams.delete(key);
+    history.replaceState(history.state, "", url);
   }
-
-  return { url: current, page };
 }
 
-let { url, page } = currentPage();
+currentPage();
 
 if (page.loading) loading(page.loading);
-
-let route = page.route;
-let { id, q, stream: discovery } = page;
 
 // Only Blood constructs application snapshots. Browser resources stay here
 // so that events never serialize DOM nodes, files, or response bodies.
@@ -124,11 +118,7 @@ function reconcile(viewer, admin, check) {
     check ? { Viewer: { ...check, viewer, admin } } : { Secondary: { viewer, admin } },
   );
 
-  if (effect === "reset") clearEditors();
-
-  if (effect === "keep" || effect === "ignore") return effect;
-  document.querySelector("#crop")?.close();
-  void navigate().catch(showError);
+  entry({ Session: { effect } });
 
   return effect;
 }
@@ -161,6 +151,9 @@ function releaseView() {
 
 const entryEffects = {
   dismissUndo,
+  clearEditors,
+  closeCrop: () => document.querySelector("#crop")?.close(),
+  remount: () => navigate().catch(showError),
   suspend() {
     closeConfirmations();
     creator?.suspend();
@@ -172,7 +165,27 @@ const entryEffects = {
   },
   releaseView,
   cancelStep,
-  lookup: () => (position = savedPosition(board)),
+  navigate(scope) {
+    dispatch("navigate");
+    scope.visit = state.visit;
+  },
+  currentPage,
+  detach() {
+    delete app.dataset.restoring;
+    snapshot = activeQueue = null;
+  },
+  lookup() {
+    position = savedPosition(board);
+
+    if (position) beginRestore();
+  },
+  restore: beginRestore,
+  resetScroll: () => scrollTo(0, 0),
+  loading: () => loading(page.loading),
+  pending(scope, { transition }) {
+    status.replaceChildren();
+    scope.finish = pendingVisit(app, page.loading, journey.signal, transition);
+  },
   returnLink: () => history.replaceState({ ...history.state, returnToLink: true }, ""),
   save: () => rememberPosition(board, app, state.pages),
   bookmark(link) {
@@ -182,10 +195,7 @@ const entryEffects = {
   },
   renew: () => (journey = new AbortController()),
   reload: () => location.reload(),
-  reread() {
-    if (position) beginRestore();
-    load().catch(showError);
-  },
+  reread: () => load().catch(showError),
   focus: () => focusDestination(app),
   animate: (transition) => arrive(app, transition),
 };
@@ -196,15 +206,11 @@ function historyPlan(kind, snapshot) {
 
 function entry(event, resource, restoring = Boolean(position)) {
   const facts = { event, stream: discovery, loaded: state.loaded, restoring };
+  const plan = historyPlan("history-entry", facts);
 
-  for (const effect of historyPlan("history-entry", facts)) entryEffects[effect](resource);
-}
+  for (const effect of plan.effects) entryEffects[effect](resource, plan);
 
-{
-  history.scrollRestoration = "manual";
-  entry({ Initial: { kind: performance.getEntriesByType("navigation")[0]?.type ?? "" } });
-  window.addEventListener("pagehide", () => entry("Hide"));
-  window.addEventListener("pageshow", ({ persisted }) => entry({ Show: { persisted } }));
+  return plan;
 }
 
 function clearEditors() {
@@ -220,53 +226,38 @@ function clearEditors() {
 }
 
 async function navigate(initial = [], direction = 0, published) {
-  entry("Depart");
-  dispatch("navigate");
-  const { visit } = state;
-  let finish;
+  const scope = {};
 
   try {
-    releaseView();
-    delete app.dataset.restoring;
-    snapshot = null;
-    activeQueue = null;
-    ({ url, page } = currentPage());
+    entry("Depart", scope);
+    position = discovery ? savedPosition(board) : null;
+    const returning = Boolean(position);
 
-    const { surface, transition, lookup, reset } = historyPlan("open-entry", {
+    const destination = {
       departure: sharedMedia(app, page),
       main: Boolean(app.querySelector("main")),
       retrying: Boolean(status.querySelector("button[aria-busy=true]")),
       direction,
       random: page.random,
-      stream: page.stream,
-    });
+    };
 
-    if (surface === "pending") {
-      status.replaceChildren();
-      finish = pendingVisit(app, page.loading, journey.signal, transition);
-    } else if (surface === "loading") loading(page.loading);
-    route = page.route;
-    ({ id, q, stream: discovery } = page);
-    position = lookup ? savedPosition(board) : null;
-    const returning = Boolean(position);
-
-    if (returning) beginRestore();
-    else if (reset) scrollTo(0, 0);
+    const { transition } = entry({ Open: { destination } }, scope);
     await load(initial, false, published);
-    entry({ Loaded: { visit, current: state.visit } }, transition, returning);
+    entry({ Loaded: { visit: scope.visit, current: state.visit } }, transition, returning);
   } finally {
-    finish?.();
-    dispatch({ Mounted: { visit } });
+    scope.finish?.();
+
+    if (scope.visit != null) dispatch({ Mounted: { visit: scope.visit } });
   }
 }
 
-globalThis.navigation?.addEventListener("navigate", (event) => {
+function intercept(event) {
   if (event.defaultPrevented || event.downloadRequest != null) return;
   const target = new URL(event.destination.url);
 
   const mode = historyPlan("navigation", {
     kind: event.navigationType,
-    route: target.origin === location.origin ? describe(target).route : null,
+    path: target.origin === location.origin ? target.pathname : null,
     same_document: event.destination.sameDocument,
     interceptable: event.canIntercept,
     hash: event.hashChange,
@@ -285,37 +276,40 @@ globalThis.navigation?.addEventListener("navigate", (event) => {
       focusReset: "manual",
       handler: () => navigate([], mode.Intercept.direction).catch(showError),
     });
-});
+}
 
-app.addEventListener(
-  "click",
-  ({ target }) => {
-    const link = target.closest("a[href]");
+{
+  history.scrollRestoration = "manual";
+  const navigation = globalThis.navigation;
+  const kind = performance.getEntriesByType("navigation")[0]?.type ?? "";
+  const { bindings } = entry({ Initial: { kind, navigation: Boolean(navigation) } });
 
-    if (link) entry({ Link: { opener: link.hasAttribute("data-opener") } }, link);
-  },
-  { capture: true },
-);
+  subscribe({ window, app, navigation }, bindings, {
+    intercept,
+    hide: () => entry("Hide"),
+    show: ({ persisted }) => entry({ Show: { persisted } }),
+    link({ target }) {
+      const link = target.closest("a[href]");
+
+      if (link) entry({ Link: { opener: link.hasAttribute("data-opener") } }, link);
+    },
+  });
+}
 
 function beginRestore() {
   restore.abort();
-  restore = new AbortController();
-  const control = restore;
-  const { interrupt, message, delay, deadline } = page.restoration;
+  const control = (restore = new AbortController());
+  const { interrupt, message, delay: wait, deadline } = page.restoration;
+  const abort = () => control.abort();
+  const { signal } = control;
 
-  const delayed = setTimeout(() => {
-    if (position && !control.signal.aborted && !status.querySelector("button"))
+  for (const type of interrupt) window.addEventListener(type, abort, { signal, passive: true });
+  void delay(deadline, signal).then(abort);
+  void delay(wait, signal).then(() => {
+    if (position && !signal.aborted && !status.querySelector("button"))
       status.textContent = message;
-  }, delay);
-
-  control.signal.addEventListener("abort", () => clearTimeout(delayed), { once: true });
-
-  for (const type of interrupt)
-    window.addEventListener(type, () => control.abort(), { signal: control.signal, passive: true });
-  setTimeout(() => control.abort(), deadline);
+  });
 }
-
-if (position) beginRestore();
 
 function readSignal(signal) {
   return AbortSignal.any([signal, AbortSignal.timeout(page.read_ms)]);

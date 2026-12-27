@@ -77,9 +77,45 @@ test "confirmation names an escaped subject only when provided" {
     assert !confirmation(["confirmation","local","Discard",""]).contains("confirm-subject")
 }
 
+// Navigation interception only needs to recognize the path. Do not construct
+// editor selections or render a loading shell for a tentative destination.
+@derive(Copy,std.Json,std.Eq)
+priv enum PageRoute {
+    feed, search, about, upload, create, random, settings, meme, profile,
+    alternates, progress, users, duplicates, safety, failures, reports, missing,
+}
+
+priv fn page_route(segments:Vec<str>,tab:str) -> PageRoute {
+    if segments.len()==2 {
+        return match segments[1] {
+            ""=>.feed, "search"=>.search, "about"=>.about, "upload"=>.upload,
+            "create"=>.create, "random"=>.random, "settings"=>.settings,
+            "admin"=>match tab {
+                "duplicates"=>.duplicates, "safety"=>.safety,
+                "indexing" | "failures"=>.failures, _=>.reports,
+            },
+            _=>.missing,
+        }
+    }
+    if segments.len()!=3 || segments[2]=="" {return .missing}
+    match segments[1] {
+        "admin" if segments[2]=="users"=>.users,
+        "meme"=>.meme, "profile"=>.profile, "alternates"=>.alternates,
+        "progress"=>.progress, _=>.missing,
+    }
+}
+
+priv fn stream_route(route:PageRoute) -> bool {
+    match route {
+        .feed | .profile | .search | .alternates | .failures | .duplicates |
+        .safety | .reports | .users=>true,
+        .about | .upload | .create | .random | .settings | .meme | .progress | .missing=>false,
+    }
+}
+
 @derive(std.Json)
 priv struct Page {
-    priv route: str,
+    priv route: PageRoute,
     priv id: str,
     priv q: str,
     priv stream: bool,
@@ -147,39 +183,25 @@ priv fn page(args:Vec<str>) -> str {
     let tab = query.tab ?? ""
     let format = query.format ?? ""
     let segments = args[1].split("/")
-    let route = "missing"
-    let id = ""
-    if segments.len()==2 {
-        route = match segments[1] {
-            "" => "feed",
-            "admin" => match tab {
-                "duplicates" => "duplicates", "safety" => "safety", "indexing" | "failures" => "failures", _ => "reports"
-            },
-            "search" | "about" | "upload" | "create" | "random" | "settings" => segments[1].clone(),
-            _ => "missing",
-        }
-    } else if segments.len()==3 && segments[2]!="" {
-        if segments[1]=="admin" && segments[2]=="users" { route="users" }
-        else if segments[1]=="meme" || segments[1]=="profile" || segments[1]=="alternates" || segments[1]=="progress" {
-            route=segments[1].clone()
-            id=segments[2].clone()
-        }
+    let route=page_route(segments,tab)
+    let id=match route {
+        .meme | .profile | .alternates | .progress=>segments[2].clone(),
+        .random=>query.exclude ?? "",
+        _=>"",
     }
-    if route=="random" { id=query.exclude ?? "" }
     // Older preview links used random=1. Never guess between repeated modes.
-    let random=route=="meme" && query.random
+    let random=route==.meme && query.random
     let q=query.search ?? ""
-    if route=="search" && (format=="image" || format=="gif" || format=="video") {
+    if route==.search && (format=="image" || format=="gif" || format=="video") {
         if q!="" { q.push(" ") }
         q.push("type:$format")
     }
-    let stream=route=="feed" || route=="profile" || route=="search" || route=="alternates" ||
-        route=="failures" || route=="duplicates" || route=="safety" || route=="reports" || route=="users"
-    let refresh=stream || route=="meme"
-    let shared:Option<str> = if route=="meme" {.Some(id.clone())} else {.None}
-    let loading=if route=="meme" {visit_shell(true,false,false)} else {""}
-    let clear:Vec<str> = if route=="feed" {query.obsolete.clone()} else {[]}
-    let selection:Option<UploadSelection> = if route == "upload" {
+    let stream=stream_route(route)
+    let refresh=stream || route==.meme
+    let shared:Option<str> = if route==.meme {.Some(id.clone())} else {.None}
+    let loading=if route==.meme {visit_shell(true,false,false)} else {""}
+    let clear:Vec<str> = if route==.feed {query.obsolete.clone()} else {[]}
+    let selection:Option<UploadSelection> = if route==.upload {
         .Some(upload_selection(query.single,query.group))
     } else {.None}
     std.json.encode(Page {
@@ -247,7 +269,7 @@ priv fn continuation(origin:Option<ReturnRoute>, random:bool, q:str, kind:str) -
 test "page routes are closed and legacy filters survive navigation" {
     let args:Vec<str> = ["page","/search",r#"[["q","summer"],["q","ignore"],["type","gif"]]"#]
     let state: Page = std.json.decode(page(args))?
-    assert state.q=="summer type:gif" && state.stream && drop_route(state.route)
+    assert state.q=="summer type:gif" && state.stream && state.route==.search && drop_route("search")
     assert continuation(.Some(.Profile),false,"","") is .Latest
     assert continuation(.Some(.Search),true,"","") is .Random
     assert continuation(.Some(.Search),false,"type:video","") is .Search {..}
