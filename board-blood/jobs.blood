@@ -137,7 +137,20 @@ test "file progress stays bound to the uploaded resource and stops after twenty 
 // A maintenance invocation has a bounded number of effects. Reuse must
 // precede inference so a newly optimized copy can reuse an existing index.
 @derive(std.Json)
-priv struct Effect { priv operation: str, priv claim: str, priv failure: str, priv workers: u64 }
+priv struct Effect {
+    priv operation:str,
+    priv claim:str="",
+    priv workers:u64=1,
+    priv page:str="",
+    priv success:str="",
+    priv failure:str="",
+}
+
+// Only the explicit operator entry point gets this page. A failed sample
+// has no failure write: it remains missing for the next pass.
+priv fn sample_backfill() -> Effect {
+    Effect {operation:"sample",page:"missing-samples",success:"attach-sample"}
+}
 
 priv fn maintenance(args:Vec<str>) -> str {
     let immediate=args.len()==5 && args[4]=="upload"
@@ -146,17 +159,17 @@ priv fn maintenance(args:Vec<str>) -> str {
     let workers:u64=if immediate {1} else {3}
     if args[1]=="true" { tasks.push(Effect {operation:"optimize",claim:"lease-optimization",failure:"optimization-failed",workers}) }
     if immediate {return std.json.encode(tasks)}
-    tasks.push(Effect {operation:"reuse-index",claim:"",failure:"",workers:1})
-    tasks.push(Effect {operation:"compare",claim:"",failure:"",workers:1})
+    tasks.push(Effect {operation:"reuse-index"})
+    tasks.push(Effect {operation:"compare"})
     if args[2]=="true" {
         let claim=if args[1]=="true" {"lease-index"} else {"lease-direct-index"}
-        tasks.push(Effect {operation:"index",claim,failure:"index-failure",workers:1})
+        tasks.push(Effect {operation:"index",claim,failure:"index-failure"})
     }
-    tasks.push(Effect {operation:"expire-sessions",claim:"",failure:"",workers:1})
-    tasks.push(Effect {operation:"expire-crops",claim:"",failure:"",workers:1})
-    tasks.push(Effect {operation:"expire-creator",claim:"",failure:"",workers:1})
-    tasks.push(Effect {operation:"reclaim",claim:"",failure:"",workers:1})
-    if args[3]=="dedicated" {tasks.push(Effect {operation:"scan",claim:"",failure:"",workers:1})}
+    tasks.push(Effect {operation:"expire-sessions"})
+    tasks.push(Effect {operation:"expire-crops"})
+    tasks.push(Effect {operation:"expire-creator"})
+    tasks.push(Effect {operation:"delete",page:"reclaim",success:"reclaimed",failure:"reclaim-failed"})
+    if args[3]=="dedicated" {tasks.push(Effect {operation:"scan"})}
     std.json.encode(tasks)
 }
 
@@ -175,6 +188,11 @@ test "maintenance skips unavailable providers and reuses before inference" {
     args[3]="dedicated"
     let enabled: Vec<Effect> = std.json.decode(maintenance(args))?
     assert enabled[enabled.len()-1].operation=="scan"
+    let cleanup=enabled[enabled.len()-2]
+    assert cleanup.page=="reclaim" && cleanup.success=="reclaimed" && cleanup.failure=="reclaim-failed"
+    let samples=sample_backfill()
+    assert samples.failure=="" && samples.success=="attach-sample"
+    for task in enabled {assert task.page!=samples.page}
     assert enabled[0].workers==3 && enabled[3].workers==1 && enabled[3].claim=="lease-index"
     args.push("upload")
     let queued:Vec<Effect> = std.json.decode(maintenance(args))?
@@ -222,7 +240,7 @@ priv fn job_sql(action: str) -> str {
     let expired = "status='deleted' AND deleted IS NOT NULL AND deleted<=:now-86400000"
     let free = "NOT EXISTS (SELECT 1 FROM memes WHERE (media_key=r.media_key OR original_key=r.media_key) AND NOT ($expired)) AND NOT EXISTS (SELECT 1 FROM templates WHERE media_key=r.media_key AND NOT ($expired)) AND NOT EXISTS (SELECT 1 FROM crop_uploads WHERE media_key=r.media_key AND expires>:now) AND NOT EXISTS (SELECT 1 FROM creator_uploads WHERE media_key=r.media_key AND expires>:now)"
     match action {
-        "vocabulary"=>"SELECT name FROM registry WHERE length(name)<=80 ORDER BY name LIMIT 1000",
+        "vocabulary"=>"SELECT json_group_array(name) AS vocabulary FROM (SELECT name FROM registry WHERE length(name)<=80 ORDER BY name LIMIT 1000)",
         "missing-samples"=>"SELECT id,revision,media_key,kind,mime FROM memes WHERE status='ready' AND fingerprint IS NULL AND id>:cursor ORDER BY id LIMIT 16",
         "attach-sample"=>"UPDATE memes SET fingerprint=:fingerprint WHERE id=:id AND media_key=:media_key AND revision=:revision AND fingerprint IS NULL AND status='ready'",
         "comparison" => "SELECT m.id,m.kind,m.revision,m.fingerprint,c.cursor FROM comparisons c JOIN memes m ON m.id=c.post WHERE m.status='ready' ORDER BY c.rowid LIMIT 1",
@@ -256,7 +274,7 @@ priv fn job_sql(action: str) -> str {
         "scan" => "SELECT cursor,due,256 AS page_size FROM media_scan WHERE id=1 AND due<=:now",
         "scan-page" => "WITH listed AS (SELECT value->>'key' AS media_key,value->>'uploaded' AS uploaded FROM json_each(:objects)) INSERT OR IGNORE INTO retired SELECT media_key,:now FROM listed r WHERE typeof(media_key)='text' AND media_key<>'' AND typeof(uploaded)='integer' AND uploaded>=0 AND uploaded<:now-3600000 AND $free",
         "scan-advance" => "UPDATE media_scan SET cursor=:next,due=CASE WHEN :next='' THEN :now+21600000 ELSE :now END WHERE id=1 AND cursor=:cursor AND due=:due",
-        "reclaim" => "SELECT r.media_key FROM retired r WHERE r.after_ms<=:now AND NOT EXISTS(SELECT 1 FROM reclaim_retry WHERE media_key=r.media_key AND due>:now) AND $free ORDER BY r.after_ms,r.media_key LIMIT 32",
+        "reclaim" => "SELECT r.media_key AS key FROM retired r WHERE r.after_ms<=:now AND NOT EXISTS(SELECT 1 FROM reclaim_retry WHERE media_key=r.media_key AND due>:now) AND $free ORDER BY r.after_ms,r.media_key LIMIT 32",
         "reclaim-failed" => "INSERT OR REPLACE INTO reclaim_retry SELECT media_key,:now+3600000 FROM retired WHERE media_key=:key AND after_ms<=:now",
         "reclaimed" => "DELETE FROM retired WHERE media_key=:key",
         "expire-sessions" => "DELETE FROM sessions WHERE expires<=:now",

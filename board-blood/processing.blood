@@ -63,11 +63,12 @@ priv struct DeliveryPlan {
     priv mime: str,
     priv size: u64,
     priv prefix: u64,
+    priv fingerprint: Option<str>,
     priv steps: Vec<str>,
 }
 
 priv fn delivery_plan(args:Vec<str>) -> str {
-    if args.len()!=6 || args[1]!="true" || args[5]=="" || !valid_submission(args[5]) {return "invalid"}
+    if args.len()!=7 || args[1]!="true" || args[5]=="" || !valid_submission(args[5]) {return "invalid"}
     let mime=std.text.ascii_lower_str(args[3].split(";")[0].trim())
     let kind=match mime {
         "image/png" | "image/jpeg" | "image/webp"=>"image",
@@ -77,26 +78,38 @@ priv fn delivery_plan(args:Vec<str>) -> str {
     }
     let size=std.num.parse_u64(args[4]) ?? return "invalid"
     if kind!=args[2] || size<12 || file_error(mime,args[4])!="ok" {return "invalid"}
-    let steps: Vec<str> = []
-    for step in ["retire","store","verify","optimized"] {steps.push(step.clone())}
-    std.json.encode(DeliveryPlan {key:"memes/${args[5]}",mime,size,prefix:12,steps})
+    let steps:Vec<str> = ["retire","store","verify"]
+    // Only motion gets a second decode when optional metadata is missing.
+    let fingerprint:Option<str> = if normalize_sample(args[6],kind)!="invalid" {
+        .Some(args[6].clone())
+    } else {
+        if kind!="image" {steps.push("decode")}
+        .None
+    }
+    steps.push("optimized")
+    std.json.encode(DeliveryPlan {key:"memes/${args[5]}",mime,size,prefix:12,fingerprint,steps})
 }
 
 priv fn delivery_check(args:Vec<str>) -> str {
-    if args.len()!=7 || args[3]!=args[4] || classify(args[2],args[5])!=args[1] {return "reject"}
-    if normalize_sample(args[6],args[1])!="invalid" {return "inline"}
-    // Missing or malformed optional metadata must not fail the conversion.
-    if args[1]=="image" {"omit"} else {"decode"}
+    if args.len()!=6 || args[3]!=args[4] || classify(args[2],args[5])!=args[1] {return "reject"}
+    "verified"
 }
 
 test "delivery validates kind before storage and stored bytes before attachment" {
-    let request: Vec<str> = std.json.decode(r#"["delivery","true","video","Video/MP4; extra=test","123","sample"]"#)?
+    let request: Vec<str> = std.json.decode(r#"["delivery","true","video","Video/MP4; extra=test","123","sample","broken"]"#)?
     let plan:DeliveryPlan=std.json.decode(delivery_plan(request))?
     assert plan.key=="memes/sample" && plan.mime=="video/mp4" && plan.prefix==12
+    assert plan.fingerprint.is_none() && std.text.join(plan.steps,",")=="retire,store,verify,decode,optimized"
     request[2]="image"
     assert delivery_plan(request)=="invalid"
-    let stored: Vec<str> = std.json.decode(r#"["check","video","video/mp4","123","123","000000186674797069736f6d","broken"]"#)?
-    assert delivery_check(stored)=="decode"
+    request[3]="image/png"
+    let still:DeliveryPlan=std.json.decode(delivery_plan(request))?
+    assert still.fingerprint.is_none() && !still.steps.contains("decode")
+    request[6]=r#"{"algorithm":"phash-dct63-v1","durationMs":null,"hashes":[null]}"#
+    let inline:DeliveryPlan=std.json.decode(delivery_plan(request))?
+    assert (inline.fingerprint ?? "")==request[6]
+    let stored: Vec<str> = std.json.decode(r#"["check","video","video/mp4","123","123","000000186674797069736f6d"]"#)?
+    assert delivery_check(stored)=="verified"
     stored[4]="122"
     assert delivery_check(stored)=="reject"
     stored[4]="123"

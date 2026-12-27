@@ -52,6 +52,7 @@ pub fn server(input: [u8], mut output: [u8]) -> u32 {
         "frame-parts" => frame_parts(args[1]),
         "inference" => inference_request(args),
         "maintenance" => maintenance(args),
+        "backfill" => if args[1]=="samples" {std.json.encode(sample_backfill())} else {"invalid"},
         "delivery-plan" => delivery_plan(args),
         "delivery-check" => delivery_check(args),
         "model-input" => model_input(args[1],args[2]),
