@@ -1,4 +1,4 @@
-import { applyControls, focusTarget } from "../platform/dom.mjs";
+import { applyControls, focusTarget, subscribe } from "../platform/dom.mjs";
 import { bindCommands, runEffects } from "../platform/effects.mjs";
 import { modalChoice } from "../platform/modal.mjs";
 import { cardAt, cardPlace, stepMotion, dragCard, releaseCard } from "./motion.mjs";
@@ -205,10 +205,13 @@ export function browse(app, board, route, routeBusy) {
     more: Boolean(app.querySelector('[value="next"]')),
   });
 
+  const random = app.querySelector('a[href="/random"]');
+
   const mount = board.plan(
     "card-mount",
     JSON.stringify({
       route,
+      random: Boolean(random),
       post: first?.post ?? "",
       kind: first?.kind ?? "",
       y: scrollY,
@@ -276,23 +279,11 @@ export function browse(app, board, route, routeBusy) {
 
   let playback;
   let blockedClick;
-  const random = app.querySelector('a[href="/random"]');
 
-  if (random) {
-    random.href = mount.random;
-    random.onclick = (event) => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      app.querySelector("#menu")?.hidePopover();
-      nextPost(board, mount.exclude, true).catch((error) => {
-        if (!signal.aborted && error.name !== "AbortError")
-          document.querySelector("#status").textContent = error.message;
-      });
-    };
-  }
+  if (random) random.href = mount.random;
 
   const header = app.querySelector("nav");
-  const mobile = matchMedia("(max-width:639px)");
+  const mobile = matchMedia(mount.mobile);
   const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
   const attachMedia = bindCommands({
@@ -339,19 +330,17 @@ export function browse(app, board, route, routeBusy) {
     };
   }
 
-  mobile.addEventListener("change", () => header.classList.remove("away"), { signal });
-
-  app.querySelector("#shortcuts").onclick = () => {
-    document.body.insertAdjacentHTML("beforeend", board("shortcuts", ""));
-    const dialog = document.querySelector("#keys");
+  function help() {
+    const dialog = createDialog(board("shortcuts", ""));
     dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
     dialog.showModal();
-  };
+  }
 
   // Card indices are append-only for the lifetime of this mount.
   const players = new Map();
-  const observer = new IntersectionObserver(() => autoplay("observe"), { threshold: [0, 0.6, 1] });
-  window.addEventListener("resize", () => autoplay("observe"), { signal });
+  const observe = () => autoplay("observe");
+  const observer = new IntersectionObserver(observe, { threshold: mount.playback.threshold });
 
   const applyPlayback = bindCommands({
     Select: ({ index }) => send({ Playing: { index } }),
@@ -413,34 +402,23 @@ export function browse(app, board, route, routeBusy) {
     const report = (event) => () => playEvent({ [event]: { index, paused: video.paused } });
     const controls = attachPlayer(board, video, signal, report("Toggle"), shareSound);
     players.set(index, { video, controls, frame });
-    video.addEventListener("play", report("Playing"), { signal });
-    video.addEventListener("pause", report("Paused"), { signal });
+
+    for (const binding of mount.playback.signals)
+      video.addEventListener(binding.event, report(binding.report), { signal });
   }
 
   cards.forEach(attachCard);
 
-  const arrows = app.querySelectorAll("[data-step]");
+  const arrows = app.querySelectorAll(mount.arrow);
   const move = stepMotion(cards, signal);
   const indexOfCard = (node) => cards.indexOf(node?.closest("article[data-post]"));
 
-  const title = (index) => cards[index].querySelector(":is(h2,h3) a");
   let stream = mount.initial.state;
 
-  function action({ target }) {
-    const card = cards[target.index];
+  function control({ index, selector }) {
+    const card = cards[index];
 
-    if (!card?.isConnected || card.querySelector(mount.occupied)) return;
-    const control = card.querySelector(target.selector);
-
-    if (!target.disclose) return control?.click();
-    const form = control?.closest("details");
-
-    if (!form) return;
-    const commands = form.closest(".commands");
-
-    if (commands?.popover && !commands.matches(":popover-open")) commands.showPopover();
-    form.open = true;
-    form.querySelector("input:not([type=hidden]),select")?.focus();
+    return card?.isConnected ? card.querySelector(selector) : null;
   }
 
   const apply = bindCommands({
@@ -453,17 +431,32 @@ export function browse(app, board, route, routeBusy) {
     Header: ({ hidden }) => header.classList.toggle("away", hidden),
     Restore: ({ y }) => scrollTo(0, y),
     Autoplay: ({ reason, index }) => autoplay(reason, index),
-    Focus: ({ index }) => focusTarget(title(index)),
+    Focus: ({ index }) => focusTarget(cards[index].querySelector(mount.title)),
     Move({ index, inset, gesture }) {
       move(cards[index], header.offsetHeight + inset, gesture);
       send({ Moved: { index } });
     },
     Click: ({ selector }) => app.querySelector(selector)?.click(),
-    Action: action,
+    ClickCard: (target) => control(target)?.click(),
+    Disclose(target) {
+      const form = control(target);
+
+      if (!form) return;
+      form.closest(target.menu)?.showPopover();
+      form.open = true;
+      form.querySelector(target.field)?.focus();
+    },
+    Discover({ menu }) {
+      app.querySelector(menu)?.hidePopover();
+      nextPost(board, mount.exclude, true).catch((error) => {
+        if (!signal.aborted && error.name !== "AbortError")
+          document.querySelector("#status").textContent = error.message;
+      });
+    },
     Drag: ({ index, offset, y, available }) => dragCard(cards[index], offset, y, available),
     Release: ({ index }) => releaseCard(cards[index]),
-    Consume({ gesture }, event) {
-      if (gesture) blockedClick = event.target;
+    Consume({ mode }, event) {
+      if (mode === "SuppressClick") blockedClick = event.target;
       else event.preventDefault();
     },
     Search: ({ selector }) => focusTarget(app.querySelector(selector)),
@@ -477,6 +470,8 @@ export function browse(app, board, route, routeBusy) {
     stream = plan.state;
 
     for (const effect of plan.effects) apply(effect, event);
+
+    return plan;
   }
 
   for (const effect of mount.initial.effects) apply(effect);
@@ -485,122 +480,101 @@ export function browse(app, board, route, routeBusy) {
     arrow.onclick = () => send({ Arrow: { direction: arrow.dataset.step } });
 
   let frame = 0;
-  window.addEventListener(
-    "scroll",
-    () => {
-      send("Scroll");
-      frame ||= requestAnimationFrame(() => {
-        frame = 0;
-        send({
-          Frame: {
-            mobile: mobile.matches,
-            engaged:
-              header.matches(":focus-within") || Boolean(header.querySelector(":popover-open")),
-          },
+  const dialogOpen = () => Boolean(document.querySelector("dialog[open]"));
+
+  const point = (event) => ({
+    pointer: event.pointerId,
+    x: Math.round(event.clientX),
+    y: Math.round(event.clientY),
+  });
+
+  function touch(event) {
+    if (event.pointerType !== "touch") return;
+    const index = indexOfCard(event.target);
+
+    const input = {
+      ...point(event),
+      phase: event.type,
+      primary: event.isPrimary,
+      card: index >= 0,
+      control: Boolean(event.target.closest(mount.touch_control)),
+      dialog: dialogOpen(),
+      busy: Boolean(document.fullscreenElement) || routeBusy() || discovering(),
+    };
+
+    send({ Touch: { input, index } }, event);
+  }
+
+  const sample = (event, keys) => Object.fromEntries(keys.map((key) => [key, event[key]]));
+  const shortcuts = app.querySelector("#shortcuts");
+
+  const unsubscribe = subscribe(
+    { app, header, window, document, mobile, shortcuts, random },
+    mount.bindings,
+    {
+      help,
+      observe,
+      touch,
+      reset: () => send("Breakpoint"),
+      editing: () => send("Editing"),
+      random: (event) => send({ Random: sample(event, mount.modifiers) }, event),
+      scroll() {
+        send("Scroll");
+        frame ||= requestAnimationFrame(() => {
+          frame = 0;
+          send({ Frame: { mobile: mobile.matches, engaged: header.matches(mount.engaged) } });
         });
-      });
-    },
-    { passive: true, signal },
-  );
-  header.addEventListener(
-    "focusin",
-    () => send({ Header: { mobile: mobile.matches, hidden: header.classList.contains("away") } }),
-    { signal },
-  );
-  app.addEventListener(
-    "focusin",
-    ({ target }) =>
-      send({
-        Focus: {
-          index: indexOfCard(target),
-          arrow: Boolean(target.closest("[data-step]")),
-          pointer_play: target.matches('[value="play"]:not(:focus-visible)'),
-        },
-      }),
-    { signal },
-  );
+      },
+      reveal: () =>
+        send({ Header: { mobile: mobile.matches, hidden: header.classList.contains("away") } }),
+      focus({ target }) {
+        const index = indexOfCard(target);
+        const arrow = Boolean(target.closest(mount.arrow));
+        send({ Focus: { index, arrow, pointer_play: target.matches(mount.pointer_play) } });
+      },
+      keyboard(event) {
+        const { target } = event;
 
-  document.addEventListener(
-    "keydown",
-    (event) => {
-      const { target } = event;
+        // Never sample the key or hit-test controls while typing into an editor.
+        if (target.closest(mount.editing) || target.isContentEditable) {
+          if (stream.until) send("CancelPrefix");
 
-      const editing = Boolean(target.closest(mount.editing) || target.isContentEditable);
-      const active = players.get(playback?.owner)?.video;
+          return;
+        }
 
-      const input = {
-        key: editing ? "" : event.key,
-        now: Math.floor(performance.now()),
-        shift: event.shiftKey,
-        modified: event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey,
-        repeat: event.repeat,
-        composing: event.isComposing,
-        editing,
-        control: Boolean(target.closest(mount.control)),
-        title: Boolean(target.closest("article[data-post] :is(h2,h3) a")),
-        dialog: Boolean(document.querySelector("dialog[open]")),
-        busy: routeBusy(),
-        discovering: discovering(),
-      };
+        const active = players.get(playback?.owner)?.video;
 
-      send(
-        {
-          Key: {
-            input,
-            focused: indexOfCard(document.activeElement),
-            playing: active && !active.paused ? playback.owner : -1,
-          },
-        },
-        event,
-      );
-    },
-    { signal, capture: true },
-  );
+        const input = {
+          ...sample(event, mount.keyboard),
+          now: Math.floor(performance.now()),
+          control: Boolean(target.closest(mount.control)),
+          title: Boolean(target.closest(mount.title_link)),
+          dialog: dialogOpen(),
+          busy: routeBusy(),
+          discovering: discovering(),
+        };
 
-  if (cards.length) {
-    app.addEventListener("editing", () => send("Editing"), { signal });
-
-    function touch(event) {
-      if (event.type === "pointerdown") blockedClick = null;
-
-      if (event.pointerType !== "touch") return;
-
-      const point = {
-        pointer: event.pointerId,
-        x: Math.round(event.clientX),
-        y: Math.round(event.clientY),
-      };
-
-      if (event.type === "pointermove") return send({ Drag: point });
-      const index = indexOfCard(event.target);
-
-      const input = {
-        ...point,
-        phase: event.type,
-        primary: event.isPrimary,
-        card: index >= 0,
-        control: Boolean(event.target.closest(mount.touch_control)),
-        dialog: Boolean(document.querySelector("dialog[open]")),
-        busy: Boolean(document.fullscreenElement) || routeBusy() || discovering(),
-      };
-
-      send({ Touch: { input, index } }, event);
-    }
-
-    for (const phase of ["pointerdown", "pointermove", "pointercancel", "pointerup"])
-      app.addEventListener(phase, touch, { signal });
-    app.addEventListener(
-      "click",
-      (event) => {
+        const focused = indexOfCard(document.activeElement);
+        const playing = active && !active.paused ? playback.owner : null;
+        send({ Key: { input, focused, playing } }, event);
+      },
+      press(event) {
+        blockedClick = null;
+        touch(event);
+      },
+      drag(event) {
+        if (event.pointerType === "touch" && stream.press.pointer === event.pointerId)
+          send({ Drag: point(event) });
+      },
+      suppress(event) {
         if (event.detail > 0 && blockedClick === event.target) {
           event.preventDefault();
           event.stopPropagation();
           blockedClick = null;
         }
       },
-      { capture: true, signal },
-    );
-  }
+    },
+  );
 
   // Appending never changes existing player indices. Keep the Blood owner,
   // pause lock and pending play attempt attached to the same media elements.
@@ -617,33 +591,24 @@ export function browse(app, board, route, routeBusy) {
   function release() {
     cancelStep();
     playEvent("Depart");
+    unsubscribe();
     controller.abort();
     cancelAnimationFrame(frame);
     observer.disconnect();
   }
 
-  // Only restore an explicit, still-valid target. Focus alone can outlive a
-  // scroll and must never implicitly re-arm a destructive shortcut (#283).
   function rememberFocus() {
-    send("Scroll");
-    const card = cards[stream.selected];
     const active = document.activeElement;
+    const index = indexOfCard(active);
+    const selector = mount.restore.find((match) => active.matches(match)) ?? null;
+    const { restore } = send({ Remember: { index, selector } });
 
-    if (!card?.contains(active)) return;
-
-    const selector = mount.restore.find((selector) => active.matches(selector));
-
-    const action = active.matches("button[value]") && active.value;
-
-    if (!selector && !action) return;
-    const place = cardPlace(card);
+    if (!restore) return;
+    const place = cardPlace(cards[index]);
 
     return () => {
-      if (document.activeElement !== document.body) return;
-      const target = cardAt(app, place);
-      target
-        ?.querySelector(selector ?? `button[value="${CSS.escape(action)}"]`)
-        ?.focus({ preventScroll: true });
+      if (document.activeElement === document.body)
+        focusTarget(cardAt(app, place)?.querySelector(restore));
     };
   }
 

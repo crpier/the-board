@@ -928,95 +928,103 @@ test "crop exposes all grips and leaves the review link unbound" {
     assert !html.contains("href=")
 }
 
-@derive(std.Json)
-priv struct KeyEvent {
-    priv key: str,
-    priv now: u64,
-    priv until: u64 = 0,
-    priv shift: bool,
-    priv modified: bool,
-    priv repeat: bool,
-    priv composing: bool,
-    priv editing: bool,
-    priv dialog: bool,
-    priv busy: bool,
-    priv discovering: bool,
-    priv control: bool,
-    priv title: bool,
+@derive(Copy,std.Eq)
+priv enum CardCommand { Mute, Report, Edit, Delete, Remove, Hide }
+
+@derive(Copy,std.Eq)
+priv enum Shortcut {
+    Ignore, Prefix, Help, Home, Search, Random,
+    Step(CardDirection), Action(CardCommand),
 }
 
 @derive(std.Json)
-priv struct KeyResult { priv command: str, priv until: u64 }
+priv struct KeyEvent {
+    priv key:str,
+    priv now:u64,
+    priv until:u64 = 0,
+    priv shiftKey:bool = false,
+    priv ctrlKey:bool = false,
+    priv metaKey:bool = false,
+    priv altKey:bool = false,
+    priv defaultPrevented:bool = false,
+    priv repeat:bool = false,
+    priv isComposing:bool = false,
+    priv dialog:bool,
+    priv busy:bool,
+    priv discovering:bool,
+    priv control:bool,
+    priv title:bool,
+}
+
+@derive(Copy)
+priv struct KeyResult { priv command:Shortcut, priv until:u64 }
 
 priv fn keyboard(e:KeyEvent) -> KeyResult {
     let command=shortcut(e)
-    let until=if command=="prefix" && e.now<9007199254740991 {e.now+900} else {0}
+    let until=if command is .Prefix && e.now<9007199254740991 {e.now+900} else {0}
     KeyResult {command,until}
 }
 
-priv fn shortcut(e:KeyEvent) -> str {
-    if e.busy || e.modified || e.repeat || e.composing || e.editing || e.dialog {return "ignore"}
-    let key = std.text.ascii_lower_str(e.key)
-    if e.discovering {return if key=="e" && !e.shift {"edit"} else {"ignore"}}
+priv fn shortcut(e:KeyEvent) -> Shortcut {
+    if e.busy || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing || e.dialog {return .Ignore}
+    let key=std.text.ascii_lower_str(e.key)
+    if e.discovering {return if key=="e" && !e.shiftKey {.Action(.Edit)} else {.Ignore}}
     if e.control {
-        if key=="?" || key=="/" {return "ignore"}
-        if !e.title && (key=="g" || e.now<e.until) {return "ignore"}
+        if key=="?" || key=="/" {return .Ignore}
+        if !e.title && (key=="g" || e.now<e.until) {return .Ignore}
     }
-    if key=="?" {return "help"}
-    if !e.shift && key=="/" {return "search"}
-    if !e.shift && key=="g" {return "prefix"}
+    if key=="?" {return .Help}
+    if !e.shiftKey && key=="/" {return .Search}
+    if !e.shiftKey && key=="g" {return .Prefix}
     // An unrecognized second key cancels the chord. In particular, G D
     // must not fall through to a destructive standalone command.
     if e.now<e.until {
-        if e.shift {return "ignore"}
-        if key == "h" { return "home" }
-        if key == "s" { return "search" }
-        if key == "r" { return "random" }
-        return "ignore"
+        if e.shiftKey {return .Ignore}
+        return match key {"h"=>.Home,"s"=>.Search,"r"=>.Random,_=>.Ignore}
     }
-    if e.shift { return if key == "d" { "remove" } else { "ignore" } }
+    if e.shiftKey {return if key=="d" {.Action(.Remove)} else {.Ignore}}
     match key {
-        "j" | "l" => "next",
-        "k" | "h" => "previous",
-        "d" => "delete",
-        "x" => "hide",
-        "e" => "edit",
-        "r" => "report",
-        "m" => "mute",
-        _ => "ignore",
+        "j" | "l"=>.Step(.next),
+        "k" | "h"=>.Step(.previous),
+        "d"=>.Action(.Delete),
+        "x"=>.Action(.Hide),
+        "e"=>.Action(.Edit),
+        "r"=>.Action(.Report),
+        "m"=>.Action(.Mute),
+        _=>.Ignore,
     }
 }
 
 test "arrows stay native, incomplete chords cannot delete and discovery permits only editing" {
-    let e=KeyEvent {key:"ArrowRight",now:100,until:0,shift:false,modified:false,repeat:false,
-        composing:false,editing:false,dialog:false,busy:false,discovering:false,control:true,title:false}
-    assert shortcut(e)=="ignore"
+    let e=KeyEvent {key:"ArrowRight",now:100,
+        dialog:false,busy:false,discovering:false,control:true,title:false}
+    assert shortcut(e)==.Ignore
     e.key="j"
-    assert shortcut(e)=="next"
+    assert shortcut(e)==.Step(.next)
     e.discovering=true
-    assert shortcut(e)=="ignore"
+    assert shortcut(e)==.Ignore
     e.key="d"
-    assert shortcut(e)=="ignore"
+    assert shortcut(e)==.Ignore
     e.key="e"
-    assert shortcut(e)=="edit"
+    assert shortcut(e)==.Action(.Edit)
     e.busy=true
-    assert shortcut(e)=="ignore"
+    assert shortcut(e)==.Ignore
     e.busy=false
     e.discovering=false
     e.key="g"
-    assert shortcut(e)=="ignore"
+    assert shortcut(e)==.Ignore
     e.title=true
     let start=keyboard(e)
     assert start.until==1000
     e.until=start.until
     e.key="d"
-    assert shortcut(e)=="ignore"
+    assert shortcut(e)==.Ignore
     e.key="r"
-    assert shortcut(e)=="random"
+    assert shortcut(e)==.Random
     e.now=1000
-    assert shortcut(e)=="report"
-    e.composing=true
-    assert shortcut(e)=="ignore"
+    assert shortcut(e)==.Action(.Report)
+    e.isComposing=true
+    assert shortcut(e)==.Ignore
 }
 
 priv fn shortcut_key(mut v:web.View<u32>, key:str) {

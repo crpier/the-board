@@ -244,46 +244,52 @@ test "GIF waits for the first frame and keeps an explicit play on remount" {
     assert gif_control(state).control.is_none()
 }
 
+@derive(Copy,std.Json,std.Eq)
+priv enum CardDirection { previous, next }
+
+@derive(Copy,std.Eq)
+priv enum HeaderMotion { Keep, Hide, Show }
+
 // Keep the movement threshold for the mobile header independent of card
 // selection. Even a one-pixel scroll invalidates a destructive shortcut.
-priv fn header_motion(before:f64,now:f64,mobile:bool,engaged:bool) -> str {
-    if !mobile || engaged || now<=100.0 || before-now>=3.0 {return "show"}
-    if now-before>=3.0 {return "hide"}
-    "keep"
+priv fn header_motion(before:f64,now:f64,mobile:bool,engaged:bool) -> HeaderMotion {
+    if !mobile || engaged || now<=100.0 || before-now>=3.0 {return .Show}
+    if now-before>=3.0 {return .Hide}
+    .Keep
 }
 
 test "mobile header ignores jitter and stays visible near the top and during interaction" {
-    assert header_motion(110.0,111.0,true,false)=="keep"
-    assert header_motion(110.0,113.0,true,false)=="hide"
-    assert header_motion(110.0,113.0,true,true)=="show"
-    assert header_motion(110.0,100.0,true,false)=="show"
+    assert header_motion(110.0,111.0,true,false)==.Keep
+    assert header_motion(110.0,113.0,true,false)==.Hide
+    assert header_motion(110.0,113.0,true,true)==.Show
+    assert header_motion(110.0,100.0,true,false)==.Show
 }
 
 // Unselected arrow navigation starts from the first card. Keyboard stepping
 // still focuses it on the first keystroke, even in a one-card collection.
-priv fn arrow_state(detail:bool,count:i64,selected:i64,blocked:bool) -> str {
-    if count<=0 {return "none"}
-    if detail {return if blocked {"next"} else {"both"}}
-    if count==1 {return "none"}
-    if selected<=0 {return "next"}
-    if selected>=count-1 {return "previous"}
-    "both"
+@derive(Copy,std.Eq,std.Json)
+priv struct Arrows { priv previous:bool=false, priv next:bool=false }
+
+priv fn arrow_state(detail:bool,count:i64,selected:i64,blocked:bool) -> Arrows {
+    if count<=0 {return Arrows {}}
+    if detail {return Arrows {previous:!blocked,next:true}}
+    Arrows {previous:count>1 && selected>0,next:count>1 && selected<count-1}
 }
 
 test "arrows reflect collection boundaries without limiting detail discovery" {
-    assert arrow_state(false,1,-1,false)=="none"
-    assert arrow_state(true,1,-1,true)=="next"
-    assert arrow_state(false,3,0,false)=="next"
-    assert arrow_state(false,3,1,false)=="both"
-    assert arrow_state(false,3,2,false)=="previous"
+    assert arrow_state(false,1,-1,false)==Arrows {}
+    assert arrow_state(true,1,-1,true)==Arrows {next:true}
+    assert arrow_state(false,3,0,false)==Arrows {next:true}
+    assert arrow_state(false,3,1,false)==Arrows {previous:true,next:true}
+    assert arrow_state(false,3,2,false)==Arrows {previous:true}
 }
 
-priv fn card_step(direction:str,selected:i64,origin:i64,count:i64) -> i64 {
+priv fn card_step(direction:CardDirection,selected:i64,origin:i64,count:i64) -> i64 {
     if count<=0 {return -1}
     let start=if selected>=0 {selected} else {origin}
     if start<0 || start>=count {return 0}
-    if direction=="next" && start+1<count {return start+1}
-    if direction=="previous" && start>0 {return start-1}
+    if direction==.next && start+1<count {return start+1}
+    if direction==.previous && start>0 {return start-1}
     start
 }
 
@@ -301,10 +307,10 @@ priv fn control_label(control:str,active:bool) -> ControlLabel {
 }
 
 test "movement respects focused controls and clamps the last card" {
-    assert card_step("next",-1,1,3)==2
-    assert card_step("next",-1,0,3)==1
-    assert card_step("next",2,0,3)==2
-    assert card_step("previous",2,0,3)==1
+    assert card_step(.next,-1,1,3)==2
+    assert card_step(.next,-1,0,3)==1
+    assert card_step(.next,2,0,3)==2
+    assert card_step(.previous,2,0,3)==1
 }
 
 @derive(Copy,std.Json,std.Eq)
@@ -404,32 +410,19 @@ test "zero volume restores the session default; a positive slider enables audio"
     assert change.level==0.2 && change.muted.is_none()
 }
 
-@derive(std.Json)
-priv struct CardAction { priv index:i64, priv selector:str, priv disclose:bool }
-
 // Only M may target the playing card in the absence of an explicit selection.
-priv fn card_action(command:str,detail:bool,selected:i64,playing:i64,busy:bool) -> CardAction {
-    let plan=CardAction {index:-1,selector:"",disclose:false}
-    if busy {return plan}
-    plan.selector=match command {
-        "mute"=>r#".player [value="sound"]"#,
-        "report"=>r#"[value="report"]"#,
-        "edit" | "delete" | "remove" | "hide"=>"button[value=\"$command\"]",
-        _=>return plan,
-    }
-    plan.disclose=command=="report"
-    plan.index=if detail {0} else if selected>=0 {selected} else if command=="mute" {playing} else {-1}
-    plan
+priv fn action_index(command:CardCommand,detail:bool,selected:i64,playing:Option<i64>) -> Option<i64> {
+    if detail {return .Some(0)}
+    if selected>=0 {return .Some(selected)}
+    if command is .Mute {return playing}
+    .None
 }
 
 test "a selected image takes precedence over a playing video" {
-    assert card_action("mute",false,2,3,false).index==2
-    let mute=card_action("mute",false,-1,3,false)
-    assert mute.index==3 && mute.selector.contains("sound")
-    assert card_action("delete",false,-1,3,false).index== -1
-    assert card_action("delete",true,-1,3,false).index==0
-    assert card_action("delete",true,-1,3,true).index== -1
-    assert card_action("report",true,-1,3,false).disclose
+    assert action_index(.Mute,false,2,.Some(3))==.Some(2)
+    assert action_index(.Mute,false,-1,.Some(3))==.Some(3)
+    assert action_index(.Delete,false,-1,.Some(3)).is_none()
+    assert action_index(.Delete,true,-1,.Some(3))==.Some(0)
 }
 
 priv fn player_view(mut v:web.View<u32>,url:str,alt:str) {

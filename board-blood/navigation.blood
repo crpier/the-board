@@ -448,9 +448,15 @@ priv fn search_submission(raw:str) -> str {
     if terms.starts_with("[") {"submit"} else {terms}
 }
 
-@derive(std.Json)
+@derive(Copy,std.Json,std.Eq)
+priv enum TouchPhase { pointerdown, pointerup, pointercancel }
+
+@derive(Copy,std.Eq)
+priv enum Swipe { Start, Cancel, Step(CardDirection) }
+
+@derive(Copy,std.Json)
 priv struct TouchEvent {
-    priv phase: str,
+    priv phase: TouchPhase,
     priv pointer: i64,
     priv primary: bool,
     priv card: bool,
@@ -469,41 +475,41 @@ priv struct CardPress {
     priv y:i64 = 0,
 }
 
-priv fn touch_event(e:TouchEvent,press:CardPress) -> str {
-    if e.busy || e.dialog || !e.primary || e.phase=="pointercancel" {return "cancel"}
-    if e.phase=="pointerdown" {return if e.card && !e.control {"start"} else {"cancel"}}
-    if e.phase!="pointerup" || e.pointer!=press.pointer || !e.card || e.control {return "cancel"}
+priv fn touch_event(e:TouchEvent,press:CardPress) -> Swipe {
+    if e.busy || e.dialog || !e.primary || e.phase==.pointercancel {return .Cancel}
+    if e.phase==.pointerdown {return if e.card && !e.control {.Start} else {.Cancel}}
+    if e.phase!=.pointerup || e.pointer!=press.pointer || !e.card || e.control {return .Cancel}
     for n in [e.x,e.y,press.x,press.y] {
-        if n< -100000 || n>100000 {return "cancel"}
+        if n< -100000 || n>100000 {return .Cancel}
     }
     swipe_direction(e.x-press.x,e.y-press.y)
 }
 
-priv fn swipe_direction(x:i64,y:i64) -> str {
-    if x< -100000 || x>100000 || y< -100000 || y>100000 {return "ignore"}
+priv fn swipe_direction(x:i64,y:i64) -> Swipe {
+    if x< -100000 || x>100000 || y< -100000 || y>100000 {return .Cancel}
     let horizontal=if x<0 {-x} else {x}
     let vertical=if y<0 {-y} else {y}
-    if horizontal<=55 || horizontal*5<=vertical*8 {return "ignore"}
-    if x<0 {"next"} else {"previous"}
+    if horizontal<=55 || horizontal*5<=vertical*8 {return .Cancel}
+    if x<0 {.Step(.next)} else {.Step(.previous)}
 }
 
 test "diagonal gestures do not navigate" {
-    assert swipe_direction(-90,65)=="ignore"
-    assert swipe_direction(-90,5)=="next"
+    assert swipe_direction(-90,65)==.Cancel
+    assert swipe_direction(-90,5)==.Step(.next)
 }
 
 test "a second touch or a control cancels card navigation" {
-    let e=TouchEvent {phase:"pointerdown",pointer:1,primary:true,card:true,control:false,
+    let e=TouchEvent {phase:.pointerdown,pointer:1,primary:true,card:true,control:false,
         dialog:false,busy:false,x:10,y:15}
     let press=CardPress {pointer:1,index:0,x:100,y:10}
-    assert touch_event(e,press)=="start"
+    assert touch_event(e,press)==.Start
     e.primary=false
-    assert touch_event(e,press)=="cancel"
+    assert touch_event(e,press)==.Cancel
     e.primary=true
-    e.phase="pointerup"
-    assert touch_event(e,press)=="next"
+    e.phase=.pointerup
+    assert touch_event(e,press)==.Step(.next)
     e.control=true
-    assert touch_event(e,press)=="cancel"
+    assert touch_event(e,press)==.Cancel
 }
 
 priv fn search_literal(value:str) -> str {

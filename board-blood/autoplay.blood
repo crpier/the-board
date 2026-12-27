@@ -55,7 +55,7 @@ priv fn autoplay_owner(state:Playback,width:f64,height:f64,players:Vec<PlayerBou
         let w=std.num.min(width,box.right)-std.num.max(0.0,box.left)
         let h=std.num.min(height,box.bottom)-std.num.max(0.0,box.top)
         if w<=0.0 || h<=0.0 {continue}
-        let eligible=w*h*5.0>=(box.right-box.left)*(box.bottom-box.top)*3.0
+        let eligible=w*h>=(box.right-box.left)*(box.bottom-box.top)*autoplay_threshold()
         if !eligible && !(state.lock is .Manual {..}) {continue}
         let delta=box.top+box.bottom-height
         if delta<0.0 {delta= -delta}
@@ -201,3 +201,27 @@ test "paused, failed, aborted and departed attempts cannot restart playback" {
     assert departed.effects.len()==1 && departed.effects[0] is .Pause {index:1}
     assert playback_step(departed.state,failure).effects.is_empty()
 }
+
+@derive(Copy,std.Json)
+priv enum PlayerSignal { play, pause }
+
+@derive(Copy,std.Json)
+priv enum PlayerReport { Playing, Paused }
+
+@derive(Copy,std.Json)
+priv struct PlayerBinding { priv event:PlayerSignal, priv report:PlayerReport }
+
+@derive(std.Json)
+priv struct PlaybackBindings {
+    priv threshold:Vec<f64>,
+    priv signals:Vec<PlayerBinding>,
+}
+
+priv fn playback_bindings() -> PlaybackBindings {
+    PlaybackBindings {
+        threshold:[0.0,autoplay_threshold(),1.0],
+        signals:[PlayerBinding {event:.play,report:.Playing},PlayerBinding {event:.pause,report:.Paused}],
+    }
+}
+
+priv fn autoplay_threshold() -> f64 {0.6}
