@@ -1,4 +1,5 @@
 import { applyControls } from "./controls.mjs";
+import { runEffects } from "./effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 
 let loadedFont;
@@ -111,7 +112,6 @@ export function setupCanvas(board, browser) {
   let snapshot;
   let submission;
   let original;
-  let post;
   let publication;
   let pending;
   let loadedTemplate;
@@ -396,7 +396,7 @@ export function setupCanvas(board, browser) {
     images.clear();
     metrics.length = 0;
     snapshot = null;
-    original = post = pending = loadedTemplate = null;
+    original = pending = loadedTemplate = null;
     publication = null;
     details.disabled = false;
     clearHint();
@@ -855,25 +855,13 @@ export function setupCanvas(board, browser) {
 
   void loadTemplate();
 
-  function advance(event, value = "", detail = "") {
-    publication = board.plan(
-      "publication",
-      event,
-      JSON.stringify(publication.state),
-      value,
-      detail,
-    );
-
-    return publication;
-  }
-
   async function submit(action, transfer) {
     if (!snapshot || details.disabled) return;
     const effect = transition(action);
 
     if (effect === "ignore") return;
 
-    if (effect === "accepted") return post;
+    if (effect === "accepted") return publication.state.post;
 
     if (effect === "prepare") {
       const request = board(
@@ -911,55 +899,43 @@ export function setupCanvas(board, browser) {
       }
 
       publication = plan.publication;
-    }
+    } else
+      publication = board.plan("publication", effect, JSON.stringify(publication.state), "", "");
 
     details.disabled = true;
     message.textContent = "";
     message.focus({ preventScroll: true });
-    const work = publication;
 
-    async function send({ steps }) {
-      for (const { action, form, lookup, timeout, label, message: status } of steps) {
-        publish.textContent = label;
-        message.textContent = status;
-        const request = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-        const result = await transfer(action, pending[form], request);
-        signal.throwIfAborted();
-        const reply = board("upload-reply", action, lookup, JSON.stringify(result));
+    function send({ action, form, timeout, label, message: status }) {
+      publish.textContent = label;
+      message.textContent = status;
 
-        if (reply.startsWith("{")) return JSON.parse(reply);
+      return transfer(
+        action,
+        pending[form],
+        AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      );
+    }
 
-        if (reply !== "continue") throw Error(reply);
-      }
+    function advance({ state }, outcome, result) {
+      const failed = outcome === "error";
 
-      throw Error("Upload unavailable. Retry to upload again.");
+      return board.plan(
+        "publication",
+        outcome,
+        JSON.stringify(state),
+        failed ? (result.upload ?? result.status ?? result.name) : JSON.stringify(result),
+        failed ? String(result.message) : "",
+      );
     }
 
     try {
-      for (const task of work.transfers) {
-        try {
-          const result = await send(task);
+      const next = await runEffects(publication, { transfer: send }, advance, signal);
 
-          advance(task.operation);
+      if (!next || signal.aborted) return;
+      publication = next;
 
-          if (task.operation === "publish") post = result;
-        } catch (error) {
-          if (signal.aborted) return;
-
-          const recovery = advance(
-            "failed",
-            `${task.operation}:${error.upload ?? error.status ?? error.name}`,
-            String(error.message),
-          );
-
-          if (recovery.unlock) {
-            pending = null;
-            break;
-          }
-        }
-      }
-
-      const next = publication.unlock ? publication : advance("settled");
+      if (next.mode === "editable") pending = null;
 
       if (next.mode === "accepted") {
         if (loadedTemplate) {
@@ -968,7 +944,7 @@ export function setupCanvas(board, browser) {
           else acceptedTemplates.set(pending.entry, loadedTemplate);
         }
 
-        return post;
+        return publication.state.post;
       }
 
       applyControls(review, next.controls);

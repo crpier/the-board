@@ -80,7 +80,7 @@ priv fn creator_request(raw:str) -> str {
             ["name",template],["submission",meme.submission],["creator","1"],
         ]})
     }
-    std.json.encode(CreatorSubmission {forms,publication:publication_plan(new_publication(requested))})
+    std.json.encode(CreatorSubmission {forms,publication:publication_plan(Publication {requested})})
 }
 
 priv fn creator_image(args:Vec<str>) -> str {
@@ -108,70 +108,45 @@ test "a library base cannot be republished as a template" {
     assert local.forms[2].fields[1][1]==local.forms[0].fields[0][1]
 }
 
-// Each submission has two independent receipts. Never resend an accepted
-// component, even if its sibling failed or the response was interrupted.
-@derive(std.Json)
-priv struct CreatorStep {
-    priv action: str,
-    priv form: str,
-    priv label: str,
-    priv message: str,
-    priv lookup: bool,
-    priv timeout: u64,
-}
-@derive(std.Json)
-priv struct CreatorTransfer {
-    priv operation: str,
-    priv steps: Vec<CreatorStep>,
-}
-
-priv fn creator_steps(operation:str,retry:bool) -> CreatorTransfer {
-    let resume=if operation=="publish" {"resume-meme"} else {"resume-template"}
-    let message=if operation=="publish" {"Sending the finished image…"} else {"Saving your template…"}
-    let steps: Vec<CreatorStep> = []
-    if retry {
-        steps.push(CreatorStep {action:resume.clone(),form:"receipt",lookup:true,timeout:30000,
-            label:"Checking…",message:"Checking whether your upload was saved…"})
-    }
-    steps.push(CreatorStep {action:operation.clone(),form:operation.clone(),lookup:false,timeout:300000,
-        label:"Publishing…",message:message.clone()})
-    steps.push(CreatorStep {action:resume,form:"receipt",lookup:false,timeout:30000,label:"Publishing…",message})
-    CreatorTransfer {operation:operation.clone(),steps}
-}
-
-test "creator retries check the matching receipt before transmitting bytes" {
-    let first=creator_steps("publish",false).steps
-    assert first.len()==2 && first[0].form=="publish" && first[0].action=="publish"
-    assert !first[1].lookup && first[1].form=="receipt" && first[1].action=="resume-meme"
-    let retry=creator_steps("template",true).steps
-    assert retry.len()==3 && retry[0].lookup && retry[0].action=="resume-template"
-    assert retry[1].form=="template" && retry[1].timeout==300000 && retry[1].action=="template"
-    assert !retry[2].lookup && retry[2].form=="receipt" && retry[2].timeout==30000
-    assert retry[2].action=="resume-template"
-}
-
+// Each submission has two independent receipts. Only the current operation
+// and phase cross the host boundary; the original forms stay in the browser.
 @derive(std.Json)
 priv struct Publication {
-    priv post: bool,
     priv requested: bool,
-    priv saved: bool,
-    priv attempted: bool,
-    priv failure: str,
-    priv errors: str,
+    priv post: Option<AcceptedUpload> = .None,
+    priv saved: bool = false,
+    priv attempted: bool = false,
+    priv errors: str = "",
+    priv operation: str = "publish",
+    priv phase: str = "upload",
 }
+
 @derive(std.Json)
 priv struct Pending {
-    priv mode: str,
-    priv transfers: Vec<CreatorTransfer>,
-    priv skip: bool,
-    priv discard: bool,
-    priv label: str,
-    priv unlock: bool,
-    priv message: str,
-    priv errors: str,
     priv state: Publication,
+    priv effect: str = "",
+    priv mode: str = "pending",
+    priv action: str = "",
+    priv form: str = "",
+    priv label: str = "",
+    priv message: str = "",
+    priv timeout: u64 = 0,
     priv controls: Vec<Control> = [],
     priv status: str = "",
+}
+
+priv fn publication_action(p:Publication) -> str {
+    if p.phase=="upload" {p.operation.clone()} else if p.operation=="publish" {"resume-meme"} else {"resume-template"}
+}
+
+priv fn publication_plan(move p:Publication) -> Pending {
+    let upload=p.phase=="upload"
+    let lookup=p.phase=="lookup"
+    let action=publication_action(p)
+    let message=if lookup {"Checking whether your upload was saved…"}
+        else if p.operation=="publish" {"Sending the finished image…"} else {"Saving your template…"}
+    Pending {effect:"transfer",action,form:if upload {p.operation.clone()} else {"receipt"},
+        label:if lookup {"Checking…"} else {"Publishing…"},message,timeout:if upload {300000} else {30000},state:p}
 }
 
 // Only a definitive rejection can reopen editing. Otherwise freeze every
@@ -188,101 +163,133 @@ priv fn review_controls(label:str,skip:bool,discard:bool) -> Vec<Control> {
     changes
 }
 
-priv fn new_publication(requested:bool) -> Publication {
-    Publication {post:false,requested,saved:false,attempted:false,failure:"",errors:""}
+priv fn publication_failure(p:Publication,code:str,detail:str) -> str {
+    let meme=p.operation=="publish"
+    if code=="TimeoutError" {return "Confirmation timed out. Retry to check the receipt."}
+    if code.starts_with("5") || code=="TypeError" {
+        return if meme {"Post unconfirmed. We’ll check on retry."} else {"Template unconfirmed. We’ll check on retry."}
+    }
+    if meme {"Meme: $detail"} else {"Template: $detail"}
+}
+
+priv fn settle_publication(move p:Publication) -> Pending {
+    p.attempted=true
+    p.phase=""
+    p.operation=""
+    let post=p.post.is_some()
+    if post && (!p.requested || p.saved) {return Pending {mode:"accepted",state:p}}
+    // Retry clears this attempt's errors, never its confirmed receipts.
+    let status=escape(p.errors)
+    p.errors=""
+    if post {status.push("<strong>Meme accepted.</strong>")}
+    else if p.saved {status.push("<strong>Template saved.</strong>")}
+    let label=if post {"Retry template"} else if p.saved {"Retry meme"} else {"Publish meme"}
+    Pending {mode:if post {"skippable"} else {"pending"},controls:review_controls(label,post,true),status,state:p}
 }
 
 priv fn publication_event(args:Vec<str>) -> str {
-    if args.len()!=4 && args.len()!=5 {return "invalid"}
-    let state:Publication=if args[1]=="start" {
-        new_publication(args[3]=="true")
-    } else {std.json.decode(args[2]) ?? return "invalid"}
-    state.failure=""
-    match args[1] {
-        "start"=>(),
-        "publish"=>{state.post=true},
-        "template"=>{if !state.requested {return "invalid"};state.saved=true},
-        "failed"=>{state.failure=args[3].clone()},
-        "settled"=>{state.attempted=true},
-        _=>return "invalid",
+    if args.len()!=5 {return "invalid"}
+    let p:Publication=std.json.decode(args[2]) ?? return "invalid"
+    if args[1]=="retry" {
+        if !p.attempted || p.phase!="" || p.post.is_some() && (!p.requested || p.saved) {return "invalid"}
+        p.operation=if p.post.is_some() {"template"} else {"publish"}
+        p.phase="lookup"
+        return std.json.encode(publication_plan(move p))
     }
-    let plan=publication_plan(move state)
-    if args[1]=="failed" && !plan.unlock {
-        let label=if plan.state.failure.starts_with("publish:") {"Meme"} else {"Template"}
-        let error=if plan.message=="" && args.len()==5 {"$label: ${args[4]}"} else {plan.message.clone()}
-        if plan.state.errors!="" {plan.state.errors.push("\n")}
-        plan.state.errors.push(error)
-    }
-    // A retry starts a fresh status report, but retains both receipts.
-    if args[1]=="settled" {plan.errors=std.mem.take(mut plan.state.errors)}
-    if plan.unlock || args[1]=="settled" && !plan.transfers.is_empty() {
-        plan.controls=review_controls(plan.label,plan.skip,plan.discard)
-        plan.status=escape(plan.errors)
-        if plan.unlock {plan.status=escape(plan.message)}
-        else if plan.message!="" {plan.status.push("<strong>${escape(plan.message)}</strong>")}
-    }
-    std.json.encode(plan)
-}
-
-priv fn publication(json:str) -> str {
-    let p:Publication=std.json.decode(json) ?? return "invalid"
-    std.json.encode(publication_plan(move p))
-}
-
-priv fn publication_plan(move p:Publication) -> Pending {
-    // A later rejection cannot rule out acceptance of an earlier request.
-    let unlock= !p.attempted && !p.post && !p.saved && p.failure=="publish:uncommitted"
-    let template=p.requested && !p.saved && !unlock
-    let label=if unlock {"Retry publish"} else if p.post && template {"Retry template"} else if p.saved && !p.post {"Retry meme"} else {"Publish meme"}
-    let transfers: Vec<CreatorTransfer> = []
-    if !unlock && !p.post {transfers.push(creator_steps("publish",p.attempted))}
-    if template {transfers.push(creator_steps("template",p.attempted))}
-    let message=if unlock {"Image upload failed. Your composition is still editable."}
-        else if p.failure.ends_with(":TimeoutError") {"Confirmation timed out. Retry to check the receipt."}
-        else if p.failure.contains(":5") || p.failure.ends_with(":TypeError") {
-            if p.failure.starts_with("publish:") {"Post unconfirmed. We’ll check on retry."}
-            else {"Template unconfirmed. We’ll check on retry."}
+    if p.phase=="" {return "invalid"}
+    let detail=""
+    if args[1]=="ok" {
+        let lookup=p.phase=="lookup"
+        let reply=upload_reply(["upload-reply",publication_action(p),"$lookup",args[3].clone()])
+        if reply=="continue" {
+            p.phase=if p.phase=="lookup" {"upload"} else {"confirm"}
+            return std.json.encode(publication_plan(move p))
         }
-        else if p.failure!="" {""}
-        else if p.post {"Meme accepted."} else if p.saved {"Template saved."} else {""}
-    let discard=p.attempted && !transfers.is_empty() && !unlock
-    let mode=if unlock {"editable"} else if transfers.is_empty() {"accepted"} else if p.post && template {"skippable"} else {"pending"}
-    Pending {mode,transfers,skip:p.post && template,discard,label,unlock,message,errors:"",state:p}
+        if reply.starts_with("{") {
+            if p.operation=="publish" {p.post=.Some(std.json.decode(reply) ?? return "invalid")}
+            else {p.saved=true}
+        } else {detail=publication_failure(p,"",reply)}
+    } else if args[1]=="error" {
+        // A later rejection cannot rule out acceptance of an earlier request.
+        if !p.attempted && p.operation=="publish" && args[3]=="uncommitted" {
+            return std.json.encode(Pending {mode:"editable",controls:review_controls("Retry publish",false,false),
+                status:"Image upload failed. Your composition is still editable.",state:p})
+        }
+        detail=publication_failure(p,args[3],args[4])
+    } else {return "invalid"}
+    if detail!="" {
+        if p.errors!="" {p.errors.push("\n")}
+        p.errors.push(detail)
+    }
+    // An uncertain meme does not prevent an independent template attempt.
+    if p.operation=="publish" && p.requested && !p.saved {
+        p.operation="template"
+        p.phase=if p.attempted {"lookup"} else {"upload"}
+        return std.json.encode(publication_plan(move p))
+    }
+    std.json.encode(settle_publication(move p))
 }
 
-test "discard is available after an uncertain submission until all receipts arrive" {
-    let p=new_publication(true)
-    let initial:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !initial.discard
-    p.attempted=true
-    p.saved=true
-    let partial:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert partial.discard && !partial.skip
-    p.post=true
-    let accepted:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !accepted.discard && accepted.mode=="accepted"
+priv fn publication_result(plan:Pending,move event:str,move value:str,move detail:str) -> Pending fails { std.json.Bad } {
+    std.json.decode(publication_event(["publication",event,std.json.encode(plan.state),value,detail]))?
 }
 
-test "creator retries only the missing receipt" {
-    let pending:Pending=std.json.decode(publication(r#"{"post":true,"requested":true,"saved":false,"attempted":true,"failure":"","errors":""}"#))?
-    assert pending.message=="Meme accepted."
-    assert pending.skip && pending.transfers.len()==1 && pending.transfers[0].operation=="template"
-    let other:Pending=std.json.decode(publication(r#"{"post":false,"requested":true,"saved":true,"attempted":true,"failure":"","errors":""}"#))?
-    assert other.message=="Template saved."
-    assert !other.skip && other.transfers.len()==1 && other.transfers[0].operation=="publish"
-    let p=Publication {post:false,requested:true,saved:false,attempted:false,failure:"template:uncommitted",errors:""}
-    let template_error:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !template_error.unlock
-    p.failure="publish:uncommitted"
-    let first:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert first.unlock && first.transfers.len()==0 && first.mode=="editable" && first.label=="Retry publish"
-    p.failure="publish:503"
-    let uncertain:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !uncertain.unlock && uncertain.message=="Post unconfirmed. We’ll check on retry."
-    p.failure="publish:uncommitted"
-    p.attempted=true
-    let retry:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !retry.unlock && retry.transfers.len()==2
+test "creator verifies staged uploads and retains the meme through template retry" {
+    let first=publication_plan(Publication {requested:true})
+    assert first.effect=="transfer" && first.action=="publish" && first.form=="publish" && first.timeout==300000
+    let confirm=publication_result(first,"ok",r#"{"staged":true}"#,"")?
+    assert confirm.action=="resume-meme" && confirm.form=="receipt" && confirm.timeout==30000
+    let template=publication_result(confirm,"ok",r#"{"id":"post","processing":true}"#,"")?
+    assert template.action=="template" && template.form=="template"
+    let partial=publication_result(template,"error","400","<bad>")?
+    assert partial.effect=="" && partial.mode=="skippable"
+    assert partial.status=="Template: &lt;bad&gt;<strong>Meme accepted.</strong>"
+    assert !partial.controls.is_empty()
+    for change in partial.controls {
+        if change.target=="back" {assert change.disabled ?? false}
+        if change.target=="skip" {assert !(change.hidden ?? true)}
+        if change.target=="discard" {assert !(change.hidden ?? true)}
+    }
+    let lookup=publication_result(partial,"retry","","")?
+    assert lookup.action=="resume-template" && lookup.label=="Checking…"
+    let resend=publication_result(lookup,"ok",r#"{"missing":true}"#,"")?
+    assert resend.action=="template" && resend.timeout==300000
+    let check=publication_result(resend,"ok",r#"{"staged":true}"#,"")?
+    assert check.action=="resume-template" && check.label=="Publishing…"
+    let accepted=publication_result(check,"ok",r#"{"id":"base","processing":false}"#,"")?
+    assert accepted.effect=="" && accepted.mode=="accepted" && accepted.controls.is_empty()
+    assert std.json.encode(accepted.state.post)==r#"{"id":"post","processing":true}"#
+}
+
+test "creator reports both failures once and looks up only missing receipts" {
+    let first=publication_plan(Publication {requested:true})
+    let second=publication_result(first,"error","400","Invalid title")?
+    assert second.action=="template"
+    let retry=publication_result(second,"error","503","Unavailable")?
+    assert retry.effect=="" && retry.status=="Meme: Invalid title\nTemplate unconfirmed. We’ll check on retry."
+    let meme=publication_result(retry,"retry","","")?
+    assert meme.action=="resume-meme"
+    let base=publication_result(meme,"error","TimeoutError","")?
+    assert base.action=="resume-template"
+    let partial=publication_result(base,"ok",r#"{"id":"base","processing":false}"#,"")?
+    assert partial.mode=="pending" && partial.status=="Confirmation timed out. Retry to check the receipt.<strong>Template saved.</strong>"
+    let lookup=publication_result(partial,"retry","","")?
+    assert lookup.action=="resume-meme"
+    let done=publication_result(lookup,"ok",r#"{"id":"post","processing":false}"#,"")?
+    assert done.mode=="accepted" && done.effect==""
+}
+
+test "only a definitive first rejection reopens editing and stops the template" {
+    let start=publication_plan(Publication {requested:true})
+    let rejected=publication_result(start,"error","uncommitted","")?
+    assert rejected.effect=="" && rejected.mode=="editable" && rejected.status.contains("still editable")
+    let confirm=publication_result(publication_plan(Publication {requested:false}),"ok",r#"{"staged":true}"#,"")?
+    let missing=publication_result(confirm,"ok",r#"{"missing":true}"#,"")?
+    assert missing.effect=="" && missing.status=="Meme: Upload unavailable. Retry to upload again."
+    let lookup=publication_result(missing,"retry","","")?
+    let resend=publication_result(lookup,"ok",r#"{"missing":true}"#,"")?
+    let uncertain=publication_result(resend,"error","uncommitted","Rejected")?
+    assert uncertain.mode=="pending" && uncertain.status=="Meme: Rejected"
 }
 
 // Coordinates and type size are stored in original pixels. Browser zoom only
@@ -921,30 +928,4 @@ priv fn composition_form() -> str {
         </div>
       </fieldset>
     </form>"#
-}
-
-
-test "creator reports both failures once and looks up receipts on retry" {
-    let state=new_publication(true)
-    let first:Pending=std.json.decode(publication_event(["publication","failed",std.json.encode(state),"publish:400","Invalid title"]))?
-    let second:Pending=std.json.decode(publication_event(["publication","failed",std.json.encode(first.state),"template:503","Unavailable"]))?
-    let retry:Pending=std.json.decode(publication_event(["publication","settled",std.json.encode(second.state),""]))?
-    assert retry.errors=="Meme: Invalid title\nTemplate unconfirmed. We’ll check on retry."
-    assert retry.state.errors=="" && retry.transfers[0].steps[0].label=="Checking…"
-}
-
-
-test "review escapes upload errors and only unlocks a definitive first rejection" {
-    let state=std.json.encode(new_publication(true))
-    let rejected:Pending=std.json.decode(publication_event(["publication","failed",state.clone(),"publish:uncommitted",""]))?
-    assert rejected.unlock && rejected.status==rejected.message
-    let accepted:Pending=std.json.decode(publication_event(["publication","publish",state,""]))?
-    let failed:Pending=std.json.decode(publication_event(["publication","failed",std.json.encode(accepted.state),"template:400","<bad>"]))?
-    let retry:Pending=std.json.decode(publication_event(["publication","settled",std.json.encode(failed.state),""]))?
-    assert retry.status=="Template: &lt;bad&gt;<strong>Meme accepted.</strong>"
-    assert retry.mode=="skippable" && !retry.controls.is_empty()
-    for change in retry.controls {
-        if change.target=="back" {assert change.disabled ?? false}
-        if change.target=="skip" {assert !(change.hidden ?? true)}
-    }
 }
