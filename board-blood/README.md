@@ -221,7 +221,9 @@ an unconfirmed write; receipt recovery belongs to the calling workflow.
 `requests.blood` bounds declared request sizes, selects the accepted form
 fields and checks the expected viewer, submission IDs, tags and content
 before writes. Repeated fields and multiple file parts are rejected.
-`http_plan.blood` compiles read batches before D1 execution. `write_flow.blood`
+`http_plan.blood` compiles read batches before D1 execution. The HTTP host
+executes named operations and returns native outcomes to `http-event`.
+Blood supplies the next operation, SQL bindings and failure response. `write_flow.blood`
 and `transactions.blood` order inspection, receipt lookup, quota reservation,
 storage, commit and conflict recovery. A write continuation is private to one
 Worker invocation. Never accept it from a request. D1 remains authoritative;
@@ -276,7 +278,9 @@ Upload and creator transfers bind to the account that started them.
 6. `file_drop.blood` gates file access. `draft.blood` plans autosave, submission
    and recovery. `upload_queue.blood` and `upload_feedback.blood` drive batch
    controls and receipts. `inbox.blood` and `local_store.blood` validate
-   shared rows and blob metadata. IndexedDB transactions stay native.
+   shared rows and blob metadata. Blood orders record and file operations;
+   the host issues them within one native IndexedDB transaction. A request
+   succeeding is not a commit: wait for the transaction to complete.
 
 ### Asynchronous effects
 
@@ -289,7 +293,10 @@ Handlers must also pass the signal to cancellable APIs and check it before
 any changes after an internal await. Cancellation does not undo a server write.
 
 1. `application.blood` and `page_read.blood` route page responses and select
-   fresh cursors. A background refresh checks visit, read generation, mounted
+   fresh cursors. `PageAction` dispatches through `bindCommands`. Manual
+   pagination and restored visits borrow the parent generation and reject
+   rows if the mounted depth changed before their response arrived.
+   A background refresh checks visit, read generation, mounted
    depth and activity after each batch, before replacing the feed. A late
    completion cannot clear a newer visit's refresh lock or announce an error.
 2. Page reads and suggestion lookups each use their own replaceable read
@@ -436,13 +443,14 @@ a fresh upload; a competing edit or deletion blocks replacement.
 Cropping preserves the digest used to recognize retries of the initial
 upload. Duplicate detection and indexing use the current image digest.
 
-The creator's `paint` operation uses three synchronous imports from
-`canvas/main.blood`: `canvas_advance` measures text, `canvas_font` applies
-font size and stroke, and `canvas_line` strokes and fills one line. The
-editor binds these to its own 2D context. Blood keeps words, graphemes and
-baselines inside Wasm; only updated layer bounds and ink measurements come
-back in the reply. Upload and share-receiver instances use the same creator
-module without invoking drawing operations.
+`creator_paint.blood` orders the entire layer stack in one `paint` call.
+The browser holds the original images, applies full Unicode case conversion
+and caches font measurements. `canvas_image` and `canvas_caption` select
+native resources by layer index for this frame only. `canvas_advance`
+measures text, `canvas_font` applies font size and stroke, and `canvas_line`
+strokes and fills a line. Blood computes wrapping, baselines and inspector
+state and returns changed bounds and the view. Only `canvas.wasm` has these
+five imports; the upload and share receivers never need a drawing context.
 Paste takes the first image file from clipboard items, falling back to the
 file list. Handled events, open modals, dialogs and text editors keep their
 own paste behavior.
@@ -607,7 +615,10 @@ has a separate ten-second deadline even if processing fails.
 It accepts at most 20 progress reads and requires the returned file name
 and active file URI to match the original upload. The host
 attempts deletion even when polling or inference fails. Fingerprint comparisons
-use a single Blood call for each page of up to 64 candidates. Do not expose
+use one D1 snapshot for each subject and up to 64 peers. Blood prepares
+one optional bulk insert guarded by both revisions and fingerprints, then
+advances or removes the cursor. The writes run in order, not atomically:
+if interrupted after insertion, a replay ignores existing pairs. Do not expose
 this Worker to public traffic.
 
 `inbox.blood` selects the exact receipt or batch, orders recovery links

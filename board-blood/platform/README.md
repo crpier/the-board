@@ -44,7 +44,9 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
    up own keys in host-provided maps, never arbitrary selectors or globals.
    Control patches can update editable values, ARIA state and focus without
    reassigning an unchanged value. `ariaInvalid: false` clears the attribute;
-   focus runs last on each control and prevents scrolling by default.
+   `tabIndex` sets an explicit attribute even at −1. Omitted values leave
+   properties intact; false, zero and empty strings are updates. Custom
+   validity and blur precede focus, which prevents scrolling by default.
 3. `effects.mjs`: `readScope().start()` aborts the previous read and returns
    a signal. Pass it to `getJson(endpoints, plan, signal)` with a
    `blood_web.GetJson` (symbolic endpoint, string query map, timeout in ms).
@@ -96,8 +98,8 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
 
 ## Mounted components
 
-1. `effects.mjs`: `bindCommands(handlers)` accepts one Blood enum payload
-   `{Variant: fields}` and request ID. Only named own handlers are callable.
+1. `effects.mjs`: `bindCommands(handlers)` accepts a unit variant string or
+   `{Variant: fields}` with an optional request ID. Only named own handlers are callable.
    Bind `Get` with `jsonReader(endpoints, scope, { current, select, reply })`.
    Start the read scope before dispatch and abort on replacement or disposal.
    A current success replies with `select(value)` and the original ID, a
@@ -111,9 +113,10 @@ Keep `cloudflare.mjs` with the Worker. This package is not published.
    measures the inserted prefix before restoring the suffix and scroll.
    `focusTarget(node, block?)` prevents implicit scrolling and optionally
    brings the node into view. Pass references, not document selectors.
-3. `modal.mjs`: `modalChoice(dialog, {decide, commit, fallback})` attaches
-   and removes a native `method="dialog"` confirmation. Provide `yes`/`no`
-   buttons and a `[role=status]` progress label. `decide` chooses `native`,
-   `block` or `commit` from key, submit and cancel events. Block cancellation
-   and repeated submission during writes. `fallback` resolves a live focus
-   target only when native restoration left focus on the document body.
+3. `modal.mjs`: `showDialog(dialog, dispose, signal?)` attaches the dialog
+   and runs cleanup on close or a failed show. `modalChoice(dialog, plan,
+   commit, fallback)` uses native `method="dialog"` and the plan's `accept`
+   and `cancel` button values. The `ready` and `writing` phases supply
+   bindings, controls and Enter guards. Only a positive submit starts the
+   write. Block cancellation and resubmission while writing. `fallback`
+   resolves a live target if native focus restoration lands on the body.

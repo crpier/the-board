@@ -53,8 +53,10 @@ debounce, pending feedback, failure and selection. `web.Cmds.timeout` carries
 the generation of the edit, so retired timers cannot start another lookup
 or change the status. `HOST_CUSTOM` with ID zero replaces the plan with `Rows {rows}`,
 `Remote {lookup}` or `Dismiss`. A matching nonzero ID delivers rows or a
-failed read. `Display.expanded` controls the native combobox state; the
-host does not infer it from the rendered row count.
+failed read. `Display.changes` sets `ariaExpanded` and list visibility.
+`Fit` binds viewport updates for the current request only. Acceptance
+orders `Dismiss` before `Accept` and issues `Refresh` only when the inserted
+prefix needs another set of choices.
 Clicks and keyboard acceptance both dispatch `Msg.Choose` through `bw_event`.
 
 The pinned host has no application command callback. After source verification,
@@ -63,8 +65,8 @@ command 128 forwards a JSON command and request ID to this mount's `onCommand`
 after the DOM batch. Review this number and the host switch on every upgrade.
 It is not an upstream API. This keeps the Board's fixed endpoints, cancellation,
 redirect rejection and deadline instead of using the host's unrestricted fetch.
-`board-blood/web/suggestions.mjs` binds `Get`, `Display`, `Accept` and
-`Notice` payloads to the local [platform](../platform/README.md). `Get`
+`board-blood/web/suggestions.mjs` binds these commands, `Get` and
+`Notice` to the local [platform](../platform/README.md). `Get`
 uses the shared `blood_web.GetJson` type, not a parallel wire definition. The native
 editor remains usable even if loading the island fails.
 
