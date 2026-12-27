@@ -10,19 +10,46 @@ priv struct CopyPlan {
 }
 
 priv fn manual_link(image:bool,touch:bool,mac:bool) -> str {
-    let hint=if touch {"Touch and hold the selected link, then choose Copy."}
-        else if mac {"Press <kbd>⌘</kbd> + <kbd>C</kbd> to copy the selected link."}
-        else {"Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to copy the selected link."}
-    let html=r#"<dialog class="manual-link" aria-labelledby="manual-link-title"><form method="dialog">
-      <h2 id="manual-link-title">Copy the media link</h2>
-      <p id="manual-link-help">"#
-    if image {html.push("Couldn’t copy the image. Copy its link instead.<br><br>")}
-    html.push(hint)
-    html.push(r#"</p>
-      <textarea rows="3" readonly autofocus aria-label="Media link" aria-describedby="manual-link-help"></textarea>
-      <button>Done</button>
-    </form></dialog>"#)
-    html
+    let v=web.View.new<u32>()
+    v.dialog { v =>
+        v.class("manual-link")
+        v.aria("labelledby","manual-link-title")
+        v.form { v =>
+            v.attr("method","dialog")
+            v.text("\n      ")
+            v.h2 { v => v.id("manual-link-title"); v.text("Copy the media link") }
+            v.text("\n      ")
+            v.p { v =>
+                v.id("manual-link-help")
+                if image {
+                    v.text("Couldn’t copy the image. Copy its link instead.")
+                    v.br()
+                    v.br()
+                }
+                if touch {
+                    v.text("Touch and hold the selected link, then choose Copy.")
+                } else {
+                    v.text("Press ")
+                    v.kbd { v => v.text(if mac {"⌘"} else {"Ctrl"}) }
+                    v.text(" + ")
+                    v.kbd { v => v.text("C") }
+                    v.text(" to copy the selected link.")
+                }
+            }
+            v.text("\n      ")
+            v.textarea { v =>
+                v.attr("rows","3")
+                v.bool_attr("readonly",true)
+                v.bool_attr("autofocus",true)
+                v.aria_label("Media link")
+                v.aria("describedby","manual-link-help")
+            }
+            v.text("\n      ")
+            v.button { v => v.text("Done") }
+            v.text("\n    ")
+        }
+    }
+    v.render_html(.Static)
 }
 
 @derive(std.Json)
@@ -68,7 +95,10 @@ test "manual copy explains the changed payload and device-specific action" {
     let touch=copy_plan(context,"link",false,"")
     assert touch.effect=="manual" && touch.dialog.contains("Copy its link instead") && touch.dialog.contains("Touch and hold")
     let mac=manual_link(false,false,true)
-    assert mac.contains("⌘") && !mac.contains("image")
+    assert mac.contains("Press <kbd>⌘</kbd> + <kbd>C</kbd> to copy the selected link.") && !mac.contains("image")
+    assert mac.contains(r#"<form method="dialog">"#)
+    assert mac.contains(r#"<textarea rows="3" readonly autofocus aria-label="Media link" aria-describedby="manual-link-help"></textarea>"#)
+    assert mac.contains("<button>Done</button>")
     assert manual_link(false,false,false).contains("Ctrl")
     context.dialog=true
     assert copy_plan(context,"link",false,"").message=="Couldn’t copy"

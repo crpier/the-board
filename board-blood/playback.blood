@@ -311,43 +311,124 @@ test "a selected image takes precedence over a playing video" {
     assert card_action("report",true,-1,3,false).disclose
 }
 
+// The string card renderer supplies already-escaped values.
 priv fn player(url:str,alt:str) -> str {
-    let html="<div class=\"player\"><video src=\"$url\" aria-label=\"$alt\" muted loop playsinline preload=\"metadata\"></video>"
-    html.push(r#"<div class="transport">
-      <button type="button" value="play" aria-label="Play">
-        <svg viewBox="0 0 24 24" aria-hidden="true" class="solid">
-          <path data-icon="retry" d="M4 10A8.2 8.2 0 1 1 5 17M4 4V10H10"/>
-          <path data-icon="play" d="M6 4Q6 2 8 3L21 11Q22.5 12 21 13L8 21Q6 22 6 20Z"/>
-          <path data-icon="pause" d="M5 5Q5 4 6 4H9Q10 4 10 5V19Q10 20 9 20H6Q5 20 5 19Z M14 5Q14 4 15 4H18Q19 4 19 5V19Q19 20 18 20H15Q14 20 14 19Z"/>
-        </svg>
-      </button>
-      <div class="scrub">
-        <input type="range" min="0" max="0" step="0.05" value="0" aria-label="Seek">
-        <span aria-hidden="true"></span>
-      </div>
-      <output aria-live="off">0:00 / —</output>
-      <button type="button" value="sound" aria-label="Unmute" aria-keyshortcuts="M">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M3 9H6L12 4V20L6 15H3Z"/>
-          <path data-icon="muted" d="M16 10L21 15M21 10L16 15"/>
-          <path data-icon="quiet" d="M16 9Q18.5 12 16 15"/>
-          <path data-icon="loud" d="M16 9Q18.5 12 16 15M19 6Q24 12 19 18"/>
-        </svg>
-      </button>
-      <div class="gain">
-        <input type="range" min="0" max="1" step="0.01" value="0.75" aria-label="Volume">
-        <span aria-hidden="true"></span>
-      </div>
-      <button type="button" value="screen" aria-label="Enter fullscreen">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path data-icon="expand" d="M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15"/>
-          <path data-icon="exit" d="M4 9H9V4M15 4V9H20M20 15H15V20M9 20V15H4"/>
-        </svg>
-      </button>
-    </div>
-    <div class="media-status" role="status" hidden><span></span><button hidden type="button" aria-label="Retry media">Retry</button></div>
-    <div class="player-note" role="status"></div></div>"#)
-    html
+    let v=web.View.new<u32>()
+    player_view(mut v,player_input(url),player_input(alt))
+    v.render_html(.Static)
+}
+
+priv fn player_input(value:str) -> str {
+    value.replace("&lt;","<").replace("&gt;",">").replace("&quot;","\"").replace("&amp;","&")
+}
+
+priv fn player_view(mut v:web.View<u32>,url:str,alt:str) {
+    v.div { v =>
+        v.class("player")
+        v.video { v =>
+            v.src(url)
+            v.aria_label(alt)
+            v.bool_attr("muted",true)
+            v.bool_attr("loop",true)
+            v.bool_attr("playsinline",true)
+            v.attr("preload","metadata")
+        }
+        v.div { v =>
+            v.class("transport")
+            transport_button(mut v,"play","Play")
+            transport_range(mut v,PlayerRange {style:"scrub",label:"Seek",max:"0",step:"0.05",value:"0"})
+            v.text("\n      ")
+            v.el("output") { v => v.aria("live","off"); v.text("0:00 / —") }
+            transport_button(mut v,"sound","Unmute")
+            transport_range(mut v,PlayerRange {style:"gain",label:"Volume",max:"1",step:"0.01",value:"0.75"})
+            transport_button(mut v,"screen","Enter fullscreen")
+            v.text("\n    ")
+        }
+        v.text("\n    ")
+        v.div { v =>
+            v.class("media-status")
+            v.role("status")
+            v.hidden(true)
+            v.span { _ => () }
+            v.button { v =>
+                v.hidden(true)
+                v.type_attr("button")
+                v.aria_label("Retry media")
+                v.text("Retry")
+            }
+        }
+        v.text("\n    ")
+        v.div { v => v.class("player-note"); v.role("status") }
+    }
+}
+
+priv struct PlayerRange { priv style:str, priv label:str, priv max:str, priv step:str, priv value:str }
+
+priv fn transport_range(mut v:web.View<u32>,slider:PlayerRange) {
+    v.text("\n      ")
+    v.div { v =>
+        v.class(slider.style)
+        v.text("\n        ")
+        v.input { v =>
+            v.type_attr("range")
+            v.attr("min","0")
+            v.attr("max",slider.max)
+            v.attr("step",slider.step)
+            v.attr("value",slider.value)
+            v.aria_label(slider.label)
+        }
+        v.text("\n        ")
+        v.span { v => v.aria_hidden() }
+        v.text("\n      ")
+    }
+}
+
+priv fn transport_button(mut v:web.View<u32>,action:str,label:str) {
+    v.text("\n      ")
+    v.button { v =>
+        v.type_attr("button")
+        v.attr("value",action)
+        v.aria_label(label)
+        if action=="sound" {v.aria("keyshortcuts","M")}
+        v.text("\n        ")
+        v.svg("0 0 24 24") { v =>
+            v.aria_hidden()
+            if action=="play" {
+                v.class("solid")
+                transport_icon(mut v,"retry","M4 10A8.2 8.2 0 1 1 5 17M4 4V10H10")
+                transport_icon(mut v,"play","M6 4Q6 2 8 3L21 11Q22.5 12 21 13L8 21Q6 22 6 20Z")
+                transport_icon(mut v,"pause","M5 5Q5 4 6 4H9Q10 4 10 5V19Q10 20 9 20H6Q5 20 5 19Z M14 5Q14 4 15 4H18Q19 4 19 5V19Q19 20 18 20H15Q14 20 14 19Z")
+            } else if action=="sound" {
+                v.text("\n          ")
+                v.svg_path("M3 9H6L12 4V20L6 15H3Z")
+                transport_icon(mut v,"muted","M16 10L21 15M21 10L16 15")
+                transport_icon(mut v,"quiet","M16 9Q18.5 12 16 15")
+                transport_icon(mut v,"loud","M16 9Q18.5 12 16 15M19 6Q24 12 19 18")
+            } else {
+                transport_icon(mut v,"expand","M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15")
+                transport_icon(mut v,"exit","M4 9H9V4M15 4V9H20M20 15H15V20M9 20V15H4")
+            }
+            v.text("\n        ")
+        }
+        v.text("\n      ")
+    }
+}
+
+priv fn transport_icon(mut v:web.View<u32>,state:str,path:str) {
+    v.text("\n          ")
+    v.svg_el("path") { v => v.data("icon",state); v.attr("d",path) }
+}
+
+test "static player escapes raw attributes once and keeps native controls" {
+    let v=web.View.new<u32>()
+    player_view(mut v,"/media/post/a&b?v=1","A \"<clip>\" &amp; B")
+    let html=v.render_html(.Static)
+    assert html.contains(r#"<video src="/media/post/a&amp;b?v=1" aria-label="A &quot;&lt;clip&gt;&quot; &amp;amp; B" muted loop playsinline preload="metadata"></video>"#)
+    assert html.contains(r#"<button type="button" value="sound" aria-label="Unmute" aria-keyshortcuts="M">"#)
+    assert html.contains(r#"<input type="range" min="0" max="0" step="0.05" value="0" aria-label="Seek">"#)
+    assert html.contains(r#"<input type="range" min="0" max="1" step="0.01" value="0.75" aria-label="Volume">"#)
+    assert html.contains(r#"<button hidden type="button" aria-label="Retry media">Retry</button>"#)
+    assert !html.contains("data-b=")
 }
 
 priv fn clock_label(time:f64) -> str {
