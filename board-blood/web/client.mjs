@@ -25,6 +25,7 @@ import {
   restorePosition,
   searchOrigin,
 } from "./navigation.mjs";
+import { initializeRuntime } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
 const app = document.querySelector("#app");
@@ -73,6 +74,8 @@ const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
     retryPage();
     throw error;
   });
+
+initializeRuntime(board);
 
 function describe(url) {
   return JSON.parse(
@@ -892,44 +895,39 @@ function offerUndo({ notice, duration, undo }, id) {
   const countdown = document.createElement("i");
   countdown.ariaHidden = "true";
 
-  // Initial autofocus makes Undo immediately available. Only deliberate
-  // interaction should extend the notice, not its own focus handoff.
-  let pressing = false,
-    hovering = false,
-    interacting = false,
-    remaining,
-    started,
-    progress;
+  let clock, progress;
 
-  function updateDeadline() {
-    if (!countdown.isConnected) return;
+  function updateDeadline(event, value = false) {
+    const running = clock?.running;
+    clock = JSON.parse(
+      board(
+        "notice",
+        event,
+        clock ? JSON.stringify(clock) : String(duration),
+        String(Math.floor(performance.now())),
+        String(value),
+      ),
+    );
 
-    if (pressing || hovering || interacting) {
-      if (started === undefined) return;
-      clearTimeout(undoTimer);
-      remaining = Math.max(0, remaining - (performance.now() - started));
-      progress?.pause();
-      started = undefined;
-    } else if (started === undefined) {
-      started = performance.now();
-      progress?.play();
-      undoTimer = setTimeout(closeNotice, remaining);
-    }
+    if (!countdown.isConnected || (running === clock.running && event !== "retry")) return;
+    clearTimeout(undoTimer);
+
+    if (!clock.running) return progress?.pause();
+    progress?.play();
+    undoTimer = setTimeout(closeNotice, clock.remaining);
   }
 
   // Touch has no hover. A press begun before expiry must survive until
   // the button receives its click, even when Undo already has focus.
   toast.onpointerdown = (event) => {
     if (!event.isPrimary || event.button !== 0) return;
-    pressing = true;
-    updateDeadline();
+    updateDeadline("press");
     const controller = new AbortController();
 
     const release = (end) => {
       if (end.type !== "blur" && end.pointerId !== event.pointerId) return;
       controller.abort();
-      pressing = false;
-      updateDeadline();
+      updateDeadline("release");
     };
 
     for (const type of ["pointerup", "pointercancel", "blur"])
@@ -937,25 +935,15 @@ function offerUndo({ notice, duration, undo }, id) {
   };
 
   toast.onpointerenter = (event) => {
-    if (event.pointerType === "mouse") {
-      hovering = true;
-      updateDeadline();
-    }
+    if (event.pointerType === "mouse") updateDeadline("enter");
   };
 
-  toast.onpointerleave = () => {
-    hovering = false;
-    updateDeadline();
-  };
-
-  toast.addEventListener("focusout", (event) => {
-    interacting = toast.contains(event.relatedTarget);
-    updateDeadline();
-  });
+  toast.onpointerleave = () => updateDeadline("leave");
+  toast.addEventListener("focusout", (event) =>
+    updateDeadline("blur", toast.contains(event.relatedTarget)),
+  );
 
   function startDeadline() {
-    remaining = duration;
-    started = undefined;
     toast.append(countdown);
 
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -966,7 +954,9 @@ function offerUndo({ notice, duration, undo }, id) {
       progress.pause();
     }
 
-    updateDeadline();
+    if (clock) updateDeadline("retry", duration);
+    else
+      updateDeadline("start", Boolean(document.querySelector("dialog[data-confirmation][open]")));
   }
 
   dismiss.onclick = closeNotice;
@@ -1016,19 +1006,10 @@ function offerUndo({ notice, duration, undo }, id) {
   document.body.append(toast);
 
   if (document.activeElement === document.body) restoreButton.focus({ preventScroll: true });
-  // A modal deletion hands focus to Undo in its close handler, after the
-  // toast mounts. Treat that first handoff exactly like direct autofocus.
-  let handoff = Boolean(document.querySelector("dialog[data-confirmation][open]"));
-  toast.addEventListener("focusin", (event) => {
-    const automatic = handoff && event.target === restoreButton;
-    handoff = false;
-
-    if (automatic) return;
-    interacting = true;
-    updateDeadline();
-  });
-
   startDeadline();
+  toast.addEventListener("focusin", (event) =>
+    updateDeadline("focus", event.target === restoreButton),
+  );
 }
 
 async function mutate(action, id, fields) {
@@ -1060,17 +1041,17 @@ async function mutate(action, id, fields) {
   }
 
   if (effect === "reported") {
+    const receipt = document.createElement("template");
+    receipt.innerHTML = completion.notice;
+
     for (const card of app.querySelectorAll("article[data-post],article[data-template]")) {
       if ((card.dataset.post ?? card.dataset.template) !== id) continue;
-      const note = document.createElement("p");
-      note.role = "status";
-      note.textContent = message;
+      const note = receipt.content.firstElementChild.cloneNode(true);
       const form = card.querySelector("[data-report]");
       const menu = form?.closest(":popover-open");
       const focused = form?.contains(document.activeElement);
       menu?.hidePopover();
       form?.remove();
-      note.className = "report-receipt";
       const actions = card.querySelector(".post-actions");
       const trigger = actions?.querySelector(".overflow");
 
@@ -1132,7 +1113,7 @@ async function mutate(action, id, fields) {
       beginRestore();
     }
 
-    const settle = (action === "delete" || action === "undo" || action === "remove") && reflow(app);
+    const settle = completion.reflow && reflow(app);
     await load();
 
     if (!destinationSignal.aborted && settle) settle();
@@ -1144,7 +1125,7 @@ async function mutate(action, id, fields) {
   if (feedback === "ignore") return;
 
   if (completion.undo) offerUndo(completion, id);
-  else if (action !== "retry-optimization") announce(message);
+  else if (message) announce(message);
 }
 
 // Brief feedback belongs to the action that produced it. Never clear a newer
@@ -1331,12 +1312,11 @@ async function commitForm(form, button, action, effect) {
   )
     return;
   const label = button.textContent;
-  const report = form.closest("[data-report]");
-  const retry = action === "retry-optimization" || report;
+  const { sending, retry } = button.dataset;
 
-  if (retry) {
+  if (sending) {
     button.ariaBusy = "true";
-    button.textContent = report ? "Submitting…" : "Retrying…";
+    button.textContent = sending;
     const previous = form.querySelector("[data-write-error]");
 
     if (previous) previous.hidden = true;
@@ -1405,10 +1385,10 @@ async function commitForm(form, button, action, effect) {
   } finally {
     dispatch("written", "", "", visit);
 
-    if (retry) {
+    if (sending) {
       button.removeAttribute("aria-busy");
       button.textContent =
-        report && form.querySelector("[data-write-error]:not([hidden])") ? "Retry report" : label;
+        retry && form.querySelector("[data-write-error]:not([hidden])") ? retry : label;
     } else if (form.hasAttribute("data-account-action")) button.removeAttribute("aria-disabled");
     else button.disabled = false;
   }
@@ -1451,9 +1431,9 @@ function dropAction() {
 document.addEventListener("dragover", (event) => {
   if (!event.dataTransfer.types.includes("Files")) return;
   event.preventDefault();
-  const { action, prompt } = dropAction();
-  event.dataTransfer.dropEffect = ["open", "append", "login"].includes(action) ? "copy" : "none";
-  cue.hidden = action === "ignore";
+  const { effect, prompt } = dropAction();
+  event.dataTransfer.dropEffect = effect;
+  cue.hidden = !prompt;
   cue.textContent = prompt;
 });
 
@@ -1471,40 +1451,28 @@ document.addEventListener("drop", (event) => {
   if (!event.dataTransfer.types.includes("Files")) return;
   event.preventDefault();
 
-  const { action, prompt, destination } = dropAction();
+  const { action, prompt, destination, login, empty } = dropAction();
 
   if (action === "ignore") return;
 
-  if (action === "login") {
-    const login = document.createElement("a");
-    login.href = `/login?return=${encodeURIComponent(destination)}`;
-    login.textContent = "Sign in to upload";
-    status.replaceChildren(login, " and choose or drop your files again.");
+  if (login) {
+    status.innerHTML = login;
+    status.querySelector("a").search = new URLSearchParams({ return: destination });
 
     return;
   }
 
-  if ((action === "append" || action === "open") && !event.dataTransfer.files.length) {
-    status.textContent = "Open the folder and drop the files themselves.";
+  // Read the payload only after Blood allows a local queue to receive it.
+  if (action !== "append" && action !== "open") return status.replaceChildren(prompt);
+  const { files } = event.dataTransfer;
 
-    return;
-  }
+  if (!files.length) return status.replaceChildren(empty);
 
-  if (action === "append") {
-    activeQueue.addFiles(event.dataTransfer.files);
-
-    return;
-  }
-
-  if (action !== "open") {
-    status.textContent = prompt;
-
-    return;
-  }
+  if (action === "append") return activeQueue.addFiles(files);
 
   if (discovery) rememberPosition(board, app, state.pages);
   history.pushState({}, "", destination);
-  navigate([...event.dataTransfer.files]).catch(showError);
+  navigate([...files]).catch(showError);
 });
 
 if ("serviceWorker" in navigator) {

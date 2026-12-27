@@ -111,6 +111,7 @@ pub fn browser(input: [u8], mut output: [u8]) -> u32 {
     let result = match args[0] {
         "view" => render(args),
         "app" => application(args),
+        "notice" => notice_clock(args),
         "write-error" => write_error(args),
         "login-destination" => login_destination(args[1]),
         "rect" => crop_rect(args),

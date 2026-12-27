@@ -199,6 +199,12 @@ Local checks use synthetic workflows. They do not certify physical Android
 share delivery or hosted performance. Follow the [device checklist](../docs/pwa-sharing.md#device-verification)
 for installation and sharing checks.
 
+`notice.blood` tracks overlapping focus, hover and press holds against the
+monotonic browser clock. The host schedules the deadline and drives the
+progress animation. Blood supplies report and retry labels, the drop effect
+and the feedback for a confirmed write. A guest drop offers sign-in without
+reading any files.
+
 The most recent undoable deletion shows one dismissible notice for eight
 seconds across internal routes where the Navigation API is available.
 A shrinking line shows the remaining time unless reduced motion is enabled.

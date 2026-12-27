@@ -92,7 +92,12 @@ priv struct Post {
 priv fn button(action: str, label: str, id: str) -> str {
     let key=match action {"edit"=>"e", "hide"=>"x", "delete"=>"d", "remove"=>"Shift+d", _=>""}
     let shortcut=if key=="" {""} else {" aria-keyshortcuts=\"$key\""}
-    "<button name=\"action\" value=\"$action\" data-id=\"$id\"$shortcut>$label</button>"
+    let pending=match action {
+        "report" | "flag"=>r#" data-sending="Submitting…" data-retry="Retry report""#,
+        "retry-optimization"=>r#" data-sending="Retrying…""#,
+        _=>"",
+    }
+    "<button name=\"action\" value=\"$action\" data-id=\"$id\"$shortcut$pending>$label</button>"
 }
 
 // Refresh only metadata when opening the editor. Replacing the whole card

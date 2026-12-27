@@ -297,10 +297,13 @@ priv fn selection_json(args:Vec<str>) -> str {
 }
 
 @derive(std.Json)
-priv struct DropPlan { priv action: str, priv prompt: str, priv destination: str }
+priv struct DropPlan {
+    priv action: str, priv prompt: str, priv destination: str,
+    priv effect: str, priv login: str, priv empty: str,
+}
 
 priv fn drop_policy(args:Vec<str>) -> str {
-    let plan=DropPlan {action:"ignore",prompt:"",destination:""}
+    let plan=DropPlan {action:"ignore",prompt:"",destination:"",effect:"none",login:"",empty:""}
     if args.len()!=9 || args[1]!="true" || args[5]=="true" {return std.json.encode(plan)}
     let upload=args[6]=="upload"
     if args[3]=="true" || (upload && args[2]!="" && args[8]!="true") {
@@ -308,6 +311,8 @@ priv fn drop_policy(args:Vec<str>) -> str {
         plan.prompt="Finish the current transfer before adding files."
     } else if args[2]=="" {
         plan.action="login"
+        plan.effect="copy"
+        plan.login=r#"<a href="/login">Sign in to upload</a> and choose or drop your files again."#
         plan.prompt="Sign in to upload, then choose or drop your files again."
         plan.destination=if args[6]=="upload" {login_destination(args[7])} else {"/upload"}
     } else if upload && args[4]=="true" {
@@ -316,6 +321,8 @@ priv fn drop_policy(args:Vec<str>) -> str {
     } else {
         plan.action=if args[6]=="upload" {"append"} else {"open"}
         plan.destination="/upload"
+        plan.effect="copy"
+        plan.empty="Open the folder and drop the files themselves."
         plan.prompt="Drop files to review before publishing"
     }
     std.json.encode(plan)
@@ -324,7 +331,7 @@ priv fn drop_policy(args:Vec<str>) -> str {
 test "drop requires a mounted manual queue before appending" {
     let args:Vec<str> = ["drop","true","owner","false","false","false","upload","/upload","false"]
     let waiting:DropPlan=std.json.decode(drop_policy(args))?
-    assert waiting.action=="busy"
+    assert waiting.action=="busy" && waiting.effect=="none" && waiting.empty==""
     args[8]="true"
     let ready:DropPlan=std.json.decode(drop_policy(args))?
     assert ready.action=="append"
@@ -333,7 +340,10 @@ test "drop requires a mounted manual queue before appending" {
     assert phone.action=="handoff"
     args[6]="feed"
     let feed:DropPlan=std.json.decode(drop_policy(args))?
-    assert feed.action=="open"
+    assert feed.action=="open" && feed.effect=="copy" && feed.empty!=""
+    args[2]=""
+    let guest:DropPlan=std.json.decode(drop_policy(args))?
+    assert guest.action=="login" && guest.empty=="" && guest.login.contains("Sign in")
 }
 
 test "ambiguous handoff URLs never open a manual queue or choose a receipt" {

@@ -341,6 +341,7 @@ priv struct Completion {
     priv effect: str,
     priv message: str,
     priv undo: str,
+    priv reflow: bool,
     priv notice: str,
     priv duration: u64,
 }
@@ -398,10 +399,13 @@ priv fn completion(args:Vec<str>) -> str {
         "crop"=>"Crop saved","edit"=>"Details saved","restore"=>"Template restored.","reindex"=>"Queued for indexing",_=>"Saved",
     }
     let undo=match action { "delete"=>"undo", "discard" | "report-discard"=>"restore", _=>"" }
-    let notice=if undo=="" {""} else {
+    let reflow=action=="delete" || action=="undo" || action=="remove"
+    let notice=if effect=="reported" {
+        "<p role=\"status\" class=\"report-receipt\">$message</p>"
+    } else if undo=="" {""} else {
         "<span>$message</span><button type=\"button\" value=\"restore\">Undo</button><button type=\"button\" aria-label=\"Dismiss\">×</button>"
     }
-    std.json.encode(Completion {effect,message,undo,notice,duration:8000})
+    std.json.encode(Completion {effect,message:if retry {""} else {message},undo,reflow,notice,duration:8000})
 }
 
 // Keep a Random session only when the replacement is a different post.
@@ -428,7 +432,7 @@ test "owner deletion offers undo and moderator removal is final" {
     args[4]=r#"{"id":"post","processing":false}"#
     let owner:Completion=std.json.decode(completion(args))?
     assert owner.effect=="leave" && owner.undo=="undo"
-    assert owner.duration==8000 && owner.notice.contains("Undo")
+    assert owner.reflow && owner.duration==8000 && owner.notice.contains("Undo")
     args[1]="remove"
     let moderator:Completion=std.json.decode(completion(args))?
     assert moderator.effect=="leave" && moderator.undo==""
@@ -446,7 +450,7 @@ test "owner deletion offers undo and moderator removal is final" {
     assert completion(args).starts_with("Change not confirmed")
     args[1]="retry-optimization"
     let retry:Completion=std.json.decode(completion(args))?
-    assert retry.effect=="/progress/other"
+    assert retry.effect=="/progress/other" && retry.message=="" && !retry.reflow
     args[1]="crop"
     args[4]=r#"{"id":"other"}"#
     let replay:Completion=std.json.decode(completion(args))?
