@@ -63,28 +63,31 @@ export function backfillSamples(env, board, cursor = "") {
   return processPage(env, board, query, board.plan("backfill", "samples"), cursor);
 }
 
-async function compare(board, query) {
-  const job = await query("comparison").first();
+async function processCursor(env, board, query, { cursor, source, operation }) {
+  const state = await query(cursor).first();
 
-  if (!job) return;
-  const { results } = await query("samples", job).all();
+  if (!state) return;
+  let writes;
 
-  const { pairs, next, last } = board.plan(
-    "comparison-writes",
-    job.fingerprint,
-    job.kind,
-    JSON.stringify(results),
-  );
+  if (source) {
+    const { results } = await query(source, state).all();
+    writes = board.plan(operation, state.fingerprint, state.kind, JSON.stringify(results));
+  } else {
+    const page = await env.MEDIA.list({
+      limit: state.page_size,
+      cursor: state.cursor || undefined,
+    });
 
-  for (const pair of pairs) await query("similar", { ...job, ...pair }).run();
-  await query(next, { ...job, last }).run();
+    state.objects = JSON.stringify(
+      page.objects.map(({ key, uploaded }) => ({ key, uploaded: uploaded.getTime() })),
+    );
+    writes = board.plan(operation, page.truncated, page.cursor ?? "");
+  }
+
+  for (const { action, ...values } of writes) await query(action, { ...state, ...values }).run();
 }
 
-async function optimize(env, board, query, job) {
-  const source = await env.MEDIA.get(job.media_key);
-
-  if (!source) throw Error("Staged media unavailable");
-
+async function optimize(env, board, query, job, source) {
   const { response, signal } = await processor(
     env,
     board.plan("processor", "optimize", job.mime),
@@ -188,11 +191,7 @@ async function upload(board, service, object, start, consume) {
   }
 }
 
-async function index(env, board, query, job) {
-  const object = await env.MEDIA.get(job.media_key);
-
-  if (!object) throw Error("Media unavailable");
-
+async function index(env, board, query, job, object) {
   const input = board.plan(
     "index-input",
     job.kind,
@@ -238,7 +237,10 @@ export async function maintain(env, board, clock = Date.now, trigger = "") {
     const job = { ...row, lease };
 
     try {
-      await { optimize, index }[operation](env, board, query, job);
+      const object = await env.MEDIA.get(job.media_key);
+
+      if (!object) throw Error("Media unavailable");
+      await { optimize, index }[operation](env, board, query, job, object);
     } catch {
       await query(failure, job).run();
     }
@@ -254,25 +256,8 @@ export async function maintain(env, board, clock = Date.now, trigger = "") {
 
   for (const task of tasks) {
     if (task.claim) await Promise.all(Array.from({ length: task.workers }, () => processOne(task)));
-    else if (task.operation === "compare") await compare(board, query);
-    else if (task.operation === "scan") {
-      const state = await query("scan").first();
-
-      if (!state) continue;
-
-      const page = await env.MEDIA.list({
-        limit: state.page_size,
-        cursor: state.cursor || undefined,
-      });
-
-      const objects = page.objects.map(({ key, uploaded }) => ({
-        key,
-        uploaded: uploaded.getTime(),
-      }));
-
-      await query("scan-page", { objects: JSON.stringify(objects) }).run();
-      await query("scan-advance", { ...state, next: page.truncated ? page.cursor : "" }).run();
-    } else if (task.page) await processPage(env, board, query, task);
+    else if (task.cursor) await processCursor(env, board, query, task);
+    else if (task.page) await processPage(env, board, query, task);
     else await query(task.operation).run();
   }
 }

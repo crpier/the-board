@@ -4,7 +4,12 @@ import module from "./server/worker.wasm";
 import { bridge } from "./web/bridge.mjs";
 
 function route(request) {
-  return JSON.parse(bridge(module)("codec", request.method, new URL(request.url).pathname));
+  return bridge(module).plan(
+    "codec",
+    request.method,
+    new URL(request.url).pathname,
+    request.headers.get("Content-Type") ?? "",
+  );
 }
 
 // Private service binding only. Only the container receives the media stream.
@@ -34,8 +39,7 @@ export class BloodCodec extends DurableObject {
       const port = await this.starting;
 
       return await port.fetch(plan.target, {
-        method: plan.method,
-        headers: { "Content-Type": request.headers.get("Content-Type") ?? "" },
+        ...plan.request,
         body: request.body,
       });
     } catch {

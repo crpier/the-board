@@ -80,9 +80,19 @@ test "storage ranges distinguish ignored, suffix and open bounds" {
 @derive(std.Json)
 priv struct PeerSample { priv id:str, priv revision:u64, priv fingerprint:str, priv kind:str }
 @derive(std.Json)
-priv struct PeerBinding { priv peer:str, priv other:u64, priv sample:str }
-@derive(std.Json)
-priv struct ComparisonWrites { priv pairs:Vec<PeerBinding>, priv next:str, priv last:str }
+priv struct CursorWrite {
+    priv action:str,
+    @std.Json(omit_empty)
+    priv peer:Option<str> = .None,
+    @std.Json(omit_empty)
+    priv other:Option<u64> = .None,
+    @std.Json(omit_empty)
+    priv sample:Option<str> = .None,
+    @std.Json(omit_empty)
+    priv last:Option<str> = .None,
+    @std.Json(omit_empty)
+    priv next:Option<str> = .None,
+}
 
 // Pin each write to the exact revision and sample that were compared.
 // Advance past the last examined row, not just the last match.
@@ -90,47 +100,81 @@ priv fn comparison_writes(args:Vec<str>) -> str {
     if args.len()!=4 {return "invalid"}
     let peers:Vec<PeerSample> = std.json.decode(args[3]) ?? return "invalid"
     let left=normalize_sample(args[1],args[2])
-    let pairs:Vec<PeerBinding> = []
+    let writes:Vec<CursorWrite> = []
     for row in peers {
         if similar(left,normalize_sample(row.fingerprint,row.kind)) {
-            pairs.push(PeerBinding {peer:row.id.clone(),other:row.revision,sample:row.fingerprint.clone()})
+            writes.push(CursorWrite {action:"similar",peer:.Some(row.id.clone()),other:.Some(row.revision),sample:.Some(row.fingerprint.clone())})
         }
     }
     let last=if peers.is_empty() {""} else {peers[peers.len()-1].id.clone()}
-    std.json.encode(ComparisonWrites {pairs,next:comparison_next(peers.len()),last})
+    writes.push(CursorWrite {action:comparison_next(peers.len()),last:.Some(last)})
+    std.json.encode(writes)
 }
 
 priv fn comparison_next(count:u64) -> str {
     if count<64 {"compared"} else {"advance"}
 }
 
+// A listing may be large. Keep its JSON in the host and pass only the R2
+// cursor facts here. Never advance on a partial or failed retirement write.
+priv fn scan_writes(args:Vec<str>) -> str {
+    if args.len()!=3 || (args[1]=="true" && args[2]=="") {return "invalid"}
+    let next=if args[1]=="true" {args[2].clone()} else {""}
+    let writes:Vec<CursorWrite> = [CursorWrite {action:"scan-page"},CursorWrite {action:"scan-advance",next:.Some(next)}]
+    std.json.encode(writes)
+}
+
+test "scan cursor follows retirement and resets only on the final page" {
+    let page:Vec<CursorWrite> = std.json.decode(scan_writes(["scan-writes","true","abc"]))?
+    assert page[0].action=="scan-page" && page[1].action=="scan-advance" && (page[1].next ?? "")=="abc"
+    assert scan_writes(["scan-writes","false","abc"]).contains("\"next\":\"\"")
+    assert scan_writes(["scan-writes","true",""])=="invalid"
+}
+
 test "comparisons retain peer guards and advance across unmatched samples" {
     let sample=r#"{"algorithm":"phash-dct63-v1","hashes":["0000000000000000"]}"#
     let peers:Vec<PeerSample> = [PeerSample {id:"a",revision:2,fingerprint:sample.clone(),kind:"image"},PeerSample {id:"b",revision:3,fingerprint:"invalid",kind:"image"}]
     let args:Vec<str> = ["comparison-writes",sample.clone(),"image",std.json.encode(peers)]
-    let writes:ComparisonWrites=std.json.decode(comparison_writes(args))?
-    assert writes.pairs.len()==1 && writes.pairs[0].other==2 && writes.pairs[0].sample==sample
-    assert writes.last=="b" && writes.next=="compared" && comparison_next(64)=="advance"
+    let writes:Vec<CursorWrite> = std.json.decode(comparison_writes(args))?
+    assert writes.len()==2 && (writes[0].other ?? 0)==2 && (writes[0].sample ?? "")==sample
+    assert (writes[1].last ?? "")=="b" && writes[1].action=="compared" && comparison_next(64)=="advance"
 }
 
 // Both the service binding and the container adapter use the same allowlist
 // as processor_request. Health is internal, never a service operation.
+@derive(std.Json)
+priv struct CodecStart {priv instance:str="standard-2", priv enableInternet:bool=false}
+@derive(std.Json)
+priv struct CodecUpload {priv method:str="POST", priv headers:Vec<Vec<str>>}
+@derive(std.Json)
+priv struct CodecPlan {
+    priv name:str="media",
+    priv target:str,
+    priv request:CodecUpload,
+    priv start:CodecStart,
+    priv port:u64=8080,
+    priv idle:u64=30000,
+    priv startup:u64=45000,
+    priv probe:str="http://codec/health",
+    priv timeout:u64=1000,
+    priv delay:u64=250,
+}
+
 priv fn codec_plan(args:Vec<str>) -> str {
-    if args.len()!=3 || args[1]!="POST" || !args[2].starts_with("/") {return "404"}
+    if args.len()!=4 || args[1]!="POST" || !args[2].starts_with("/") {return "404"}
     let path=args[2]
-    let operation=path[1..]
-    if processor_limit(operation).is_none() {return "404"}
-    r#"{"name":"media","target":"http://codec@path","method":"POST",
-        "start":{"instance":"standard-2","enableInternet":false},
-        "port":8080,"idle":30000,"startup":45000,"probe":"http://codec/health",
-        "timeout":1000,"delay":250}"#.replace("@path",path)
+    if processor_limit(path[1..]).is_none() {return "404"}
+    let request=CodecUpload {headers:[["Content-Type",args[3].clone()]]}
+    std.json.encode(CodecPlan {target:"http://codec$path",request,start:CodecStart {}})
 }
 
 test "codec allows only processor uploads, never external health checks" {
-    let args:Vec<str> = ["codec","POST","/health"]
+    let args:Vec<str> = ["codec","POST","/health","image/gif"]
     assert codec_plan(args)=="404"
     args[2]="/gif-frames"
-    assert codec_plan(args).contains("http://codec/gif-frames")
+    let plan:CodecPlan=std.json.decode(codec_plan(args))?
+    assert plan.target=="http://codec/gif-frames" && !plan.start.enableInternet
+    assert plan.request.headers.len()==1 && plan.request.headers[0][1]=="image/gif"
     args[1]="GET"
     assert codec_plan(args)=="404"
 }

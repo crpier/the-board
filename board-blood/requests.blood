@@ -19,14 +19,33 @@ priv fn worker_route(args:Vec<str>) -> str {
     "board"
 }
 
+// The synthetic preview uses the raw operation to substitute its fixture
+// login. Only the deployed entry point needs identity and response effects.
+@derive(std.Json)
+priv struct EntryPlan { priv effect:str, priv identity:bool }
+
+priv fn worker_entry(args:Vec<str>) -> str {
+    let op=worker_route(args)
+    if op.starts_with("{") {return op}
+    match op {
+        "board" | "preview"=>std.json.encode(EntryPlan {effect:"handle",identity:op=="board"}),
+        "google" | "logout"=>std.json.encode(EntryPlan {effect:op,identity:false}),
+        _=>"{\"status\":$op}",
+    }
+}
+
 test "only the public post shell can skip viewer resolution" {
     let args: Vec<str> = ["worker","GET","/meme/post","false"]
     assert worker_route(args)=="preview"
+    let shell:EntryPlan=std.json.decode(worker_entry(args))?
+    assert !shell.identity
     args[1]="HEAD"
     assert worker_route(args)=="preview"
     for path in ["/api/meme","/media/post/post","/source/post","/base/post"] {
         args[2]=path.clone()
         assert worker_route(args)=="board"
+        let guarded:EntryPlan=std.json.decode(worker_entry(args))?
+        assert guarded.identity
     }
 }
 

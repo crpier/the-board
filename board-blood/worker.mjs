@@ -17,28 +17,19 @@ export default {
     const url = new URL(request.url);
     const board = bridge(module);
 
-    const operation = board(
-      "worker",
+    const plan = board.plan(
+      "entry",
       request.method,
       url.pathname,
       request.headers.get("Origin") === url.origin,
     );
 
-    if (operation.startsWith("{")) {
-      const { message, ...init } = JSON.parse(operation);
+    if (plan.status) return new Response(plan.message, plan);
 
-      return new Response(message, init);
-    }
+    if (plan.effect === "google") return google(request, env, board);
 
-    if (operation === "google") return google(request, env, board);
-
-    if (operation === "logout") return logout(request, env.DB, board);
-
-    if (operation === "preview") return handle(request, env, board, null);
-
-    if (operation !== "board") return new Response(null, { status: Number(operation) });
-
-    const user = await identity(request, env.DB, board);
+    if (plan.effect === "logout") return logout(request, env.DB, board);
+    const user = plan.identity ? await identity(request, env.DB, board) : null;
 
     return handle(request, env, board, user, context);
   },
