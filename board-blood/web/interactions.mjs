@@ -1,6 +1,6 @@
 import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
 import { bindCommands, runEffects } from "../platform/effects.mjs";
-import { modalChoice } from "../platform/modal.mjs";
+import { modalChoice, showDialog } from "../platform/modal.mjs";
 import { cardAt, cardPlace, stepMotion, dragCard, releaseCard } from "./motion.mjs";
 import { cancelStep, discovering, nextPost } from "./navigation.mjs";
 import { preference } from "./preferences.mjs";
@@ -50,36 +50,26 @@ function capture(media, canvas = document.createElement("canvas")) {
   return canvas;
 }
 
-function manualCopy(board, html, url, signal) {
+function manualCopy(board, { html, bindings, modifiers }, url, signal) {
   const dialog = createDialog(html);
-  const input = dialog.querySelector("textarea");
-  input.value = url;
-  input.onfocus = input.onclick = () => input.select();
-  dialog.onkeydown = (event) => {
-    const { key, ctrlKey, metaKey, altKey, shiftKey, target } = event;
-    const modified = ctrlKey || metaKey || altKey;
-    const selector = board.plan("copy-focus", key, modified, shiftKey, target.localName);
+  const textarea = dialog.querySelector("textarea");
+  const nodes = { dialog, textarea, button: dialog.querySelector("button") };
+  textarea.value = url;
 
-    if (!selector) return;
-    event.preventDefault();
-    dialog.querySelector(selector).focus();
-  };
+  const dispose = subscribe(nodes, bindings, {
+    select: () => textarea.select(),
+    cycle(event) {
+      const { key, shiftKey, target } = event;
+      const modified = modifiers.some((name) => event[name]);
+      const next = board.plan("copy-focus", key, modified, shiftKey, target.localName);
 
-  const close = () => dialog.close();
-  dialog.onclose = () => {
-    signal.removeEventListener("abort", close);
-    dialog.remove();
-  };
+      if (!next) return;
+      event.preventDefault();
+      nodes[next].focus();
+    },
+  });
 
-  signal.addEventListener("abort", close, { once: true });
-  document.body.append(dialog);
-
-  try {
-    dialog.showModal();
-  } catch (error) {
-    dialog.onclose();
-    throw error;
-  }
+  showDialog(dialog, dispose, signal);
 }
 
 export async function copyMedia(board, card, signal) {
@@ -88,28 +78,25 @@ export async function copyMedia(board, card, signal) {
   const button = card.querySelector('[value="share"]');
   const receipt = button.nextElementSibling;
   let blob;
+  let device;
 
-  function advance({ effect = null, payload = null }, outcome, result) {
+  function advance({ effect, payload }, outcome, result) {
     const state = {
       completed: effect,
-      failed: outcome === "error",
       payload,
+      outcome,
+      device,
+      dialog: device && Boolean(document.querySelector("dialog[open]")),
       visible: result === true,
-      mime: blob?.type ?? null,
+      mime: blob?.type,
       kind: card.dataset.kind,
       connected: media.isConnected,
       contained: card.contains(media),
       unchanged: media.src === url,
       supported: Boolean(navigator.clipboard?.write && globalThis.ClipboardItem),
-      dialog: Boolean(document.querySelector("dialog[open]")),
-      touch: matchMedia("(pointer: coarse)").matches,
-      mac: /mac/i.test(navigator.platform),
     };
 
-    const plan = board.plan("copy-step", JSON.stringify(state));
-    plan.effect ??= "";
-
-    return plan;
+    return board.plan("copy-step", JSON.stringify(state));
   }
 
   function clear() {
@@ -126,12 +113,18 @@ export async function copyMedia(board, card, signal) {
     async Encode() {
       blob = await new Promise((resolve) => capture(media).toBlob(resolve));
     },
-    Pixels: () => navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]),
+    Pixels: ({ format }) => navigator.clipboard.write([new ClipboardItem({ [format]: blob })]),
     Link: () => navigator.clipboard.writeText(url),
     Locate() {
       const { left, top, width, height } = button.getBoundingClientRect();
 
       return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    },
+    Inspect() {
+      device = {
+        touch: matchMedia("(pointer: coarse)").matches,
+        mac: /mac/i.test(navigator.platform),
+      };
     },
     Manual: ({ dialog }) => manualCopy(board, dialog, url, signal),
     Receipt({ message, label, delay }) {

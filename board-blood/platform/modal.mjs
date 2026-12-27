@@ -1,5 +1,25 @@
 import { applyControls, focusTarget, subscribe } from "./dom.mjs";
 
+// A failed show must release exactly the same resources as a close.
+export function showDialog(dialog, dispose, signal) {
+  const close = () => dialog.close();
+  dialog.onclose = () => {
+    signal?.removeEventListener("abort", close);
+    dispose();
+    dialog.remove();
+  };
+
+  signal?.addEventListener("abort", close, { once: true });
+  document.body.append(dialog);
+
+  try {
+    dialog.showModal();
+  } catch (error) {
+    dialog.onclose();
+    throw error;
+  }
+}
+
 // Native method=dialog handles ordinary choices, including the negative
 // submitter. Only a configured positive submission starts an async write.
 export function modalChoice(dialog, plan, commit, fallback) {
@@ -38,22 +58,10 @@ export function modalChoice(dialog, plan, commit, fallback) {
     }
 
     let release = bind(plan.ready);
-    dialog.onclose = () => {
-      release();
-      dialog.remove();
-
+    showDialog(dialog, () => release());
+    dialog.addEventListener("close", () => {
       if (document.activeElement === document.body) focusTarget(fallback?.());
       resolve(dialog.returnValue === accept);
-    };
-
-    document.body.append(dialog);
-
-    try {
-      dialog.showModal();
-    } catch (error) {
-      release();
-      dialog.remove();
-      reject(error);
-    }
+    });
   });
 }
