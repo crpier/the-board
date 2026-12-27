@@ -1,17 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
 
+import module from "./server/worker.wasm";
+import { bridge } from "./web/bridge.mjs";
+
+function route(request) {
+  return JSON.parse(bridge(module)("codec", request.method, new URL(request.url).pathname));
+}
+
 // Private service binding only. Only the container receives the media stream.
 export default {
   fetch(request, env) {
-    const { pathname } = new URL(request.url);
+    const plan = route(request);
 
-    if (
-      request.method !== "POST" ||
-      !["/optimize", "/fingerprint", "/gif-frames"].includes(pathname)
-    )
-      return new Response(null, { status: 404 });
+    if (!plan.name) return new Response(null, { status: plan });
 
-    return env.CODEC.getByName("media").fetch(request);
+    return env.CODEC.getByName(plan.name).fetch(request);
   },
 };
 
@@ -22,13 +25,16 @@ export class BloodCodec extends DurableObject {
     const container = this.ctx.container;
 
     try {
-      this.starting ??= this.ready(container).finally(() => {
+      const plan = route(request);
+
+      if (!plan.name) return new Response(null, { status: plan });
+      this.starting ??= this.ready(container, plan).finally(() => {
         this.starting = undefined;
       });
       const port = await this.starting;
 
-      return await port.fetch(`http://codec${new URL(request.url).pathname}`, {
-        method: "POST",
+      return await port.fetch(plan.target, {
+        method: plan.method,
         headers: { "Content-Type": request.headers.get("Content-Type") ?? "" },
         body: request.body,
       });
@@ -37,21 +43,20 @@ export class BloodCodec extends DurableObject {
     }
   }
 
-  async ready(container) {
+  async ready(container, plan) {
     if (!container.running)
       container.start({
         image: container.images.codec,
-        instance: "standard-2",
-        enableInternet: false,
+        ...plan.start,
       });
-    await container.setInactivityTimeout(30000);
-    const port = container.getTcpPort(8080);
-    const deadline = Date.now() + 45000;
+    await container.setInactivityTimeout(plan.idle);
+    const port = container.getTcpPort(plan.port);
+    const deadline = Date.now() + plan.startup;
 
     while (Date.now() < deadline) {
       try {
-        const response = await port.fetch("http://codec/health", {
-          signal: AbortSignal.timeout(1000),
+        const response = await port.fetch(plan.probe, {
+          signal: AbortSignal.timeout(plan.timeout),
         });
 
         await response.body?.cancel();
@@ -61,7 +66,7 @@ export class BloodCodec extends DurableObject {
         // Retry only readiness while the image starts, never a streamed upload.
       }
 
-      await scheduler.wait(250);
+      await scheduler.wait(plan.delay);
     }
 
     throw Error("Codec startup timed out");

@@ -25,6 +25,7 @@ priv fn convert_record(args:Vec<str>) -> str {
         "boundary"=>word_boundary(),
         "corpus"=>corpus_sql(args[1]),
         "corpus-file"=>corpus_file(args),
+        "d1"=>transfer_plan(args),
         "projection"=>projection(args[1]),
         "compare-page"=>if args.len()>=3 {compare_page(args)} else {"invalid"},
         "stored-bytes"=>stored_bytes(args),

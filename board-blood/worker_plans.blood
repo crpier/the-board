@@ -1,0 +1,175 @@
+namespace board_blood
+
+// A left join keeps profiles with no preview in the requested format. The
+// query orders rows by author, then preview position. Do not copy avatars
+// onto every post or coerce SQLite numbers through a narrower card schema.
+@derive(std.Json)
+priv struct SearchIdentity { priv author:str, priv name:str, priv avatar:str }
+
+priv fn search_people(raw:str) -> str fails {std.json.Bad} {
+    let rows=std.json.Cursor.new(raw)
+    let identities:Vec<SearchIdentity> = []
+    let previews:Vec<str> = []
+    while rows.next_elem()? is .Some(row) {
+        let identity:SearchIdentity=row.decode()?
+        if identities.is_empty() || identities[identities.len()-1].author!=identity.author {
+            identities.push(identity)
+        }
+        if row.field("id")?.kind()? is .Null {continue}
+        let fields:Vec<str> = []
+        let post=row
+        while post.next_field()? is .Some(field) {
+            let key=std.text.from_utf8_slice(field.key_raw) ?? return "invalid"
+            if key=="avatar" {continue}
+            let value=std.text.from_utf8_slice(field.value.raw()?) ?? return "invalid"
+            fields.push("\"$key\":$value")
+        }
+        previews.push("{${std.text.join(fields,",")}}")
+    }
+    "{\"identities\":${std.json.encode(identities)},\"previews\":[${std.text.join(previews,",")}]}"
+}
+
+test "one identity per creator, including those with no preview" {
+    let raw=r#"[{"author":"a","name":"A","avatar":"one","id":"1","created":12.5},{"author":"a","name":"A","avatar":"one","id":"2"},{"author":"b","name":"B","avatar":"two","id":null}]"#
+    assert search_people(raw)?==r#"{"identities":[{"author":"a","name":"A","avatar":"one"},{"author":"b","name":"B","avatar":"two"}],"previews":[{"author":"a","name":"A","id":"1","created":12.5},{"author":"a","name":"A","id":"2"}]}"#
+}
+
+// R2 may answer a range with a suffix or omit either bound. Absent range
+// metadata is different from an explicit range covering the entire object.
+@derive(std.Json, Copy)
+priv struct StorageRange {
+    priv offset:Option<u64>,
+    priv length:Option<u64>,
+    priv suffix:Option<u64>,
+}
+
+priv fn storage_delivery(args:Vec<str>) -> str {
+    if args.len()!=6 {return "invalid"}
+    let size=std.num.parse_u64(args[1]) ?? return "invalid"
+    let offset=""
+    let length=""
+    if args[3]!="" {
+        let bounds:StorageRange=std.json.decode(args[3]) ?? return "invalid"
+        if bounds.suffix is .Some(suffix) {
+            let count=std.num.min(suffix,size)
+            offset="${size-count}"
+            length="$count"
+        } else {
+            let start=bounds.offset ?? 0
+            offset="$start"
+            length="${bounds.length ?? (size-std.num.min(start,size))}"
+        }
+    }
+    let normalized:Vec<str> = ["delivery",args[1].clone(),args[2].clone(),offset,length,args[4].clone(),args[5].clone()]
+    delivery(normalized)
+}
+
+test "storage ranges distinguish ignored, suffix and open bounds" {
+    let args:Vec<str> = ["storage-delivery","20","bytes=-10",r#"{"suffix":10}"#,"range",""]
+    assert storage_delivery(args).contains("bytes 10-19/20")
+    args[3]=r#"{"offset":10}"#
+    assert storage_delivery(args).contains("bytes 10-19/20")
+    args[3]=""
+    assert storage_delivery(args).contains("\"status\":200")
+    args[3]=r#"{"suffix":100}"#
+    assert storage_delivery(args)=="invalid"
+    args[2]="bytes=-100"
+    assert storage_delivery(args).contains("bytes 0-19/20")
+}
+
+@derive(std.Json)
+priv struct PeerSample { priv id:str, priv revision:u64, priv fingerprint:str, priv kind:str }
+@derive(std.Json)
+priv struct PeerBinding { priv peer:str, priv other:u64, priv sample:str }
+@derive(std.Json)
+priv struct ComparisonWrites { priv pairs:Vec<PeerBinding>, priv next:str, priv last:str }
+
+// Pin each write to the exact revision and sample that were compared.
+// Advance past the last examined row, not just the last match.
+priv fn comparison_writes(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let peers:Vec<PeerSample> = std.json.decode(args[3]) ?? return "invalid"
+    let left=normalize_sample(args[1],args[2])
+    let pairs:Vec<PeerBinding> = []
+    for row in peers {
+        if similar(left,normalize_sample(row.fingerprint,row.kind)) {
+            pairs.push(PeerBinding {peer:row.id.clone(),other:row.revision,sample:row.fingerprint.clone()})
+        }
+    }
+    let last=if peers.is_empty() {""} else {peers[peers.len()-1].id.clone()}
+    std.json.encode(ComparisonWrites {pairs,next:comparison_next(peers.len()),last})
+}
+
+priv fn comparison_next(count:u64) -> str {
+    if count<64 {"compared"} else {"advance"}
+}
+
+test "comparisons retain peer guards and advance across unmatched samples" {
+    let sample=r#"{"algorithm":"phash-dct63-v1","hashes":["0000000000000000"]}"#
+    let peers:Vec<PeerSample> = [PeerSample {id:"a",revision:2,fingerprint:sample.clone(),kind:"image"},PeerSample {id:"b",revision:3,fingerprint:"invalid",kind:"image"}]
+    let args:Vec<str> = ["comparison-writes",sample.clone(),"image",std.json.encode(peers)]
+    let writes:ComparisonWrites=std.json.decode(comparison_writes(args))?
+    assert writes.pairs.len()==1 && writes.pairs[0].other==2 && writes.pairs[0].sample==sample
+    assert writes.last=="b" && writes.next=="compared" && comparison_next(64)=="advance"
+}
+
+// The host bounds the number and UTF-16 size of text fields before crossing
+// the bridge. Reject malformed parts before parsing metadata, but let
+// metadata and account errors outrank a missing file.
+priv fn prepare_write(args:Vec<str>) -> str {
+    if args.len()<7 || args.len()%2!=1 {return "400"}
+    let plan:WritePlan=std.json.decode(args[1]) ?? return "400"
+    let shape=file_parts(plan,args[5],args[6]=="true")
+    if shape=="400" {return "400"}
+    let fields=args.view_of()[7..]
+    for i in 0..fields.len()/2 {
+        if fields[2*i]=="file" {return "400"}
+    }
+    let data=match parse_fields(args[2],args[3],fields) {
+        .Err(reason)=>return reason,
+        .Ok(value)=>value,
+    }
+    if shape=="missing" {return "400"}
+    let tx=plan_transaction(plan,data.creator,args[4]=="resume",data.submission!="")
+    if tx=="invalid" {return "400"}
+    "{\"data\":${std.json.encode(data)},\"tx\":$tx}"
+}
+
+test "write preparation reports changed account before a missing upload" {
+    let input:Vec<str> = ["write-plan","publish","publish","false","100"]
+    let args:Vec<str> = ["prepare-write",write_plan(input),"publish","a","publish","0","false","expectedAccount","b","visibility","public"]
+    assert prepare_write(args)=="409"
+    args[7]="file"
+    assert prepare_write(args)=="400"
+    args[7]="expectedAccount"
+    args[8]="a"
+    assert prepare_write(args)=="400"
+    args[5]="1"
+    args[6]="true"
+    assert prepare_write(args).contains("\"steps\":[\"inspect\",\"retire\",\"store\",\"commit\"]")
+    input[3]="true"
+    args[1]=write_plan(input)
+    assert prepare_write(args).contains("\"wake\":\"upload\"")
+}
+
+// Both the service binding and the container adapter use the same allowlist
+// as processor_request. Health is internal, never a service operation.
+priv fn codec_plan(args:Vec<str>) -> str {
+    if args.len()!=3 || args[1]!="POST" || !args[2].starts_with("/") {return "404"}
+    let path=args[2]
+    let operation=path[1..]
+    if processor_limit(operation).is_none() {return "404"}
+    r#"{"name":"media","target":"http://codec@path","method":"POST",
+        "start":{"instance":"standard-2","enableInternet":false},
+        "port":8080,"idle":30000,"startup":45000,"probe":"http://codec/health",
+        "timeout":1000,"delay":250}"#.replace("@path",path)
+}
+
+test "codec allows only processor uploads, never external health checks" {
+    let args:Vec<str> = ["codec","POST","/health"]
+    assert codec_plan(args)=="404"
+    args[2]="/gif-frames"
+    assert codec_plan(args).contains("http://codec/gif-frames")
+    args[1]="GET"
+    assert codec_plan(args)=="404"
+}

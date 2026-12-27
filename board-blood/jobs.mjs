@@ -67,26 +67,12 @@ async function compare(board, query) {
   if (!job) return;
   const { results } = await query("samples", job).all();
 
-  const { matches, next } = JSON.parse(
-    board(
-      "compare-page",
-      job.fingerprint,
-      job.kind,
-      ...results.flatMap((row) => [row.fingerprint, row.kind]),
-    ),
+  const { pairs, next, last } = JSON.parse(
+    board("comparison-writes", job.fingerprint, job.kind, JSON.stringify(results)),
   );
 
-  for (const index of matches) {
-    const row = results[index];
-    await query("similar", {
-      ...job,
-      peer: row.id,
-      other: row.revision,
-      sample: row.fingerprint,
-    }).run();
-  }
-
-  await query(next, { ...job, last: results.at(-1)?.id }).run();
+  for (const pair of pairs) await query("similar", { ...job, ...pair }).run();
+  await query(next, { ...job, last }).run();
 }
 
 async function optimize(env, board, query, job) {

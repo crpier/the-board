@@ -1,0 +1,55 @@
+namespace board_blood
+
+// Parents before children; seed the registry before the post insert trigger.
+// Never export source tables, sessions or transient jobs.
+priv fn transfer_plan(args:Vec<str>) -> str {
+    let tables:Vec<str> = ["users","registry","memes","templates","reports","comparisons","similar","retired"]
+    if args[1]=="tables" {return std.json.encode(tables)}
+    if args[1]=="checks" {
+        let checks:Vec<Vec<str>> = []
+        checks.push(["PRAGMA foreign_key_check","Orphaned content"])
+        checks.push(["SELECT 1 FROM users WHERE google_sub IS NULL OR trim(google_sub)='' LIMIT 1","Reconcile unmapped Google identities first"])
+        return std.json.encode(checks)
+    }
+    if args.len()<3 || !tables.contains(args[2]) {return "invalid"}
+    let table=args[2]
+    if args[1]=="keys" {return "SELECT name FROM pragma_table_info('$table') WHERE pk>0 ORDER BY pk"}
+    if args[1]=="schema" {return "SELECT * FROM $table"}
+    if args.len()<4 {return "invalid"}
+    // Column names come from the clean target schema, never the source.
+    let columns=args[3]
+    match args[1] {
+        "compare"=>"SELECT * FROM $table ORDER BY $columns",
+        "select"=>"SELECT $columns FROM $table",
+        "insert" if args.len()==5 => transfer_insert(table,columns,args[4]) ?? "Unsupported D1 value",
+        _=>"invalid",
+    }
+}
+
+// Preserve numeric tokens exactly. Hex text protects quotes, comments and
+// newlines from SQL file splitters without changing SQLite TEXT affinity.
+priv fn transfer_insert(table:str,columns:str,row:str) -> str fails {std.json.Bad} {
+    let values=std.json.Cursor.new(row)
+    let sql="INSERT INTO $table($columns) VALUES("
+    let first=true
+    while values.next_elem()? is .Some(value) {
+        if !first {sql.push(",")}
+        first=false
+        match value.kind()? {
+            .Null=>sql.push("NULL"),
+            .Str=>sql.push("CAST(X'${std.enc.hex_str(value.as_str()?)}' AS TEXT)"),
+            .Number=>sql.push(std.text.from_utf8_slice(value.raw()?) ?? return "Unsupported D1 value"),
+            _=>return "Unsupported D1 value",
+        }
+    }
+    sql.push(");\n")
+    if sql.len()>100000 {return "Statement exceeds D1 limit in $table"}
+    sql
+}
+
+test "transfer distinguishes numeric text, numbers and null and rejects blobs" {
+    assert transfer_insert("t","a,b,c",r#"["123",1.25e-8,null]"#)?=="INSERT INTO t(a,b,c) VALUES(CAST(X'313233' AS TEXT),1.25e-8,NULL);\n"
+    assert transfer_insert("t","a","[{}]")?=="Unsupported D1 value"
+    let args:Vec<str> = ["d1","schema","sessions"]
+    assert transfer_plan(args)=="invalid"
+}

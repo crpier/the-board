@@ -58,28 +58,11 @@ async function media(request, env, query, board, resource) {
 
   if (!object) return fail(404);
 
-  // R2 can return a suffix or omit either bound. Keep absent metadata
-  // distinct: it means storage ignored the range and sent the full body.
-  let offset, length;
-
-  if (object.range) {
-    const range = object.range;
-
-    if (range.suffix !== undefined) {
-      length = Math.min(range.suffix, object.size);
-      offset = object.size - length;
-    } else {
-      offset = range.offset ?? 0;
-      length = range.length ?? object.size - offset;
-    }
-  }
-
   const plan = board(
-    "delivery",
+    "storage-delivery",
     String(object.size),
     range,
-    String(offset ?? ""),
-    String(length ?? ""),
+    object.range ? JSON.stringify(object.range) : "",
     read,
     object.httpMetadata?.contentType ?? "",
   );
@@ -156,44 +139,24 @@ export async function handle(request, env, board, user, context) {
     });
 
   if (policy === "read") {
-    const { q, secondary } = JSON.parse(
+    const { secondary, ...requestData } = JSON.parse(
       board(
         "read-plan",
         action,
-        ...["q", "type", "cursor"].map((name) => searchParams.get(name) || ""),
+        ...["q", "type", "cursor", "id"].map((name) => searchParams.get(name) || ""),
       ),
     );
 
     try {
-      const requestData = {
-        q,
-        cursor: searchParams.get("cursor") || "",
-        id: searchParams.get("id") || "",
-      };
-
       const primary = query(action, requestData);
 
       if (secondary) {
         const [posts, creators] = await env.DB.batch([primary, query(secondary, requestData)]);
 
-        let people = creators.results;
-
-        if (secondary === "people") {
-          // Rows are grouped by author. A profile without a matching preview
-          // still has one row from the left join, with a null post ID.
-          const identities = [];
-          const previews = [];
-
-          for (const { avatar, ...post } of creators.results) {
-            const { author, name } = post;
-
-            if (identities.at(-1)?.author !== author) identities.push({ author, name, avatar });
-
-            if (post.id !== null) previews.push(post);
-          }
-
-          people = { identities, previews };
-        }
+        const people =
+          secondary === "people"
+            ? JSON.parse(board("search-people", JSON.stringify(creators.results)))
+            : creators.results;
 
         return json({ viewer, admin, rows: posts.results, people });
       }
@@ -232,7 +195,6 @@ export async function handle(request, env, board, user, context) {
   const fields = [];
   let characters = 0;
   let files = 0;
-  let fileText = false;
 
   for (const [key, value] of form) {
     if (value instanceof File) {
@@ -240,43 +202,32 @@ export async function handle(request, env, board, user, context) {
       continue;
     }
 
-    fileText ||= key === "file";
     characters += key.length + value.length;
     fields.push(key, value);
 
-    if (fields.length > 2 * plan.fields || characters > plan.characters) break;
+    if (fields.length > 2 * plan.fields || characters > plan.characters) return fail(400);
   }
 
   const file = form.get("file");
 
-  const formPolicy = board(
-    "form-shape",
+  const parsed = board(
+    "prepare-write",
     rawPlan,
-    String(fields.length / 2),
-    String(characters),
+    action,
+    viewer,
+    policy,
     String(files),
     String(file instanceof File),
-    String(fileText),
+    ...fields,
   );
-
-  if (formPolicy === "400") return fail(400);
-
-  const parsed = board("write-fields", action, viewer, ...fields);
 
   if (parsed === "400" || parsed === "409") return fail(Number(parsed));
 
   if (!parsed.startsWith("{")) return Response.json({ error: parsed }, { status: 400 });
 
-  if (formPolicy === "missing") return fail(400);
-  const data = JSON.parse(parsed);
+  const { data, tx } = JSON.parse(parsed);
   data.submission ||= null;
   data.uuid = crypto.randomUUID();
-  const { creator } = data;
-
-  const tx = JSON.parse(
-    board("transaction", rawPlan, String(creator), policy, String(Boolean(data.submission))),
-  );
-
   data.operation = plan.operation;
 
   function finish(state, id = data.id) {
@@ -355,7 +306,7 @@ export async function handle(request, env, board, user, context) {
       bytes.toHex(),
       data.name,
       data.visibility,
-      String(creator),
+      String(data.creator),
       crypto.randomUUID(),
     );
 
@@ -424,8 +375,7 @@ export async function handle(request, env, board, user, context) {
 
       // D1 is the durable queue. A missed wake-up must not turn a committed
       // upload into a failed transfer or prompt a second client submission.
-      if (tx.success === "processing" && env.OPTIMIZER && env.UPLOADS)
-        context.waitUntil(env.UPLOADS.send("upload"));
+      if (tx.wake && env.OPTIMIZER && env.UPLOADS) context.waitUntil(env.UPLOADS.send(tx.wake));
 
       return finish(tx.success);
     },
@@ -453,5 +403,5 @@ async function digestHex(body) {
     digest = await stream.digest;
   } else digest = await crypto.subtle.digest("SHA-256", await new Response(body).arrayBuffer());
 
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return new Uint8Array(digest).toHex();
 }

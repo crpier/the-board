@@ -79,6 +79,7 @@ priv struct Transaction {
     priv steps: Vec<str>,
     priv conflict: Vec<str>,
     priv success: str,
+    priv wake: str,
     priv sql: str,
 }
 
@@ -117,9 +118,11 @@ test "creator staging always requires a still even with optimization disabled" {
 priv fn transaction(args:Vec<str>) -> str {
     if args.len()!=5 {return "invalid"}
     let plan:WritePlan=std.json.decode(args[1]) ?? return "invalid"
-    let creator=args[2]=="true"
-    let resume=args[3]=="resume"
-    let receipt=plan.receipt!="" && args[4]=="true"
+    plan_transaction(plan,args[2]=="true",args[3]=="resume",args[4]=="true")
+}
+
+priv fn plan_transaction(plan:WritePlan,creator:bool,resume:bool,submitted:bool) -> str {
+    let receipt=plan.receipt!="" && submitted
     if (creator || resume) && !receipt {return "invalid"}
     let steps: Vec<str> = []
     let conflict: Vec<str> = []
@@ -148,7 +151,9 @@ priv fn transaction(args:Vec<str>) -> str {
     let success=if creator {"staged"} else if plan.sql=="crop-upload" {"submission"}
         else if plan.processing {"processing"} else {"ready"}
     let sql=if creator {"creator-store"} else if resume {"resume-${plan.sql}"} else {plan.sql.clone()}
-    std.json.encode(Transaction {steps,conflict,success,sql})
+    // D1 is the durable queue; only wake the optimizer after a successful commit.
+    let wake=if success=="processing" {"upload"} else {""}
+    std.json.encode(Transaction {steps,conflict,success,sql,wake})
 }
 
 priv fn transaction_result(args:Vec<str>) -> str {
