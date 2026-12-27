@@ -876,8 +876,7 @@ test "keyboard movement and scaling respect image bounds" {
 
 // Build the nested controls in one static tree. Whitespace nodes preserve the
 // form’s existing text boundaries, including the split review label.
-priv fn composition_form() -> str {
-    let v=web.View.new<u32>()
+priv fn composition_form(mut v:web.View<u32>) {
     v.form { v =>
         v.id("creator")
         v.text("\n      ")
@@ -916,7 +915,6 @@ priv fn composition_form() -> str {
         publish_details(mut v)
         v.text("\n    ")
     }
-    v.render_html(.Static)
 }
 
 priv fn studio_legend(mut v:web.View<u32>,label:str) {
@@ -1269,7 +1267,9 @@ priv fn template_controls(mut v:web.View<u32>) {
 }
 
 test "creator keeps editing commands separate from native review submission" {
-    let html=composition_form()
+    let v=web.View.new<u32>()
+    composition_form(mut v)
+    let html=v.render_html(.Static)
     assert html.contains(r#"<button type="button" value="details" aria-label="Review &amp; publish">Review<span>&amp; publish</span>"#)
     assert html.contains(r#"<button value="publish">Publish meme</button>"#)
     assert html.contains(r#"<button value="skip" hidden"#)

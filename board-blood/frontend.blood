@@ -645,7 +645,7 @@ priv fn invalid_search(mut v:web.View<u32>,args:Vec<str>) {
         v.class("search-state"); v.data("search-error",message)
         if args[5].starts_with("type:") && !args[5].contains(" ") {
             v.h1 { v => v.text("Choose a format") }
-            v.p { v => v.raw_html(web.SafeHtml.raw_trusted(format_links(""))) }
+            v.p { v => format_choices(mut v,"") }
         } else {
             v.h1 { v => v.text("Edit search") }
             v.p { v =>
@@ -980,7 +980,7 @@ priv fn template_card(mut v:web.View<u32>,row:Template,can_delete:bool) {
 priv fn creator(mut v:web.View<u32>,data:str,viewer:str,is_admin:bool,q:str) {
     let rows:Vec<Template> = std.json.decode(data) ?? []
     v.h1 { v => v.text("Create meme") }
-    v.raw_html(web.SafeHtml.raw_trusted(composition_form()))
+    composition_form(mut v)
     v.h2 { v =>
         if q=="" {v.text("Templates")}
         else {

@@ -730,12 +730,6 @@ priv fn without_filters(query:str,filters:Vec<Hit>) -> str {
     output.trim()
 }
 
-priv fn format_links(current:str) -> str {
-    let v=web.View.new<u32>()
-    format_choices(mut v,current)
-    v.render_html(.Static)
-}
-
 priv fn format_choices(mut v:web.View<u32>,current:str) {
     v.span { v =>
         v.class("search-formats")
