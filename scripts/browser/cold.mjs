@@ -8,10 +8,11 @@ import { gzipSync } from "node:zlib";
 
 import { chromium } from "playwright-core";
 
-const slow = process.argv[3] === "slow";
+const slow = process.argv.includes("slow");
+const immediate = process.argv.includes("immediate");
 
 const preview = spawn(process.execPath, ["board-blood/preview.mjs"], {
-  env: { BOARD_PREVIEW_PORT: "18934" },
+  env: { BOARD_PREVIEW_PORT: "18934", BOARD_PREVIEW_FULL_FEED: immediate ? "1" : "0" },
   stdio: ["ignore", "pipe", "inherit"],
 });
 
@@ -57,11 +58,17 @@ async function sample(port) {
 
     const context = await browser.newContext({
       viewport,
+      hasTouch: immediate,
       serviceWorkers: "block",
       recordVideo: output ? { dir: output, size: viewport } : undefined,
     });
 
     const page = await context.newPage();
+
+    let media = 0;
+    page.on("request", (request) => {
+      if (request.url().includes("/media/post/first?")) media++;
+    });
 
     const renderer = await page.evaluate(() => {
       const gl = document.createElement("canvas").getContext("webgl");
@@ -85,6 +92,7 @@ async function sample(port) {
     });
     await page.addInitScript(() => {
       window.timings = {};
+      document.addEventListener("input", () => (window.timings.input = performance.now()), true);
       new PerformanceObserver((list) => {
         for (const entry of list.getEntries())
           if (entry.url.includes("/media/post/first?")) window.timings.image ??= entry.startTime;
@@ -119,9 +127,23 @@ async function sample(port) {
       await page.screenshot({ path: `${output}/three.png` });
     }
 
-    await page.waitForFunction(
-      () => window.timings.ready && window.timings.image && window.timings.title,
-    );
+    const input = page.getByRole("combobox");
+
+    if (immediate) {
+      // Do not wait for image paint: the reader can type while it downloads.
+      await page.waitForFunction(
+        () => window.timings.ready && performance.now() >= window.timings.ready + 150,
+      );
+      await input.tap();
+      await page.keyboard.insertText("typ");
+    } else {
+      await page.waitForFunction(
+        () => window.timings.ready && window.timings.image && window.timings.title,
+      );
+      await input.fill("typ");
+    }
+
+    await page.getByRole("option", { name: "type:image" }).waitFor({ timeout: 15000 });
 
     const result = await page.evaluate(() => {
       const resources = performance.getEntriesByType("resource");
@@ -130,15 +152,21 @@ async function sample(port) {
         ...window.timings,
         wasm: resources.find((r) => r.name.endsWith("/board.wasm")).responseEnd,
         feeds: resources.filter((r) => r.name.includes("/api/feed")).length,
-        media: resources.filter((r) => r.name.includes("/media/post/first?")).length,
+        suggestions: performance.now(),
       };
     });
 
     assert.equal(result.feeds, 1);
-    assert.equal(result.media, 1);
-    await page.getByRole("combobox").fill("typ");
-    await page.getByRole("option", { name: "type:image" }).waitFor();
-    result.suggestions = await page.evaluate(() => performance.now());
+    result.media = media;
+    assert.equal(media, 1);
+
+    if (immediate) {
+      const far = page.locator('article[data-post="card20"] img');
+      assert.equal(await far.getAttribute("src"), null);
+      await far.scrollIntoViewIfNeeded();
+      await page.locator('article[data-post="card20"] img[src]').waitFor({ state: "attached" });
+    }
+
     await context.close();
 
     if (output) await page.video().saveAs(`${output}/cold.webm`);
