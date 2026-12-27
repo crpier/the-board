@@ -24,23 +24,10 @@ priv enum LayoutChange { observe, scroll, step }
 @derive(std.Json)
 priv enum PlaybackEvent {
     Layout {reason:LayoutChange, index:i64, width:f64, height:f64, players:Vec<PlayerBounds>, audio:str},
-    Toggle {index:u64, paused:bool},
-    Playing {index:u64, paused:bool},
-    Paused {index:u64, paused:bool},
+    Signal {report:PlayerReport, index:u64, paused:bool},
     Rejected {index:u64, attempt:u64, paused:bool, muted:bool, failed:bool, error:str},
     Depart,
 }
-
-@derive(Copy,std.Json)
-priv enum PlaybackEffect {
-    Select {index:u64},
-    Pause {index:u64},
-    Play {index:u64, muted:Option<bool>, fallback:Option<u64>},
-    Refresh {index:u64},
-}
-
-@derive(std.Json)
-priv struct PlaybackPlan { priv state:Playback, priv effects:Vec<PlaybackEffect> = [] }
 
 // Measure coverage and centre from the same layout snapshot. An observer
 // callback may still describe the previous viewport during fast scrolling.
@@ -67,81 +54,75 @@ priv fn autoplay_owner(state:Playback,width:f64,height:f64,players:Vec<PlayerBou
     winner
 }
 
-priv fn PlaybackPlan.pause(mut plan:PlaybackPlan,refresh:bool) {
-    if plan.state.owner is .Some(index) {
+priv fn pause_player(mut plan:CardUpdate,refresh:bool) {
+    if plan.state.playback.owner is .Some(index) {
         plan.effects.push(.Pause {index})
         if refresh {plan.effects.push(.Refresh {index})}
     }
 }
 
-priv fn PlaybackPlan.start(mut plan:PlaybackPlan,index:u64,muted:Option<bool>) {
+priv fn start_player(mut plan:CardUpdate,index:u64,muted:Option<bool>) {
     // Only audible autoplay can fall back. An explicit gesture must issue
     // exactly one play even when its promise rejects after a handoff.
-    let fallback:Option<u64> = if muted==.Some(false) {.Some(plan.state.attempt)} else {.None}
+    let fallback:Option<u64> = if muted==.Some(false) {.Some(plan.state.playback.attempt)} else {.None}
     plan.effects.push(.Play {index,muted,fallback})
     plan.effects.push(.Refresh {index})
 }
 
-priv fn PlaybackPlan.claim(mut plan:PlaybackPlan,index:u64,toggle:bool,paused:bool) {
-    if !toggle && (paused || plan.state.owner==.Some(index)) {return}
-    if !toggle || paused {plan.effects.push(.Select {index})}
-    if plan.state.owner!=.Some(index) || (toggle && !paused) {plan.pause(true)}
-    plan.state.attempt+=1
-    plan.state.owner=.Some(index)
-    plan.state.lock=.Manual {index}
-    if toggle && paused {plan.start(index,.None)}
+priv fn claim_player(mut plan:CardUpdate,index:u64,toggle:bool,paused:bool,y:f64) {
+    if !toggle && (paused || plan.state.playback.owner==.Some(index)) {return}
+    if !toggle || paused {select_card(mut plan,index.to_i64(),y)}
+    if plan.state.playback.owner!=.Some(index) || (toggle && !paused) {pause_player(mut plan,true)}
+    plan.state.playback.attempt+=1
+    plan.state.playback.owner=.Some(index)
+    plan.state.playback.lock=.Manual {index}
+    if toggle && paused {start_player(mut plan,index,.None)}
 }
 
-priv fn playback_step(state:Playback,event:PlaybackEvent) -> PlaybackPlan {
-    let plan=PlaybackPlan {state}
+priv fn player_event(mut plan:CardUpdate,event:PlaybackEvent,y:f64) {
+    let state=plan.state.playback
     match event {
-        .Toggle {index,paused}=>plan.claim(index,true,paused),
-        .Playing {index,paused}=>plan.claim(index,false,paused),
-        .Paused {index,paused}=>{
-            if paused && state.owner==.Some(index) {plan.state.attempt+=1}
+        .Signal {report,index,paused}=>match report {
+            .Toggle=>claim_player(mut plan,index,true,paused,y),
+            .Playing=>claim_player(mut plan,index,false,paused,y),
+            .Paused=>{
+                if paused && state.owner==.Some(index) {plan.state.playback.attempt+=1}
+            },
         },
         .Rejected {index,attempt,paused,muted,failed,error}=>{
             // pause() may reject before the queued pause event.
             if error!="AbortError" && !failed && paused && !muted && state.owner==.Some(index) && state.attempt==attempt {
-                plan.state.attempt+=1
-                plan.start(index,.Some(true))
+                plan.state.playback.attempt+=1
+                start_player(mut plan,index,.Some(true))
             }
         },
         .Depart=>{
-            plan.pause(false)
-            plan.state=Playback {attempt:state.attempt+1}
+            pause_player(mut plan,false)
+            plan.state.playback=Playback {attempt:state.attempt+1}
         },
         .Layout {reason,index,width,height,players,audio}=>{
             match reason {
                 .observe=>(),
-                .scroll=>{plan.state.lock=.Free},
+                .scroll=>{plan.state.playback.lock=.Free},
                 .step=>{
-                    if index<0 {return plan}
+                    if index<0 {return}
                     if !(state.lock is .Manual {..}) || state.owner!=.Some(index.to_u64()) {
-                        plan.state.lock=.Selected {index:index.to_u64()}
+                        plan.state.playback.lock=.Selected {index:index.to_u64()}
                     }
                 },
             }
-            let next=autoplay_owner(plan.state,width,height,players)
-            if next.is_none() && plan.state.lock is .Manual {index:locked} {
-                plan.state.lock=.Selected {index:locked}
+            let next=autoplay_owner(plan.state.playback,width,height,players)
+            if next.is_none() && plan.state.playback.lock is .Manual {index:locked} {
+                plan.state.playback.lock=.Selected {index:locked}
             }
             if next!=state.owner {
-                plan.pause(true)
-                plan.state.owner=next
-                plan.state.attempt+=1
-                if next is .Some(target) {plan.start(target,.Some(audio_consent(audio)!=.Some(.on)))}
+                pause_player(mut plan,true)
+                plan.state.playback.owner=next
+                plan.state.playback.attempt+=1
+                if next is .Some(target) {start_player(mut plan,target,.Some(audio_consent(audio)!=.Some(.on)))}
             }
         },
     }
-    plan
-}
-
-priv fn playback(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
-    let state:Playback=if args[1]=="" {Playback {}} else {std.json.decode(args[1]) ?? return "invalid"}
-    let event:PlaybackEvent=std.json.decode(args[2]) ?? return "invalid"
-    std.json.encode(playback_step(state,event))
 }
 
 test "only the nearest eligible player autoplays; manual selection still requires overlap" {
@@ -163,12 +144,13 @@ test "only the nearest eligible player autoplays; manual selection still require
 
 test "a still locks playback through observation until scroll" {
     let players:Vec<PlayerBounds> = [PlayerBounds {index:1,left:0.0,top:0.0,right:500.0,bottom:500.0}]
-    let state=Playback {owner:.Some(1)}
+    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1)}}
     for reason in [LayoutChange.step,.observe,.scroll] {
-        let plan=playback_step(state,.Layout {reason,index:0,width:800.0,height:600.0,players:players.clone(),audio:"on"})
+        let input=PlaybackEvent.Layout {reason,index:0,width:800.0,height:600.0,players:players.clone(),audio:"on"}
+        let plan=card_update(state,.Player {input},0.0)
         match reason {
             .step=>{assert plan.effects[0] is .Pause {index:1}},
-            .observe=>{assert plan.effects.is_empty() && plan.state.owner.is_none()},
+            .observe=>{assert plan.effects.is_empty() && plan.state.playback.owner.is_none()},
             .scroll=>{assert plan.effects[0] is .Play {index:1,muted:.Some(false),fallback:.Some(2)}},
         }
         state=plan.state
@@ -176,51 +158,62 @@ test "a still locks playback through observation until scroll" {
 }
 
 test "explicit Play is issued once, with selection and prior transport refreshed before the handoff" {
-    let chosen=playback_step(Playback {owner:.Some(1)},.Toggle {index:0,paused:true})
+    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1)}}
+    let chosen=card_update(state,.Player {input:.Signal {report:.Toggle,index:0,paused:true}},5.5)
     assert chosen.effects.len()==5
-    assert chosen.effects[0] is .Select {index:0}
+    assert chosen.effects[0] is .Arrows {previous:false,next:true}
+    assert chosen.state.selected==0 && chosen.state.selected_y==5.5
     assert chosen.effects[1] is .Pause {index:1}
     assert chosen.effects[2] is .Refresh {index:1}
     assert chosen.effects[3] is .Play {index:0,muted:.None,fallback:.None}
     assert chosen.effects[4] is .Refresh {index:0}
-    assert playback_step(chosen.state,.Playing {index:0,paused:false}).effects.is_empty()
-    assert playback_step(chosen.state,.Playing {index:1,paused:true}).effects.is_empty()
-    let paused=playback_step(chosen.state,.Toggle {index:0,paused:false})
+    assert card_update(chosen.state,.Player {input:.Signal {report:.Playing,index:0,paused:false}},0.0).effects.is_empty()
+    assert card_update(chosen.state,.Player {input:.Signal {report:.Playing,index:1,paused:true}},0.0).effects.is_empty()
+    let paused=card_update(chosen.state,.Player {input:.Signal {report:.Toggle,index:0,paused:false}},0.0)
     assert paused.effects[0] is .Pause {index:0}
-    assert paused.state.lock is .Manual {index:0}
+    assert paused.state.playback.lock is .Manual {index:0}
 }
 
 test "paused, failed, aborted and departed attempts cannot restart playback" {
-    let active=Playback {owner:.Some(1),attempt:3}
-    assert playback_step(active,.Rejected {index:1,attempt:3,paused:true,muted:false,failed:true,error:""}).effects.is_empty()
-    assert playback_step(active,.Rejected {index:1,attempt:3,paused:true,muted:false,failed:false,error:"AbortError"}).effects.is_empty()
+    let active=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1),attempt:3}}
+    assert card_update(active,.Player {input:.Rejected {index:1,attempt:3,paused:true,muted:false,failed:true,error:""}},0.0).effects.is_empty()
+    assert card_update(active,.Player {input:.Rejected {index:1,attempt:3,paused:true,muted:false,failed:false,error:"AbortError"}},0.0).effects.is_empty()
     let failure=PlaybackEvent.Rejected {index:1,attempt:3,paused:true,muted:false,failed:false,error:"NotAllowedError"}
-    let paused=playback_step(active,.Paused {index:1,paused:true})
-    assert playback_step(paused.state,failure).effects.is_empty()
-    let departed=playback_step(active,.Depart)
+    let paused=card_update(active,.Player {input:.Signal {report:.Paused,index:1,paused:true}},0.0)
+    assert card_update(paused.state,.Player {input:failure.clone()},0.0).effects.is_empty()
+    let departed=card_update(active,.Player {input:.Depart},0.0)
     assert departed.effects.len()==1 && departed.effects[0] is .Pause {index:1}
-    assert playback_step(departed.state,failure).effects.is_empty()
+    assert card_update(departed.state,.Player {input:failure},0.0).effects.is_empty()
 }
 
 @derive(Copy,std.Json)
-priv enum PlayerSignal { play, pause }
+priv enum PlayerNode { video }
 
 @derive(Copy,std.Json)
-priv enum PlayerReport { Playing, Paused }
+priv enum PlayerReport { Playing, Paused, Toggle }
 
 @derive(Copy,std.Json)
-priv struct PlayerBinding { priv event:PlayerSignal, priv report:PlayerReport }
+priv enum PlayerFlag { paused, muted }
+
+@derive(Copy,std.Json)
+priv struct LayoutRequest { priv reason:LayoutChange, priv index:i64 = -1 }
 
 @derive(std.Json)
 priv struct PlaybackBindings {
+    priv observe:LayoutRequest = LayoutRequest {reason:.observe},
     priv threshold:Vec<f64>,
-    priv signals:Vec<PlayerBinding>,
+    priv toggle:PlayerReport = .Toggle,
+    priv flags:Vec<PlayerFlag> = [.paused,.muted],
+    priv signals:Vec<blood_web.Subscription<PlayerNode,PlayerReport>>,
 }
 
 priv fn playback_bindings() -> PlaybackBindings {
     PlaybackBindings {
         threshold:[0.0,autoplay_threshold(),1.0],
-        signals:[PlayerBinding {event:.play,report:.Playing},PlayerBinding {event:.pause,report:.Paused}],
+        signals:[
+            blood_web.Subscription {target:.video,event:.play,action:.Playing},
+            blood_web.Subscription {target:.video,event:.pause,action:.Paused},
+        ],
     }
 }
 

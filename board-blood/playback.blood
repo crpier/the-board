@@ -14,36 +14,55 @@ priv fn post_media_kind(raw:str) -> Option<PostMedia> {
     match raw {"video"=>.Some(.video),"gif"=>.Some(.gif),"image"=>.Some(.image),_=>.None}
 }
 
-// Bind only the controls rendered by card_media. The popover remains native:
-// a report submit must keep its draft and validation feedback visible.
+// A page and an append both carry only the new cards. Allocate their
+// indices in stream order, before any player can report a native event.
 @derive(std.Json)
-priv enum MediaBinding { Video {selector:str}, Gif {selector:str} }
-
-@derive(std.Json)
-priv struct CardAttachment {
-    priv age:str,
-    priv media:Option<MediaBinding>,
-    priv dismiss:str=".commands:popover-open :is(button,a):not([data-report] *)",
+priv struct CardSample {
+    priv kind:PostMedia,
+    priv created:str,
+    priv menu:bool,
 }
 
-priv fn card_attachment(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let now=std.num.parse_u64(args[1]) ?? 0
-    let created=std.num.parse_u64(args[2]) ?? now
-    let age=post_age(if created<now {now-created} else {0})
-    let media:Option<MediaBinding> = match post_media_kind(args[3]) {
-        .Some(.video)=>.Some(.Video {selector:"video"}),
-        .Some(.gif)=>.Some(.Gif {selector:".gif"}),
-        .Some(.image) | .None=>.None,
+@derive(std.Json)
+priv struct CardBatch {
+    priv now:u64,
+    priv cards:Vec<CardSample>,
+    priv more:bool,
+}
+
+priv fn attach_cards(mut plan:CardUpdate,batch:CardBatch) {
+    for card in batch.cards {
+        let index=plan.state.count
+        plan.state.count+=1
+        let created=std.num.parse_u64(card.created) ?? batch.now
+        let age=post_age(if created<batch.now {batch.now-created} else {0})
+        plan.effects.push(.Stamp {index,age})
+        match card.kind {
+            .video=>plan.effects.push(.Video {index,selector:"video"}),
+            .gif=>plan.effects.push(.Gif {index,selector:".gif"}),
+            .image=>(),
+        }
+        if card.menu {plan.effects.push(.Menu {index})}
     }
-    std.json.encode(CardAttachment {age,media})
+    let count=plan.state.count
+    plan.effects.push(.Count {text:if batch.more {"$count+"} else {"$count"}})
+    update_arrows(mut plan)
 }
 
-test "future posts mount as now and gifs never install a video transport" {
-    let gif:CardAttachment=std.json.decode(card_attachment(["card-attach","120000","120001","gif"]))?
-    assert gif.age=="now" && gif.media is .Some(.Gif {..})
-    let video:CardAttachment=std.json.decode(card_attachment(["card-attach","120000","60000","video"]))?
-    assert video.age=="1m ago" && video.media is .Some(.Video {..})
+test "batch attachment labels future posts now and reserves player slots across appends" {
+    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0}
+    let batch=CardBatch {now:120000,more:true,cards:[
+        CardSample {kind:.gif,created:"120001",menu:true},
+        CardSample {kind:.video,created:"60000",menu:false},
+    ]}
+    let plan=card_update(state,.Append {batch},0.0)
+    assert plan.effects[0] is .Stamp {index:2,age:"now"}
+    assert plan.effects[1] is .Gif {index:2,..}
+    assert plan.effects[2] is .Menu {index:2}
+    assert plan.effects[3] is .Stamp {index:3,age:"1m ago"}
+    assert plan.effects[4] is .Video {index:3,..}
+    assert plan.effects[5] is .Count {text:"4+"}
+    assert plan.state.count==4
 }
 
 @derive(std.Json)

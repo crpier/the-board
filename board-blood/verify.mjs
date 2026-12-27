@@ -192,7 +192,14 @@ await test("browser playback wire carries a single-use fallback and stable card 
     players: [{ index: 3, left: 0, top: 210, right: 800, bottom: 410 }],
   };
 
-  const first = browser.plan("playback", "", JSON.stringify({ Layout: layout }));
+  const player = (state, input) =>
+    browser.plan("card-event", JSON.stringify({ Player: { input } }), JSON.stringify(state), 0);
+
+  const first = player(
+    { detail: false, blocked: false, count: 4, last_y: 0, header_y: 0 },
+    { Layout: layout },
+  );
+
   const { index, muted, fallback } = first.effects[0].Play;
   assert.equal(index, 3);
   assert.equal(muted, false);
@@ -206,8 +213,7 @@ await test("browser playback wire carries a single-use fallback and stable card 
     error: "NotAllowedError",
   };
 
-  const reject = (state) =>
-    browser.plan("playback", JSON.stringify(state), JSON.stringify({ Rejected: failure }));
+  const reject = (state) => player(state, { Rejected: failure });
 
   const retry = reject(first.state);
   assert.deepEqual(retry.effects, [

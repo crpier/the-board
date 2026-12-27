@@ -1,4 +1,4 @@
-import { applyControls, focusTarget, subscribe } from "../platform/dom.mjs";
+import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
 import { bindCommands, runEffects } from "../platform/effects.mjs";
 import { modalChoice } from "../platform/modal.mjs";
 import { cardAt, cardPlace, stepMotion, dragCard, releaseCard } from "./motion.mjs";
@@ -200,10 +200,17 @@ export function browse(app, board, route, routeBusy) {
   const first = cards[0]?.dataset;
   const month = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "long" });
 
-  const collection = () => ({
-    count: cards.length,
-    more: Boolean(app.querySelector('[value="next"]')),
-  });
+  const sample = (event, keys) => Object.fromEntries(keys.map((key) => [key, event[key]]));
+
+  function batch(nodes) {
+    const samples = nodes.map((card) => ({
+      kind: card.dataset.kind,
+      created: card.querySelector("time").dataset.ms,
+      menu: !!card.querySelector(".overflow"),
+    }));
+
+    return { now: Date.now(), cards: samples, more: !!app.querySelector('[value="next"]') };
+  }
 
   const random = app.querySelector('a[href="/random"]');
 
@@ -215,7 +222,7 @@ export function browse(app, board, route, routeBusy) {
       post: first?.post ?? "",
       kind: first?.kind ?? "",
       y: scrollY,
-      ...collection(),
+      batch: batch(cards),
       history: {
         expected: entry?.getState()?.previousPost ?? "",
         key: prior?.key ?? "",
@@ -277,7 +284,6 @@ export function browse(app, board, route, routeBusy) {
     update({ type: "observe" });
   }
 
-  let playback;
   let blockedClick;
 
   if (random) random.href = mount.random;
@@ -286,47 +292,28 @@ export function browse(app, board, route, routeBusy) {
   const mobile = matchMedia(mount.mobile);
   const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-  const attachMedia = bindCommands({
-    Video: ({ selector }, { card, index }) => attachVideo(card.querySelector(selector), index),
-    Gif: ({ selector }, { card }) => installGif(board, card.querySelector(selector), signal),
-  });
-
-  function attachCard(card, index) {
-    const time = card.querySelector("time");
-    const created = new Date(Number(time.dataset.ms));
-    const plan = board.plan("card-attach", Date.now(), time.dataset.ms, card.dataset.kind);
-    time.dateTime = created.toISOString();
-    time.title = date.format(created);
-    time.textContent = plan.age;
-    labelCard(board, card);
-
-    if (plan.media) attachMedia(plan.media, { card, index });
-
-    const trigger = card.querySelector(".overflow");
-
-    if (!trigger) return;
-    const menu = card.querySelector(".commands");
+  function menuFor({ index }) {
+    const trigger = cards[index].querySelector(".overflow");
+    const menu = cards[index].querySelector(".commands");
     trigger.popoverTargetElement = menu;
+    let stop;
 
-    function positionMenu() {
+    function position() {
       const { top, bottom, right } = trigger.getBoundingClientRect();
       const anchor = { top, bottom, right, width: innerWidth, height: innerHeight };
       Object.assign(menu.style, board.plan("action-menu", JSON.stringify(anchor)));
     }
 
     menu.onbeforetoggle = ({ newState }) => {
-      if (newState === "open") {
-        positionMenu();
-        window.addEventListener("resize", positionMenu, { signal });
-        window.addEventListener("scroll", positionMenu, { passive: true, signal });
-      } else {
-        window.removeEventListener("resize", positionMenu);
-        window.removeEventListener("scroll", positionMenu);
-      }
+      stop?.();
+
+      if (newState !== "open") return;
+      position();
+      stop = subscribe({ window }, mount.menu.watch, { position }, signal);
     };
 
     menu.onclick = ({ target }) => {
-      if (target.closest(plan.dismiss)) menu.hidePopover();
+      if (target.closest(mount.menu.dismiss)) menu.hidePopover();
     };
   }
 
@@ -339,44 +326,14 @@ export function browse(app, board, route, routeBusy) {
 
   // Card indices are append-only for the lifetime of this mount.
   const players = new Map();
-  const observe = () => autoplay("observe");
+  const observe = () => autoplay(mount.playback.observe);
   const observer = new IntersectionObserver(observe, { threshold: mount.playback.threshold });
 
-  const applyPlayback = bindCommands({
-    Select: ({ index }) => send({ Playing: { index } }),
-    Pause: ({ index }) => players.get(index).video.pause(),
-    Refresh: ({ index }) => players.get(index).controls.playback(),
-    Play({ index, muted, fallback }) {
-      const { video } = players.get(index);
-
-      if (muted != null) video.muted = muted;
-      video.play().catch((error) => {
-        if (fallback == null) return;
-        const { paused, muted } = video;
-
-        const failure = {
-          index,
-          attempt: fallback,
-          paused,
-          muted,
-          failed: !!video.error,
-          error: error?.name ?? "",
-        };
-
-        playEvent({ Rejected: failure });
-      });
-    },
-  });
-
-  function playEvent(event) {
-    if (signal.aborted || !players.size) return;
-    const plan = board.plan("playback", JSON.stringify(playback) ?? "", JSON.stringify(event));
-    playback = plan.state;
-
-    for (const effect of plan.effects) applyPlayback(effect);
+  function playEvent(input) {
+    if (!signal.aborted) send({ Player: { input } });
   }
 
-  function autoplay(reason, index = -1) {
+  function autoplay({ reason, index }) {
     if (!players.size) return;
     const bounds = [];
 
@@ -396,18 +353,16 @@ export function browse(app, board, route, routeBusy) {
     for (const { controls } of players.values()) controls.setSound(change);
   }
 
-  function attachVideo(video, index) {
+  function attachVideo({ index, selector }) {
+    const video = cards[index].querySelector(selector);
     const frame = video.closest(".player");
     observer.observe(frame);
-    const report = (event) => () => playEvent({ [event]: { index, paused: video.paused } });
-    const controls = attachPlayer(board, video, signal, report("Toggle"), shareSound);
+    const report = (event) => playEvent({ Signal: { report: event, index, paused: video.paused } });
+    const toggle = () => report(mount.playback.toggle);
+    const controls = attachPlayer(board, video, signal, toggle, shareSound);
     players.set(index, { video, controls, frame });
-
-    for (const binding of mount.playback.signals)
-      video.addEventListener(binding.event, report(binding.report), { signal });
+    listen({ video }, mount.playback.signals, report, signal);
   }
-
-  cards.forEach(attachCard);
 
   const arrows = app.querySelectorAll(mount.arrow);
   const move = stepMotion(cards, signal);
@@ -422,6 +377,32 @@ export function browse(app, board, route, routeBusy) {
   }
 
   const apply = bindCommands({
+    Stamp({ index, age }) {
+      const time = cards[index].querySelector("time");
+      const created = new Date(Number(time.dataset.ms));
+      time.dateTime = created.toISOString();
+      time.title = date.format(created);
+      time.textContent = age;
+      labelCard(board, cards[index]);
+    },
+    Video: attachVideo,
+    Gif: ({ selector, index }) => installGif(board, cards[index].querySelector(selector), signal),
+    Menu: menuFor,
+    Pause: ({ index }) => players.get(index).video.pause(),
+    Refresh: ({ index }) => players.get(index).controls.playback(),
+    Play({ index, muted, fallback }) {
+      const { video } = players.get(index);
+
+      if (muted != null) video.muted = muted;
+      video.play().catch((error) => {
+        if (fallback == null) return;
+
+        const flags = sample(video, mount.playback.flags);
+        const failed = !!video.error;
+        const failure = { index, attempt: fallback, ...flags, failed, error: error?.name ?? "" };
+        playEvent({ Rejected: failure });
+      });
+    },
     Count({ text }) {
       if (count) count.textContent = text;
     },
@@ -430,7 +411,7 @@ export function browse(app, board, route, routeBusy) {
     },
     Header: ({ hidden }) => header.classList.toggle("away", hidden),
     Restore: ({ y }) => scrollTo(0, y),
-    Autoplay: ({ reason, index }) => autoplay(reason, index),
+    Autoplay: autoplay,
     Focus: ({ index }) => focusTarget(cards[index].querySelector(mount.title)),
     Move({ index, inset, gesture }) {
       move(cards[index], header.offsetHeight + inset, gesture);
@@ -455,9 +436,9 @@ export function browse(app, board, route, routeBusy) {
     },
     Drag: ({ index, offset, y, available }) => dragCard(cards[index], offset, y, available),
     Release: ({ index }) => releaseCard(cards[index]),
-    Consume({ mode }, event) {
-      if (mode === "SuppressClick") blockedClick = event.target;
-      else event.preventDefault();
+    Prevent: (_, event) => event.preventDefault(),
+    SuppressClick(_, event) {
+      blockedClick = event.target;
     },
     Search: ({ selector }) => focusTarget(app.querySelector(selector)),
     Navigate: ({ path }) => location.assign(path),
@@ -480,7 +461,6 @@ export function browse(app, board, route, routeBusy) {
     arrow.onclick = () => send({ Arrow: { direction: arrow.dataset.step } });
 
   let frame = 0;
-  const dialogOpen = () => Boolean(document.querySelector("dialog[open]"));
 
   const point = (event) => ({
     pointer: event.pointerId,
@@ -488,33 +468,22 @@ export function browse(app, board, route, routeBusy) {
     y: Math.round(event.clientY),
   });
 
-  function touch(event) {
-    if (event.pointerType !== "touch") return;
-    const index = indexOfCard(event.target);
+  const context = (event, binding) => ({
+    ...sample(event, binding.fields),
+    control: Boolean(event.target.closest(binding.control)),
+    dialog: Boolean(document.querySelector("dialog[open]")),
+    busy: routeBusy(),
+    discovering: discovering(),
+  });
 
-    const input = {
-      ...point(event),
-      phase: event.type,
-      primary: event.isPrimary,
-      card: index >= 0,
-      control: Boolean(event.target.closest(mount.touch_control)),
-      dialog: dialogOpen(),
-      busy: Boolean(document.fullscreenElement) || routeBusy() || discovering(),
-    };
-
-    send({ Touch: { input, index } }, event);
-  }
-
-  const sample = (event, keys) => Object.fromEntries(keys.map((key) => [key, event[key]]));
   const shortcuts = app.querySelector("#shortcuts");
 
-  const unsubscribe = subscribe(
+  subscribe(
     { app, header, window, document, mobile, shortcuts, random },
     mount.bindings,
     {
       help,
       observe,
-      touch,
       reset: () => send("Breakpoint"),
       editing: () => send("Editing"),
       random: (event) => send({ Random: sample(event, mount.modifiers) }, event),
@@ -542,25 +511,30 @@ export function browse(app, board, route, routeBusy) {
           return;
         }
 
-        const active = players.get(playback?.owner)?.video;
+        const active = players.get(stream.playback.owner)?.video;
 
         const input = {
-          ...sample(event, mount.keyboard),
+          ...context(event, mount.keyboard),
           now: Math.floor(performance.now()),
-          control: Boolean(target.closest(mount.control)),
           title: Boolean(target.closest(mount.title_link)),
-          dialog: dialogOpen(),
-          busy: routeBusy(),
-          discovering: discovering(),
         };
 
         const focused = indexOfCard(document.activeElement);
-        const playing = active && !active.paused ? playback.owner : null;
+        const playing = active?.paused === false;
         send({ Key: { input, focused, playing } }, event);
       },
-      press(event) {
-        blockedClick = null;
-        touch(event);
+      touch(event) {
+        if (event.type === "pointerdown") blockedClick = null;
+
+        if (event.pointerType !== "touch") return;
+
+        const input = {
+          ...context(event, mount.touch),
+          ...point(event),
+          fullscreen: !!document.fullscreenElement,
+        };
+
+        send({ Touch: { input, index: indexOfCard(event.target) } }, event);
       },
       drag(event) {
         if (event.pointerType === "touch" && stream.press.pointer === event.pointerId)
@@ -574,24 +548,19 @@ export function browse(app, board, route, routeBusy) {
         }
       },
     },
+    signal,
   );
 
-  // Appending never changes existing player indices. Keep the Blood owner,
-  // pause lock and pending play attempt attached to the same media elements.
   function append(nodes) {
-    for (const card of nodes) {
-      if (!card.matches("article[data-post]")) continue;
-      cards.push(card);
-      attachCard(card, cards.length - 1);
-    }
-
-    send({ Append: collection() });
+    const added = [...nodes].filter((node) => node.matches("article[data-post]"));
+    cards.push(...added);
+    send({ Append: { batch: batch(added) } });
   }
 
   function release() {
     cancelStep();
-    playEvent("Depart");
-    unsubscribe();
+
+    if (players.size) playEvent("Depart");
     controller.abort();
     cancelAnimationFrame(frame);
     observer.disconnect();
