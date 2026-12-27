@@ -142,10 +142,8 @@ priv fn batch_limits(handoff:bool) -> str {
     if handoff {controls.push(blood_web.Control {target:.heading,text:.Some("Phone share")})}
     // Keep motion within the gap between controls even with tall previews.
     // A full-distance transition would sweep the survivor over hit targets.
-    let settle=CardMotion {index:0,frames:Map.new(),options:MotionOptions {duration:170,easing:"cubic-bezier(.2,.8,.2,1)"}}
-    settle.frames.insert("transform",["translateY(8px)","none"])
-    let highlight=CardMotion {index:1,frames:Map.new(),options:MotionOptions {duration:360,easing:"ease-out"}}
-    highlight.frames.insert("color",["var(--mint)","var(--ink)"])
+    let settle=CardMotion {index:0,frames:CardFrames {transform:["translateY(8px)","none"]},options:MotionOptions {duration:170,easing:"cubic-bezier(.2,.8,.2,1)"}}
+    let highlight=CardMotion {index:1,frames:CardFrames {color:["var(--mint)","var(--ink)"]},options:MotionOptions {duration:360,easing:"ease-out"}}
     std.json.encode(UploadMount {
         settle,highlight,
         controls,titleUnits:title_bytes+1,

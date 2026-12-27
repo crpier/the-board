@@ -17,6 +17,8 @@ priv struct MotionOptions {
 // in Web Animations property processing.
 @derive(std.Json)
 priv struct CardFrames {
+    @std.Json(omit_empty) priv transform:Vec<str> = [],
+    @std.Json(omit_empty) priv color:Vec<str> = [],
     @std.Json(omit_empty) priv translate:Vec<str> = [],
     @std.Json(omit_empty) priv opacity:Vec<str> = [],
     @std.Json(omit_empty) priv height:Vec<str> = [],
