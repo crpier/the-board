@@ -1,4 +1,4 @@
-import { applyControls, focusTarget } from "../platform/dom.mjs";
+import { applyControls, focusTarget, subscribe } from "../platform/dom.mjs";
 import { bindCommands, delay, runEffects } from "../platform/effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 import { browser } from "./runtime.mjs";
@@ -55,22 +55,23 @@ function reveal(control, block = "nearest") {
 // not the filename or row index: either can be reused by a later upload.
 function receipts(board, viewer, main, signal) {
   const pending = new Set();
-  let poll;
+  let poll, links;
 
   function advance(previous, outcome) {
-    const event = previous
-      ? { Completed: { effect: previous.effect, ok: outcome === "ok" } }
-      : "Watch";
+    const queue = pending.values();
+    const length = Math.min(previous?.take ?? 0, pending.size);
+    links = Array.from({ length }, () => queue.next().value);
 
     const observation = {
-      event,
-      count: pending.size,
+      previous: previous?.effect,
+      ok: outcome === "ok",
+      pending: pending.size > 0,
       connected: main.isConnected,
       hidden: document.hidden,
+      front: links.map((link) => (link.isConnected ? link.dataset.uploadProgress : null)),
     };
 
     poll = board.plan("receipt-poll", JSON.stringify(observation));
-    poll.effect ??= "";
 
     return poll;
   }
@@ -81,8 +82,9 @@ function receipts(board, viewer, main, signal) {
     if (!poll?.effect) void runEffects(advance(), effects, advance, signal);
   }
 
-  async function check(link, timeoutMs) {
-    const id = link.dataset.uploadProgress;
+  async function check({ index, id, timeoutMs }) {
+    const link = links[index];
+    pending.add(link);
 
     const response = await fetch(`/api/progress?${new URLSearchParams({ id })}`, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
@@ -110,20 +112,10 @@ function receipts(board, viewer, main, signal) {
 
   const effects = {
     wait: ({ ms }) => delay(ms, signal),
-    batch({ take, timeoutMs }) {
-      const reads = [];
-      let remaining = take;
+    batch({ reads }) {
+      for (const link of links) pending.delete(link);
 
-      for (const link of pending) {
-        if (!remaining--) break;
-        pending.delete(link);
-
-        if (!link.isConnected) continue;
-        pending.add(link);
-        reads.push(check(link, timeoutMs));
-      }
-
-      return Promise.allSettled(reads);
+      return Promise.allSettled(reads.map(check));
     },
   };
 
@@ -158,14 +150,13 @@ function post(publish, file, metadata, update) {
   return publish(fields, update);
 }
 
-// Read cancellation prevents new sends, but an in-flight publish must still
-// record acceptance and complete local cleanup even after disposal.
-
-function draft(board, owner, publish, signal, status, receipt, limits) {
+// The queue holds only native snapshots. Blood starts each write against the
+// last committed revision, and releases submit or cleanup when it drains.
+function draft(board, owner, publish, signal, status, receipt, { bindings, settle }) {
   const nodes = {};
   const focus = new Map([[document.body, "body"]]);
 
-  for (const { target, selector, click, origin } of limits.bindings) {
+  for (const { target, selector, click, origin } of bindings.nodes) {
     const node = document.querySelector(selector);
     nodes[target] = node;
 
@@ -174,11 +165,10 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
     if (origin) focus.set(node, origin);
   }
 
-  const { manual, form, message, tokens, output, picker } = nodes;
-  const { file: input, title, tags, visibility } = form.elements;
-  let revision, file, savedFile, latest;
+  const { manual, form, message, tokens, output, picker, title, tags, visibility } = nodes;
+  const writes = [];
+  let file, savedFile, latest;
   let committed = "";
-  let pending = Promise.resolve();
   signal.addEventListener("abort", () => releasePreview(form), { once: true });
 
   const editor = () => ({
@@ -190,40 +180,29 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
     focused: tags === document.activeElement,
   });
 
-  function clearTokens() {
+  function clearTokens({ selector = bindings.chip }) {
     committed = "";
 
-    for (const chip of tokens.querySelectorAll("button")) chip.remove();
+    for (const chip of tokens.querySelectorAll(selector)) chip.remove();
   }
 
   const command = bindCommands({
-    Issue({ field, text, reject }) {
-      if (reject) input.value = "";
-
-      const control = form.elements.namedItem(field);
-      const alert = form.querySelector(`#draft-${field}-error`);
-      alert.hidden = !text;
-      alert.textContent = text;
-      control.ariaInvalid = text ? "true" : null;
-
-      if (text) reveal(control, "center");
+    Save: ({ data }) => writes.push({ data, file }),
+    DropWrites: ({ count }) => writes.splice(0, count),
+    ClearTokens: clearTokens,
+    Phase({ phase }) {
+      if (phase) message.dataset.phase = phase;
+      else delete message.dataset.phase;
     },
-    Save: ({ data }) => persist(data, file),
-    Restore({ metadata, open }) {
-      if (open) {
-        manual.dataset.restored = "";
-        manual.open = true;
-      }
-
-      input.value = "";
-      clearTokens();
-      title.value = metadata.title;
-      tags.value = metadata.tagsText;
-      visibility.value = metadata.visibility;
+    Focus: ({ selector, block }) => reveal(manual.querySelector(selector), block),
+    Receipt: ({ html, phase }) => receipt.show(message, html, phase),
+    Open({ restored }) {
+      if (restored) manual.dataset.restored = "";
+      manual.open = true;
     },
-    Preview({ view }, selected) {
+    Preview({ view, source }, picked) {
       releasePreview(form);
-      file = selected;
+      file = { picked, saved: savedFile, empty: undefined }[source];
       output.textContent = file?.name || "";
       picker.textContent = view.label;
 
@@ -234,34 +213,26 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
     },
     Commit({ text, html }) {
       committed = text;
-      tags.value = "";
       tags.insertAdjacentHTML("beforebegin", html);
     },
-    Remove({ text, index, animate: settle }) {
+    Remove({ text, index, animate: move }) {
       committed = text;
       tokens.children[index].remove();
 
-      if (settle) animate(tokens.children[index], limits.settle);
+      if (move) animate(tokens.children[index], settle);
     },
   });
 
-  // Capture File identity synchronously but resolve the CAS revision only
-  // when this write reaches the head of the queue.
-  function persist(data, snapshot) {
-    pending = pending
-      .then(async () => {
-        if (latest.state.failed) return;
-        revision = await writeDraft(board, owner, revision, data, snapshot, savedFile);
-        savedFile = snapshot;
-      })
-      .then(
-        () => advance({ Written: {} }),
-        (error) => advance({ Written: { error: error.message } }),
-      );
-  }
-
   function advance(event, selected) {
-    const observation = { event, state: latest?.state, focus: focus.get(document.activeElement) };
+    const focusOrigin = focus.get(document.activeElement);
+
+    const observation = {
+      event,
+      state: latest?.state,
+      focus: focusOrigin,
+      detached: signal.aborted,
+    };
+
     let plan;
 
     try {
@@ -277,72 +248,62 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
       return advance("Invalid");
     }
 
-    plan.effect ??= "";
     latest = plan;
     applyControls(nodes, plan.controls);
 
-    if (plan.phase) message.dataset.phase = plan.phase;
-    else if (plan.phase === "") delete message.dataset.phase;
-
-    if (plan.state.failed) manual.open = true;
-
     for (const change of plan.commands) command(change, selected);
 
-    if (plan.html) receipt.show(message, plan.html, plan.phase);
-
-    if (plan.focus) reveal(manual.querySelector(plan.focus.selector), plan.focus.block);
-
     return plan;
-  }
-
-  async function restore() {
-    const saved = await readDraft(board, owner);
-
-    if (signal.aborted) return;
-    revision = saved.revision;
-    savedFile = saved.file;
-    const nav = performance.getEntriesByType("navigation")[0];
-
-    const visit = {
-      open: manual.open,
-      reload: nav?.type === "reload",
-      same: nav?.name === location.href,
-      top: !scrollY,
-      focused: tags === document.activeElement,
-    };
-
-    return { Restored: { saved: { ...saved, file: savedFile?.type }, visit } };
-  }
-
-  async function clear({ effect }) {
-    form.reset();
-    advance({ Reset: { editor: editor() } });
-    await pending;
-
-    return { Cleared: { effect } };
   }
 
   async function confirm({ prompt, effect }) {
     return { Confirmed: { effect, yes: await confirmAction(browser, prompt) } };
   }
 
-  function run(event) {
+  function run(event, selected) {
+    const start = advance(event, selected);
+
+    if (!start.effect) return start;
     let snapshot;
 
     const effects = {
       confirmReload: confirm,
       confirmDiscard: confirm,
-      restore,
-      discarded: clear,
-      clear,
-      flush: () => pending.then(() => "Flushed"),
+      clear() {
+        form.reset();
+
+        return { Reset: { editor: editor() } };
+      },
+      async write({ state }) {
+        const { data, file } = writes.shift();
+        const revision = await writeDraft(board, owner, state.revision, data, file, savedFile);
+        savedFile = file;
+
+        return { Written: { revision } };
+      },
+      async restore() {
+        const saved = await readDraft(board, owner);
+
+        if (signal.aborted) return;
+        savedFile = saved.file;
+        const nav = performance.getEntriesByType("navigation")[0];
+
+        const visit = {
+          open: manual.open,
+          reload: nav?.type === "reload",
+          same: nav?.name === location.href,
+          top: !scrollY,
+          focused: tags === document.activeElement,
+        };
+
+        return { Restored: { saved: { ...saved, file: savedFile?.type }, visit } };
+      },
       async read() {
         const current = await readDraft(board, owner);
         snapshot = current.file;
         const { revision: stored, metadata: saved } = current;
-        const check = { revision, stored, saved, current: editor(), filename: snapshot?.name };
 
-        return { Read: { check } };
+        return { Read: { check: { stored, saved, current: editor(), filename: snapshot?.name } } };
       },
       async publish({ fields }) {
         const update = transfer(board, message);
@@ -352,44 +313,39 @@ function draft(board, owner, publish, signal, status, receipt, limits) {
       },
     };
 
-    return runEffects(advance(event), effects, ({ effect, cancelable }, outcome, result) => {
-      if (cancelable && signal.aborted) return { effect: "" };
+    // Disposing the mount may cancel a read, never publication or cleanup.
+    void runEffects(start, effects, ({ effect, cancelable }, outcome, result) => {
+      if (cancelable && signal.aborted) return { effect: null };
 
-      return advance(
-        outcome === "ok" ? result : { Fault: { effect, text: result.message } },
-        savedFile,
-      );
+      return advance(outcome === "ok" ? result : { Fault: { effect, text: result.message } });
     });
+
+    return start;
   }
 
-  form.addEventListener("reset", clearTokens);
-  form.oninput = ({ target, isComposing }) => {
-    const picked = target.files?.[0];
-    const selected = picked && { type: picked.type, size: picked.size };
-    const field = target.name;
-    const composing = Boolean(isComposing);
-    advance({ Input: { editor: editor(), field, composing, selected } }, picked);
-  };
+  subscribe(nodes, bindings.events, {
+    Reset: clearTokens,
+    Edit({ target, isComposing }) {
+      const picked = target.files?.[0];
+      const selected = picked && { type: picked.type, size: picked.size };
+      const composing = Boolean(isComposing);
+      run({ Input: { editor: editor(), field: target.name, composing, selected } }, picked);
+    },
+    Commit(event) {
+      if (
+        event.key === bindings.commitKey &&
+        run({ Enter: { editor: editor(), composing: event.isComposing } }).prevent
+      )
+        event.preventDefault();
+    },
+    Remove({ target }) {
+      const chip = target.closest(bindings.chip);
 
-  tags.onkeydown = (event) => {
-    if (event.key !== limits.commitKey) return;
-
-    if (advance({ Enter: { editor: editor(), composing: event.isComposing } }).prevent)
-      event.preventDefault();
-  };
-
-  tokens.onclick = ({ target }) => {
-    const chip = target.closest("button");
-
-    if (chip) advance({ Remove: { editor: editor(), index: [...tokens.children].indexOf(chip) } });
-  };
-
-  void run("Load");
-  form.onsubmit = (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    void run({ Submit: { allow: status().allow, file: Boolean(file) } });
-  };
+      if (chip) run({ Remove: { editor: editor(), index: [...tokens.children].indexOf(chip) } });
+    },
+    Submit: () => run({ Submit: { allow: status().allow, file: Boolean(file) } }),
+  });
+  run(bindings.initial);
 
   return () => latest;
 }

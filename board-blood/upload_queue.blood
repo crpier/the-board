@@ -126,8 +126,7 @@ priv struct UploadMount {
     priv session:QueueSession,
     priv rows:u64=batch_rows,
     priv titleUnits:u64,
-    priv commitKey:str="Enter",
-    priv bindings:Vec<DraftBinding>,
+    priv bindings:Option<DraftMount>,
     priv fallback:str,
     priv focusError:str,
     priv lock:str=r#"#draft [value="publish"], #queue :is(input,button,select)"#,
@@ -150,7 +149,7 @@ priv fn batch_limits(handoff:bool) -> str {
     std.json.encode(UploadMount {
         settle,highlight,
         session:QueueSession {handoff},
-        bindings:if handoff {[]} else {draft_bindings()},
+        bindings:if handoff {.None} else {.Some(draft_bindings())},
         controls,titleUnits:title_bytes+1,
         fallback:if handoff {"#manual-link"} else {"#pick input"},
         focusError:r#"[data-phase="error"] a, [data-retry]:not([hidden]), [data-cleanup]"#,

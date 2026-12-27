@@ -415,44 +415,55 @@ test "a handoff cannot pull in a different batch or a standalone receipt with th
 }
 
 
-// A missed read leaves its link pending. Never retry publication or overlap
-// batches: even a partially failed batch returns to the normal wait interval.
+// Watch DOM handles, not IDs. Two accepted cards can point at the same
+// post; dropping one must not retire the other. The host samples only the
+// bounded front requested by the last wait, never the full retained queue.
 @derive(Copy,std.Json)
 priv enum ReceiptEffect { wait, batch }
 
-@derive(Copy,std.Json)
-priv enum ReceiptEvent { Watch, Completed {effect:ReceiptEffect,ok:bool} }
-
-@derive(Copy,std.Json)
+@derive(std.Json)
 priv struct ReceiptObservation {
-    priv event:ReceiptEvent,
-    priv count:u64,
+    priv previous:Option<ReceiptEffect>,
+    priv ok:bool,
+    priv pending:bool,
     priv connected:bool,
     priv hidden:bool,
+    priv front:Vec<Option<str>>,
 }
 
-@derive(Copy,std.Json)
+@derive(std.Json)
+priv struct ReceiptRead {
+    priv index:u64,
+    priv id:str,
+    priv timeoutMs:u64=10000,
+}
+
+@derive(std.Json)
 priv struct ReceiptPoll {
     priv effect:Option<ReceiptEffect> = .None,
     priv ms:u64=0,
     priv take:u64=0,
-    priv timeoutMs:u64=0,
+    priv reads:Vec<ReceiptRead> = [],
 }
 
+priv const receipt_window:u64=4
+
 priv fn receipt_step(observation:ReceiptObservation) -> ReceiptPoll {
-    let stop=ReceiptPoll {}
-    if !observation.connected || observation.count==0 {return stop}
-    let wait=ReceiptPoll {effect:.Some(.wait),ms:3000}
-    match observation.event {
-        .Watch | .Completed {effect:.batch,ok:_}=>wait,
-        .Completed {effect:.wait,ok:false}=>stop,
-        .Completed {effect:.wait,ok:true}=>{
-            if observation.hidden {return wait}
-            // Bound each rotation by its initial size. Even a reinserted
-            // pending link can be visited only once per batch.
-            ReceiptPoll {effect:.Some(.batch),take:std.num.min(observation.count,4),timeoutMs:10000}
-        },
+    if !observation.connected || !observation.pending {return ReceiptPoll {}}
+    let wait=ReceiptPoll {effect:.Some(.wait),ms:3000,take:receipt_window}
+    // Even a partially failed batch goes through the normal delay. A hidden
+    // document doesn't rotate the queue or consume a retry slot.
+    if !(observation.previous is .Some(.wait)) {return wait}
+    if !observation.ok || observation.front.len()>receipt_window {return ReceiptPoll {}}
+    if observation.hidden {return wait}
+    let batch=ReceiptPoll {effect:.Some(.batch)}
+    for index in 0..observation.front.len() {
+        let .Some(id)=observation.front[index] else {continue}
+        if id!="" && valid_submission(id) {
+            batch.reads.push(ReceiptRead {index,id:id.clone()})
+        }
     }
+    batch
 }
 
 priv fn receipt_poll(raw:str) -> str {
@@ -460,26 +471,28 @@ priv fn receipt_poll(raw:str) -> str {
     std.json.encode(receipt_step(observation))
 }
 
-test "receipt polling limits rotation to live links, pauses when hidden and stops on drain" {
-    let observation=ReceiptObservation {event:.Watch,count:5,connected:true,hidden:false}
-    assert receipt_step(observation).ms==3000
-    observation.event=.Completed {effect:.wait,ok:true}
+test "receipt polling rotates live handles, pauses when hidden and stops on drain" {
+    let observation=ReceiptObservation {previous:.None,ok:true,pending:true,connected:true,hidden:false,front:[]}
+    let wait=receipt_step(observation)
+    assert wait.ms==3000 && wait.take==4
+    observation.previous=.Some(.wait)
+    observation.front=[.None,.Some("post"),.Some("../bad"),.Some("post")]
     let batch:ReceiptPoll=std.json.decode(receipt_poll(std.json.encode(observation)))?
-    assert batch.take==4 && batch.timeoutMs==10000 && batch.effect is .Some(.batch)
-    observation.count=1
-    assert receipt_step(observation).take==1
+    assert batch.reads.len()==2 && batch.effect is .Some(.batch)
+    assert batch.reads[0].index==1 && batch.reads[1].index==3 && batch.reads[1].timeoutMs==10000
     observation.hidden=true
     assert receipt_step(observation).ms==3000
-    observation.event=.Completed {effect:.wait,ok:false}
+    observation.ok=false
     assert receipt_step(observation).effect.is_none()
+    observation.previous=.Some(.batch)
     for ok in [true,false] {
-        observation.event=.Completed {effect:.batch,ok}
+        observation.ok=ok
         assert receipt_step(observation).ms==3000
     }
     observation.connected=false
     assert receipt_step(observation).effect.is_none()
     observation.connected=true
-    observation.count=0
+    observation.pending=false
     assert receipt_step(observation).effect.is_none()
 }
 
