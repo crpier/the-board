@@ -22,6 +22,7 @@ priv enum DraftStage {
     Reading
     Publishing {filename:str, audience:str}
     Cleaning
+    Superseded
 }
 
 @derive(std.Json)
@@ -107,19 +108,25 @@ priv fn DraftPlan.verify(mut plan:DraftPlan,check:DraftCheck) {
     plan.announce(.None,"","File saved locally")
 }
 
-priv fn DraftPlan.finish(mut plan:DraftPlan,focus:Option<DraftOrigin>) {
+// The storage host forwards transaction rejections verbatim. Only this
+// rejection proves the accepted revision is no longer ours to clear.
+priv const draft_conflict:str="Draft changed in another window. Reload to use the saved version."
+
+priv fn DraftPlan.finish(mut plan:DraftPlan,focus:Option<DraftOrigin>,notice:Option<str>) {
     let follow=plan.state.followReceipt && (focus is .Some(.message) || focus is .Some(.body))
     plan.state.followReceipt=false
     let .Some(receipt)=plan.state.receipt else {return}
-    plan.state.stage=.Editing
-    let retry=plan.state.failed
-    let mode=if retry {"draft-error"} else {"draft"}
+    let superseded=notice.is_some()
+    plan.state.stage=if superseded {.Superseded} else {.Editing}
+    let mode=if plan.state.failed {"draft-error"} else {"draft"}
     let html=receipt_html(receipt.result,mode,receipt.filename,receipt.audience)
+    if notice is .Some(text) {html.push(" ${escape(text)}")}
     plan.commands.push(.Receipt {html,phase:.None})
     if follow {plan.commands.push(.Focus {selector:"[role=status] a",block:.nearest})}
     plan.controls.push(blood_web.Control {target:.form,hidden:.Some(true)})
-    plan.controls.push(blood_web.Control {target:.next,hidden:.Some(retry)})
-    if !retry {plan.state.receipt=.None}
+    let pending=plan.state.failed || superseded
+    plan.controls.push(blood_web.Control {target:.next,hidden:.Some(pending)})
+    if !pending {plan.state.receipt=.None}
 }
 
 @derive(Copy,Eq,std.Json)
@@ -175,7 +182,7 @@ priv fn DraftPlan.begin_read(mut plan:DraftPlan) {
 // Only the write at the head can advance the revision. The final completion
 // releases exactly one waiter: submit, discard, or post-acceptance cleanup.
 priv fn DraftPlan.drained(mut plan:DraftPlan,focus:Option<DraftOrigin>) {
-    if plan.state.stage is .Cleaning {return plan.finish(focus)}
+    if plan.state.stage is .Cleaning {return plan.finish(focus,.None)}
     if plan.state.failed {plan.state.stage=.Editing;return}
     if plan.state.discarding && plan.state.stage is .Editing {
         plan.announce(.Some(.discarded),"Draft discarded","")
@@ -187,26 +194,30 @@ priv fn DraftPlan.drained(mut plan:DraftPlan,focus:Option<DraftOrigin>) {
     if plan.state.stage is .Flushing {plan.begin_read()}
 }
 
+priv fn DraftState.can_reload(state:DraftState) -> bool {
+    state.stage is .Superseded || (state.failed && state.receipt.is_none())
+}
+
 priv fn draft_step(move state:DraftState,event:DraftEvent,focus:Option<DraftOrigin>) -> DraftPlan {
     let plan=DraftPlan {state:move state}
     let follow=focus is .Some(.message)
     match event {
+        .Reload if plan.state.can_reload()=>{plan.prompt="Drop unsaved edits and reload";plan.effect=.Some(.confirmReload)},
+        .Confirmed {effect:.confirmReload,yes:true} if plan.state.can_reload()=>{plan.state.stage=.Loading;plan.effect=.Some(.restore)},
+        .Restored {saved,visit} if plan.state.stage is .Loading=>plan.restore(saved,visit,focus),
+        .Fault {effect:.restore,text} if plan.state.receipt.is_some()=>plan.finish(focus,.Some("Reload failed. $text")),
+        // No stale editor or cleanup event can write while awaiting reload.
+        _ if plan.state.stage is .Superseded || (plan.state.stage is .Loading && plan.state.receipt.is_some())=>(),
         .Invalid=>{plan.state.stage=.Editing;plan.block("Invalid draft.")},
         .Load=>{plan.state.stage=.Loading;plan.effect=.Some(.restore)},
-        .Restored {saved,visit} if plan.state.stage is .Loading=>plan.restore(saved,visit,focus),
         .New=>{
             plan.controls.push(blood_web.Control {target:.form,hidden:.Some(false)})
             plan.controls.push(blood_web.Control {target:.next,hidden:.Some(true)})
             plan.announce(.None,"","")
             plan.commands.push(.Focus {selector:"[name=file]",block:.nearest})
         },
-        .Reload=>{plan.prompt="Drop unsaved edits and reload";plan.effect=.Some(.confirmReload)},
         .Discard=>{plan.prompt="Discard draft";plan.effect=.Some(.confirmDiscard)},
-        .Confirmed {effect,yes} if yes=>match effect {
-            .confirmReload=>{plan.state.stage=.Loading;plan.effect=.Some(.restore)},
-            .confirmDiscard=>plan.effect=.Some(.clear),
-            _=>(),
-        },
+        .Confirmed {effect:.confirmDiscard,yes:true}=>plan.effect=.Some(.clear),
         .Input {editor,field,composing,selected}=>plan.edit(editor,field,composing,selected),
         .Enter {editor,composing} if !composing=>{
             plan.prevent=true
@@ -239,35 +250,41 @@ priv fn draft_step(move state:DraftState,event:DraftEvent,focus:Option<DraftOrig
         },
         .Read {check} if plan.state.stage is .Reading=>plan.verify(check),
         .Published {raw}=>plan.publication(confirmed_upload(raw),unconfirmed_upload,follow),
-        .Retry if !(plan.state.stage is .Cleaning) && plan.state.receipt.is_some()=>{
+        .Retry if plan.state.stage is .Editing && plan.state.receipt.is_some()=>{
             plan.state.failed=false
             plan.state.followReceipt=follow
             plan.state.stage=.Cleaning
             plan.effect=.Some(.clear)
         },
         .Fault {effect,text}=>match effect {
+            .write if plan.state.stage is .Cleaning && plan.state.writes>0 && text==draft_conflict=>{
+                plan.state.writes=0
+                plan.finish(focus,.Some(draft_conflict))
+            },
             .write if plan.state.writes>0=>{
                 plan.block(text)
-                if plan.state.stage is .Cleaning {plan.finish(focus)}
+                if plan.state.stage is .Cleaning {plan.finish(focus,.None)}
                 else {plan.state.stage=.Editing}
             },
             .restore | .read=>{plan.state.stage=.Editing;plan.block(text)},
             .publish=>plan.publication(.None,text,follow),
-            .clear if plan.state.stage is .Cleaning=>{plan.state.failed=true;plan.finish(focus)},
+            .clear if plan.state.stage is .Cleaning=>{plan.state.failed=true;plan.finish(focus,.None)},
             _=>(),
         },
         _=>(),
     }
     // A pending draft read locks only the detailed form, not the quick queue.
     plan.cancelable=plan.effect is .Some(.read) || plan.effect is .Some(.restore)
-    plan.busy=!(plan.state.stage is .Editing || plan.state.stage is .Loading)
+    let superseded=plan.state.stage is .Superseded
+    plan.busy=!(plan.state.stage is .Editing || plan.state.stage is .Loading || superseded)
     plan.warn=plan.busy || plan.state.failed || plan.state.writes>0
     if plan.state.failed {plan.commands.push(.Open {restored:false})}
-    let retry=plan.state.receipt.is_some()
+    let retry=plan.state.receipt.is_some() && plan.state.stage is .Editing
+    let reload=plan.state.can_reload()
     let locked=!(plan.state.stage is .Editing)
     plan.controls.push(blood_web.Control {target:.fieldset,disabled:.Some(locked || plan.state.failed)})
-    plan.controls.push(blood_web.Control {target:.reload,hidden:.Some(!plan.state.failed || retry),disabled:.Some(locked)})
-    plan.controls.push(blood_web.Control {target:.cleanup,hidden:.Some(!retry || plan.state.stage is .Cleaning),disabled:.Some(locked)})
+    plan.controls.push(blood_web.Control {target:.reload,hidden:.Some(!reload),disabled:.Some(locked && !superseded)})
+    plan.controls.push(blood_web.Control {target:.cleanup,hidden:.Some(!retry),disabled:.Some(locked)})
     plan
 }
 
@@ -344,6 +361,39 @@ test "failed draft cleanup only permits retrying cleanup with the original recei
         state=plan.state
     }
     assert !state.failed && state.receipt.is_none()
+}
+
+test "another window superseding a published draft offers restore instead of cleanup" {
+    let state=DraftState {revision:"a",stage:.Publishing {filename:"first.png",audience:"hidden"}}
+    let accepted=draft_step(move state,.Published {raw:r#"{"id":"post","processing":false}"#},.None)
+    let clear=draft_step(move accepted.state,.Reset {editor:draft_sample()},.None)
+    let edit=DraftEdit {expected:.Some(clear.state.revision.clone()),revision:"empty",metadata:draft_sample().metadata(),file:.None,unchanged:false}
+    let text=draft_write("owner",std.json.encode(edit),r#""b""#)
+    assert text==draft_conflict
+    let conflict=draft_step(move clear.state,.Fault {effect:.write,text},.None)
+    assert !conflict.warn && !conflict.busy && conflict.state.writes==0
+    let .Receipt {html,phase:_}=conflict.commands[0] else {assert false;return}
+    assert html.contains("/meme/post") && html.contains("first.png") && html.contains(draft_conflict)
+    assert conflict.controls.any { c => c.target is .reload && c.hidden is .Some(false) && c.disabled is .Some(false) }
+    assert conflict.controls.any { c => c.target is .cleanup && c.hidden is .Some(true) }
+    for event in [DraftEvent.Retry,.Submit {allow:true,file:true},.Reset {editor:draft_sample()},.Confirmed {effect:.confirmReload,yes:false}] {
+        let ignored=draft_step(conflict.state.clone(),event,.None)
+        assert ignored.commands.is_empty() && ignored.effect.is_none() && ignored.state.receipt.is_some()
+    }
+    let ask=draft_step(move conflict.state,.Reload,.None)
+    assert ask.effect is .Some(.confirmReload)
+    let yes=DraftEvent.Confirmed {effect:.confirmReload,yes:true}
+    let load=draft_step(move ask.state,yes,.None)
+    assert load.effect is .Some(.restore)
+    let failed=draft_step(move load.state,.Fault {effect:.restore,text:"<missing>"},.None)
+    let .Receipt {html:warning,phase:_}=failed.commands[0] else {assert false;return}
+    assert warning.contains("/meme/post") && warning.contains("&lt;missing&gt;") && failed.state.can_reload()
+    let again=draft_step(move failed.state,yes,.None)
+    let saved=DraftRestore {revision:"b",metadata:draft_sample().metadata(),open:true,hint:"",file:.Some("image/png")}
+    let visit=DraftVisit {open:true,reload:false,same:true,top:true,focused:false}
+    let restored=draft_step(move again.state,.Restored {saved,visit},.None)
+    assert restored.state.revision=="b" && restored.state.receipt.is_none() && restored.effect.is_none()
+    assert restored.controls.any { c => c.target is .form && c.hidden is .Some(false) }
 }
 
 test "only a confirmed reload blocks the form while reading" {
@@ -433,7 +483,7 @@ priv fn draft_write(owner:str,raw:str,snapshot:str) -> str {
     let edit:DraftEdit=std.json.decode(raw) ?? return invalid
     let expected=edit.expected ?? ""
     let current:Option<str> = std.json.decode(snapshot) ?? return invalid
-    if expected!=(current ?? "") {return "Draft changed in another window. Reload to use the saved version."}
+    if expected!=(current ?? "") {return draft_conflict}
     if edit.revision=="" || !valid_submission(edit.revision) {return invalid}
     let body:Option<LocalCommand> = match edit.file {
         .None => {
@@ -643,6 +693,7 @@ priv fn DraftPlan.edit(mut plan:DraftPlan,editor:DraftEditor,field:DraftField,co
 }
 
 priv fn DraftPlan.restore(mut plan:DraftPlan,saved:DraftRestore,visit:DraftVisit,origin:Option<DraftOrigin>) {
+    if plan.state.receipt.is_some() {plan.controls.push(blood_web.Control {target:.form,hidden:.Some(false)})}
     plan.state=DraftState {revision:saved.revision.clone()}
     if saved.open {plan.commands.push(.Open {restored:true})}
     plan.commands.push(.ClearTokens {selector:draft_chip})
