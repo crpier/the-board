@@ -13,43 +13,90 @@ priv struct HttpRequest {
     priv app:str,
     priv optimized:bool,
     priv length:str,
-    priv versioned:bool,
+    priv versions:Vec<str> = [],
+    priv range:str="",
     priv params:ReadParameters,
     priv scope:Option<str> = .None,
 }
 
 @derive(std.Json)
-priv struct PreviewResponse {
-    priv effect:str="preview",
-    priv id:str,
-    priv origin:str,
-    priv target:str,
-    priv head:bool,
-    priv headers:Vec<Vec<str>>,
+priv struct HttpReply {
+    priv status:u64,
+    priv headers:Map<str,str> = Map.new(),
+    priv body:Option<str> = .None,
 }
 
-priv fn preview_response(request:HttpRequest,id:str) -> str {
-    let target=preview_target(["preview-target",request.origin.clone(),request.legacy.clone(),request.app.clone()])
-    if target=="invalid" {return "{\"status\":503}"}
-    let origin=if target=="shell" {request.origin.clone()} else {request.app.clone()}
-    std.json.encode(PreviewResponse {id:id.clone(),origin,target,head:request.method=="HEAD",
-        headers:[["Content-Type","text/html; charset=utf-8"],["Cache-Control","no-store"]]})
+@derive(std.Json)
+priv enum HttpPlan {
+    reply {response:HttpReply},
+    media {lookup:ResourceLookup,access:MediaAccess},
+    preview {response:HttpReply,lookup:Option<ResourceLookup>,page:PreviewPage},
+    read {response:HttpReply,payload:ReadPayload,params:ReadPlan,statements:Vec<StatementPlan>,group:bool},
+    write {plan:WritePlan,invalid:HttpReply},
+}
+
+@derive(std.Json)
+priv struct ResourceLookup {
+    priv statement:blood_web.D1Template,
+    priv bindings:Map<str,str>,
+}
+
+priv fn resource_lookup(action:str,value:str) -> ResourceLookup {
+    let bindings:Map<str,str> = Map.new()
+    bindings.insert(if action=="media" {"key"} else {"id"},value.clone())
+    ResourceLookup {statement:blood_web.d1_template(query(action)),bindings}
+}
+
+@derive(std.Json)
+priv struct PreviewPage {
+    priv id:str,
+    priv origin:str,
+    priv shell:Option<str> = .None,
+}
+
+// A legacy link can arrive on a separate origin. Never derive the redirect
+// destination from a query parameter or use the legacy host for media.
+priv fn preview_response(req:HttpRequest,id:str) -> HttpPlan {
+    let legacy=req.legacy!="" && req.origin==req.legacy && req.origin!=req.app
+    if legacy && !req.app.starts_with("https://") {return .reply {response:HttpReply {status:503}}}
+    let response=HttpReply {status:200}
+    response.headers.insert("Content-Type","text/html; charset=utf-8")
+    response.headers.insert("Cache-Control","no-store")
+    if req.method=="HEAD" {return .reply {response}}
+    let origin=if legacy {req.app.clone()} else {req.origin.clone()}
+    let page=PreviewPage {id:id.clone(),origin}
+    if !legacy {page.shell=.Some("/")}
+    let lookup:Option<ResourceLookup> = if id!="" {.Some(resource_lookup("unfurl",id))} else {.None}
+    return .preview {response,lookup,page}
+}
+
+@derive(std.Json)
+priv struct PreviewPost { priv title:str, priv kind:str, priv revision:u64 }
+
+priv fn preview_meta(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let page:PreviewPage=std.json.decode(args[1]) ?? return "invalid"
+    let row:Option<PreviewPost> = std.json.decode(args[2]) ?? return "invalid"
+    let title="The Board"
+    if row is .Some(post) && post.title!="" {title=escape(post.title)}
+    let target=escape(if page.id!="" {"${page.origin}/meme/${page.id}"} else {"${page.origin}/"})
+    let html = "<title>$title</title><meta property=\"og:title\" content=\"$title\"><meta name=\"twitter:title\" content=\"$title\">"
+    if row is .Some(post) {
+        if post.kind!="" {html.push("<meta property=\"og:url\" content=\"$target\">")}
+        if (post.kind=="image" || post.kind=="gif") && page.id!="" {
+            let url=escape("${page.origin}${post_media(page.id,post.revision)}")
+            html.push("<meta property=\"og:image\" content=\"$url\"><meta name=\"twitter:image\" content=\"$url\"><meta name=\"twitter:card\" content=\"summary_large_image\">")
+        }
+    }
+    if page.shell.is_none() {
+        return "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">$html<meta http-equiv=\"refresh\" content=\"0;url=$target\"><body><a href=\"$target\">Open The Board</a></body></html>"
+    }
+    html
 }
 
 // Keep result sets in D1's host: post text can exceed the Wasm input bound.
 // Compile the whole batch before the first database call so an invalid search
 // cannot issue a partial read. Empty/static replies need no statements.
-@derive(std.Json)
-priv struct ApiRead {
-    priv effect:str="read",
-    priv status:u64=200,
-    priv headers:Vec<Vec<str>>,
-    priv payload:ReadPayload,
-    priv params:ReadPlan,
-    priv statements:Vec<StatementPlan> = [],
-    priv group:bool=false,
-}
-
 @derive(std.Json)
 priv struct ReadPayload {
     priv viewer:str,
@@ -60,69 +107,93 @@ priv struct ReadPayload {
     priv error:str="",
 }
 
-priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> ApiRead {
+priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> HttpPlan {
     let params=read_parameters(action,request.params)
     let payload=ReadPayload {viewer:request.viewer.clone(),admin:request.admin}
     if action=="upload" {payload.draftScope=request.scope.clone()}
-    let plan=ApiRead {headers:[["Cache-Control","private, no-store"]],payload,params:params.clone()}
-    if !lookup {return plan}
-    for key in [action.clone(),params.secondary.clone()] {
-        if key=="" {continue}
-        match plan_statement(key,params.q,"") {
-            .Err(reason)=>{
-                plan.statements.clear()
-                plan.status=400
-                plan.payload.error=reason
-                return plan
-            },
-            .Ok(statement)=>plan.statements.push(statement),
+    let response=HttpReply {status:200}
+    response.headers.insert("Cache-Control","private, no-store")
+    response.headers.insert("Content-Type","application/json")
+    let statements:Vec<StatementPlan> = []
+    if lookup {
+        for key in [action.clone(),params.secondary.clone()] {
+            if key=="" {continue}
+            match plan_statement(key,params.q,"") {
+                .Err(reason)=>{
+                    payload.error=reason
+                    response.status=400
+                    response.body=.Some(std.json.encode(payload))
+                    return .reply {response}
+                },
+                .Ok(statement)=>statements.push(statement),
+            }
         }
     }
-    plan.group=params.secondary=="people"
-    plan
+    let group=params.secondary=="people"
+    return .read {response,payload,params,statements,group}
+}
+
+priv fn route_request(req:HttpRequest) -> HttpPlan {
+    let .Some(route)=resource(req) else {return .reply {response:HttpReply {status:404}}}
+    let action=match route {
+        .preview(id)=>return preview_response(req,id),
+        .media(key)=>return media_lookup(req,"media",key),
+        .source(id)=>return media_lookup(req,"source",id),
+        .base(id)=>return media_lookup(req,"base",id),
+        .api(name)=>name,
+    }
+    match request_policy(req.method,action,req.viewer,req.admin==1) {
+        .deny(status)=>.reply {response:HttpReply {status}},
+        .static=>api_read(req,action,false),
+        .read=>api_read(req,action,true),
+        .write(policy)=>{
+            let plan=write_plan(action,policy,req.optimized,req.length) ?? return .reply {response:HttpReply {status:413}}
+            return .write {plan,invalid:HttpReply {status:400}}
+        },
+    }
 }
 
 priv fn http_plan(raw:str) -> str {
     let req:HttpRequest=std.json.decode(raw) ?? return "invalid"
-    let route=resource(req.method,req.path,req.versioned) ?? return "{\"status\":404}"
-    let action=route.key
-    match route.operation {
-        "meme" | "preview-head"=>return preview_response(req,action),
-        "api"=>(),
-        _=>return "{\"effect\":\"media\",\"resource\":${std.json.encode(route)}}",
-    }
-    let policy=request_policy(req.method,action,req.viewer,req.admin==1)
-    if policy.starts_with("4") {return "{\"status\":$policy}"}
-    if policy=="static" || policy=="read" {return std.json.encode(api_read(req,action,policy=="read"))}
-    let write=write_plan(["write-plan",action.clone(),policy.clone(),"${req.optimized}",req.length.clone()])
-    if write=="413" {return "{\"status\":413}"}
-    "{\"effect\":\"write\",\"action\":${std.json.encode(action)},\"policy\":${std.json.encode(policy)},\"plan\":$write}"
+    std.json.encode(route_request(req))
+}
+
+priv fn example_request(path:str) -> HttpRequest {
+    HttpRequest {method:"GET",path:path.clone(),viewer:"",admin:0,origin:"",app:"",legacy:"",
+        optimized:false,length:"",params:ReadParameters {q:"blue",format:"",cursor:"",id:""}}
 }
 
 test "HTTP plans gate writes and fully validate search before requesting D1" {
-    let req=HttpRequest {method:"GET",path:"/api/search",viewer:"",admin:0,origin:"",app:"",legacy:"",
-        optimized:false,length:"",versioned:false,params:ReadParameters {q:"blue",format:"",cursor:"",id:""}}
-    let first:ApiRead=std.json.decode(http_plan(std.json.encode(req)))?
-    assert first.group && first.statements.len()==2 && first.statements[1].action=="people"
+    let req=example_request("/api/search")
+    let .read {group,statements,..}=route_request(req) else {assert false;return}
+    assert group && statements.len()==2 && statements[1].action=="people"
     req.params.q="bad:field"
-    let bad:ApiRead=std.json.decode(http_plan(std.json.encode(req)))?
-    assert bad.status==400 && bad.statements.is_empty() && bad.payload.error=="Unknown search field."
+    let .reply {response:bad}=route_request(req) else {assert false;return}
+    let error:ReadPayload=std.json.decode(bad.body ?? "")?
+    assert bad.status==400 && error.error=="Unknown search field."
     req.method="POST"
     req.path="/api/publish"
-    assert http_plan(std.json.encode(req))=="{\"status\":401}"
+    assert route_request(req) is .reply {response:HttpReply {status:401,..}}
     req.viewer="user"
-    assert http_plan(std.json.encode(req))=="{\"status\":413}"
+    assert route_request(req) is .reply {response:HttpReply {status:413,..}}
 }
 
-@derive(std.Json)
-priv struct PreviewPost { priv title:str, priv kind:str, priv revision:u64 }
-
-priv fn preview_meta(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
-    let route:PreviewResponse=std.json.decode(args[1]) ?? return "invalid"
-    let row:Option<PreviewPost> = std.json.decode(args[2]) ?? return "invalid"
-    if row is .Some(post) {
-        return unfurl(["unfurl",post.title.clone(),post.kind.clone(),route.origin,route.id,"${post.revision}",route.target])
-    }
-    unfurl(["unfurl","","",route.origin,route.id,"",route.target])
+test "HTTP media routes decode keys once and authorize exact post revisions before storage" {
+    let req=example_request("/media/post/%2B+%252F")
+    let .media {lookup:legacy,..}=route_request(req) else {assert false;return}
+    assert legacy.bindings.get("key")?=="post/++%2F"
+    req.versions=["0"]
+    req.range="bytes=0-9"
+    let .media {lookup,access}=route_request(req) else {assert false;return}
+    assert lookup.bindings.get("id")?=="++%2F" && access.read is .partial {..}
+    let row=MediaRow {media_key:"approved",revision:.Some(0)}
+    assert media_read(access,.Some(row.clone())) is .fetch {key:"approved",..}
+    row.revision=.Some(1)
+    assert media_read(access,.Some(row)) is .reply {response:HttpReply {status:404,..}}
+    req.method="HEAD"
+    assert route_request(req) is .media {access:MediaAccess {read:.head,..},..}
+    req.versions=["0","0"]
+    assert route_request(req) is .reply {response:HttpReply {status:404,..}}
+    req.path="/source/%ff"
+    assert route_request(req) is .reply {response:HttpReply {status:400,..}}
 }

@@ -15,7 +15,6 @@ priv struct WriteFlow {
     priv tx:Transaction,
     priv data:WriteFields,
     priv uuid:str,
-    priv resume:bool,
     priv index:u64=0,
     priv ticket:Option<CreatorTicket> = .None,
     priv key:str="",
@@ -118,22 +117,21 @@ priv fn write_command(flow:WriteFlow) -> str {
 // The host bounds the number and UTF-16 size of text fields before crossing
 // the bridge. Account and metadata errors outrank a missing file.
 priv fn prepare_write(args:Vec<str>) -> str {
-    if args.len()<8 || args.len()%2!=0 {return write_failure("400")}
+    if args.len()<6 || args.len()%2!=0 {return write_failure("400")}
     let plan:WritePlan=std.json.decode(args[1]) ?? return write_failure("400")
-    let shape=file_parts(plan,args[5],args[6]=="true")
+    let shape=file_parts(plan,args[3],args[4]=="true")
     if shape=="400" {return write_failure("400")}
-    let fields=args.view_of()[8..]
+    let fields=args.view_of()[6..]
     for i in 0..fields.len()/2 {
         if fields[2*i]=="file" {return write_failure("400")}
     }
-    let data=match parse_fields(args[2],args[3],fields) {
+    let data=match parse_fields(plan.action,args[2],fields) {
         .Err(reason)=>return write_failure(reason),
         .Ok(value)=>value,
     }
     if shape=="missing" {return write_failure("400")}
-    let resume=args[4]=="resume"
-    let tx=plan_transaction(plan,data.creator,resume,data.submission!="") ?? return write_failure("400")
-    write_command(WriteFlow {plan,tx,data,uuid:args[7].clone(),resume})
+    let tx=plan_transaction(plan,data.creator,plan.resume,data.submission!="") ?? return write_failure("400")
+    write_command(WriteFlow {plan,tx,data,uuid:args[5].clone()})
 }
 
 @derive(std.Json)
@@ -196,7 +194,7 @@ priv fn write_event(args:Vec<str>) -> str {
                 }
             }
             let expected=if f.ticket is .Some(row) {row.digest.clone()} else {""}
-            let decision=staged_object(f.resume,expected,f.digest,actual)
+            let decision=staged_object(f.plan.resume,expected,f.digest,actual)
             match decision {
                 "read" | "detach"=>{
                     f.tx.steps[f.index]=if decision=="read" {.verify} else {.detach}
@@ -222,11 +220,11 @@ priv fn write_event(args:Vec<str>) -> str {
         .detach=>{
             if value=="0" {
                 // Publication raced the detach. Only a receipt can now win.
-                f.tx.steps=[if f.resume {.accepted} else {.receipt}]
+                f.tx.steps=[if f.plan.resume {.accepted} else {.receipt}]
                 f.index=0
                 return write_command(f)
             }
-            if f.resume {return finish_write(f,"missing",f.data.id,"")}
+            if f.plan.resume {return finish_write(f,"missing",f.data.id,"")}
         },
         .reserve=>{
             if value=="null" {
@@ -258,26 +256,26 @@ priv fn write_event(args:Vec<str>) -> str {
 }
 
 test "write preparation reports changed account before a missing upload" {
-    let input:Vec<str> = ["write-plan","publish","publish","false","100"]
-    let args:Vec<str> = ["prepare-write",write_plan(input),"publish","a","publish","0","false","uuid","expectedAccount","b","visibility","public"]
+    let plan=write_plan("publish",.publish,false,"100") ?? fail std.Malformed {at:0}
+    let args:Vec<str> = ["prepare-write",std.json.encode(plan),"a","0","false","uuid","expectedAccount","b","visibility","public"]
     let changed:WriteReply=std.json.decode(prepare_write(args))?
     assert changed.status==409
-    args[8]="file"
+    args[6]="file"
     let malformed:WriteReply=std.json.decode(prepare_write(args))?
     assert malformed.status==400
-    args[8]="expectedAccount"
-    args[9]="a"
+    args[6]="expectedAccount"
+    args[7]="a"
     let missing:WriteReply=std.json.decode(prepare_write(args))?
     assert missing.status==400
-    args[5]="1"
-    args[6]="true"
+    args[3]="1"
+    args[4]="true"
     let start:WriteCommand=std.json.decode(prepare_write(args))?
     assert start.effect=="inspect" && start.flow.tx.wake==""
 }
 
 test "a restore racing publication checks the winning receipt without waking a second job" {
-    let plan=write_plan(["write-plan","resume-meme","resume","true","100"])
-    let start:WriteCommand=std.json.decode(prepare_write(["prepare-write",plan,"resume-meme","a","resume","0","false","uuid","submission","item"]))?
+    let plan=write_plan("resume-meme",.resume,true,"100") ?? fail std.Malformed {at:0}
+    let start:WriteCommand=std.json.decode(prepare_write(["prepare-write",std.json.encode(plan),"a","0","false","uuid","submission","item"]))?
     assert start.action=="receipt"
     let lookup:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(start.flow),"null"]))?
     assert lookup.action=="creator-file"

@@ -92,7 +92,7 @@ priv fn upload_target(plan:WritePlan,header:UploadHeader,size:str,creator:bool,k
 }
 
 test "creator staging always requires a still even with optimization disabled" {
-    let plan:WritePlan=std.json.decode(write_plan(["write-plan","publish","publish","false","300"]))?
+    let plan=write_plan("publish",.publish,false,"300") ?? fail std.Malformed {at:0}
     let header=UploadHeader {mime:"image/png",prefix:"89504e470d0a1a0a0000000d",name:"",visibility:"hidden"}
     let target=upload_target(plan,header,"100",true,"key").ok() ?? fail std.Malformed {at:0}
     assert target.still && target.create && target.key=="memes/key"
@@ -154,15 +154,12 @@ priv fn transaction_result(state:str,post:str,uuid:str) -> str {
 }
 
 test "creator staging and resumption never delete a referenced object" {
-    let request: Vec<str> = std.json.decode(r#"["write-plan","template","template","true","100"]"#)?
-    let upload:WritePlan=std.json.decode(write_plan(request))?
+    let upload=write_plan("template",.template,true,"100") ?? fail std.Malformed {at:0}
     let stage:Transaction=plan_transaction(upload,true,false,true) ?? fail std.Malformed {at:0}
     assert std.json.encode(stage.steps)==r#"["inspect","hash","receipt","reuse","reserve","retire","store","commit"]"#
     assert stage.sql=="creator-store" && stage.success=="staged"
     assert std.json.encode(stage.conflict)==r#"["receipt","reuse"]"#
-    request[1]="resume-template"
-    request[2]="resume"
-    let retry:WritePlan=std.json.decode(write_plan(request))?
+    let retry=write_plan("resume-template",.resume,true,"100") ?? fail std.Malformed {at:0}
     let resume:Transaction=plan_transaction(retry,false,true,true) ?? fail std.Malformed {at:0}
     assert std.json.encode(resume.steps)==r#"["accepted","restore","commit"]"#
     assert resume.sql=="resume-template" && resume.success=="ready"

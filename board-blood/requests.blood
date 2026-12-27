@@ -90,6 +90,8 @@ test "only same-origin POST can end a session and sign-in uses GET" {
 
 @derive(std.Json)
 priv struct WritePlan {
+    priv action:str,
+    priv resume:bool,
     priv sql: str,
     priv receipt: str,
     priv quota: str,
@@ -105,21 +107,22 @@ priv struct WritePlan {
 
 priv const max_form_fields: u64 = 64
 
-priv fn write_plan(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let action=match args[1] {"resume-meme"=>"publish","resume-template"=>"template",_=>args[1].clone()}
-    let policy=args[2]
-    let upload=policy=="publish" || policy=="template" || policy=="crop"
-    let staged=action=="publish" && args[3]=="true"
-    let sql=if staged {"stage"} else {action.clone()}
-    let receipt=match action { "publish"=>"receipt", "template"=>"template-receipt", _=>"" }
-    let quota=match policy { "template"=>"template", "crop" | "edit"=>"edit", _=>"" }
+@derive(Copy,std.Eq)
+priv enum WritePolicy { publish, template, crop, edit, resume, ordinary }
+
+priv fn write_plan(action:str,policy:WritePolicy,optimized:bool,length:str) -> Option<WritePlan> {
+    let operation=match action {"resume-meme"=>"publish","resume-template"=>"template",_=>action.clone()}
+    let upload=policy==.publish || policy==.template || policy==.crop
+    let staged=operation=="publish" && optimized
+    let sql=if staged {"stage"} else {operation.clone()}
+    let receipt=match operation { "publish"=>"receipt", "template"=>"template-receipt", _=>"" }
+    let quota=match policy { .template=>"template", .crop | .edit=>"edit", _=>"" }
     let limit:u64=if upload {105906176} else {65536}
-    let size=std.num.parse_u64(args[4]) ?? return "413"
-    if size==0 || size>limit {return "413"}
-    std.json.encode(WritePlan {sql,receipt,quota,upload,still:action=="template" || policy=="crop" || staged,
-        create:upload && policy!="crop",processing:staged || action=="retry-optimization",limit,operation:action,
-        fields:max_form_fields,characters:65536})
+    let size=std.num.parse_u64(length) ?? return .None
+    if size==0 || size>limit {return .None}
+    return .Some(WritePlan {action:action.clone(),resume:policy==.resume,sql,receipt,quota,upload,
+        still:operation=="template" || policy==.crop || staged,create:upload && policy!=.crop,
+        processing:staged || operation=="retry-optimization",limit,operation,fields:max_form_fields,characters:65536})
 }
 
 priv fn file_parts(plan:WritePlan,files:str,named:bool) -> str {
@@ -133,12 +136,12 @@ priv fn file_parts(plan:WritePlan,files:str,named:bool) -> str {
 }
 
 test "multipart files must be unique, named file and allowed by the operation" {
-    let publish:WritePlan=std.json.decode(write_plan(["write-plan","publish","publish","true","100"]))?
+    let publish=write_plan("publish",.publish,true,"100") ?? fail std.Malformed {at:0}
     assert publish.fields==64 && publish.characters==65536
     assert file_parts(publish,"1",true)=="file"
     assert file_parts(publish,"2",true)=="400"
     assert file_parts(publish,"1",false)=="400"
-    let edit:WritePlan=std.json.decode(write_plan(["write-plan","edit","edit","true","100"]))?
+    let edit=write_plan("edit",.edit,true,"100") ?? fail std.Malformed {at:0}
     assert file_parts(edit,"1",true)=="400" && file_parts(edit,"0",false)=="text"
 }
 
@@ -309,49 +312,46 @@ test "submission retries require matching bytes and a retained post" {
 }
 
 test "write plans preserve crop identity and only stage ordinary posts" {
-    let args: Vec<str> = std.json.decode(r#"["write-plan","crop-upload","crop","true","1024"]"#)?
-    let crop:WritePlan=std.json.decode(write_plan(args))?
+    let crop=write_plan("crop-upload",.crop,true,"1024") ?? fail std.Malformed {at:0}
     assert crop.upload && !crop.create && crop.sql=="crop-upload" && crop.quota=="edit"
-    args[1]="crop"
-    args[2]="write"
-    let commit:WritePlan=std.json.decode(write_plan(args))?
+    let commit=write_plan("crop",.ordinary,true,"1024") ?? fail std.Malformed {at:0}
     assert !commit.upload && commit.quota=="" && commit.sql=="crop"
-    args[1]="publish"
-    args[2]="publish"
-    let post:WritePlan=std.json.decode(write_plan(args))?
+    let post=write_plan("publish",.publish,true,"1024") ?? fail std.Malformed {at:0}
     assert post.processing && post.sql=="stage" && post.receipt=="receipt"
-    args[4]="105906177"
-    assert write_plan(args)=="413"
+    assert write_plan("publish",.publish,true,"105906177").is_none()
     let tags:str=std.json.decode(display_tags("RED, \"New York, NY\",red"))?
     assert tags=="red, \"new york, ny\""
 }
 
 // Host callbacks only run after the operation is selected from this closed list.
-priv fn request_policy(method:str,action:str,viewer:str,moderator:bool) -> str {
+@derive(Copy)
+priv enum RequestPolicy { deny(u64), static, read, write(WritePolicy) }
+
+priv fn request_policy(method:str,action:str,viewer:str,moderator:bool) -> RequestPolicy {
     let guest=viewer==""
     if method == "GET" || method == "HEAD" {
         return match action {
-            "about" | "viewer" => "static",
-            "upload" => if guest { "401" } else { "static" },
-            "settings" => if guest { "401" } else { "read" },
-            "reports" | "users" | "safety" | "failures" | "duplicates" => if moderator { "read" } else { "404" },
-            "create" | "progress" => if guest { "401" } else { "read" },
-            "next" | "feed" | "meme" | "profile" | "search" | "random" | "alternates" | "authors" | "tags" => "read",
-            _ => "404",
+            "about" | "viewer" => .static,
+            "upload" => if guest { .deny(401) } else { .static },
+            "settings" => if guest { .deny(401) } else { .read },
+            "reports" | "users" | "safety" | "failures" | "duplicates" => if moderator { .read } else { .deny(404) },
+            "create" | "progress" => if guest { .deny(401) } else { .read },
+            "next" | "feed" | "meme" | "profile" | "search" | "random" | "alternates" | "authors" | "tags" => .read,
+            _ => .deny(404),
         }
     }
-    if method != "POST" { return "405" }
-    if guest { return "401" }
+    if method != "POST" { return .deny(405) }
+    if guest { return .deny(401) }
     match action {
-        "publish" => "publish",
-        "template" => "template",
-        "crop-upload" => "crop",
-        "crop" => "write",
-        "resume-meme" | "resume-template" => "resume",
-        "edit" | "correct" => "edit",
-        "promote" | "demote" | "remove" | "dismiss" | "report-hide" | "report-remove" | "report-discard" | "reindex" => if moderator { "write" } else { "403" },
-        "discard" | "restore" | "flag" | "hide" | "delete" | "undo" | "rename" | "report" | "retry-optimization" => "write",
-        _ => "405",
+        "publish" => .write(.publish),
+        "template" => .write(.template),
+        "crop-upload" => .write(.crop),
+        "crop" => .write(.ordinary),
+        "resume-meme" | "resume-template" => .write(.resume),
+        "edit" | "correct" => .write(.edit),
+        "promote" | "demote" | "remove" | "dismiss" | "report-hide" | "report-remove" | "report-discard" | "reindex" => if moderator { .write(.ordinary) } else { .deny(403) },
+        "discard" | "restore" | "flag" | "hide" | "delete" | "undo" | "rename" | "report" | "retry-optimization" => .write(.ordinary),
+        _ => .deny(405),
     }
 }
 
@@ -370,6 +370,6 @@ priv fn validate_fields(action:str,fields:WriteFields) -> str {
 
 test "internal SQL operations are never exposed over HTTP" {
     for action in ["source", "limit-edit", "people", "media", "base"] {
-        assert request_policy("GET",action,"user",true) == "404"
+        assert request_policy("GET",action,"user",true) is .deny(404)
     }
 }

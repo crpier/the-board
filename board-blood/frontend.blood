@@ -37,33 +37,6 @@ priv fn accessible_text(post:Post,fallback:str) -> str {
     text
 }
 
-// A legacy link can arrive on a separate origin. Never derive the redirect
-// destination from a query parameter or use the legacy host for media.
-priv fn preview_target(args:Vec<str>) -> str {
-    if args.len()!=4 || args[1]!=args[2] || args[2]=="" || args[1]==args[3] {return "shell"}
-    if !args[3].starts_with("https://") {return "invalid"}
-    "redirect"
-}
-
-priv fn unfurl(args: Vec<str>) -> str {
-    let title = if args[1]=="" { "The Board" } else { escape(args[1]) }
-    let post=args[4]!="" && valid_submission(args[4])
-    let target=escape(if post {"${args[3]}/meme/${args[4]}"} else {"${args[3]}/"})
-    let html = "<title>$title</title><meta property=\"og:title\" content=\"$title\"><meta name=\"twitter:title\" content=\"$title\">"
-    if args[2]!="" {html.push("<meta property=\"og:url\" content=\"$target\">")}
-    if (args[2]=="image" || args[2]=="gif") && post {
-        let parsed:Option<u64> = try std.num.parse_u64(args[5])
-        if parsed is .Some(revision) {
-            let url = escape("${args[3]}${post_media(args[4],revision)}")
-            html.push("<meta property=\"og:image\" content=\"$url\"><meta name=\"twitter:image\" content=\"$url\"><meta name=\"twitter:card\" content=\"summary_large_image\">")
-        }
-    }
-    if args[6]=="redirect" {
-        return "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">$html<meta http-equiv=\"refresh\" content=\"0;url=$target\"><body><a href=\"$target\">Open The Board</a></body></html>"
-    }
-    html
-}
-
 @derive(std.Json)
 priv struct Post {
     priv id: str,

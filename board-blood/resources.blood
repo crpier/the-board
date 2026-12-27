@@ -1,114 +1,134 @@
 namespace board_blood
 
-@derive(std.Json)
-priv struct Resource { priv operation: str, priv key: str, priv versioned: bool }
+priv enum Resource {
+    api(str),
+    preview(str),
+    media(str),
+    source(str),
+    base(str),
+}
 
-priv fn resource(method:str,path:str,version:bool) -> Option<Resource> {
-    if path.starts_with("/api/") {return .Some(Resource {operation:"api",key:path[5..].clone(),versioned:false})}
-    if method!="GET" && method!="HEAD" {return .None}
-    if path.starts_with("/media/post/") && version {
-        return .Some(Resource {operation:"source",key:path[12..].clone(),versioned:true})
+priv fn resource(request:HttpRequest) -> Option<Resource> {
+    let path=request.path
+    if path.starts_with("/api/") {return .Some(.api(path[5..].clone()))}
+    if request.method!="GET" && request.method!="HEAD" {return .None}
+    // Without a revision this is a legacy object key, not a post id.
+    if path.starts_with("/media/post/") && !request.versions.is_empty() {
+        return .Some(.source(path[12..].clone()))
     }
     if path.starts_with("/meme/") {
         let id=path[6..]
-        let key=if valid_submission(id) {id.clone()} else {""}
-        let operation=if method=="HEAD" {"preview-head"} else {"meme"}
-        return .Some(Resource {operation,key,versioned:false})
+        return .Some(.preview(if valid_submission(id) {id.clone()} else {""}))
     }
-    for operation in ["media","source","base"] {
-        let prefix="/$operation/"
-        if path.starts_with(prefix) {
-            return .Some(Resource {operation:operation.clone(),key:path[prefix.len()..].clone(),versioned:operation=="source" && version})
-        }
-    }
+    if path.starts_with("/media/") {return .Some(.media(path[7..].clone()))}
+    if path.starts_with("/source/") {return .Some(.source(path[8..].clone()))}
+    if path.starts_with("/base/") {return .Some(.base(path[6..].clone()))}
     .None
 }
 
+// Keep the decimal bounds as text across JS: even a valid u64 end can
+// exceed Number's precision. Only forward a supported single range to R2.
 @derive(std.Json)
-priv struct Delivery { priv status: u64, priv offset: u64, priv length: u64, priv range: str }
+priv enum MediaRead { head, full, partial {header:str} }
 
-priv fn media_read(args:Vec<str>) -> str {
-    if args.len()!=7 || args[2]!="true" {return "missing"}
-    if args[3]=="true" && (args[4]=="" || args[4]!=args[5]) {return "missing"}
-    if args[1]=="HEAD" {return "head"}
-    // Every syntactically valid range is unsatisfiable on an empty object.
-    // Parse before calling storage so invalid ranges never cause partial reads.
-    if args[6]!="" && requested_bytes(0,args[6]).status==416 {return "range"}
-    "full"
+@derive(std.Json)
+priv struct MediaAccess {
+    priv revision:Option<str> = .None,
+    priv read:MediaRead,
 }
 
-// Resolve a single HTTP byte range against the actual object size. Ignore
-// unsupported syntax; a valid range outside the file has no satisfiable bytes.
-priv fn requested_bytes(size:u64,raw:str) -> Delivery {
-    let full=Delivery {status:200,offset:0,length:size,range:""}
-    if raw.len()>128 || !std.text.ascii_lower_str(raw).starts_with("bytes=") {return full}
+priv fn media_lookup(req:HttpRequest,action:str,encoded:str) -> HttpPlan {
+    let key=""
+    std.enc.push_percent_decode(mut key,encoded) catch {std.Malformed {}=>return .reply {response:HttpReply {status:400}}}
+    let read:MediaRead=if req.method=="HEAD" {.head}
+        else if byte_request(req.range).is_some() {.partial {header:req.range.clone()}}
+        else {.full}
+    let access=MediaAccess {read}
+    if action=="source" && !req.versions.is_empty() {
+        if req.versions.len()!=1 || req.versions[0].is_empty() {return .reply {response:HttpReply {status:404}}}
+        access.revision=.Some(req.versions[0].clone())
+    }
+    return .media {lookup:resource_lookup(action,key),access}
+}
+
+@derive(std.Json)
+priv struct MediaRow { priv media_key:str, priv revision:Option<u64> }
+
+@derive(std.Json)
+priv enum StoragePlan {
+    reply {response:HttpReply},
+    fetch {key:str,read:MediaRead},
+}
+
+// Storage always uses the authorized D1 result, never the URL directly.
+priv fn media_read(access:MediaAccess,row:Option<MediaRow>) -> StoragePlan {
+    let .Some(post)=row else {return .reply {response:HttpReply {status:404}}}
+    if access.revision is .Some(version) {
+        let .Some(revision)=post.revision else {return .reply {response:HttpReply {status:404}}}
+        if version!="$revision" {return .reply {response:HttpReply {status:404}}}
+    }
+    return .fetch {key:post.media_key.clone(),read:access.read.clone()}
+}
+
+priv fn storage_plan(args:Vec<str>) -> str fails {std.json.Bad} {
+    std.json.encode(media_read(std.json.decode(args[1])?,std.json.decode(args[2])?))
+}
+
+@derive(Copy)
+priv enum ByteRequest {
+    suffix(u64),
+    from {start:u64,last:Option<u64>},
+}
+
+priv fn byte_request(raw:str) -> Option<ByteRequest> {
+    if raw.len()>128 || !std.text.ascii_lower_str(raw).starts_with("bytes=") {return .None}
     let bounds=raw[6..].clone().split("-")
-    if bounds.len()!=2 {return full}
+    if bounds.len()!=2 {return .None}
     for bound in bounds {
         for i in 0..bound.len() {
-            if bound.byte(i)<48 || bound.byte(i)>57 {return full}
+            if bound.byte(i)<48 || bound.byte(i)>57 {return .None}
         }
     }
-    let start:u64=0
+    if bounds[0]=="" {return .Some(.suffix(std.num.parse_u64(bounds[1]) ?? return .None))}
+    let start=std.num.parse_u64(bounds[0]) ?? return .None
+    if bounds[1]=="" {return .Some(.from {start,last:.None})}
+    let last=std.num.parse_u64(bounds[1]) ?? return .None
+    if last<start {return .None}
+    return .Some(.from {start,last:.Some(last)})
+}
+
+// Only the synthetic R2 adapter needs the offsets on the wire.
+@derive(std.Json,Copy)
+priv struct ByteSpan { priv offset:u64, priv length:u64 }
+
+priv fn resolve_range(size:u64,request:ByteRequest) -> Option<ByteSpan> {
+    let offset:u64=0
     let end=size
-    if bounds[0]=="" {
-        let suffix=std.num.parse_u64(bounds[1]) ?? return full
-        if suffix<size {start=size-suffix}
-    } else {
-        start=std.num.parse_u64(bounds[0]) ?? return full
-        if bounds[1]!="" {
-            let last=std.num.parse_u64(bounds[1]) ?? return full
-            if last<start {return full}
-            if last<size {end=last+1}
-        }
+    match request {
+        .suffix(count)=>offset=size-std.num.min(count,size),
+        .from {start,last}=>{
+            offset=start
+            if last is .Some(inclusive) && inclusive<size {end=inclusive+1}
+        },
     }
-    if start>=size {return Delivery {status:416,offset:0,length:0,range:"bytes */$size"}}
-    Delivery {status:206,offset:start,length:end-start,range:"bytes $start-${end-1}/$size"}
+    if offset>=size {return .None}
+    return .Some(ByteSpan {offset,length:end-offset})
 }
 
-@derive(std.Json)
-priv struct MediaResponse { priv body: bool, priv status: u64, priv headers: Vec<Vec<str>> }
-
-priv fn delivery(args:Vec<str>) -> str {
-    if args.len()!=7 {return "invalid"}
-    let size=std.num.parse_u64(args[1]) ?? return "invalid"
-    let expected=requested_bytes(size,args[2])
-    if expected.status!=416 {
-        if args[3]=="" && args[4]=="" {expected=requested_bytes(size,"")}
-        else {
-            let start=std.num.parse_u64(args[3]) ?? return "invalid"
-            let length=std.num.parse_u64(args[4]) ?? return "invalid"
-            if start!=expected.offset || length!=expected.length {return "invalid"}
-        }
-    }
-    let body=args[5]!="head" && expected.status!=416
-    let mime=if args[6]=="" {"application/octet-stream"} else {args[6].clone()}
-    let headers: Vec<Vec<str>> = []
-    headers.push(["Cache-Control","private, no-store"])
-    headers.push(["X-Content-Type-Options","nosniff"])
-    headers.push(["Content-Security-Policy","default-src 'none'; sandbox"])
-    headers.push(["Accept-Ranges","bytes"])
-    headers.push(["Content-Type",mime])
-    headers.push(["Content-Length","${expected.length}"])
-    if expected.range!="" {headers.push(["Content-Range",expected.range.clone()])}
-    std.json.encode(MediaResponse {body,status:expected.status,headers})
+priv fn requested_bytes(size:u64,raw:str) -> ByteSpan {
+    let .Some(request)=byte_request(raw) else {return ByteSpan {offset:0,length:size}}
+    resolve_range(size,request) ?? ByteSpan {offset:0,length:0}
 }
 
-test "only explicit partial reads advertise a content range" {
-    let args: Vec<str> = std.json.decode(r#"["delivery","100","bytes=-20","80","20","range","video/mp4"]"#)?
-    let tail=requested_bytes(100,args[2])
-    let response:MediaResponse=std.json.decode(delivery(args))?
-    assert response.body && response.status==206 && response.headers[6][1]=="bytes 80-99/100"
-    args[4]="21"
-    assert delivery(args)=="invalid"
-    args[2]=""
-    assert delivery(args)=="invalid"
-    args[3]="0"
-    args[4]="100"
-    assert delivery(args).contains("\"status\":200") && !delivery(args).contains("Content-Range")
-    assert requested_bytes(100,"bytes=80-").range==tail.range
-    assert requested_bytes(100,"bytes=80-120").range==tail.range
-    assert requested_bytes(100,"bytes=100-").status==416
-    assert requested_bytes(100,"bytes=-0").status==416
-    assert requested_bytes(100,"bytes=0-9,15-20").status==200
+test "range parsing distinguishes unsupported syntax from unsatisfiable reads" {
+    for bad in ["bytes=0-9,15-20","bytes=20-10","bytes=-","bytes=+1-","bytes=18446744073709551616-"] {
+        assert byte_request(bad).is_none()
+    }
+    for outside in ["bytes=100-","bytes=-0"] {
+        assert byte_request(outside).is_some() && requested_bytes(100,outside).length==0
+    }
+    for header in ["bytes=-20","Bytes=80-","bytes=80-120","bytes=80-18446744073709551615"] {
+        let tail=requested_bytes(100,header)
+        assert tail.offset==80 && tail.length==20
+    }
 }

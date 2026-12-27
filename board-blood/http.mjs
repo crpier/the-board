@@ -1,7 +1,7 @@
 import { bindD1, r2Response } from "./platform/cloudflare.mjs";
 import boundary from "./server/boundary.json" with { type: "json" };
 
-const fail = (status) => new Response(null, { status });
+const respond = (response) => new Response(response.body, response);
 
 export function statement(db, board, action, values) {
   const raw = board("statement", action, values.q ?? "", values.tags ?? "", values.ai_tags ?? "");
@@ -19,58 +19,13 @@ function bind(db, { sql, slots, ...plan }, values) {
   return bindD1(db, { sql, slots }, bindings);
 }
 
-async function media(request, env, query, board, resource) {
-  let key;
-  const versions = new URL(request.url).searchParams.getAll("v");
-
-  try {
-    key = decodeURIComponent(resource.key);
-  } catch {
-    return fail(400);
-  }
-
-  const row = await query(resource.operation, { key, id: key }).first();
-
-  const requested = request.headers.get("Range") ?? "";
-
-  const read = board(
-    "media-read",
-    request.method,
-    Boolean(row),
-    resource.versioned,
-    versions.length === 1 ? versions[0] : "",
-    row?.revision ?? "",
-    requested,
-  );
-
-  if (read === "missing") return fail(404);
-  const range = read === "range" ? requested : "";
-
-  const object = await env.MEDIA.get(row.media_key, range ? { range: request.headers } : {});
-
-  if (!object) return fail(404);
-
-  return r2Response(object, () => {
-    const plan = board(
-      "storage-delivery",
-      object.size,
-      range,
-      object.range ? JSON.stringify(object.range) : "",
-      read,
-      object.httpMetadata?.contentType ?? "",
-    );
-
-    return plan === "invalid" ? { status: 502, body: false } : JSON.parse(plan);
-  });
-}
-
 export async function handle(request, env, board, user, context) {
   const { pathname, searchParams, origin } = new URL(request.url);
   const viewer = user?.viewer || "";
   const admin = user?.admin || 0;
 
-  const query = (action, data) =>
-    statement(env.DB, board, action, { ...data, viewer, now: Date.now() });
+  const first = ({ statement, bindings }) =>
+    bindD1(env.DB, statement, { ...bindings, viewer }).first();
 
   const route = board.plan(
     "http",
@@ -84,7 +39,8 @@ export async function handle(request, env, board, user, context) {
       app: URL.parse(env.APP_ORIGIN ?? "")?.origin ?? "",
       optimized: Boolean(env.OPTIMIZER),
       length: request.headers.get("Content-Length") ?? "",
-      versioned: searchParams.has("v"),
+      versions: searchParams.getAll("v"),
+      range: request.headers.get("Range") ?? "",
       scope: env.DRAFT_SCOPE,
       params: {
         q: searchParams.get("q") ?? "",
@@ -95,33 +51,47 @@ export async function handle(request, env, board, user, context) {
     }),
   );
 
-  if (!route.effect) return fail(route.status);
+  if (route.reply) return respond(route.reply.response);
 
-  if (route.effect === "media") return media(request, env, query, board, route.resource);
+  if (route.media) {
+    const { lookup, access } = route.media;
+    const row = await first(lookup);
+    const step = board.plan("media-read", JSON.stringify(access), JSON.stringify(row ?? null));
 
-  if (route.effect === "preview") {
-    const { id, target, headers } = route;
+    if (step.reply) return respond(step.reply.response);
 
-    if (route.head) return new Response(null, { headers });
+    const { key, read } = step.fetch;
+    const object = await env.MEDIA.get(key, read.partial ? { range: request.headers } : {});
 
-    const [row, html] = await Promise.all([
-      id ? query("unfurl", { id }).first() : null,
-      target === "shell" ? env.ASSETS.fetch(new URL("/", request.url).href) : null,
-    ]);
+    return r2Response(object ?? {}, () => {
+      const metadata = object && {
+        size: object.size,
+        range: object.range,
+        mime: object.httpMetadata?.contentType,
+      };
 
-    const meta = board("unfurl", JSON.stringify(route), JSON.stringify(row ?? null));
-
-    const body = html ? (await html.text()).replace("<title>The Board</title>", () => meta) : meta;
-
-    return new Response(body, { headers });
+      return board.plan("storage-delivery", JSON.stringify(read), JSON.stringify(metadata ?? null));
+    });
   }
 
-  if (route.effect === "read") {
-    const { status, headers, payload, params, group } = route;
+  if (route.preview) {
+    const { lookup, page, response } = route.preview;
 
-    if (payload.error) return Response.json(payload, { status, headers });
+    const [row, html] = await Promise.all([
+      lookup ? first(lookup) : null,
+      page.shell ? env.ASSETS.fetch(new URL(page.shell, request.url).href) : null,
+    ]);
 
-    const statements = route.statements.map((plan) =>
+    const meta = board("unfurl", JSON.stringify(page), JSON.stringify(row ?? null));
+    const body = html ? (await html.text()).replace("<title>The Board</title>", () => meta) : meta;
+
+    return new Response(body, response);
+  }
+
+  if (route.read) {
+    const { response, payload, params, group } = route.read;
+
+    const statements = route.read.statements.map((plan) =>
       bind(env.DB, plan, { ...params, viewer, now: Date.now() }),
     );
 
@@ -132,16 +102,16 @@ export async function handle(request, env, board, user, context) {
       ? board.plan("search-people", JSON.stringify(creators.results))
       : creators?.results;
 
-    return Response.json({ ...payload, rows: posts?.results ?? [], people }, { status, headers });
+    return Response.json({ ...payload, rows: posts?.results ?? [], people }, response);
   }
 
-  const { action, policy, plan } = route;
+  const { plan, invalid } = route.write;
   let form;
 
   try {
     form = await request.formData();
   } catch {
-    return fail(400);
+    return respond(invalid);
   }
 
   const fields = [];
@@ -157,7 +127,7 @@ export async function handle(request, env, board, user, context) {
     characters += key.length + value.length;
     fields.push(key, value);
 
-    if (fields.length > 2 * plan.fields || characters > plan.characters) return fail(400);
+    if (fields.length > 2 * plan.fields || characters > plan.characters) return respond(invalid);
   }
 
   const file = form.get("file");
@@ -165,9 +135,7 @@ export async function handle(request, env, board, user, context) {
   let command = board.plan(
     "prepare-write",
     JSON.stringify(plan),
-    action,
     viewer,
-    policy,
     files,
     file instanceof File,
     crypto.randomUUID(),

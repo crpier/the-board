@@ -1,0 +1,125 @@
+namespace board_blood
+
+@derive(std.Json,Copy)
+priv struct StorageRange {
+    priv offset:Option<u64>,
+    priv length:Option<u64>,
+    priv suffix:Option<u64>,
+}
+
+@derive(std.Json)
+priv struct StoredMedia {
+    priv size:u64,
+    priv range:Option<StorageRange>,
+    priv mime:str="",
+}
+
+// R2 may supply a suffix or omit either bound. An absent range is NOT
+// equivalent to an explicit partial read covering the entire object.
+priv fn returned_bytes(size:u64,bounds:StorageRange) -> ByteSpan {
+    if bounds.suffix is .Some(suffix) {
+        let length=std.num.min(suffix,size)
+        return ByteSpan {offset:size-length,length}
+    }
+    let offset=bounds.offset ?? 0
+    ByteSpan {offset,length:bounds.length ?? (size-std.num.min(offset,size))}
+}
+
+@derive(Copy)
+priv enum Representation {
+    whole,
+    partial(ByteSpan),
+    unsatisfiable,
+    mismatch,
+}
+
+priv fn representation(read:MediaRead,object:StoredMedia) -> Representation {
+    let size=object.size
+    let expected=ByteSpan {offset:0,length:size}
+    if read is .partial {header} {
+        let .Some(request)=byte_request(header) else {return .mismatch}
+        expected=resolve_range(size,request) ?? return .unsatisfiable
+    }
+    // A server that ignored Range must send 200, even for a valid request.
+    let .Some(bounds)=object.range else {return .whole}
+    let actual=returned_bytes(size,bounds)
+    if actual.offset!=expected.offset || actual.length!=expected.length {return .mismatch}
+    if read is .partial {..} {return .partial(actual)}
+    return .whole
+}
+
+// body transfers the stream to Response. For every other outcome (including
+// malformed storage metadata), the host still owns and cancels the stream.
+@derive(std.Json)
+priv struct MediaResponse {
+    priv status:u64,
+    priv body:bool=false,
+    priv headers:Map<str,str> = Map.new(),
+}
+
+priv fn delivery(read:MediaRead,object:StoredMedia) -> MediaResponse {
+    let size=object.size
+    let length=size
+    let reply=MediaResponse {status:200,body:!(read is .head)}
+    match representation(read,object) {
+        .mismatch=>return MediaResponse {status:502},
+        .whole=>(),
+        .unsatisfiable=>{
+            reply.status=416
+            reply.body=false
+            length=0
+            reply.headers.insert("Content-Range","bytes */$size")
+        },
+        .partial(span)=>{
+            reply.status=206
+            length=span.length
+            reply.headers.insert("Content-Range","bytes ${span.offset}-${span.offset+length-1}/$size")
+        },
+    }
+    let mime=if object.mime=="" {"application/octet-stream"} else {object.mime.clone()}
+    reply.headers.insert("Cache-Control","private, no-store")
+    reply.headers.insert("X-Content-Type-Options","nosniff")
+    reply.headers.insert("Content-Security-Policy","default-src 'none'; sandbox")
+    reply.headers.insert("Accept-Ranges","bytes")
+    reply.headers.insert("Content-Type",mime)
+    reply.headers.insert("Content-Length","$length")
+    reply
+}
+
+priv fn storage_delivery(args:Vec<str>) -> MediaResponse {
+    let read:MediaRead=std.json.decode(args[1]) ?? return MediaResponse {status:502}
+    let stored:Option<StoredMedia> = std.json.decode(args[2]) ?? return MediaResponse {status:502}
+    let .Some(object)=stored else {return MediaResponse {status:404}}
+    delivery(read,object)
+}
+
+test "a whole object is partial only with explicit matching storage bounds" {
+    let object:StoredMedia=std.json.decode(r#"{"size":20,"range":{"suffix":100}}"#)?
+    let partial=delivery(.partial {header:"bytes=-100"},object)
+    assert partial.body && partial.status==206 && partial.headers.get("Content-Range")?=="bytes 0-19/20"
+    let full=delivery(.full,object)
+    assert full.status==200 && full.body && !full.headers.contains("Content-Range")
+    assert delivery(.partial {header:"bytes=-10"},object).status==502
+    object.range=.None
+    assert delivery(.partial {header:"bytes=-10"},object).status==200
+    for raw in [r#"{"offset":10}"#,r#"{"suffix":10}"#] {
+        object.range=.Some(std.json.decode(raw)?)
+        assert delivery(.partial {header:"bytes=-10"},object).headers.get("Content-Range")?=="bytes 10-19/20"
+        assert delivery(.full,object).status==502
+    }
+}
+
+test "missing, malformed, HEAD and unsatisfiable reads do not transfer the stream" {
+    let args:Vec<str> = ["storage-delivery",std.json.encode(MediaRead.head),"null"]
+    assert storage_delivery(args).status==404
+    args[2]=r#"{"size":4,"range":{"offset":-1}}"#
+    let invalid=storage_delivery(args)
+    assert invalid.status==502 && !invalid.body
+    args[2]=r#"{"size":4}"#
+    let head=storage_delivery(args)
+    assert head.status==200 && !head.body && head.headers.get("Content-Length")?=="4"
+    let read:MediaRead=.partial {header:"bytes=4-"}
+    args[1]=std.json.encode(read)
+    let outside=storage_delivery(args)
+    assert outside.status==416 && !outside.body && outside.headers.get("Content-Range")?=="bytes */4"
+}

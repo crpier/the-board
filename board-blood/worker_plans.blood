@@ -34,49 +34,6 @@ test "one identity per creator, including those with no preview" {
     assert search_people(raw)?==r#"{"identities":[{"author":"a","name":"A","avatar":"one"},{"author":"b","name":"B","avatar":"two"}],"previews":[{"author":"a","name":"A","id":"1","created":12.5},{"author":"a","name":"A","id":"2"}]}"#
 }
 
-// R2 may answer a range with a suffix or omit either bound. Absent range
-// metadata is different from an explicit range covering the entire object.
-@derive(std.Json, Copy)
-priv struct StorageRange {
-    priv offset:Option<u64>,
-    priv length:Option<u64>,
-    priv suffix:Option<u64>,
-}
-
-priv fn storage_delivery(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let size=std.num.parse_u64(args[1]) ?? return "invalid"
-    let offset=""
-    let length=""
-    if args[3]!="" {
-        let bounds:StorageRange=std.json.decode(args[3]) ?? return "invalid"
-        if bounds.suffix is .Some(suffix) {
-            let count=std.num.min(suffix,size)
-            offset="${size-count}"
-            length="$count"
-        } else {
-            let start=bounds.offset ?? 0
-            offset="$start"
-            length="${bounds.length ?? (size-std.num.min(start,size))}"
-        }
-    }
-    let normalized:Vec<str> = ["delivery",args[1].clone(),args[2].clone(),offset,length,args[4].clone(),args[5].clone()]
-    delivery(normalized)
-}
-
-test "storage ranges distinguish ignored, suffix and open bounds" {
-    let args:Vec<str> = ["storage-delivery","20","bytes=-10",r#"{"suffix":10}"#,"range",""]
-    assert storage_delivery(args).contains("bytes 10-19/20")
-    args[3]=r#"{"offset":10}"#
-    assert storage_delivery(args).contains("bytes 10-19/20")
-    args[3]=""
-    assert storage_delivery(args).contains("\"status\":200")
-    args[3]=r#"{"suffix":100}"#
-    assert storage_delivery(args)=="invalid"
-    args[2]="bytes=-100"
-    assert storage_delivery(args).contains("bytes 0-19/20")
-}
-
 @derive(std.Json)
 priv struct PeerSample { priv id:str, priv revision:u64, priv fingerprint:str, priv kind:str }
 @derive(std.Json)
