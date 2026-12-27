@@ -1,3 +1,4 @@
+import { applyControls, focusTarget } from "../platform/dom.mjs";
 import { postForm, readScope, runEffects } from "../platform/effects.mjs";
 import { beginAccountWrite, prepareSettings, reviewLanding, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
@@ -864,10 +865,9 @@ function dismissUndo() {
 function offerUndo({ notice, duration, undo }, id) {
   dismissUndo();
   const owner = state.account;
-  const toast = document.createElement("div");
-  toast.id = "undo-notice";
-  toast.role = "status";
-  toast.innerHTML = notice;
+  const template = document.createElement("template");
+  template.innerHTML = notice;
+  const toast = template.content.firstElementChild;
   const [restoreButton, dismiss] = toast.querySelectorAll("button");
 
   function closeNotice() {
@@ -888,8 +888,8 @@ function offerUndo({ notice, duration, undo }, id) {
     }).onfinish = () => toast.remove();
   }
 
-  const countdown = document.createElement("i");
-  countdown.ariaHidden = "true";
+  const countdown = toast.querySelector("i");
+  const nodes = { action: restoreButton, message: toast.querySelector("span") };
 
   let clock, progress;
 
@@ -963,8 +963,7 @@ function offerUndo({ notice, duration, undo }, id) {
     clearTimeout(undoTimer);
     progress?.cancel();
     countdown.remove();
-    restoreButton.ariaDisabled = "true";
-    toast.querySelector("span").textContent = "Restoring…";
+    applyControls(nodes, board.plan("restore-feedback", "pending", ""));
     const { visit } = state;
 
     try {
@@ -989,8 +988,7 @@ function offerUndo({ notice, duration, undo }, id) {
       }
     } catch (error) {
       if (!toast.isConnected) return;
-      restoreButton.ariaDisabled = "false";
-      toast.querySelector("span").textContent = error.message;
+      applyControls(nodes, board.plan("restore-feedback", "failed", error.message));
       startDeadline();
     } finally {
       dispatch("written", "", "", visit);
@@ -1046,34 +1044,21 @@ async function mutate(action, id, fields) {
       const focused = form?.contains(document.activeElement);
       menu?.hidePopover();
       form?.remove();
-      const actions = card.querySelector(".post-actions");
-      const trigger = actions?.querySelector(".overflow");
-
-      if (trigger) {
-        note.tabIndex = -1;
-        trigger.before(note);
-        const commands = actions.querySelector(".commands");
-
-        if (!commands.querySelector("button, a")) {
-          commands.remove();
-          trigger.remove();
-
-          if (focused) note.focus({ preventScroll: true });
-          continue;
-        }
-      } else card.append(note);
-
-      const template = card.querySelector(".template-trigger");
-
-      if (template && !card.querySelector('[value="discard"]')) {
-        template.remove();
-        card.querySelector(".template-menu").remove();
-      }
-
-      if (focused)
-        (
-          card.querySelector(".overflow, .template-trigger") ?? card.querySelector(":scope > a")
-        )?.focus({ preventScroll: true });
+      const patch = board.plan(
+        "receipt-patch",
+        JSON.stringify({
+          post: card.hasAttribute("data-post"),
+          focused: Boolean(focused),
+          remaining: Boolean(
+            card.querySelector('.commands :is(button,a),.template-menu [value="discard"]'),
+          ),
+        }),
+      );
+      const trigger = patch.before && card.querySelector(patch.before);
+      if (trigger) trigger.before(note);
+      else card.append(note);
+      for (const selector of patch.remove) card.querySelector(selector)?.remove();
+      if (patch.focus) focusTarget(card.querySelector(patch.focus));
     }
 
     return;

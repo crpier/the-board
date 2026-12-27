@@ -424,11 +424,8 @@ priv fn completion(args:Vec<str>) -> str {
     }
     let undo=match action { "delete"=>"undo", "discard" | "report-discard"=>"restore", _=>"" }
     let reflow=action=="delete" || action=="undo" || action=="remove"
-    let notice=if effect=="reported" {
-        "<p role=\"status\" class=\"report-receipt\">$message</p>"
-    } else if undo=="" {""} else {
-        "<span>$message</span><button type=\"button\" value=\"restore\">Undo</button><button type=\"button\" aria-label=\"Dismiss\">×</button>"
-    }
+    let notice = if effect == "reported" {report_notice(message)}
+        else if undo != "" {undo_notice(message)} else {""}
     std.json.encode(Completion {effect,message:if retry {""} else {message},undo,reflow,notice,duration:8000})
 }
 

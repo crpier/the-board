@@ -114,6 +114,8 @@ pub fn browser(input:[u8]) -> str {
         "view" => render(args),
         "app" => application(args),
         "notice" => notice_clock(args),
+        "receipt-patch" => receipt_patch(args[1]),
+        "restore-feedback" => restore_feedback(args),
         "recovery-page" => recovery_page(args),
         "review-landing" => review_landing(args),
         "mutation-endpoints" => std.json.encode(mutation_endpoints()),

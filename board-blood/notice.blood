@@ -61,3 +61,103 @@ test "undo counts only active time and a failed restore gets a fresh window" {
         args[3]="${now+1000}"
     }
 }
+
+// A report replaces only the form that submitted it. Keep unrelated
+// moderation actions and don't remount an article that may be playing.
+@derive(std.Json)
+priv struct ReceiptSite {
+    priv post:bool,
+    priv focused:bool,
+    priv remaining:bool,
+}
+
+@derive(std.Json)
+priv struct ReceiptPatch {
+    priv before:str,
+    priv remove:Vec<str>,
+    priv focus:str,
+}
+
+priv fn report_patch(site:ReceiptSite) -> ReceiptPatch {
+    let patch = ReceiptPatch {before:"",remove:[],focus:""}
+    if site.post {
+        patch.before = ".overflow"
+        if !site.remaining {patch.remove = [".commands", ".overflow"]}
+        if site.focused {
+            patch.focus = if site.remaining {".overflow"} else {".report-receipt"}
+        }
+    } else {
+        if !site.remaining {patch.remove = [".template-trigger", ".template-menu"]}
+        if site.focused {
+            patch.focus = if site.remaining {".template-trigger"} else {":scope > a"}
+        }
+    }
+    patch
+}
+
+priv fn receipt_patch(raw:str) -> str {
+    let site:ReceiptSite = std.json.decode(raw) ?? return "invalid"
+    std.json.encode(report_patch(site))
+}
+
+priv fn report_notice(message:str) -> str {
+    let v = web.View.new<u32>()
+    v.p { v =>
+        v.role("status")
+        v.class("report-receipt")
+        v.attr("tabindex","-1")
+        v.text(message)
+    }
+    v.render_html(.Static)
+}
+
+priv fn undo_notice(message:str) -> str {
+    let v = web.View.new<u32>()
+    v.div { v =>
+        v.id("undo-notice")
+        v.role("status")
+        v.span { v => v.text(message) }
+        v.button { v =>
+            v.attr("type","button")
+            v.attr("value","restore")
+            v.text("Undo")
+        }
+        v.button { v =>
+            v.attr("type","button")
+            v.aria_label("Dismiss")
+            v.text("×")
+        }
+        v.el("i") { v => v.aria_hidden() }
+    }
+    v.render_html(.Static)
+}
+
+@derive(Copy,std.Json)
+priv enum RestoreNode { action, message }
+
+priv fn restore_feedback(args:Vec<str>) -> str {
+    if args.len() != 3 {return "invalid"}
+    let pending = args[1] == "pending"
+    let text = if pending {"Restoring…"} else {args[2].clone()}
+    let changes:Vec<blood_web.Control<RestoreNode>> = [
+        blood_web.Control {target:.action,ariaDisabled:.Some(pending)},
+        blood_web.Control {target:.message,text:.Some(text)},
+    ]
+    std.json.encode(changes)
+}
+
+test "report receipt leaves a useful focus target for every menu shape" {
+    let site = ReceiptSite {post:true,focused:true,remaining:false}
+    let ordinary = report_patch(site)
+    assert ordinary.focus == ".report-receipt" && ordinary.remove.contains(".overflow")
+    site.remaining = true
+    let moderator = report_patch(site)
+    assert moderator.focus == ".overflow" && moderator.remove.len() == 0
+    site.post = false
+    assert report_patch(site).focus == ".template-trigger"
+    site.remaining = false
+    let template = report_patch(site)
+    assert template.focus == ":scope > a" && template.remove.contains(".template-menu")
+    site.focused = false
+    assert report_patch(site).focus == ""
+}
