@@ -14,10 +14,7 @@ priv fn form_action(args:Vec<str>) -> str {
         "edit"=>"details",
         "crop-start"=>"crop",
         "next"=>if args[5]=="true" {"append"} else if args[4]=="create" {"cursor"} else {"ignore"},
-        "logout" | "rename" | "report" | "flag" | "correct" | "retry-optimization" |
-        "delete" | "remove" | "hide" | "discard" | "promote" | "demote" | "dismiss" |
-        "report-hide" | "report-remove" | "report-discard" | "reindex"=>"write",
-        _=>"ignore",
+        _=>if form_writes().contains(action) {"write"} else {"ignore"},
     }
 }
 

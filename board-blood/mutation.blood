@@ -33,3 +33,107 @@ test "writes preserve owner, receipt format and deadline ownership" {
     args[4] = "true"
     assert mutation(args) == ""
 }
+
+// Only the first set can be triggered by an ordinary HTML form. The other
+// endpoints are capabilities for the editors, transfer queue and Undo slot.
+priv fn form_writes() -> Vec<str> {
+    [
+        "logout", "rename", "report", "flag", "correct", "retry-optimization",
+        "delete", "remove", "hide", "discard", "promote", "demote", "dismiss",
+        "report-hide", "report-remove", "report-discard", "reindex",
+    ]
+}
+
+priv fn mutation_endpoints() -> Map<str,str> {
+    let paths:Map<str,str> = Map.new()
+    for action in form_writes() {
+        paths.insert(action.clone(), "/api/$action")
+    }
+    for action in ["publish", "template", "resume-meme", "resume-template",
+                   "crop-upload", "crop", "edit", "restore", "undo"] {
+        paths.insert(action.clone(), "/api/$action")
+    }
+    paths
+}
+
+test "transfer and editor endpoints are never ordinary write buttons" {
+    let paths = mutation_endpoints()
+    assert paths.len() == 26
+    for action in form_writes() {
+        assert paths.get(action)? == "/api/$action"
+        assert form_action(["form","false",action.clone(),"","feed","true"]) == "write"
+    }
+    for action in ["publish","crop-upload","restore","undo","../logout","constructor"] {
+        assert form_action(["form","false",action.clone(),"","feed","true"]) == "ignore"
+    }
+}
+
+// A write holds exactly one lock. Native disabling removes focus, so an
+// account action instead announces unavailability without moving focus.
+@derive(Copy,std.Json)
+priv enum SubmitLock { native, account, sending }
+
+@derive(std.Json)
+priv struct SubmitButton {
+    priv connected:bool,
+    priv disabled:bool,
+    priv unavailable:bool,
+    priv busy:bool,
+    priv account:bool,
+    priv label:str,
+    priv sending:str,
+    priv retry:str,
+}
+
+@derive(std.Json)
+priv struct SubmitLease {
+    priv lock:SubmitLock,
+    priv pending:Option<str> = .None,
+    priv original:Option<str> = .None,
+    priv failed:Option<str> = .None,
+}
+
+priv fn acquire_submit(button:SubmitButton) -> Option<SubmitLease> {
+    if !button.connected || button.disabled || button.unavailable || button.busy {
+        return .None
+    }
+    if button.sending != "" {
+        let failed = if button.retry == "" { button.label.clone() } else { button.retry.clone() }
+        return .Some(SubmitLease {
+            lock:.sending,
+            pending:.Some(button.sending.clone()),
+            original:.Some(button.label.clone()),
+            failed:.Some(failed),
+        })
+    }
+    .Some(SubmitLease {lock:if button.account { .account } else { .native }})
+}
+
+priv fn submit_lease(raw:str) -> str {
+    let button:SubmitButton = std.json.decode(raw) ?? return "null"
+    std.json.encode(acquire_submit(button))
+}
+
+test "submit lock rejects stale buttons and preserves distinct error and dismissal labels" {
+    let button = SubmitButton {
+        connected:true, disabled:false, unavailable:false, busy:false,
+        account:false, label:"Send", sending:"", retry:"Retry",
+    }
+    let .Some(ordinary) = acquire_submit(button) else {assert false;return}
+    assert ordinary.lock is .native
+    button.account = true
+    let .Some(account) = acquire_submit(button) else {assert false;return}
+    assert account.lock is .account
+    button.sending = "Sending…"
+    let .Some(lease) = acquire_submit(button) else {assert false;return}
+    assert lease.lock is .sending
+    assert (lease.original ?? "") == "Send" && (lease.failed ?? "") == "Retry"
+    button.retry = ""
+    let .Some(retry) = acquire_submit(button) else {assert false;return}
+    assert (retry.failed ?? "") == "Send"
+    button.busy = true
+    assert acquire_submit(button) is .None
+    button.busy = false
+    button.connected = false
+    assert acquire_submit(button) is .None
+}

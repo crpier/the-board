@@ -825,36 +825,7 @@ async function mountPage({
 }
 
 // Only these application operations can receive a multipart body.
-const mutations = Object.fromEntries(
-  [
-    "publish",
-    "template",
-    "resume-meme",
-    "resume-template",
-    "crop-upload",
-    "crop",
-    "edit",
-    "correct",
-    "promote",
-    "demote",
-    "remove",
-    "dismiss",
-    "report-hide",
-    "report-remove",
-    "report-discard",
-    "reindex",
-    "discard",
-    "restore",
-    "flag",
-    "hide",
-    "delete",
-    "undo",
-    "rename",
-    "report",
-    "retry-optimization",
-    "logout",
-  ].map((action) => [action, `/api/${action}`]),
-);
+const mutations = board.plan("mutation-endpoints", "");
 
 async function write(action, id, fields, { progress, signal, owner = state.account } = {}) {
   const plan = board.plan("mutation", action, id, owner, Boolean(progress));
@@ -1333,24 +1304,30 @@ async function submit(event) {
 }
 
 async function commitForm(form, button, action, effect) {
-  if (
-    !button.isConnected ||
-    button.disabled ||
-    button.ariaDisabled === "true" ||
-    button.ariaBusy === "true"
-  )
-    return;
-  const label = button.textContent;
-  const { sending, retry } = button.dataset;
+  const lease = board.plan(
+    "submit-lease",
+    JSON.stringify({
+      connected: button.isConnected,
+      disabled: button.disabled,
+      unavailable: button.ariaDisabled === "true",
+      busy: button.ariaBusy === "true",
+      account: form.hasAttribute("data-account-action"),
+      label: button.textContent,
+      sending: button.dataset.sending ?? "",
+      retry: button.dataset.retry ?? "",
+    }),
+  );
+
+  if (!lease) return;
   const finish = beginAccountWrite(button);
+  const output = form.querySelector("[data-write-error]");
 
-  if (sending) {
+  if (lease.lock === "sending") {
     button.ariaBusy = "true";
-    button.textContent = sending;
-    const previous = form.querySelector("[data-write-error]");
+    button.textContent = lease.pending;
 
-    if (previous) previous.hidden = true;
-  } else if (form.hasAttribute("data-account-action")) button.ariaDisabled = "true";
+    if (output) output.hidden = true;
+  } else if (lease.lock === "account") button.ariaDisabled = "true";
   else button.disabled = true;
   const { visit } = state;
   dispatch("write");
@@ -1407,19 +1384,16 @@ async function commitForm(form, button, action, effect) {
       }
     } else await mutate(action, button.dataset.id || "", new FormData(form));
   } catch (error) {
-    const output = form.querySelector("[data-write-error]");
-
     if (!output || !form.isConnected) throw error;
     output.hidden = false;
     output.textContent = error.message;
   } finally {
     dispatch("written", "", "", visit);
 
-    if (sending) {
+    if (lease.lock === "sending") {
       button.removeAttribute("aria-busy");
-      button.textContent =
-        retry && form.querySelector("[data-write-error]:not([hidden])") ? retry : label;
-    } else if (form.hasAttribute("data-account-action")) button.removeAttribute("aria-disabled");
+      button.textContent = output && !output.hidden ? lease.failed : lease.original;
+    } else if (lease.lock === "account") button.removeAttribute("aria-disabled");
     else button.disabled = false;
     finish?.();
   }
