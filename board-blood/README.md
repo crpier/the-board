@@ -199,6 +199,29 @@ Upload and creator transfers bind to the account that started them.
    phone-share cleanup and validates membership before sending. The host
    keeps the IndexedDB transaction and file handles local.
 
+### Asynchronous effects
+
+`web/effects.mjs` runs one named operation at a time from a local handler
+map. The first operation starts immediately so clipboard access can use the
+original gesture. The transition receives the previous plan, `ok` or `error`,
+and the native result. Only explicit snapshots cross into Blood. An empty
+`effect` finishes; aborting drops the result without running a successor.
+Handlers must also pass the signal to cancellable APIs and check it before
+any changes after an internal await. Cancellation does not undo a server write.
+
+1. `application.blood` and `lifecycle.blood` route page responses and select
+   fresh cursors. A background refresh checks visit, read generation, mounted
+   depth and activity after each batch, before replacing the feed. A late
+   completion cannot clear a newer visit's refresh lock or announce an error.
+2. Page reads and suggestion lookups each use their own replaceable read
+   scope. A changed caret or selection also invalidates a delayed lookup.
+3. `creator.blood` advances the publication plan one transfer or receipt
+   lookup at a time. A confirmed meme survives an independent template
+   failure. `inbox.blood` schedules bounded receipt checks; missed reads do
+   not resend an upload. Polling pauses while hidden and stops on detachment.
+4. `clipboard.blood` chooses image conversion, pixel or link writes and the
+   manual dialog. A change to the source suppresses fallback and feedback.
+
 ### Host responsibilities
 
 The document initializes one browser dispatcher in `web/runtime.mjs`.

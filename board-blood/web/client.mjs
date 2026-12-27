@@ -1487,33 +1487,45 @@ if ("serviceWorker" in navigator) {
   });
 }
 
+const refreshNotice = document.createTextNode("");
+
 async function refresh() {
   const { visit } = state;
   const mode = dispatch("refresh", activity());
 
   if (mode === "wait") return;
+  const { signal } = journey;
+
+  let version = state.generation;
+  let outcome = "ok";
 
   try {
-    if (mode === "content") await load([], true);
-    else {
-      const version = state.generation;
-      const response = await fetch("/api/viewer", { signal: readSignal(journey.signal) });
+    if (mode === "content") {
+      // Starting a content read allocates its generation synchronously.
+      const loading = load([], true);
+      version = state.generation;
+      await loading;
+    } else {
+      const response = await fetch("/api/viewer", { signal: readSignal(signal) });
 
       if (!response.ok) throw Error("Viewer unavailable");
       const { viewer, admin } = await response.json();
-
       const source = dispatch("viewer-response", version, activity(), visit);
 
-      if (source === "ignore") return;
-      reconcile(viewer, admin, source);
+      if (!signal.aborted && source !== "ignore") reconcile(viewer, admin, source);
     }
-
-    if (status.textContent === "Couldn’t refresh. Retrying…") status.replaceChildren();
   } catch {
-    if (state.visit === visit && !status.textContent)
-      status.textContent = "Couldn’t refresh. Retrying…";
+    outcome = "error";
   } finally {
-    dispatch("refreshed", "", "", visit);
+    const result = dispatch("refreshed", version, outcome, visit);
+
+    if (!signal.aborted && result !== "ignore") {
+      if (result === "clear") refreshNotice.remove();
+      else if (!status.textContent) {
+        refreshNotice.data = result;
+        status.append(refreshNotice);
+      }
+    }
   }
 }
 

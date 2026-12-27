@@ -106,7 +106,14 @@ priv fn application(args:Vec<str>) -> str {
                     "ignore"
                 } else {"secondary"}
             },
-            "refreshed"=>{state.checking=false},
+            "refreshed"=>{
+                // Release this visit's check, but never let a superseded read
+                // announce a failure or erase feedback from its replacement.
+                state.checking=false
+                effect=if args[4]!="${state.generation}" {"ignore"}
+                    else if args[5]=="error" {"Couldn’t refresh. Retrying…"}
+                    else {"clear"}
+            },
             _=>return "invalid",
         }
     }
@@ -159,4 +166,25 @@ test "late completions cannot unlock a later visit or a concurrent write" {
     }
     let state:Application=std.json.decode(args[2])?
     assert state.busy && state.writes==1 && !state.mounting
+}
+
+
+test "a superseded refresh releases only its own visit and cannot post feedback" {
+    let state=initial_application()
+    state.visit=2
+    state.generation=3
+    state.checking=true
+    let args:Vec<str> = ["app","refreshed",std.json.encode(state),"1","3","error"]
+    let prior:Transition=std.json.decode(application(args))?
+    assert prior.state.checking && prior.effect=="ignore"
+    args[3]="2"
+    args[4]="2"
+    let stale:Transition=std.json.decode(application(args))?
+    assert !stale.state.checking && stale.effect=="ignore"
+    args[4]="3"
+    let failed:Transition=std.json.decode(application(args))?
+    assert !failed.state.checking && failed.effect.contains("Retrying")
+    args[5]="ok"
+    let success:Transition=std.json.decode(application(args))?
+    assert success.effect=="clear"
 }
