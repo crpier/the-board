@@ -609,20 +609,6 @@ priv fn search_submission(raw:str) -> str {
     if terms.starts_with("[") {"submit"} else {terms}
 }
 
-priv fn suggestion_key(args:Vec<str>) -> str {
-    if args.len()!=4 {return "ignore"}
-    let count=std.num.parse_u64(args[3]) ?? 0
-    let current=std.num.parse_u64(args[2]) ?? count
-    if args[1]=="Escape" {return "close"}
-    if count==0 || count>100 {return "ignore"}
-    match args[1] {
-        "Tab" | "Enter"=>if current<count {"accept"} else {"ignore"},
-        "ArrowUp"=>if current==0 || current>=count {"${count-1}"} else {"${current-1}"},
-        "ArrowDown"=>if current>=count-1 {"0"} else {"${current+1}"},
-        _=>"ignore",
-    }
-}
-
 @derive(std.Json)
 priv struct TouchEvent {
     priv phase: str,
@@ -658,13 +644,7 @@ priv fn swipe_direction(x:i64,y:i64) -> str {
     if x<0 {"next"} else {"previous"}
 }
 
-test "unselected Tab remains native and diagonal gestures do not navigate" {
-    let args: Vec<str> = std.json.decode(r#"["suggestion-key","Tab","-1","3"]"#)?
-    assert suggestion_key(args)=="ignore"
-    args[1]="ArrowUp"
-    assert suggestion_key(args)=="2"
-    args[1]="ArrowDown"
-    assert suggestion_key(args)=="0"
+test "diagonal gestures do not navigate" {
     assert swipe_direction(-90,65)=="ignore"
     assert swipe_direction(-90,5)=="next"
 }

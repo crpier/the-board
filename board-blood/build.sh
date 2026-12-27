@@ -16,7 +16,7 @@ const offline = bridge(new WebAssembly.Module(readFileSync("offline/convert.wasm
 writeFileSync("server/boundary.json", JSON.stringify(offline("boundary", "")));
 JS
 cp web/* dist/
-cp platform/dom.mjs platform/effects.mjs platform/runtime.mjs dist/platform/
+cp platform/dom.mjs platform/effects.mjs platform/keyboard.mjs platform/runtime.mjs dist/platform/
 rm -f dist/controls.mjs dist/effects.mjs
 cp ../public/manifest.webmanifest ../public/pwa-*.png ../public/favicon.ico dist/
 for font in inter space-mono anton; do

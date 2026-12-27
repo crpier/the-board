@@ -884,6 +884,9 @@ try {
     await search.dispatchEvent("compositionend");
     await page.getByRole("option", { name: "type:image" }).waitFor();
     assert.equal(await search.getAttribute("aria-expanded"), "true");
+    await search.dispatchEvent("keydown", { key: "ArrowDown", isComposing: true });
+    await search.dispatchEvent("keydown", { key: "ArrowDown", ctrlKey: true });
+    assert.equal(await search.getAttribute("aria-activedescendant"), null);
     await search.press("ArrowDown");
     assert.equal(
       await search.getAttribute("aria-activedescendant"),
@@ -1270,7 +1273,7 @@ try {
           status: { value: 200 },
           responseText: { value: JSON.stringify({ id: `receipt-${posts}`, processing: false }) },
         });
-        this.getResponseHeader = () => "application/json";
+        this.getAllResponseHeaders = () => "Content-Type: application/json\r\n";
         this.onload();
       };
 
