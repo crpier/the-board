@@ -126,21 +126,25 @@ test "multipart files must be unique, named file and allowed by the operation" {
 @derive(std.Json)
 priv struct ReadPlan { priv q: str, priv secondary: str, priv id: str, priv cursor: str }
 
+@derive(std.Json)
+priv struct ReadParameters { priv q:str, priv format:str, priv cursor:str, priv id:str }
+
 priv fn read_plan(args:Vec<str>) -> str {
     if args.len()!=6 {return "invalid"}
-    std.json.encode(read_parameters(args[1],args[2],args[3],args[4],args[5]))
+    let input=ReadParameters {q:args[2].clone(),format:args[3].clone(),cursor:args[4].clone(),id:args[5].clone()}
+    std.json.encode(read_parameters(args[1],input))
 }
 
-priv fn read_parameters(action:str,term:str,format:str,cursor:str,id:str) -> ReadPlan {
-    let q=term.clone()
-    if action=="search" && format!="" {
+priv fn read_parameters(action:str,input:ReadParameters) -> ReadPlan {
+    let q=input.q.clone()
+    if action=="search" && input.format!="" {
         if q!="" {q.push(" ")}
-        q.push("type:${format}")
+        q.push("type:${input.format}")
     }
     let secondary=""
-    if action=="profile" && cursor=="" {secondary="profile-header"}
-    if action=="search" && cursor=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
-    ReadPlan {q,secondary,id:id.clone(),cursor:cursor.clone()}
+    if action=="profile" && input.cursor=="" {secondary="profile-header"}
+    if action=="search" && input.cursor=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
+    ReadPlan {q,secondary,id:input.id.clone(),cursor:input.cursor.clone()}
 }
 
 priv fn display_tags(raw:str) -> str {

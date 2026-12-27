@@ -85,10 +85,13 @@ export async function handle(request, env, board, user, context) {
       optimized: Boolean(env.OPTIMIZER),
       length: request.headers.get("Content-Length") ?? "",
       versioned: searchParams.has("v"),
-      q: searchParams.get("q") ?? "",
-      format: searchParams.get("type") ?? "",
-      cursor: searchParams.get("cursor") ?? "",
-      id: searchParams.get("id") ?? "",
+      scope: env.DRAFT_SCOPE,
+      params: {
+        q: searchParams.get("q") ?? "",
+        format: searchParams.get("type") ?? "",
+        cursor: searchParams.get("cursor") ?? "",
+        id: searchParams.get("id") ?? "",
+      },
     }),
   );
 
@@ -106,15 +109,7 @@ export async function handle(request, env, board, user, context) {
       target === "shell" ? env.ASSETS.fetch(new URL("/", request.url).href) : null,
     ]);
 
-    const meta = board(
-      "unfurl",
-      row?.title || "",
-      row?.kind || "",
-      route.origin,
-      id,
-      row?.revision ?? "",
-      target,
-    );
+    const meta = board("unfurl", JSON.stringify(route), JSON.stringify(row ?? null));
 
     const body = html ? (await html.text()).replace("<title>The Board</title>", () => meta) : meta;
 
@@ -122,9 +117,9 @@ export async function handle(request, env, board, user, context) {
   }
 
   if (route.effect === "read") {
-    const { status, headers, error, params, draft, group } = route;
+    const { status, headers, payload, params, group } = route;
 
-    if (error) return Response.json({ viewer, admin, error }, { status, headers });
+    if (payload.error) return Response.json(payload, { status, headers });
 
     const statements = route.statements.map((plan) =>
       bind(env.DB, plan, { ...params, viewer, now: Date.now() }),
@@ -137,16 +132,7 @@ export async function handle(request, env, board, user, context) {
       ? board.plan("search-people", JSON.stringify(creators.results))
       : creators?.results;
 
-    return Response.json(
-      {
-        viewer,
-        admin,
-        rows: posts?.results ?? [],
-        people,
-        draftScope: draft ? env.DRAFT_SCOPE : undefined,
-      },
-      { status, headers },
-    );
+    return Response.json({ ...payload, rows: posts?.results ?? [], people }, { status, headers });
   }
 
   const { action, policy, plan } = route;
@@ -188,20 +174,8 @@ export async function handle(request, env, board, user, context) {
     ...fields,
   );
 
-  function sql({ action, flow, operation, key, digest }) {
-    const { data, uuid, kind, mime } = flow;
-
-    return query(action, {
-      ...data,
-      uuid,
-      kind,
-      mime,
-      operation,
-      key,
-      digest,
-      submission: data.submission || null,
-    });
-  }
+  const sql = ({ statement, flow, bindings }) =>
+    bind(env.DB, statement, { ...flow.data, ...bindings, viewer, now: Date.now() });
 
   async function store({ flow: data }) {
     try {
@@ -251,8 +225,8 @@ export async function handle(request, env, board, user, context) {
       return [object ? await digestHex(object.body) : "", crypto.randomUUID()];
     },
     store,
-    delete: async ({ key }) => {
-      await env.MEDIA.delete(key);
+    delete: async ({ flow }) => {
+      await env.MEDIA.delete(flow.key);
 
       return ["ok"];
     },
@@ -265,11 +239,8 @@ export async function handle(request, env, board, user, context) {
 
   if (command.wake && env.OPTIMIZER && env.UPLOADS)
     context.waitUntil(env.UPLOADS.send(command.wake));
-  const { body, ...init } = command;
 
-  if (body !== null) init.headers.push(["Content-Type", "application/json"]);
-
-  return new Response(body, init);
+  return new Response(command.body, command);
 }
 
 async function digestHex(body) {

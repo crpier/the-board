@@ -21,7 +21,7 @@ pub fn server(input:[u8]) -> str {
     match args[0] {
         "http" => http_plan(args[1]),
         "still-policy" => std.json.encode(still_policy()),
-        "unfurl" => if args.len()==7 { unfurl(args) } else { "" },
+        "unfurl" => preview_meta(args),
         "query" => query(args[1]),
         "statement" => if args.len()==5 {statement_plan(args[1],args[2],if args[1]=="correct" {args[4].clone()} else {args[3].clone()})} else {""},
         "worker" => worker_route(args),

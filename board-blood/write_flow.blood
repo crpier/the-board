@@ -30,9 +30,20 @@ priv struct WriteCommand {
     priv flow:WriteFlow,
     priv effect:str,
     priv action:str="",
+    priv statement:Option<StatementPlan> = .None,
+    priv bindings:WriteBindings,
+}
+
+// Form fields never supply the key, media type, digest or generated IDs.
+@derive(std.Json)
+priv struct WriteBindings {
     priv operation:str,
     priv key:str,
     priv digest:Option<str>,
+    priv submission:Option<str>,
+    priv uuid:str,
+    priv kind:str,
+    priv mime:str,
 }
 
 @derive(std.Json)
@@ -48,21 +59,24 @@ priv fn write_failure(reason:str) -> str {
         return std.json.encode(WriteReply {status:std.num.parse_u64(reason) ?? 400})
     }
     let body="{\"error\":${std.json.encode(reason)}}"
-    std.json.encode(WriteReply {status:400,body:.Some(body)})
+    std.json.encode(WriteReply {status:400,body:.Some(body),headers:[["Content-Type","application/json"]]})
 }
 
 priv fn finish_write(flow:WriteFlow,state:str,id:str,wake:str) -> str {
     let result=transaction_result(state,id,flow.uuid)
     if !result.starts_with("{") {return write_failure(result)}
     std.json.encode(WriteReply {status:200,body:.Some(result),wake:wake.clone(),
-        headers:[["Cache-Control","private, no-store"]]})
+        headers:[["Cache-Control","private, no-store"],["Content-Type","application/json"]]})
 }
 
 priv fn write_command(flow:WriteFlow) -> str {
     if flow.index>=flow.tx.steps.len() {return write_failure("409")}
     let step=flow.tx.steps[flow.index]
-    let command=WriteCommand {flow:flow.clone(),effect:"first",operation:flow.plan.operation.clone(),
-        key:flow.key.clone(),digest:if flow.digest=="" {.None} else {.Some(flow.digest.clone())}}
+    let bindings=WriteBindings {operation:flow.plan.operation.clone(),key:flow.key.clone(),
+        uuid:flow.uuid.clone(),kind:flow.kind.clone(),mime:flow.mime.clone(),
+        submission:if flow.data.submission=="" {.None} else {.Some(flow.data.submission.clone())},
+        digest:if flow.digest=="" {.None} else {.Some(flow.digest.clone())}}
+    let command=WriteCommand {flow:flow.clone(),effect:"first",bindings}
     match step {
         .inspect=>command.effect="inspect",
         .hash=>command.effect="hash",
@@ -73,13 +87,13 @@ priv fn write_command(flow:WriteFlow) -> str {
             let .Some(ticket)=flow.ticket else {return "invalid"}
             command.effect="run"
             command.action="creator-missing"
-            command.key=ticket.key.clone() ?? return "invalid"
-            command.digest=.Some(ticket.digest.clone())
+            command.bindings.key=ticket.key.clone() ?? return "invalid"
+            command.bindings.digest=.Some(ticket.digest.clone())
         },
         .reserve=>command.action="limit-${flow.plan.quota}",
         .retry=>{
             command.action="retry"
-            command.operation=flow.plan.quota.clone()
+            command.bindings.operation=flow.plan.quota.clone()
         },
         .retire=>{
             command.effect="run"
@@ -92,6 +106,11 @@ priv fn write_command(flow:WriteFlow) -> str {
         },
         .delete=>command.effect="delete",
         .crop_receipt=>command.action="crop-receipt",
+    }
+    if command.action!="" {
+        let tags=if command.action=="correct" {flow.data.ai_tags.clone()} else {flow.data.tags.clone()}
+        command.statement=plan_statement(command.action,"",tags).ok()
+        if command.statement.is_none() {return "invalid"}
     }
     std.json.encode(command)
 }
@@ -121,7 +140,7 @@ priv fn prepare_write(args:Vec<str>) -> str {
 priv struct SubmissionReceipt { priv id:str, priv status:str, priv digest:Option<str> }
 @derive(std.Json)
 priv struct CropReceipt { priv state:str }
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct RetryWindow { priv retry:u64 }
 
 priv fn quota_reply(row:str,now:str) -> str {
@@ -129,7 +148,7 @@ priv fn quota_reply(row:str,now:str) -> str {
     let limit=throttle(retry.retry,std.num.parse_u64(now) ?? 0)
     let body="{\"error\":${std.json.encode(limit.error)}}"
     std.json.encode(WriteReply {status:429,body:.Some(body),
-        headers:[["Retry-After",limit.seconds],["Cache-Control","private, no-store"]]})
+        headers:[["Retry-After",limit.seconds],["Cache-Control","private, no-store"],["Content-Type","application/json"]]})
 }
 
 // Replace the current step rather than advancing when an effect needs more
@@ -266,7 +285,7 @@ test "a restore racing publication checks the winning receipt without waking a s
     let verify:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(lookup.flow),std.json.encode(ticket)]))?
     assert verify.effect=="verify"
     let detach:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(verify.flow),"","id"]))?
-    assert detach.action=="creator-missing" && detach.key=="old"
+    assert detach.action=="creator-missing" && detach.bindings.key=="old"
     let raced:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(detach.flow),"0"]))?
     assert raced.action=="receipt"
     let reply:WriteReply=std.json.decode(write_event(["write-event",std.json.encode(raced.flow),r#"{"id":"other","status":"processing","digest":null}"#]))?

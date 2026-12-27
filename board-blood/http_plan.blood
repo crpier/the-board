@@ -14,10 +14,8 @@ priv struct HttpRequest {
     priv optimized:bool,
     priv length:str,
     priv versioned:bool,
-    priv q:str,
-    priv format:str,
-    priv cursor:str,
-    priv id:str,
+    priv params:ReadParameters,
+    priv scope:Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -46,16 +44,27 @@ priv struct ApiRead {
     priv effect:str="read",
     priv status:u64=200,
     priv headers:Vec<Vec<str>>,
-    priv draft:bool,
-    priv error:str="",
+    priv payload:ReadPayload,
     priv params:ReadPlan,
     priv statements:Vec<StatementPlan> = [],
     priv group:bool=false,
 }
 
+@derive(std.Json)
+priv struct ReadPayload {
+    priv viewer:str,
+    priv admin:u64,
+    @std.Json(omit_empty)
+    priv draftScope:Option<str> = .None,
+    @std.Json(omit_empty)
+    priv error:str="",
+}
+
 priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> ApiRead {
-    let params=read_parameters(action,request.q,request.format,request.cursor,request.id)
-    let plan=ApiRead {headers:[["Cache-Control","private, no-store"]],draft:action=="upload",params:params.clone()}
+    let params=read_parameters(action,request.params)
+    let payload=ReadPayload {viewer:request.viewer.clone(),admin:request.admin}
+    if action=="upload" {payload.draftScope=request.scope.clone()}
+    let plan=ApiRead {headers:[["Cache-Control","private, no-store"]],payload,params:params.clone()}
     if !lookup {return plan}
     for key in [action.clone(),params.secondary.clone()] {
         if key=="" {continue}
@@ -63,7 +72,7 @@ priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> ApiRead {
             .Err(reason)=>{
                 plan.statements.clear()
                 plan.status=400
-                plan.error=reason
+                plan.payload.error=reason
                 return plan
             },
             .Ok(statement)=>plan.statements.push(statement),
@@ -92,15 +101,28 @@ priv fn http_plan(raw:str) -> str {
 
 test "HTTP plans gate writes and fully validate search before requesting D1" {
     let req=HttpRequest {method:"GET",path:"/api/search",viewer:"",admin:0,origin:"",app:"",legacy:"",
-        optimized:false,length:"",versioned:false,q:"blue",format:"",cursor:"",id:""}
+        optimized:false,length:"",versioned:false,params:ReadParameters {q:"blue",format:"",cursor:"",id:""}}
     let first:ApiRead=std.json.decode(http_plan(std.json.encode(req)))?
     assert first.group && first.statements.len()==2 && first.statements[1].action=="people"
-    req.q="bad:field"
+    req.params.q="bad:field"
     let bad:ApiRead=std.json.decode(http_plan(std.json.encode(req)))?
-    assert bad.status==400 && bad.statements.is_empty() && bad.error=="Unknown search field."
+    assert bad.status==400 && bad.statements.is_empty() && bad.payload.error=="Unknown search field."
     req.method="POST"
     req.path="/api/publish"
     assert http_plan(std.json.encode(req))=="{\"status\":401}"
     req.viewer="user"
     assert http_plan(std.json.encode(req))=="{\"status\":413}"
+}
+
+@derive(std.Json)
+priv struct PreviewPost { priv title:str, priv kind:str, priv revision:u64 }
+
+priv fn preview_meta(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let route:PreviewResponse=std.json.decode(args[1]) ?? return "invalid"
+    let row:Option<PreviewPost> = std.json.decode(args[2]) ?? return "invalid"
+    if row is .Some(post) {
+        return unfurl(["unfurl",post.title.clone(),post.kind.clone(),route.origin,route.id,"${post.revision}",route.target])
+    }
+    unfurl(["unfurl","","",route.origin,route.id,"",route.target])
 }
