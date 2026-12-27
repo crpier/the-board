@@ -134,7 +134,11 @@ feed-v1` asks for the first page as both rows and static Blood markup. This
 uses the same session, audience filter and D1 read as an ordinary feed request.
 The response remains `private, no-store`; never cache it in the shell or
 service worker. Do not mix markup and rows from different reads, including
-in test fixtures. Other routes, refreshes and pagination use rows alone.
+in test fixtures. Other routes, refreshes, history traversals and pagination
+use rows alone. Back and Forward avoid painting before position restoration.
+Focus and visibility changes before handoff revoke the opening response;
+activation then requests fresh data. An already focused search opens the
+palette even if nothing has been typed.
 
 The first image gets priority. Scrolling or activating the application
 releases the remaining images to native lazy loading. Search and ordinary
@@ -215,7 +219,10 @@ once per instance and releases the input buffer even if dispatch fails.
 The browser, creator, upload, server and converter targets import `env.web_reply`.
 `islands.wasm` has no imports and uses the upstream
 `bw_*` protocol described in the [islands guide](islands/README.md). `web_dispatch` takes a UTF-8
-input slice (at most 2 MiB). Blood lends the actual reply bytes to the host
+input slice. Scalar argument arrays are limited to 2 MiB. Worker opening,
+browser mount and append use direct JSON page objects (up to 6 MiB for a
+full page after escaping) rather than re-escaping a serialized row set.
+Blood lends the actual reply bytes to the host
 for the duration of a synchronous call. The bridge reads at most 16 MiB,
 refreshes its memory view on each callback and retains no Wasm pointers.
 An empty reply is an unknown operation, not a successful empty string.
@@ -719,7 +726,9 @@ the original title and audience. Retry skips accepted rows. Blood checks
 the raw successful response before releasing a file; an empty HTTP 204
 keeps the file available for retry.
 After a detailed upload succeeds, retrying failed IndexedDB cleanup only
-repeats the local write, preserving the link to the accepted post.
+repeats the local write, preserving the link to the accepted post. A newer
+revision in another window replaces retry with a confirmed reload; never
+clear that revision on behalf of the accepted post.
 File drag cues distinguish guest sign-in, phone handoffs and busy transfers.
 Guest drags request copy delivery for the sign-in notice without reading files.
 Blood builds ordered phone receipts and opaque redirect URLs inside the

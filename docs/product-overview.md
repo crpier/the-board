@@ -64,7 +64,10 @@ The product should let guests browse public content immediately, let authenticat
   A fresh visit to the unfiltered homepage can show the authorized feed before
   the full application downloads. Links and native search are usable immediately;
   unavailable actions are dimmed and inert. Activating those controls must not
-  reset the scroll position, clear a search in progress or fetch the feed again.
+  reset the scroll position, clear a search in progress or fetch the feed again
+  on an uninterrupted visit. A focus or visibility change during startup
+  invalidates the opening read so stale account controls cannot activate.
+  Back and Forward wait for restoration before presenting the feed.
 - When the unfiltered public feed has no posts, the homepage explicitly says
   that there is nothing to show yet rather than leaving the content area blank.
   An empty media-filtered feed instead names the unavailable media type, makes
@@ -523,7 +526,8 @@ The product should let guests browse public content immediately, let authenticat
   reload. R cannot reopen the form. Other permitted commands remain available.
 - A meme can be reported while it is ready and visible to the
   caller. Authenticated users can therefore interact with both Public and
-  Hidden memes; deleted and non-ready targets return the same not-found error.
+  Hidden memes; a report on a deleted or non-ready meme is rejected with
+  the same conflict response (HTTP 409) without creating a report.
 - A user can hold at most one open report per meme; a second report while the
   first is still open is rejected. They may report again once that report is
   resolved or dismissed.
@@ -548,7 +552,9 @@ The product should let guests browse public content immediately, let authenticat
   also remove saved drafts. The browser exit warning covers pending/failed saves,
   not already-saved drafts. Uploading blocks in-app route changes. A local cleanup
   failure after publishing must report publication success and offer local storage
-  retry, never retry publication automatically. This is not an exactly-once or
+  retry, never retry publication automatically. If a different window has
+  already saved a newer revision, preserve it and offer confirmed reload
+  instead of retrying stale cleanup. This is not an exactly-once or
   background upload queue. Discard also resets the file picker. After a successful
   upload, **View meme** links to the newly published meme's detail page, not the
   feed. This remains an explicit link, not automatic navigation, and stays available
