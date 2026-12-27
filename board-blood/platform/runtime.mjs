@@ -40,11 +40,11 @@ export function instantiate(module, imports = () => ({})) {
     }
   }
 
-  function call(...args) {
+  function dispatch(json, limit) {
     if (active) throw Error("Reentrant Blood dispatch");
-    const bytes = new TextEncoder().encode(JSON.stringify(args.map(scalar)));
+    const bytes = new TextEncoder().encode(json);
 
-    if (bytes.length > 2 * 1024 * 1024) throw Error("Blood input too large");
+    if (bytes.length > limit) throw Error("Blood input too large");
 
     active = true;
 
@@ -59,6 +59,16 @@ export function instantiate(module, imports = () => ({})) {
       reply = undefined;
     }
   }
+
+  const call = (...args) => dispatch(JSON.stringify(args.map(scalar)), 2 * 1024 * 1024);
+  // Only page records may exceed the scalar ABI limit. A 21-row read fits
+  // in 1 MiB before JSON escaping (including 40,096 index bytes per post);
+  // control characters can require six ASCII bytes per input byte.
+  call.page = (json) => {
+    if (!scalar(json).startsWith("{")) throw TypeError("Expected page record");
+
+    return dispatch(json, 6 * 1024 * 1024);
+  };
 
   call.plan = (...args) => JSON.parse(call(...args));
 

@@ -138,9 +138,7 @@ export async function handle(request, env, board, user, context) {
 
       const rows = posts?.results ?? [];
 
-      const view = opening
-        ? board("opening", viewer, payload.admin, JSON.stringify(rows))
-        : undefined;
+      const view = opening ? board.page(JSON.stringify({ ...payload, rows })) : undefined;
 
       return Response.json({ ...payload, rows, people, view }, response);
     },

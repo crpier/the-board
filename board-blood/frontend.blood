@@ -453,8 +453,8 @@ priv fn house_rules(mut v:web.View<u32>) {
     }
 }
 
-priv fn settings_page(mut v:web.View<u32>,viewer:str,data:str) {
-    let members:Vec<Profile> = std.json.decode(data) ?? []
+priv fn settings_page(mut v:web.View<u32>,viewer:str,data:std.json.Cursor) {
+    let members:Vec<Profile> = data.decode() ?? []
     v.section { v =>
         v.class("account-panel")
         account_title(mut v,"Settings")
@@ -489,7 +489,7 @@ priv fn report_row(mut v:web.View<u32>,r:Report) {
     let title=if r.title=="" {"Untitled post"} else {r.title.clone()}
     let source=if r.meme=="" {"/base/${r.template}"} else {post_media(r.meme,r.revision)}
     v.form { v =>
-        v.data("queue-key",r.id); v.class("review-report"); v.bool_attr("data-account-action",true); v.bool_attr("data-page-action",true)
+        v.data("queue-key",r.id); v.class("review-report"); v.bool_attr("data-account-action",true)
         v.input { v => v.type_attr("hidden"); v.name_attr("report"); v.attr("value",r.id) }
         v.el("a") { v =>
             v.aria("describedby","report-note-${r.id} reason-${r.id}"); v.data("account-return","report-${r.id}"); v.href(link)
@@ -529,7 +529,7 @@ priv fn member_row(mut v:web.View<u32>,user:Member,viewer:str) {
     let action=if user.admin==1 {"demote"} else {"promote"}
     let label=if user.admin==1 {"Remove admin"} else {"Make admin"}
     v.form { v =>
-        v.bool_attr("data-page-action",true); v.bool_attr("data-account-action",true); v.class("member$layout")
+        v.bool_attr("data-account-action",true); v.class("member$layout")
         v.data("confirm","$label: ${user.name}$marker · ID: ${user.id}")
         v.div { v =>
             v.strong { v => v.el("bdi") { v => v.text(user.name) }; v.text(marker) }
@@ -548,7 +548,7 @@ priv fn member_row(mut v:web.View<u32>,user:Member,viewer:str) {
 priv fn retry_index(mut v:web.View<u32>,post:Post) {
     let title=card_title(post)
     v.form { v =>
-        v.data("queue-key",post.id); v.class("review-retry"); v.bool_attr("data-account-action",true); v.bool_attr("data-page-action",true)
+        v.data("queue-key",post.id); v.class("review-retry"); v.bool_attr("data-account-action",true)
         v.strong { v => v.text("Indexing failed · $title") }
         v.button { v =>
             action_attrs(mut v,"reindex",post.id)
@@ -585,8 +585,8 @@ priv fn unavailable_upload(mut v:web.View<u32>) {
     v.a("/upload") { v => v.text("Back to uploads") }
 }
 
-priv fn progress_page(mut v:web.View<u32>,data:str) {
-    let queue:Vec<Progress> = std.json.decode(data) ?? []
+priv fn progress_page(mut v:web.View<u32>,data:std.json.Cursor) {
+    let queue:Vec<Progress> = data.decode() ?? []
     v.section { v =>
         v.class("upload-stage"); v.aria("live","polite")
         if queue.is_empty() {unavailable_upload(mut v)}
@@ -608,12 +608,12 @@ priv fn progress_page(mut v:web.View<u32>,data:str) {
     }
 }
 
-priv fn invalid_search(mut v:web.View<u32>,args:Vec<str>) {
-    let reason=if args.len()==7 && args[6]!="" {args[6].clone()} else {search_submission(args[5])}
+priv fn invalid_search(mut v:web.View<u32>,q:str,error:str) {
+    let reason=if error!="" {error.clone()} else {search_submission(q)}
     let message=match reason {"submit" | "empty"=>"Check your search and try again.",_=>reason.clone()}
     v.section { v =>
         v.class("search-state"); v.data("search-error",message)
-        if args[5].starts_with("type:") && !args[5].contains(" ") {
+        if q.starts_with("type:") && !q.contains(" ") {
             v.h1 { v => v.text("Choose a format") }
             v.p { v => format_choices(mut v,"") }
         } else {
@@ -632,15 +632,21 @@ priv fn invalid_search(mut v:web.View<u32>,args:Vec<str>) {
 
 // Render the same feed on either side of the network without linking the
 // editor, moderation and other route views into the Worker.
-priv fn opening_feed(args:Vec<str>) -> str {
-    if args.len()!=4 {return ""}
-    let viewer=args[1]
-    let admin=args[2]=="1"
+@derive(std.Json)
+priv struct OpeningFeed {
+    priv viewer:str,
+    priv admin:u64,
+    priv rows:Vec<Post>,
+}
+
+priv fn opening_feed(input:[u8]) -> str fails { std.json.Bad } {
+    let data:OpeningFeed=std.json.decode_bytes(input)?
+    let page=PageView {route:.feed,viewer:data.viewer.clone(),admin:data.admin,q:""}
     let v=web.View.new<u32>()
-    navbar(mut v,viewer,admin,"")
+    navbar(mut v,page.viewer,page.admin==1,"")
     v.main_el { v =>
         feed_arrows(mut v)
-        feed(mut v,["view","feed",viewer.clone(),args[2].clone(),args[3].clone(),""],"feed",viewer,admin)
+        latest(mut v,page,data.rows)
     }
     v.render_html(.Static)
 }
@@ -653,37 +659,85 @@ priv fn feed_arrows(mut v:web.View<u32>) {
     }
 }
 
+@derive(std.Json)
+priv struct PageView {
+    priv route:PageRoute,
+    priv viewer:str,
+    priv admin:u64,
+    priv q:str,
+    priv origin:str="",
+    priv append:bool=false,
+}
+
+// The route determines the row schema. Keep the array borrowed until the
+// selected renderer decodes it; never quote an entire JSON page as a string.
+priv fn page_record(input:[u8]) -> str fails { std.json.Bad } {
+    let record=std.json.Cursor.new(input)
+    let page:PageView=record.field("page")?.decode()?
+    if page.append && !stream_route(page.route) {return ""}
+    let people=if !page.append && (page.route==.search || page.route==.profile) {
+        record.field("people") ?? std.json.Cursor.new("[]")
+    } else {std.json.Cursor.new("[]")}
+    render_page(page,record.field("rows")?,people)
+}
+
 priv fn render(args:Vec<str>) -> str {
     if args.len()!=6 && args.len()!=7 {return ""}
     let route=args[1]
-    let viewer=args[2]
-    let is_admin=args[3]=="1"
-    let v=web.View.new<u32>()
-    navbar(mut v,viewer,is_admin,if route=="create" || route=="signin" {""} else {args[5].clone()})
-    v.main_el { v =>
-        if route=="feed" || route=="profile" || route=="search" || route=="alternates" || route=="meme" {
-            feed_arrows(mut v)
+    let extra=if args.len()==7 {args[6].clone()} else {""}
+    // Recovery screens are local transitions, not addressable page routes.
+    if route=="signin" || route=="invalid" {
+        let v=web.View.new<u32>()
+        navbar(mut v,args[2],args[3]=="1",if route=="signin" {""} else {args[5].clone()})
+        v.main_el { v =>
+            if route=="signin" {signin_page(mut v,args[5])}
+            else {invalid_search(mut v,args[5],extra)}
         }
-        if route=="progress" {progress_page(mut v,args[4])}
-        else if route=="signin" {signin_page(mut v,args[5])}
-        else if route=="about" {house_rules(mut v)}
-        else if route=="settings" {settings_page(mut v,viewer,args[4])}
-        else if route=="invalid" {invalid_search(mut v,args)}
-        else if route=="upload" {upload_page(mut v)}
-        else if route=="create" {creator(mut v,args[4],viewer,is_admin,args[5])}
-        else if route=="duplicates" && is_admin {comparison_queue(mut v,args[4],viewer)}
-        else if route=="users" {
-            let rows:Vec<Member> = std.json.decode(args[4]) ?? []
-            review_header(mut v,route,"Users","At least one account must remain an admin.")
-            for i in 0..bounded(rows.len(),20) {member_row(mut v,rows[i],viewer)}
-            if rows.len()>20 {next_page(mut v,"More users",rows[19].id,true)}
-        } else if route=="reports" {
-            let rows:Vec<Report> = std.json.decode(args[4]) ?? []
-            review_header(mut v,route,"Open reports",if rows.is_empty() {""} else {"Open a post or template to review it before taking action."})
-            if rows.is_empty() {review_empty(mut v,"No open reports.")}
-            for i in 0..bounded(rows.len(),20) {report_row(mut v,rows[i])}
-            if rows.len()>20 {next_page(mut v,"More reports",rows[19].id,true)}
-        } else {feed(mut v,args,route,viewer,is_admin)}
+        return v.render_html(.Static)
+    }
+    let selected:PageRoute=std.json.decode(std.json.encode(route)) ?? return ""
+    let page=PageView {route:selected,viewer:args[2].clone(),admin:if args[3]=="1" {1} else {0},
+        q:args[5].clone(),origin:if selected==.meme {extra.clone()} else {""}}
+    render_page(page,std.json.Cursor.new(args[4]),std.json.Cursor.new(extra))
+}
+
+priv fn render_page(page:PageView,data:std.json.Cursor,people:std.json.Cursor) -> str {
+    let route=page.route
+    let viewer=page.viewer
+    let is_admin=page.admin==1
+    let v=web.View.new<u32>()
+    if !page.append {navbar(mut v,viewer,is_admin,if route==.create {""} else {page.q.clone()})}
+    // Keep the main scope for link binding, but emit only the new entries
+    // and their continuation. The host can insert all children in order.
+    v.main_el { v =>
+        match route {
+            .progress => progress_page(mut v,data),
+            .about => house_rules(mut v),
+            .settings => settings_page(mut v,viewer,data),
+            .upload => upload_page(mut v),
+            .create => creator(mut v,data,viewer,is_admin,page.q),
+            .duplicates if is_admin => comparison_queue(mut v,data,viewer,page.append),
+            .users => {
+                let rows:Vec<Member> = data.decode() ?? []
+                if !page.append {review_header(mut v,"users","Users","At least one account must remain an admin.")}
+                for i in 0..bounded(rows.len(),20) {member_row(mut v,rows[i],viewer)}
+                if rows.len()>20 {next_page(mut v,"More users",rows[19].id,true)}
+            },
+            .reports => {
+                let rows:Vec<Report> = data.decode() ?? []
+                if !page.append {
+                    review_header(mut v,"reports","Open reports",if rows.is_empty() {""} else {"Open a post or template to review it before taking action."})
+                    if rows.is_empty() {review_empty(mut v,"No open reports.")}
+                }
+                for i in 0..bounded(rows.len(),20) {report_row(mut v,rows[i])}
+                if rows.len()>20 {next_page(mut v,"More reports",rows[19].id,true)}
+            },
+            .feed | .profile | .search | .alternates | .meme => {
+                if !page.append {feed_arrows(mut v)}
+                feed(mut v,page,data.decode() ?? [],people)
+            },
+            .safety | .failures | .duplicates | .random | .missing => feed(mut v,page,data.decode() ?? [],people),
+        }
     }
     v.render_html(.Static)
 }
@@ -728,17 +782,27 @@ priv fn empty_feed(mut v:web.View<u32>,profile:bool,guest:bool) {
     }
 }
 
-priv fn feed(mut v:web.View<u32>,args:Vec<str>,route:str,viewer:str,is_admin:bool) {
-    let rows:Vec<Post> = std.json.decode(args[4]) ?? []
-    let terms:Vec<Clause> = []
-    if route=="feed" {
+priv fn latest(mut v:web.View<u32>,page:PageView,rows:Vec<Post>) {
+    if !page.append {
         v.h1 { v => v.text("Latest memes") }
-        if rows.is_empty() {empty_feed(mut v,false,viewer=="")}
+        if rows.is_empty() {empty_feed(mut v,false,page.viewer=="")}
     }
-    if route=="meme" || (route=="profile" && args.len()==7) {
+    post_entries(mut v,page,rows,[])
+}
+
+priv fn feed(mut v:web.View<u32>,page:PageView,rows:Vec<Post>,people:std.json.Cursor) {
+    let route=page.route
+    if route==.feed {latest(mut v,page,rows); return}
+    let terms:Vec<Clause> = []
+    if page.append {
+        if route==.search {terms=std.json.decode(parse_search(page.q)) ?? []}
+        post_entries(mut v,page,rows,terms)
+        return
+    }
+    if route==.meme || route==.profile {
         let profiles:Vec<Profile> = []
-        if route=="profile" {
-            profiles=std.json.decode(args[6]) ?? []
+        if route==.profile {
+            profiles=people.decode() ?? []
             if profiles.is_empty() {
                 v.section { v =>
                     v.class("account-panel")
@@ -750,30 +814,37 @@ priv fn feed(mut v:web.View<u32>,args:Vec<str>,route:str,viewer:str,is_admin:boo
             }
         }
         v.a("/") { v => v.id("return"); v.text("Back to latest memes") }
-        for profile in profiles {profile_header(mut v,profile,viewer)}
+        for profile in profiles {profile_header(mut v,profile,page.viewer)}
     }
-    if route=="profile" {v.h2 { v => v.text("Posts "); v.span { v => v.id("post-count") } }}
-    if route=="safety" {review_header(mut v,route,"Safety flags",if rows.is_empty() {""} else {"A flag suggests review, not a violation."})}
-    if route=="failures" {review_header(mut v,route,"Indexing failures",if rows.is_empty() {""} else {"Retry indexing below each post to queue it again."})}
-    if route=="alternates" {v.h1 { v => v.text("Other posts with this media") }}
-    if route=="search" {
-        terms=search_results(mut v,args,viewer,is_admin,rows.len())
-    } else if route=="profile" && rows.is_empty() {empty_feed(mut v,true,viewer=="")}
-    else if rows.is_empty() && (route=="safety" || route=="failures") {
-        review_empty(mut v,if route=="safety" {"No safety flags."} else {"No indexing failures."})
-    } else if route!="feed" && rows.is_empty() {v.p { v => v.text("Nothing to show.") }}
+    if route==.profile {v.h2 { v => v.text("Posts "); v.span { v => v.id("post-count") } }}
+    if route==.safety {review_header(mut v,"safety","Safety flags",if rows.is_empty() {""} else {"A flag suggests review, not a violation."})}
+    if route==.failures {review_header(mut v,"failures","Indexing failures",if rows.is_empty() {""} else {"Retry indexing below each post to queue it again."})}
+    if route==.alternates {v.h1 { v => v.text("Other posts with this media") }}
+    if route==.search {
+        terms=search_results(mut v,page,people,rows.len())
+    } else if route==.profile && rows.is_empty() {empty_feed(mut v,true,page.viewer=="")}
+    else if rows.is_empty() && (route==.safety || route==.failures) {
+        review_empty(mut v,if route==.safety {"No safety flags."} else {"No indexing failures."})
+    } else if rows.is_empty() {v.p { v => v.text("Nothing to show.") }}
+    post_entries(mut v,page,rows,terms)
+}
+
+priv fn post_entries(mut v:web.View<u32>,page:PageView,rows:Vec<Post>,terms:Vec<Clause>) {
+    let route=page.route
+    let viewer=page.viewer
+    let is_admin=page.admin==1
     for i in 0..bounded(rows.len(),20) {
-        if route=="safety" && is_admin {
+        if route==.safety && is_admin {
             card(mut v,rows[i],viewer,true,.Safety,plain_context(""))
-        } else if route=="meme" && args.len()==7 {
-            card(mut v,rows[i],viewer,is_admin,.Detail,plain_context(args[6].clone()))
+        } else if route==.meme {
+            card(mut v,rows[i],viewer,is_admin,.Detail,plain_context(page.origin.clone()))
         } else {
-            let placement:CardPlacement=if route=="meme" {.Detail} else if route=="search" {.Group} else {.Overview}
+            let placement:CardPlacement=if route==.search {.Group} else {.Overview}
             card(mut v,rows[i],viewer,is_admin,placement,match_context(rows[i],terms))
         }
-        if route=="failures" {retry_index(mut v,rows[i])}
+        if route==.failures {retry_index(mut v,rows[i])}
     }
-    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id,route=="safety" || route=="failures")}
+    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id,route==.safety || route==.failures)}
 }
 
 priv fn people_section(mut v:web.View<u32>,people:Vec<Person>,matches:u64) {
@@ -800,20 +871,19 @@ priv fn people_section(mut v:web.View<u32>,people:Vec<Person>,matches:u64) {
     }
 }
 
-priv fn search_results(mut v:web.View<u32>,args:Vec<str>,viewer:str,is_admin:bool,count:u64) -> Vec<Clause> {
+priv fn search_results(mut v:web.View<u32>,page:PageView,people:std.json.Cursor,count:u64) -> Vec<Clause> {
     let text_search=false
     let parts=QueryParts {filters:[],refinements:[]}
-    let terms:Vec<Clause> = std.json.decode(parse_with_parts(args[5],false,mut parts)) ?? []
+    let terms:Vec<Clause> = std.json.decode(parse_with_parts(page.q,false,mut parts)) ?? []
     for term in terms {
         if term.field!="type" {text_search=true}
     }
-    let results=People {identities:[],previews:[]}
-    if args.len()==7 {results=std.json.decode(args[6]) ?? People {identities:[],previews:[]}}
+    let results:People=people.decode() ?? People {identities:[],previews:[]}
     let no_people=results.identities.is_empty()
     if count==0 && no_people {
-        v.raw_html(web.SafeHtml.raw_trusted(search_empty(args[5],terms,parts.filters)))
+        v.raw_html(web.SafeHtml.raw_trusted(search_empty(page.q,terms,parts.filters)))
     } else {
-        v.raw_html(web.SafeHtml.raw_trusted(search_heading(args[5],terms,parts,text_search && no_people)))
+        v.raw_html(web.SafeHtml.raw_trusted(search_heading(page.q,terms,parts,text_search && no_people)))
     }
     if !no_people {
         people_section(mut v,results.identities,if text_search {count} else {0})
@@ -822,7 +892,7 @@ priv fn search_results(mut v:web.View<u32>,args:Vec<str>,viewer:str,is_admin:boo
                 if term.field!="type" {continue}
                 v.p { v =>
                     v.class("no-previews"); v.text("No matching ${format_plural(term.value)}. ")
-                    v.a(with_query("/search","q",without_filters(args[5],parts.filters))) { v => v.text("Show all formats") }
+                    v.a(with_query("/search","q",without_filters(page.q,parts.filters))) { v => v.text("Show all formats") }
                 }
                 break
             }
@@ -830,7 +900,7 @@ priv fn search_results(mut v:web.View<u32>,args:Vec<str>,viewer:str,is_admin:boo
     }
     if !results.previews.is_empty() {
         v.h2 { v => v.class("search-group"); v.text("From matching creators") }
-        for post in results.previews {card(mut v,post,viewer,is_admin,.Group,plain_context(""))}
+        for post in results.previews {card(mut v,post,page.viewer,page.admin==1,.Group,plain_context(""))}
     }
     if !text_search && !terms.is_empty() && count>0 {
         v.h2 { v => v.class("search-group"); v.text("Latest ${format_plural(terms[0].value)}") }
@@ -847,11 +917,13 @@ priv fn search_results(mut v:web.View<u32>,args:Vec<str>,viewer:str,is_admin:boo
 @derive(std.Json)
 priv struct Comparison { priv id:str, priv previews:str, priv caption_match:u64 }
 
-priv fn comparison_queue(mut v:web.View<u32>,data:str,viewer:str) {
-    let rows: Vec<Comparison> = std.json.decode(data) ?? []
+priv fn comparison_queue(mut v:web.View<u32>,data:std.json.Cursor,viewer:str,append:bool) {
+    let rows: Vec<Comparison> = data.decode() ?? []
     let note=if rows.is_empty() {""} else {"Compare captions and audio before taking action. Suggestions never change visibility or group posts automatically."}
-    review_header(mut v,"duplicates","Duplicate suggestions",note)
-    if rows.is_empty() {review_empty(mut v,"No duplicate suggestions.")}
+    if !append {
+        review_header(mut v,"duplicates","Duplicate suggestions",note)
+        if rows.is_empty() {review_empty(mut v,"No duplicate suggestions.")}
+    }
     for i in 0..bounded(rows.len(),20) {
         let pair:Vec<Post> = std.json.decode(rows[i].previews) ?? []
         if pair.len()!=2 {continue}
@@ -966,8 +1038,8 @@ priv fn template_card(mut v:web.View<u32>,row:Template,can_delete:bool) {
     }
 }
 
-priv fn creator(mut v:web.View<u32>,data:str,viewer:str,is_admin:bool,q:str) {
-    let rows:Vec<Template> = std.json.decode(data) ?? []
+priv fn creator(mut v:web.View<u32>,data:std.json.Cursor,viewer:str,is_admin:bool,q:str) {
+    let rows:Vec<Template> = data.decode() ?? []
     v.h1 { v => v.text("Create meme") }
     composition_form(mut v)
     v.h2 { v =>
@@ -1029,4 +1101,14 @@ test "template report and delete submit independently" {
     assert html.contains(r#"<span>Use</span> <span title="&lt;sample&gt;">&lt;sample&gt;</span>"#)
     assert html.contains(r#"<summary>Report template</summary><form>"#)
     assert html.contains(r#"data-retry="Retry report">Submit report</button></form></details><form><button name="action" value="discard" data-id="a&amp;b">Delete template</button></form>"#)
+}
+
+test "page records distinguish initial headers from continuation entries" {
+    let profile=page_record(r#"{"page":{"route":"profile","viewer":"","admin":0,"q":""},"people":[{"id":"a","name":"Example","avatar":"","joined":0}],"rows":[]}"#)?
+    assert profile.contains("Example") && profile.contains("No posts to show")
+    let tail=page_record(r#"{"page":{"route":"profile","viewer":"","admin":0,"q":"","append":true},"rows":[]}"#)?
+    assert tail=="<main></main>"
+    let users=page_record(r#"{"page":{"route":"users","viewer":"a","admin":1,"q":"","append":true},"rows":[{"id":"b","name":"Sample","admin":0}]}"#)?
+    assert users.contains("Sample") && !users.contains("review-head")
+    assert page_record(r#"{"page":{"route":"meme","viewer":"","admin":0,"q":"","append":true},"rows":[]}"#)?==""
 }

@@ -306,27 +306,19 @@ function readSignal(signal) {
 
 function appendRows(rows, mounted) {
   const container = document.createElement("template");
-  container.innerHTML = board(
-    "view",
-    route,
-    state.account,
-    state.role,
-    JSON.stringify(rows),
-    q,
-    "[]",
+  container.innerHTML = board.page(
+    JSON.stringify({
+      page: { route, viewer: state.account, admin: state.role, q, append: true },
+      rows,
+    }),
   );
   const more = app.querySelector('[value="next"]').form;
-  const cards = container.content.querySelectorAll("main article");
-
-  const entries = container.content.querySelectorAll(
-    "main > :is(article,.comparison,[data-page-action])",
-  );
-
-  const next = container.content.querySelector('[value="next"]')?.form;
+  const entries = container.content.querySelector("main");
+  const cards = entries.querySelectorAll("article");
 
   if (mounted) attachNavigation(container.content, board);
   sizeCards(container.content);
-  more.replaceWith(...entries, ...(next ? [next] : []));
+  more.replaceWith(...entries.children);
   mounted?.append(cards);
   dispatch("append");
   tails.push(rows);
@@ -580,14 +572,12 @@ async function mountPage({
 
   const markup = activate
     ? null
-    : board(
-        "view",
-        route,
-        viewer,
-        admin,
-        JSON.stringify(rows),
-        q,
-        mount.transcript ? searchOrigin(board) : JSON.stringify(people),
+    : board.page(
+        JSON.stringify({
+          page: { route, viewer, admin, q, origin: mount.transcript ? searchOrigin(board) : "" },
+          people,
+          rows,
+        }),
       );
 
   if (paint.decode) {
