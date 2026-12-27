@@ -531,72 +531,71 @@ async function mountPage({
 }) {
   const { viewer, admin, rows, people = [] } = payload;
   const value = JSON.stringify(payload);
-  let refocus;
 
-  if (background) {
-    if (snapshot === value && JSON.stringify(tails) === JSON.stringify(refreshed)) return;
+  if (background && snapshot === value && JSON.stringify(tails) === JSON.stringify(refreshed))
+    return;
+  const stale = () => signal.aborted || version !== state.generation;
+  const { selection, random, reports } = page;
+  const queue = queues.get(selection?.key);
+
+  const mount = historyPlan("page-mount", {
+    route,
+    id,
+    viewer,
+    background,
+    first: rows[0]?.id ?? null,
+    published: published ?? null,
+    composing: Boolean(composition),
+    queued: Boolean(queue),
+    stream: discovery,
+    random,
+    reports,
+  });
+
+  let refocus, host;
+
+  if (mount.remember) {
     refocus = browsing?.rememberFocus();
-    position = rememberPosition(
-      board,
-      app,
-      state.pages,
-      document.activeElement.closest("article[data-post]"),
-    );
+    const card = document.activeElement.closest(mount.remember);
+    position = rememberPosition(board, app, state.pages, card);
     beginRestore();
   }
 
-  const mount = board.plan(
-    "page-mount",
-    JSON.stringify({
-      route,
-      id,
-      viewer,
-      first: rows[0]?.id ?? null,
-      published: published ?? null,
-      composing: Boolean(composition),
-      random: page.random,
-      reports: page.reports,
-    }),
-  );
-
-  // Resolve both assets before marking this visit loaded. A failed
-  // download then uses the same retry path as a failed page read.
-  let host;
-
   if (mount.asset) {
-    const { host: adapter, module } = await (assets ?? editorAssets(mount.asset, signal));
+    const editor = await (assets ?? editorAssets(mount.asset, signal));
 
-    if (signal.aborted || version !== state.generation) return;
-    editorModules.set(mount.asset, module);
-    await adapter.prepareFont?.(readSignal(signal));
-
-    if (signal.aborted || version !== state.generation) return;
-    host = adapter;
+    if (stale()) return;
+    host = editor.host;
+    editorModules.set(mount.asset, editor.module);
+    await host.prepareFont?.(readSignal(signal));
   }
 
-  const settings =
-    mount.editor === "settings"
-      ? await prepareSettings(rows[0]?.name ?? "", readSignal(signal))
-      : null;
+  const settings = mount.settings
+    ? await prepareSettings(rows[0]?.name ?? "", readSignal(signal))
+    : null;
 
-  if (signal.aborted || version !== state.generation) {
-    settings?.close();
+  const paint = historyPlan("mount-ready", {
+    state,
+    version,
+    viewer,
+    admin,
+    aborted: signal.aborted,
+    retrying: Boolean(status.querySelector("button[aria-busy=true]")),
+    receipt: Boolean(document.activeElement?.closest(".upload-stage")),
+    busy: app.hasAttribute("aria-busy"),
+    restoring: Boolean(position),
+  });
 
-    return;
-  }
-
+  if (!paint) return settings?.close();
   snapshot = value;
   clipboard.abort();
   clipboard = new AbortController();
   tails = [];
-  dispatch({ Render: { viewer, admin } });
+  state = paint.state;
 
   if (mount.redirect) return location.replace(mount.redirect);
-
   browsing?.release();
   closeSuggestions?.();
-  const retrying = status.querySelector("button[aria-busy=true]");
-  const followingReceipt = document.activeElement?.closest(".upload-stage");
 
   const markup = board(
     "view",
@@ -608,20 +607,17 @@ async function mountPage({
     mount.transcript ? searchOrigin(board) : JSON.stringify(people),
   );
 
-  if (retrying) {
+  if (paint.decode) {
     const template = document.createElement("template");
     template.innerHTML = markup;
-    const first = template.content.querySelector("article[data-kind=image] img");
+    const first = template.content.querySelector(paint.decode.target);
 
     if (first) {
       const image = new Image();
       image.src = first.src;
-      await Promise.race([
-        image.decode().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, mount.decode_ms)),
-      ]);
+      await confirmed(image.decode(), paint.decode.deadline).catch(() => {});
 
-      if (signal.aborted || version !== state.generation) return;
+      if (stale()) return;
       rememberSize(image);
     }
   }
@@ -630,79 +626,77 @@ async function mountPage({
 
   if (settings) showSettings(settings);
 
-  if (followingReceipt)
-    app.querySelector(".upload-stage :is(a,button)")?.focus({ preventScroll: true });
-
+  if (paint.focus) focusTarget(app.querySelector(paint.focus));
   sizeCards(app, mount.aspect ?? undefined);
 
-  if (app.hasAttribute("aria-busy") && !position) scrollTo(0, 0);
+  if (paint.reset) scrollTo(0, 0);
   const restoring = restore;
-  let restoreError;
-  let placeReader;
+  const place = position;
+  let placement, failure;
 
   for (const rows of refreshed) appendRows(rows);
 
-  if (position) {
+  if (place) {
     app.dataset.restoring = "";
+    const { anchor, pages: saved } = place;
+    const replay = AbortSignal.any([signal, restoring.signal]);
 
     try {
-      while (!restoring.signal.aborted) {
+      for (;;) {
         const more = app.querySelector('[value="next"]');
 
-        const cursor = historyPlan("replay-cursor", {
-          saved: position.pages,
+        const step = historyPlan("mount-replay", {
+          saved,
           loaded: state.pages,
-          anchor: position.anchor,
-          found: Boolean(cardAt(app, position.anchor)),
+          anchor,
+          found: Boolean(cardAt(app, anchor)),
           cursor: more?.dataset.id ?? null,
+          failed: Boolean(failure),
+          obsolete: stale(),
+          interrupted: restoring.signal.aborted,
         });
 
-        if (cursor === null) break;
+        if (!step) return;
+
+        placement = step.Place;
+
+        if (!step.Append) break;
 
         try {
-          if (!(await appendPage(cursor, AbortSignal.any([signal, restoring.signal])))) return;
+          if (!(await appendPage(step.Append.cursor, replay))) return;
         } catch (error) {
-          if (signal.aborted) return;
-
-          if (!restoring.signal.aborted) {
-            more.textContent = page.restoration.retry;
-            restoreError = error;
-          }
-
-          break;
+          failure = { error, button: more };
         }
       }
-
-      placeReader = position;
-
-      if (signal.aborted) return;
     } finally {
       if (restoring === restore) {
         delete app.dataset.restoring;
         position = null;
 
-        if (!placeReader) restoring.abort();
+        if (!placement) restoring.abort();
       }
     }
   }
 
-  if (restoreError) showError(restoreError);
-  else status.replaceChildren();
+  if (placement?.retry) {
+    failure.button.textContent = placement.retry;
+    showError(failure.error);
+  } else status.replaceChildren();
 
-  if (page.reports.length) {
+  if (mount.consume) {
     page.reports = [];
-    url.searchParams.delete("report");
+    url.searchParams.delete(mount.consume);
     history.replaceState(history.state, "", url);
   }
 
   attachNavigation(app, board);
   browsing = browse(app, board, route, routeBusy);
 
-  if (placeReader) {
-    restorePosition(app, placeReader, restoring.signal);
+  if (placement) {
+    restorePosition(app, place, restoring.signal);
 
     if (!restoring.signal.aborted) refocus?.();
-    setTimeout(() => restoring.abort(), page.restoration.correction);
+    setTimeout(() => restoring.abort(), placement.correction);
   }
 
   if (mount.report) {
@@ -716,64 +710,60 @@ async function mountPage({
       if (commands?.popover) commands.showPopover();
       report.open = true;
       report.querySelector("select").focus();
-    } else if (!card && discovery && app.querySelector('[value="next"]')) {
+    } else if (!card && mount.report.fallback && app.querySelector('[value="next"]'))
       status.innerHTML = mount.report.fallback;
-    }
   }
 
   closeSuggestions = attachSuggestions(app, board);
 
-  if (mount.suffix) app.querySelector("#return").after(mount.suffix);
+  const execute = bindCommands({
+    Random: ({ target, suffix }) => app.querySelector(target).after(suffix),
+    Warm: ({ id, random }) => void warmNext(board, id, random),
+    Poll({ target }) {
+      const poll = app.querySelector(target);
 
-  if (mount.warm) void warmNext(board, id, page.random);
+      if (!poll) return;
 
-  const poll = app.querySelector("[data-poll-ms]");
+      const timer = setInterval(() => {
+        if (poll.isConnected) void refresh();
+        else clearInterval(timer);
+      }, Number(poll.dataset.pollMs));
 
-  if (poll) {
-    const timer = setInterval(() => {
-      if (poll.isConnected) void refresh();
-      else clearInterval(timer);
-    }, Number(poll.dataset.pollMs));
+      journey.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+    },
+    Title({ target, fallback }) {
+      document.title = app.querySelector(target)?.textContent || fallback;
+    },
+    Resume({ target }) {
+      app.querySelector(target).replaceWith(composition);
+      void creator.loadTemplate();
+    },
+    Create({ target }) {
+      creator = host.setupCanvas(editorModules.get(mount.asset), board);
+      composition = app.querySelector(target);
+    },
+    Reattach({ target }) {
+      activeQueue = queue;
+      app.querySelector(target).replaceWith(queue.main);
+      void queue.resume(initial);
+    },
+    Upload({ action }) {
+      uploadEngine ??= bridge(editorModules.get(mount.asset));
+      activeQueue = host.uploads(
+        uploadEngine,
+        viewer,
+        selection,
+        (fields, progress) => write(action, "", fields, { progress, owner: viewer }),
+        initial,
+        payload.draftScope,
+      );
+      queues.set(selection.key, activeQueue);
+    },
+  });
 
-    journey.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
-  }
+  for (const command of mount.decorations) execute(command);
 
-  document.title = app.querySelector("h1")?.textContent || "The Board";
-
-  if (version !== state.generation) return;
-
-  if (mount.editor === "resume") {
-    app.querySelector("#creator").replaceWith(composition);
-    void creator.loadTemplate();
-  } else if (mount.editor === "create") {
-    creator = host.setupCanvas(editorModules.get(mount.asset), board);
-    composition = app.querySelector("#creator");
-  } else if (mount.editor === "upload") {
-    const { selection } = page;
-    const { key } = selection;
-
-    activeQueue = queues.get(key);
-
-    if (activeQueue) {
-      app.querySelector("main").replaceWith(activeQueue.main);
-      void activeQueue.resume(initial);
-
-      return;
-    }
-
-    uploadEngine ??= bridge(editorModules.get(mount.asset));
-
-    activeQueue = host.uploads(
-      uploadEngine,
-      viewer,
-      selection,
-      (fields, progress) => write("publish", "", fields, { progress, owner: viewer }),
-      initial,
-      payload.draftScope,
-    );
-
-    queues.set(key, activeQueue);
-  }
+  if (version === state.generation && mount.editor) execute(mount.editor);
 }
 
 // Only these application operations can receive a multipart body.

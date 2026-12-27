@@ -5,10 +5,8 @@ namespace board_blood
 priv struct Restoration {
     priv interrupt:Vec<str>,
     priv deadline:u64=10000,
-    priv correction:u64=3000,
     priv delay:u64=180,
     priv message:str="Restoring your place…",
-    priv retry:str="Retry loading posts",
 }
 
 priv fn restoration() -> Restoration {
@@ -46,18 +44,38 @@ priv struct ReplaySample {
     priv anchor:str,
     priv found:bool,
     priv cursor:Option<str>,
+    priv interrupted:bool = false,
+    priv obsolete:bool = false,
+    priv failed:bool = false,
+}
+
+// Obsolete reads cannot finalize a successor's DOM. User interruption only
+// cancels alignment: still attach navigation, without surfacing an error.
+@derive(std.Json)
+priv enum ReplayStep {
+    Interrupted
+    Append {cursor:str}
+    Place {correction:u64,retry:Option<str>}
 }
 
 // A new post can shift the anchor past the last mounted page. Never scan
 // the whole feed looking for a removed post. Even a visible anchor needs
 // the original depth restored so the reader can keep scrolling below it.
-priv fn replay_cursor(raw:str) -> str {
-    let s:ReplaySample=std.json.decode(raw) ?? return "null"
-    let deeper=s.loaded<s.saved
-    if deeper || (!s.found && s.anchor!="" && s.loaded-s.saved<3) {
-        return std.json.encode(s.cursor)
+priv fn replay_step(s:ReplaySample) -> Option<ReplayStep> {
+    if s.obsolete {return .None}
+    if s.interrupted {return .Some(.Interrupted)}
+    if !s.failed && s.cursor is .Some(cursor) {
+        if s.loaded < s.saved || (!s.found && s.anchor != "" && s.loaded - s.saved < 3) {
+            return .Some(.Append {cursor:cursor.clone()})
+        }
     }
-    "null"
+    let retry:Option<str> = if s.failed {.Some("Retry loading posts")} else {.None}
+    .Some(.Place {correction:3000,retry})
+}
+
+priv fn mount_replay(raw:str) -> str {
+    let sample:ReplaySample = std.json.decode(raw) ?? return "null"
+    std.json.encode(replay_step(sample))
 }
 
 @derive(Copy,std.Json)
@@ -77,17 +95,17 @@ priv fn reading_delta(raw:str) -> str {
 
 test "restoration bounds the search and stops immediately at the end of the stream" {
     let s=ReplaySample {saved:3,loaded:1,anchor:"p",found:true,cursor:.Some("next")}
-    assert replay_cursor(std.json.encode(s))==std.json.encode("next")
+    assert replay_step(s) is .Some(.Append {..})
     s.loaded=3
-    assert replay_cursor(std.json.encode(s))=="null"
+    assert replay_step(s) is .Some(.Place {..})
     s.found=false
     s.loaded=5
-    assert replay_cursor(std.json.encode(s))==std.json.encode("next")
+    assert replay_step(s) is .Some(.Append {..})
     s.loaded=6
-    assert replay_cursor(std.json.encode(s))=="null"
+    assert replay_step(s) is .Some(.Place {..})
     s.loaded=1
     s.cursor=.None
-    assert replay_cursor(std.json.encode(s))=="null"
+    assert replay_step(s) is .Some(.Place {..})
 }
 
 test "reading anchors exclude occluded and zero-height cards and retain one visible pixel" {
@@ -95,4 +113,13 @@ test "reading anchors exclude occluded and zero-height cards and retain one visi
     assert place.anchor=="post" && place.top==200.0 && place.pages==2 && place.y==130.5
     assert reading_delta(r#"{"height":200,"viewport":400,"saved":-500,"top":0}"#)=="199.0"
     assert reading_delta(r#"{"height":200,"viewport":400,"saved":800,"top":399.5}"#)=="0"
+}
+
+test "page replay distinguishes retry, reader interruption and supersession" {
+    let s = ReplaySample {saved:2,loaded:1,anchor:"post",found:false,cursor:.Some("next"),failed:true}
+    assert replay_step(s) is .Some(.Place {retry:.Some(_),..})
+    s.interrupted = true
+    assert replay_step(s) is .Some(.Interrupted)
+    s.obsolete = true
+    assert replay_step(s).is_none()
 }

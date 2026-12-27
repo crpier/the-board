@@ -19,28 +19,47 @@ priv struct MountSnapshot {
     priv composing:bool = false,
     priv random:bool = false,
     priv reports:Vec<str> = [],
+    priv background:bool = false,
+    priv stream:bool = false,
+    priv queued:bool = false,
 }
 
-@derive(Copy,std.Json)
-priv enum PageEditor { none, settings, create, resume, upload }
+// These commands execute only after navigation has been rebound. Resuming a
+// queue keeps the original DOM, outstanding files and transfer callbacks.
+@derive(std.Json)
+priv enum PageEditor {
+    Create {target:str}
+    Resume {target:str}
+    Upload {action:str}
+    Reattach {target:str}
+}
+
+@derive(std.Json)
+priv enum PageDecoration {
+    Random {target:str,suffix:str}
+    Warm {id:str,random:bool}
+    Poll {target:str}
+    Title {target:str,fallback:str}
+}
 
 @derive(std.Json)
 priv struct ReportIntent {
     priv card:str,
-    priv fallback:str,
+    priv fallback:Option<str>,
 }
 
 @derive(std.Json)
 priv struct MountPlan {
     priv asset:Option<EditorAsset>,
-    priv editor:PageEditor = .none,
+    priv editor:Option<PageEditor> = .None,
+    priv settings:bool = false,
+    priv remember:Option<str> = .None,
+    priv consume:Option<str> = .None,
+    priv report:Option<ReportIntent> = .None,
     priv redirect:str = "",
     priv aspect:Option<str> = .None,
     priv transcript:bool = false,
-    priv warm:bool = false,
-    priv suffix:str = "",
-    priv report:Option<ReportIntent> = .None,
-    priv decode_ms:u64 = 85,
+    priv decorations:Vec<PageDecoration> = [],
 }
 
 // A sign-in return can outlive the card that opened it. Only a single,
@@ -50,24 +69,40 @@ priv fn report_intent(s:MountSnapshot) -> Option<ReportIntent> {
     let target = if s.route == "meme" && s.reports[0] == "1" {s.id.clone()} else {s.reports[0].clone()}
     // The target enters a selector as well as a path segment.
     if target == "" || !valid_submission(target) {return .None}
-    let v = web.View.new<u32>()
-    v.a("/meme/$target?report=1") { v => v.text("Open post to report") }
-    .Some(ReportIntent {card:"article[data-post=\"$target\"]",fallback:v.render_html(.Static)})
+    let intent = ReportIntent {card:"article[data-post=\"$target\"]",fallback:.None}
+    if s.stream {
+        let v = web.View.new<u32>()
+        v.a("/meme/$target?report=1") { v => v.text("Open post to report") }
+        intent.fallback = .Some(v.render_html(.Static))
+    }
+    .Some(move intent)
 }
 
 priv fn plan_mount(s:MountSnapshot) -> MountPlan {
-    let plan = MountPlan {report:report_intent(s),asset:editor_asset(s.route,s.composing)}
+    let plan = MountPlan {asset:editor_asset(s.route,s.composing)}
+    if s.background {plan.remember = .Some("article[data-post]")}
+    if !s.reports.is_empty() {
+        plan.consume = .Some("report")
+        plan.report = report_intent(s)
+    }
     match s.route {
-        "settings" => {plan.editor = .settings},
-        "create" => {plan.editor = if s.composing {.resume} else {.create}},
-        "upload" => {plan.editor = .upload},
+        "settings" => {plan.settings = true},
+        "create" => {
+            plan.editor = if s.composing {.Some(.Resume {target:"#creator"})} else {.Some(.Create {target:"#creator"})}
+        },
+        "upload" => {
+            plan.editor = if s.queued {.Some(.Reattach {target:"main"})} else {.Some(.Upload {action:"publish"})}
+        },
+        "progress" => plan.decorations.push(.Poll {target:"[data-poll-ms]"}),
         "random" => {
             if s.first is .Some(id) {plan.redirect = random_destination(id)}
         },
         "meme" => {
             plan.transcript = true
-            plan.warm = s.first.is_some()
-            if plan.warm && s.random {plan.suffix = " · Random"}
+            if s.first.is_some() {
+                if s.random {plan.decorations.push(.Random {target:"#return",suffix:" · Random"})}
+                plan.decorations.push(.Warm {id:s.id.clone(),random:s.random})
+            }
             if s.published is .Some(layout) {
                 if layout.owner == s.viewer && layout.id == s.id && s.viewer != "" {
                     plan.aspect = .Some(layout.aspect.clone())
@@ -76,6 +111,7 @@ priv fn plan_mount(s:MountSnapshot) -> MountPlan {
         },
         _ => (),
     }
+    plan.decorations.push(.Title {target:"h1",fallback:"The Board"})
     plan
 }
 
@@ -84,14 +120,60 @@ priv fn page_mount(raw:str) -> str {
     std.json.encode(plan_mount(snapshot))
 }
 
+// Commit against the live tab, not the pre-download snapshot. Failed editor
+// preparation must still count as a failed first read and offer a retry.
+@derive(std.Json)
+priv struct PreparedPage {
+    priv state:Application,
+    priv version:u64,
+    priv viewer:str,
+    priv admin:u64,
+    priv aborted:bool,
+    priv retrying:bool,
+    priv receipt:bool,
+    priv busy:bool,
+    priv restoring:bool,
+}
+
+@derive(std.Json)
+priv struct RetryImage {
+    priv target:str = "article[data-kind=image] img",
+    priv deadline:u64 = 85,
+}
+
+@derive(std.Json)
+priv struct PagePaint {
+    priv state:Application,
+    priv decode:Option<RetryImage> = .None,
+    priv focus:Option<str> = .None,
+    priv reset:bool,
+}
+
+priv fn paint_page(p:PreparedPage) -> Option<PagePaint> {
+    if p.aborted || p.state.generation != p.version {return .None}
+    let next = transition(p.state.clone(),.Render {viewer:p.viewer.clone(),admin:p.admin})
+    let paint = PagePaint {state:next.state.clone(),reset:p.busy && !p.restoring}
+    if p.retrying {paint.decode = .Some(RetryImage {})}
+    if p.receipt {paint.focus = .Some(".upload-stage :is(a,button)")}
+    .Some(move paint)
+}
+
+priv fn mount_ready(raw:str) -> str {
+    let prepared:PreparedPage = std.json.decode(raw) ?? return "invalid"
+    std.json.encode(paint_page(prepared))
+}
+
 test "report returns reject ambiguous requests and unsafe targets" {
     let snapshot = MountSnapshot {route:"meme",id:"post",viewer:"user",reports:["1"]}
     let .Some(detail) = report_intent(snapshot) else {assert false;return}
     assert detail.card == "article[data-post=\"post\"]"
+    assert detail.fallback.is_none()
     snapshot.route = "feed"
+    snapshot.stream = true
     snapshot.reports = ["other"]
     let .Some(other) = report_intent(snapshot) else {assert false;return}
-    assert other.fallback.contains("/meme/other?report=1")
+    let .Some(link) = other.fallback else {assert false;return}
+    assert link.contains("/meme/other?report=1")
     snapshot.reports.push("second")
     assert report_intent(snapshot) is .None
     snapshot.reports = ["bad\"]"]
@@ -111,9 +193,44 @@ test "only the matching creator handoff may pre-size a detail view" {
     snapshot.route = "create"
     snapshot.composing = true
     let plan = plan_mount(snapshot)
-    assert plan.aspect.is_none() && plan.editor is .resume
+    assert plan.aspect.is_none() && plan.editor is .Some(.Resume {..})
     snapshot.route = "random"
     assert plan_mount(snapshot).redirect == "/meme/post?mode=random"
     snapshot.first = .None
     assert plan_mount(snapshot).redirect == ""
+}
+
+test "a prepared editor cannot mark a superseding navigation loaded" {
+    let p = PreparedPage {state:initial_application(),version:0,viewer:"owner",admin:1,
+        aborted:false,retrying:true,receipt:true,busy:true,restoring:true}
+    let .Some(paint) = paint_page(p) else {assert false;return}
+    assert paint.state.loaded && paint.state.account == "owner" && paint.state.role == 1
+    assert paint.decode.is_some() && paint.focus.is_some() && !paint.reset
+    p.restoring = false
+    p.retrying = false
+    p.receipt = false
+    let .Some(fresh) = paint_page(p) else {assert false;return}
+    assert fresh.reset && fresh.decode.is_none() && fresh.focus.is_none()
+    p.aborted = true
+    assert paint_page(p).is_none()
+    p.aborted = false
+    p.state.generation += 1
+    assert paint_page(p).is_none()
+}
+
+test "mount commands reuse a queue only for the selected upload" {
+    let s = MountSnapshot {route:"upload",id:"",viewer:"owner"}
+    assert plan_mount(s).editor is .Some(.Upload {action:"publish"})
+    s.queued = true
+    assert plan_mount(s).editor is .Some(.Reattach {target:"main"})
+    s.route = "progress"
+    let receipt = plan_mount(s)
+    assert receipt.editor.is_none() && receipt.decorations[0] is .Poll {..}
+    s.route = "meme"
+    s.random = true
+    s.first = .Some("post")
+    let detail = plan_mount(s)
+    assert detail.decorations[0] is .Random {..}
+    assert detail.decorations[1] is .Warm {random:true,..}
+    assert detail.decorations[2] is .Title {..}
 }

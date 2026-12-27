@@ -80,7 +80,7 @@ test "a speculative editor download does not authorize composition reuse" {
     let start:ReadStart=std.json.decode(start_page(args))?
     assert start.asset is .None && start.ticket.generation==1 && start.request.path=="/api/create?id=&q=&cursor="
     let fresh=plan_mount(MountSnapshot {route:"create",id:"",viewer:"new"})
-    assert fresh.asset is .Some(.canvas) && fresh.editor is .create
+    assert fresh.asset is .Some(.canvas) && fresh.editor is .Some(.Create {..})
     assert editor_asset("upload",true) is .Some(.uploads)
     assert editor_asset("feed",false) is .None
 }
