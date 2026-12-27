@@ -51,7 +51,7 @@ priv struct DetailUpdate {
     priv effect:Option<DetailCommand> = .None,
     priv focus:Option<DetailNode> = .None,
     priv values:Option<Details> = .None,
-    priv invalid:Option<bool> = .None,
+    priv invalid:Option<DetailField> = .None,
     priv status:str="",
     priv exit:DetailExit = .leave,
     priv freeze:bool=false,
@@ -334,13 +334,31 @@ test "tag composition postpones diagnostics without allowing an invalid save" {
     let state=DetailSession {phase:.edit}
     let input=DetailInput {event:.typing,local:Details {title:"new",tags:"\"unfinished"},composing:true}
     let typing=detail_step(state,input)
-    assert typing.clearTimer && typing.timer.is_none() && typing.invalid==.Some(false)
+    assert typing.clearTimer && typing.timer.is_none() && typing.invalid==.Some(.none)
     input.composing=false
     let .Some(timer)=detail_step(state,input).timer else {assert false;return}
     assert timer.event==.edit && timer.delay==800
     input.event=.blur
     let blurred=detail_step(state,input)
-    assert blurred.clearTimer && blurred.invalid==.Some(true)
+    assert blurred.clearTimer && blurred.invalid==.Some(.tags)
     input.event=.submit
     assert detail_step(state,input).effect.is_none()
+}
+
+test "detail limits block Enter and survive changing focus until the draft fits" {
+    let state=DetailSession {phase:.edit}
+    let input=DetailInput {event:.blur,local:Details {title:"",tags:"forest"}}
+    for i in 0..75 {input.local.title.push("🌲")}
+    input.local.title.push(" x")
+    let blurred=detail_step(state,input)
+    assert blurred.invalid==.Some(.title)
+    input.event=.submit
+    assert detail_step(state,input).effect.is_none()
+    input.local.title=input.local.title[0..300].clone()
+    for i in 0..200 {input.local.tags.push(", forest")}
+    assert detail_step(state,input).effect is .Some(.Write {..})
+    for i in 0..250 {input.local.tags.push("🌲")}
+    assert detail_step(state,input).effect.is_none()
+    input.event=.edit
+    assert detail_step(state,input).invalid==.Some(.tags)
 }

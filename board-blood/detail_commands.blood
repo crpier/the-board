@@ -24,17 +24,20 @@ priv fn detail_commands(previous:DetailSession,move update:DetailUpdate,move car
     let session=std.mem.replace(mut update.session,DetailSession {})
     let changes=std.mem.take(mut update.controls)
     let frozen=previous.phase==.uncertain || previous.phase==.retrying
-    if update.values.is_some() || frozen!=update.freeze {
+    if update.values.is_some() || frozen!=update.freeze || update.invalid.is_some() {
         let title=blood_web.Control<DetailNode> {target:.title,readOnly:.Some(update.freeze)}
-        let tags=blood_web.Control<DetailNode> {target:.tags,readOnly:.Some(update.freeze),ariaInvalid:update.invalid}
+        let tags=blood_web.Control<DetailNode> {target:.tags,readOnly:.Some(update.freeze)}
         if update.values is .Some(values) {
             title.value=.Some(values.title.clone())
             tags.value=.Some(values.tags.clone())
         }
+        if update.invalid is .Some(field) {
+            title.ariaInvalid=.Some(field==.title)
+            tags.ariaInvalid=.Some(field==.tags)
+        }
         changes.push(title)
         changes.push(tags)
-    } else if update.invalid.is_some() {
-        changes.push(blood_web.Control {target:.tags,ariaInvalid:update.invalid})
+
     }
     if previous.confirming!=session.confirming {
         changes.push(blood_web.Control {target:.form,inert:.Some(session.confirming)})

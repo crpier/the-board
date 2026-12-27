@@ -277,7 +277,7 @@ priv fn edit_dialog() -> str {
                 v.text("\n        ")
                 v.label { v =>
                     v.text("Title")
-                    v.input { v => v.name_attr("title"); v.data("detail","title"); v.placeholder("Add a title") }
+                    v.input { v => v.name_attr("title"); v.data("detail","title"); v.aria("describedby","details-note"); v.placeholder("Add a title") }
                 }
                 v.text("\n        ")
                 v.label { v =>
@@ -348,7 +348,7 @@ priv fn DetailField.label(field:DetailField) -> str {
 }
 
 priv struct DetailPlan {
-    priv values: Details, priv field: DetailField, priv exit: DetailExit, priv save: bool, priv invalid: bool, priv message: str,
+    priv values: Details, priv field: DetailField, priv exit: DetailExit, priv save: bool, priv invalid: DetailField, priv message: str,
 }
 
 // Compare all three versions. Only divergent edits to the same field need a
@@ -356,11 +356,11 @@ priv struct DetailPlan {
 priv fn detail_plan(original:Details, local:Details, latest:Details, action:DetailAction) -> DetailPlan {
     let resolving=action==.conflict || action==.latest || action==.mine
     let title=local.title.trim()
-    let tags=canonical_tags(local.tags)
-    let original_tags=canonical_tags(original.tags)
     let draft=local.clone()
     let field:DetailField = .none
     if resolving {
+        let tags=canonical_tags(local.tags)
+        let original_tags=canonical_tags(original.tags)
         let saved_tags=canonical_tags(latest.tags)
         if title==original.title || title==latest.title {draft.title=latest.title.clone()}
         else if original.title!=latest.title {field=.title}
@@ -373,14 +373,26 @@ priv fn detail_plan(original:Details, local:Details, latest:Details, action:Deta
     }
     let pending=action==.conflict && field!=.none
     let base=if resolving && !pending {latest} else {original}
-    let invalid=tags=="invalid"
-    let changed=draft.title.trim()!=base.title || canonical_tags(draft.tags)!=canonical_tags(base.tags)
+    // Match the server's byte limits after trimming and serializing unique tags.
+    let changed=draft.title.trim()!=base.title
+    let validation:MemeValidation=if parse_upload_tags(draft.tags) is .Some(values) {
+        changed=changed || std.json.encode(values)!=canonical_tags(base.tags)
+        metadata_limits(draft.title.trim(),csv_tags(values))
+    } else {.Quoting}
+    let blocked=!(validation is .Valid)
+    let invalid:DetailField=match validation {
+        .TitleLength=>.title,
+        .Quoting | .TagLength if action!=.typing=>.tags,
+        _=>.none,
+    }
     let message=if pending {"Choose which ${field.label()} to use. Review before saving."}
-        else if invalid && action!=.typing {"Add a closing quote to finish the tag."}
+        else if invalid==.title {"Title is too long. ${title_hint(draft.title.trim())}"}
+        else if invalid==.tags && validation is .Quoting {"Close each quoted tag and separate tags with commas."}
+        else if invalid==.tags {validation_message(validation)}
         else if resolving && changed {"Your edits are ready to review."}
         else if resolving {"Latest details loaded."}
         else {r#"Quote tags that include commas: "red, blue"."#}
-    DetailPlan {values:draft,field,invalid:invalid && action!=.typing,exit:if invalid || changed {.confirm} else {.leave},save:changed && !invalid && !pending,message}
+    DetailPlan {values:draft,field,invalid,exit:if blocked || changed {.confirm} else {.leave},save:changed && !blocked && !pending,message}
 }
 
 test "accepting a conflicting title keeps local tags and vice versa" {
@@ -427,7 +439,7 @@ priv fn detail_view(original:Details, local:Details, latest:Details, action:Deta
     if resolving && field==.none {base=latest.clone();next=.edit}
     let saved=match field {.title=>draft_label(latest.title),.tags=>draft_label(latest.tags),_=>""}
     let mine=match field {.title=>draft_label(plan.values.title),.tags=>draft_label(plan.values.tags),_=>""}
-    let status=if plan.invalid {"error"} else {match next {.conflict=>"conflict",.review=>"review",_=>"edit"}}
+    let status=if plan.invalid!=.none {"error"} else {match next {.conflict=>"conflict",.review=>"review",_=>"edit"}}
     DetailView {plan,base,phase:next,status,saved,local:mine,heading:"The saved ${field.label()} changed",
         accept:"Use latest ${field.label()}",keep:"Keep my ${field.label()}"}
 }
@@ -1145,6 +1157,6 @@ test "unfinished quoted tags guard Save without interrupting typing" {
     let draft=Details {title:"",tags:"\"clay"}
     let typing=detail_plan(base,draft,base,.typing)
     let paused=detail_plan(base,draft,base,.edit)
-    assert !typing.save && !typing.invalid && typing.exit==.confirm
-    assert paused.invalid && !paused.save
+    assert !typing.save && typing.invalid==.none && typing.exit==.confirm
+    assert paused.invalid==.tags && !paused.save
 }
