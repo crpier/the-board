@@ -74,7 +74,6 @@ priv struct UndoPlan {
     priv focus:UndoFocus = .none,
     priv targets:Vec<str> = [],
     priv prevent:bool = false,
-    priv restore:bool = false,
 }
 
 priv fn UndoPlan.feedback(mut plan:UndoPlan,pending:bool,message:str) {
@@ -155,7 +154,7 @@ priv fn undo_step(slot:UndoSlot,event:UndoEvent,site:UndoSite) -> UndoPlan {
             plan.prevent = key == "Enter" && (repeat || composing)
             if key == " " && !composing {plan.slot.focused = true}
         },
-        .Restore => {plan.restore = slot.phase != .restoring},
+        .Restore => (),
         .Pending => {
             plan.slot.phase = .restoring
             plan.timer = .remove
@@ -175,18 +174,6 @@ priv fn undo_step(slot:UndoSlot,event:UndoEvent,site:UndoSite) -> UndoPlan {
     plan
 }
 
-@derive(std.Json)
-priv struct UndoInput {
-    priv event:UndoEvent,
-    priv slot:UndoSlot = UndoSlot {duration:0,remaining:0},
-    priv site:UndoSite,
-}
-
-priv fn undo_update(raw:str) -> str {
-    let input:UndoInput = std.json.decode(raw) ?? return "invalid"
-    std.json.encode(undo_step(input.slot,input.event,input.site))
-}
-
 test "undo counts only unattended time across overlapping pointer and keyboard holds" {
     let slot = UndoSlot {duration:8000,remaining:8000,phase:.running}
     let hover = undo_step(slot,.Hover {inside:true,kind:"mouse"},UndoSite {now:2000})
@@ -204,8 +191,7 @@ test "undo counts only unattended time across overlapping pointer and keyboard h
 }
 
 test "undo ignores confirmation focus and unrelated pointers, not deliberate keyboard input" {
-    let raw = r#"{"event":{"Offer":{"duration":8000,"confirmation":true}},"site":{"now":0}}"#
-    let offer:UndoPlan = std.json.decode(undo_update(raw))?
+    let offer=undo_step(UndoSlot {duration:0,remaining:0},.Offer {duration:8000,confirmation:true},UndoSite {now:0})
     assert offer.countdown.is_some() && offer.timer == .run
     let site = UndoSite {now:100,owned:true}
     let focus = undo_step(offer.slot,.Focus {action:true},site)
@@ -228,7 +214,6 @@ test "undo restores once and a failed restore renews the window under current ho
     let site = UndoSite {now:8000,owned:true}
     let pending = undo_step(UndoSlot {duration:8000,remaining:20},.Pending,site)
     assert pending.timer == .remove && pending.controls[0].ariaDisabled == .Some(true)
-    assert !undo_step(pending.slot,.Restore,site).restore
     let hover = undo_step(pending.slot,.Hover {inside:true,kind:"mouse"},site)
     assert hover.timer == .unchanged
     let retry = undo_step(hover.slot,.Failed {message:"Retry"},site)

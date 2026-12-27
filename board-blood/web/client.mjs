@@ -1,4 +1,4 @@
-import { applyControls, focusTarget } from "../platform/dom.mjs";
+import { applyControls, focusTarget, listen } from "../platform/dom.mjs";
 import { bindCommands, postForm, readScope, runEffects } from "../platform/effects.mjs";
 import { beginAccountWrite, prepareSettings, reviewLanding, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
@@ -848,7 +848,9 @@ function offerUndo({ notice, duration, undo }, id) {
     toast.remove();
   };
 
-  function send(event) {
+  const bindings = board.plan("notice-mount", "");
+
+  function send(event, intent, native) {
     if (signal.aborted) return;
 
     const site = {
@@ -858,7 +860,24 @@ function offerUndo({ notice, duration, undo }, id) {
       reduced: motion.matches,
     };
 
-    const plan = board.plan("notice", JSON.stringify({ event, slot, site }));
+    const input = {
+      event,
+      slot,
+      site,
+      state,
+      owner,
+      transferring: Boolean(activeQueue?.busy()),
+      intent,
+      sample: JSON.stringify(native, bindings.keys),
+      action: native?.target === action,
+      inside: toast.contains(native?.relatedTarget ?? null),
+    };
+
+    const { view: plan, lease } = board.plan("notice", JSON.stringify(input));
+
+    if (plan.prevent) native.preventDefault();
+
+    if (lease) state = lease.state;
     slot = plan.slot;
     applyControls(nodes, plan.controls);
 
@@ -899,51 +918,28 @@ function offerUndo({ notice, duration, undo }, id) {
       focusTarget(plan.targets.map((selector) => app.querySelector(selector)).find(Boolean));
     }
 
-    return plan;
+    if (lease) void restorePost(lease);
   }
 
-  toast.onpointerdown = ({ pointerId: id, isPrimary: primary, button }) =>
-    send({ Press: { id, primary, button } });
-
-  for (const type of ["pointerup", "pointercancel"])
-    window.addEventListener(type, ({ pointerId: id }) => send({ Release: { id } }), { signal });
-  window.addEventListener("blur", () => send("Blur"), { signal });
-  toast.onpointerenter = (event) => send({ Hover: { inside: true, kind: event.pointerType } });
-  toast.onpointerleave = (event) => send({ Hover: { inside: false, kind: event.pointerType } });
-  toast.addEventListener("focusout", (event) =>
-    send({ Leave: { inside: toast.contains(event.relatedTarget) } }),
-  );
-  toast.addEventListener("focusin", (event) =>
-    send({ Focus: { action: event.target === action } }),
-  );
-  dismiss.onclick = () => send("Dismiss");
-  action.onkeydown = (event) => {
-    const { key, repeat, isComposing: composing } = event;
-
-    if (send({ Key: { key, repeat, composing } })?.prevent) event.preventDefault();
-  };
-
-  action.onclick = async () => {
-    if (
-      !send("Restore")?.restore ||
-      dispatch({ Restore: { owner, transferring: Boolean(activeQueue?.busy()) } }) === "ignore"
-    )
-      return;
-    const { visit } = state;
-    send("Pending");
-
+  async function restorePost(lease) {
     try {
       await mutate(undo, id, new FormData());
       send({ Restored: { id } });
     } catch (error) {
       send({ Failed: { message: error.message } });
     } finally {
-      dispatch({ Written: { visit } });
+      dispatch(lease.release);
     }
-  };
+  }
 
+  listen(
+    { toast, window, action, dismiss },
+    bindings.events,
+    (intent, native) => send(undefined, intent, native),
+    signal,
+  );
   document.body.append(toast);
-  const confirmation = Boolean(document.querySelector("dialog[data-confirmation][open]"));
+  const confirmation = Boolean(document.querySelector(bindings.confirmation));
   send({ Offer: { duration, confirmation } });
 }
 
