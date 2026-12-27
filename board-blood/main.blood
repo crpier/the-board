@@ -20,7 +20,7 @@ pub fn server(input:[u8]) -> str {
     if args.len() < 2 { return "" }
     match args[0] {
         "preview-target" => preview_target(args),
-        "still-limit" => "${still_megabytes*1048576}",
+        "still-policy" => std.json.encode(still_policy()),
         "unfurl" => if args.len()==7 { unfurl(args) } else { "" },
         "query" => query(args[1]),
         "statement" => if args.len()==5 {statement_plan(args[1],args[2],if args[1]=="correct" {args[4].clone()} else {args[3].clone()})} else {""},
@@ -135,10 +135,9 @@ pub fn browser(input:[u8]) -> str {
         "crop-command" => crop_command(args),
         "crop-ticket" => crop_ticket(args[1]),
         "adjust" | "crop-key" => adjust_rect(args),
-        "artwork" => artwork(args),
-        "still-limit" => "${still_megabytes*1048576}",
-        "artwork-document" => artwork_document(args),
-        "artwork-size" => artwork_size(args),
+        "artwork" => std.json.encode(artwork(args)),
+        "still-policy" => std.json.encode(still_policy()),
+        "artwork-document" => std.json.encode(artwork_document(args)),
         "crop-dialog" => crop_dialog(),
         "edit-dialog" => edit_dialog(),
         "editor-exit" => editor_exit(args[1]),

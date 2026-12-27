@@ -321,23 +321,27 @@ await test("crop source rejects APNG control chunks, truncation, animation and e
     null,
   );
   assert.equal(board.still(Buffer.from("GIF89a............")), null);
-  const element = (name) => ["element", "http://www.w3.org/2000/svg", name, ""];
-  const artwork = (...records) => browser("artwork", ...element("svg"), ...records);
-  assert.equal(artwork(...element("path"), "attribute", "", "d", "M1 1"), "ok");
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>');
+  assert.equal(board.still(svg), null);
+  assert.equal(browser.cropSource(svg), "image/svg+xml");
+  assert.equal(browser.cropSource(Buffer.from("<!DOCTYPE svg><svg/>")), null);
+  const element = (name) => [1, "http://www.w3.org/2000/svg", name, ""];
+  const artwork = (...records) => browser.plan("artwork", ...element("svg"), ...records);
+  assert.equal(artwork(...element("path"), 2, "", "d", "M1 1"), true);
 
-  for (const name of ["animate", "image", "script"])
-    assert.equal(artwork(...element(name)), "reject");
+  for (const name of ["animate", "image", "script"]) assert.equal(artwork(...element(name)), false);
 
-  for (const name of ["style", "onclick"])
-    assert.equal(artwork("attribute", "", name, ""), "reject");
-  assert.equal(artwork("attribute", "", "href", "#part"), "ok");
-  assert.equal(artwork("attribute", "", "href", "other.svg#part"), "reject");
-  assert.equal(artwork("attribute", "other", "href", "#part"), "reject");
-  assert.equal(artwork("attribute", "", "fill", "url(#color)"), "ok");
-  assert.equal(browser("artwork-size", "20px", "5cm"), "ok");
-  assert.equal(browser("artwork-size", "", "", "-10", "0", "20", "20"), "ok");
-  assert.equal(browser("artwork-size", "", "", "0", "0", "0", "20"), "reject");
-  assert.equal(browser("artwork-size", "100%", "20"), "reject");
+  for (const name of ["style", "onclick"]) assert.equal(artwork(2, "", name, ""), false);
+  assert.equal(artwork(2, "", "href", "#part"), true);
+  assert.equal(artwork(2, "", "href", "other.svg#part"), false);
+  assert.equal(artwork(2, "other", "href", "#part"), false);
+  assert.equal(artwork(2, "", "fill", "url(#color)"), true);
+  assert.equal(artwork(7, "", "", ""), false);
+  const document = (...size) => browser.plan("artwork-document", "image/svg+xml", "svg", ...size);
+  assert.equal(document("20px", "5cm"), true);
+  assert.equal(document("", "", "-10 0 20 20"), true);
+  assert.equal(document("", "", "0 0 0 20"), false);
+  assert.equal(document("100%", "20"), false);
 });
 
 await test("malformed file parts and oversized metadata stop before storage", async () => {
