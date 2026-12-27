@@ -7,6 +7,7 @@ export function statement(db, board, action, values) {
   const raw = board("statement", action, values.q ?? "", values.tags ?? "", values.ai_tags ?? "");
 
   if (!raw.startsWith("{")) throw Error(raw);
+
   return bind(db, JSON.parse(raw), values);
 }
 
@@ -90,15 +91,21 @@ export async function handle(request, env, board, user, context) {
       id: searchParams.get("id") ?? "",
     }),
   );
+
   if (!route.effect) return fail(route.status);
+
   if (route.effect === "media") return media(request, env, query, board, route.resource);
+
   if (route.effect === "preview") {
     const { id, target, headers } = route;
+
     if (route.head) return new Response(null, { headers });
+
     const [row, html] = await Promise.all([
       id ? query("unfurl", { id }).first() : null,
       target === "shell" ? env.ASSETS.fetch(new URL("/", request.url).href) : null,
     ]);
+
     const meta = board(
       "unfurl",
       row?.title || "",
@@ -108,20 +115,28 @@ export async function handle(request, env, board, user, context) {
       row?.revision ?? "",
       target,
     );
+
     const body = html ? (await html.text()).replace("<title>The Board</title>", () => meta) : meta;
+
     return new Response(body, { headers });
   }
+
   if (route.effect === "read") {
     const { status, headers, error, params, draft, group } = route;
+
     if (error) return Response.json({ viewer, admin, error }, { status, headers });
+
     const statements = route.statements.map((plan) =>
       bind(env.DB, plan, { ...params, viewer, now: Date.now() }),
     );
+
     const [posts, creators] =
       statements.length > 1 ? await env.DB.batch(statements) : [await statements[0]?.all()];
+
     const people = group
       ? board.plan("search-people", JSON.stringify(creators.results))
       : creators?.results;
+
     return Response.json(
       {
         viewer,
@@ -175,6 +190,7 @@ export async function handle(request, env, board, user, context) {
 
   function sql({ action, flow, operation, key, digest }) {
     const { data, uuid, kind, mime } = flow;
+
     return query(action, {
       ...data,
       uuid,
@@ -206,6 +222,7 @@ export async function handle(request, env, board, user, context) {
       if (state !== "verified") {
         await env.MEDIA.delete(data.key);
       }
+
       return [state];
     } catch {
       // The retirement record covers abandoned bytes. Never set this header
@@ -219,20 +236,24 @@ export async function handle(request, env, board, user, context) {
     run: async (step) => [(await sql(step).run()).meta.changes],
     inspect: async () => {
       const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+
       return [file.type, file.size, bytes.toHex(), crypto.randomUUID(), crypto.randomUUID()];
     },
     hash: async ({ flow }) => {
       if (flow.still && board.still(new Uint8Array(await file.arrayBuffer())) !== file.type)
         return [""];
+
       return [await digestHex(file.stream())];
     },
     verify: async ({ flow }) => {
       const object = await env.MEDIA.get(flow.ticket.key);
+
       return [object ? await digestHex(object.body) : "", crypto.randomUUID()];
     },
     store,
     delete: async ({ key }) => {
       await env.MEDIA.delete(key);
+
       return ["ok"];
     },
   };
@@ -241,10 +262,13 @@ export async function handle(request, env, board, user, context) {
     const facts = await effects[command.effect](command);
     command = board.plan("write-event", JSON.stringify(command.flow), ...facts);
   }
+
   if (command.wake && env.OPTIMIZER && env.UPLOADS)
     context.waitUntil(env.UPLOADS.send(command.wake));
   const { body, ...init } = command;
+
   if (body !== null) init.headers.push(["Content-Type", "application/json"]);
+
   return new Response(body, init);
 }
 

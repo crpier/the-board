@@ -26,6 +26,7 @@ export default {
 
     if (operation.startsWith("{")) {
       const { message, ...init } = JSON.parse(operation);
+
       return new Response(message, init);
     }
 

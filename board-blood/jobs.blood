@@ -83,46 +83,6 @@ priv fn file_progress(raw:str,name:str,polls:u64,mime:str) -> str {
     "[{\"fileData\":{\"mimeType\":${std.json.encode(mime)},\"fileUri\":${std.json.encode(file.uri)}}}]"
 }
 
-priv fn file_service(args:Vec<str>) -> str {
-    if args.len()==4 && args[1]=="start" {
-        let size=std.num.parse_u64(args[2]) ?? return "invalid"
-        let mime=args[3]
-        if size<=12582912 || file_error(mime,args[2])!="ok" {return "invalid"}
-        // The large body stays a stream. The short JSON request and the
-        // headers for both phases are safe to construct before reading it.
-        let plan=r#"{
-          "endpoint":"https://model.invalid/upload/v1beta/files",
-          "start":{"method":"POST","headers":{
-            "X-Goog-Upload-Protocol":"resumable","X-Goog-Upload-Command":"start",
-            "X-Goog-Upload-Header-Content-Length":"@size",
-            "X-Goog-Upload-Header-Content-Type":"@mime","Content-Type":"application/json"
-          },"body":"{\"file\":{\"display_name\":\"Board indexing\"}}"},
-          "upload":{"method":"POST","headers":{
-            "X-Goog-Upload-Offset":"0","X-Goog-Upload-Command":"upload, finalize","Content-Type":"@mime"
-          }},
-          "delay":2000,"limit":65536,"timeout":135000,"cleanupTimeout":10000,"cleanup":{"method":"DELETE"}
-        }"#
-        return plan.replace("@size","$size").replace("@mime",mime)
-    }
-    if args.len()==4 && args[1]=="upload" {
-        if (args[2]=="https://generativelanguage.googleapis.com" || args[2]=="https://model.invalid") &&
-            args[3]=="/upload/v1beta/files" {return "https://model.invalid/upload/v1beta/files"}
-    }
-    if args.len()==3 && args[1]=="endpoint" {
-        let upload:UploadedFile=std.json.decode(args[2]) ?? return "invalid"
-        let name=upload.file.name
-        let parts=name.split("/")
-        if parts.len()==2 && parts[0]=="files" && parts[1]!="" && valid_submission(parts[1]) {
-            return "{\"name\":\"$name\",\"endpoint\":\"https://model.invalid/v1beta/$name\"}"
-        }
-    }
-    if args.len()==6 && args[1]=="progress" {
-        let polls=std.num.parse_u64(args[2]) ?? return "invalid"
-        return file_progress(args[3],args[4],polls,args[5])
-    }
-    "invalid"
-}
-
 test "file progress stays bound to the uploaded resource and stops after twenty reads" {
     let pending=r#"{"state":"PROCESSING","name":"files/test"}"#
     assert file_progress(pending,"files/test",19,"video/mp4")=="poll"
@@ -213,7 +173,7 @@ priv fn inference_request(args:Vec<str>) -> str {
     if count==0 || count>6 || (args[2]!="gif" && count!=1) {return "invalid"}
     let text=std.json.encode(index_prompt(args[2],args[3]))
     let target="https://model.invalid/v1beta/models/$model:generateContent"
-    "{\"target\":\"$target\",\"provider\":\"Google\",\"model\":\"$model\",\"limit\":524288,\"timeout\":105000,\"method\":\"POST\",\"headers\":{\"Content-Type\":\"application/json\"},\"body\":{\"contents\":[{\"parts\":[{\"text\":$text}]}],\"generationConfig\":{\"responseMimeType\":\"application/json\"}}}"
+    "{\"target\":\"$target\",\"success\":\"index-success\",\"values\":{\"provider\":\"Google\",\"model\":\"$model\"},\"limit\":524288,\"timeout\":105000,\"request\":{\"method\":\"POST\",\"headers\":{\"Content-Type\":\"application/json\"}},\"body\":{\"contents\":[{\"parts\":[{\"text\":$text}]}],\"generationConfig\":{\"responseMimeType\":\"application/json\"}}}"
 }
 
 test "model requests bound sampled frames and preserve quoted vocabulary" {

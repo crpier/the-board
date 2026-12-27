@@ -1,9 +1,7 @@
 import { statement } from "./http.mjs";
 import { boundedText } from "./response.mjs";
 
-async function processor(env, board, operation, mime, body, signal) {
-  const { endpoint, limit, timeout, ...request } = board.plan("processor", operation, mime);
-
+async function processor(env, { endpoint, limit, timeout, ...request }, body, signal) {
   signal ??= AbortSignal.timeout(timeout);
 
   const response = await env.OPTIMIZER.fetch(endpoint, { ...request, signal, body });
@@ -18,9 +16,7 @@ async function decodeSample(env, board, key, kind, mime, signal) {
 
   const text = await processor(
     env,
-    board,
-    "fingerprint",
-    media.httpMetadata?.contentType || mime,
+    board.plan("processor", "fingerprint", media.httpMetadata?.contentType || mime),
     media.body,
     signal,
   );
@@ -89,7 +85,11 @@ async function optimize(env, board, query, job) {
 
   if (!source) throw Error("Staged media unavailable");
 
-  const { response, signal } = await processor(env, board, "optimize", job.mime, source.body);
+  const { response, signal } = await processor(
+    env,
+    board.plan("processor", "optimize", job.mime),
+    source.body,
+  );
 
   const raw = board(
     "delivery-plan",
@@ -132,55 +132,59 @@ async function optimize(env, board, query, job) {
   for (const step of steps) await effects[step]();
 }
 
-// Large clips stay streamed. The provider binding owns credentials and
-// forwards only the Google Files and inference API paths.
-async function withUploadedFile(board, service, object, mime, consume) {
-  const raw = board("file-service", "start", object.size, mime);
+// Keep the signed query, stream and shared Files deadline in the host.
+async function upload(board, service, object, start, consume) {
+  const signal = AbortSignal.timeout(start.timeout);
+  const response = await service.fetch(start.endpoint, { ...start.request, signal });
+  const session = response.headers.get("x-goog-upload-url");
+  await response.body?.cancel();
+  const target = URL.parse(session ?? "");
 
-  if (raw === "invalid") throw Error("Invalid file upload");
-  const plan = JSON.parse(raw);
-  const signal = AbortSignal.timeout(plan.timeout);
-  const start = await service.fetch(plan.endpoint, { ...plan.start, signal });
+  const send = board.plan(
+    "file-event",
+    JSON.stringify(start.flow),
+    response.ok,
+    target?.origin,
+    target?.pathname,
+  );
 
-  const session = start.headers.get("x-goog-upload-url");
-  await start.body?.cancel();
-
-  if (!start.ok || !session) throw Error("Couldn’t start file upload");
-  const target = new URL(session);
-
-  const destination = board("file-service", "upload", target.origin, target.pathname);
-
-  if (destination === "invalid") throw Error("Invalid file destination");
-
-  const upload = await service.fetch(destination + target.search, {
-    ...plan.upload,
-    signal,
-    body: object.body,
-  });
-
-  let rawFile = await boundedText(upload, plan.limit);
-  const resource = board("file-service", "endpoint", rawFile);
-
-  if (resource === "invalid") throw Error("Invalid file response");
-  const { name, endpoint } = JSON.parse(resource);
+  let call = send;
+  let cleanup;
 
   try {
-    for (let i = 0; ; i++) {
-      const step = board("file-service", "progress", i, rawFile, name, mime);
+    while (call) {
+      if (call.delay) await new Promise((resolve) => setTimeout(resolve, call.delay));
+      const url = call === send ? call.endpoint + target.search : call.endpoint;
 
-      if (step.startsWith("[")) return await consume(JSON.parse(step));
+      const reply = await service.fetch(url, {
+        ...call.request,
+        signal,
+        body: call === send ? object.body : null,
+      });
 
-      if (step !== "poll") throw Error("File unavailable");
-      await new Promise((resolve) => setTimeout(resolve, plan.delay));
-      const progress = await service.fetch(endpoint, { method: "GET", signal });
-      rawFile = await boundedText(progress, plan.limit);
+      const step = board.plan(
+        "file-event",
+        JSON.stringify(call.flow),
+        await boundedText(reply, call.limit),
+      );
+
+      cleanup = step.cleanup;
+
+      if (step.parts) return await consume(step.parts);
+      call = step.next;
     }
+
+    throw Error("File unavailable");
   } finally {
     // Cleanup failure cannot roll back a completed index.
-    await service
-      .fetch(endpoint, { ...plan.cleanup, signal: AbortSignal.timeout(plan.cleanupTimeout) })
-      .then((response) => response.body?.cancel())
-      .catch(() => {});
+    if (cleanup)
+      await service
+        .fetch(cleanup.endpoint, {
+          method: cleanup.method,
+          signal: AbortSignal.timeout(cleanup.timeout),
+        })
+        .then((response) => response.body?.cancel())
+        .catch(() => {});
   }
 }
 
@@ -188,53 +192,38 @@ async function index(env, board, query, job) {
   const object = await env.MEDIA.get(job.media_key);
 
   if (!object) throw Error("Media unavailable");
-  const mime = object.httpMetadata?.contentType || "application/octet-stream";
-  const input = board("model-input", job.kind, object.size);
 
-  if (input === "frames") {
-    const raw = await processor(env, board, "gif-frames", mime, object.body);
-    const frames = board("frame-parts", raw);
+  const input = board.plan(
+    "index-input",
+    job.kind,
+    object.size,
+    object.httpMetadata?.contentType ?? "",
+  );
 
-    if (frames === "invalid") throw Error("Invalid frames");
+  async function infer(parts) {
+    const { vocabulary } = await query("vocabulary").first();
+    const plan = board.plan("inference", env.MODEL, job.kind, vocabulary, parts.length);
+    plan.body.contents[0].parts.push(...parts);
 
-    return infer(env, board, query, job, JSON.parse(frames));
+    const response = await env.GEMINI.fetch(plan.target, {
+      ...plan.request,
+      signal: AbortSignal.timeout(plan.timeout),
+      body: JSON.stringify(plan.body),
+    });
+
+    const result = board.plan("index-fields", await boundedText(response, plan.limit), job.kind);
+    await query(plan.success, { ...job, ...result, ...plan.values }).run();
   }
 
-  if (input === "stream")
-    return withUploadedFile(board, env.GEMINI, object, mime, (media) =>
-      infer(env, board, query, job, media),
-    );
+  if (input.flow) return upload(board, env.GEMINI, object, input, infer);
 
-  const data = new Uint8Array(await object.arrayBuffer()).toBase64();
+  if (input.inlineData) {
+    input.inlineData.data = new Uint8Array(await object.arrayBuffer()).toBase64();
 
-  return infer(env, board, query, job, [{ inlineData: { mimeType: mime, data } }]);
-}
+    return infer([input]);
+  }
 
-async function infer(env, board, query, job, parts) {
-  const { vocabulary } = await query("vocabulary").first();
-
-  const plan = board("inference", env.MODEL, job.kind, vocabulary, parts.length);
-
-  if (plan === "invalid") throw Error("Invalid model request");
-  const { target, body, provider, model, limit, method, headers, timeout } = JSON.parse(plan);
-  body.contents[0].parts.push(...parts);
-
-  const response = await env.GEMINI.fetch(target, {
-    method,
-    headers,
-    signal: AbortSignal.timeout(timeout),
-    body: JSON.stringify(body),
-  });
-
-  const result = board("index-fields", await boundedText(response, limit), job.kind);
-
-  if (result === "invalid") throw Error("Malformed index");
-  await query("index-success", {
-    ...job,
-    ...JSON.parse(result),
-    provider,
-    model,
-  }).run();
+  return infer(board.plan("frame-parts", await processor(env, input, object.body)));
 }
 
 export async function maintain(env, board, clock = Date.now, trigger = "") {
