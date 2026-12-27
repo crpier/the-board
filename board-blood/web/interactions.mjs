@@ -1,4 +1,5 @@
 import { applyControls } from "./controls.mjs";
+import { runEffects } from "./effects.mjs";
 import {
   cardAt,
   cardPlace,
@@ -142,88 +143,82 @@ export async function copyMedia(board, card, signal) {
   const receipt = button.nextElementSibling;
   receipt.textContent = "";
   delete button.dataset.copied;
-  let plan = step("start");
   let blob;
 
-  while (plan.action !== "stop") {
-    const { action } = plan;
+  const handlers = {
+    async fetch() {
+      const response = await fetch(url, { signal });
+      blob = response.ok ? await response.blob() : null;
 
-    try {
-      if (action === "fetch") {
-        const response = await fetch(url, { signal });
-        blob = response.ok ? await response.blob() : null;
-        plan = step(action, Boolean(blob), blob?.type);
-      } else if (action === "convert") {
-        blob = await clipboardImage(media, signal);
-        plan = step(action, Boolean(blob));
-      } else if (action === "pixels") {
-        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-        plan = step(action);
-      } else if (action === "link") {
-        await navigator.clipboard.writeText(url);
-        plan = step(action);
-      } else if (action === "manual") {
-        const dialog = createDialog(plan.dialog);
-        const input = dialog.querySelector("textarea");
-        input.value = url;
-        input.onclick = () => input.select();
-        const done = dialog.querySelector("button");
-        // Tab past the last control can otherwise move focus into browser
-        // chrome, where Escape no longer belongs to the manual copy dialog.
-        dialog.onkeydown = (event) => {
-          if (event.key !== "Tab" || event.ctrlKey || event.metaKey || event.altKey) return;
+      return Boolean(blob);
+    },
+    async convert() {
+      blob = await clipboardImage(media, signal);
 
-          if (event.shiftKey && event.target === input) {
-            event.preventDefault();
-            done.focus();
-          } else if (!event.shiftKey && event.target === done) {
-            event.preventDefault();
-            input.focus();
-            input.select();
-          }
-        };
+      return Boolean(blob);
+    },
+    pixels: () => navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]),
+    link: () => navigator.clipboard.writeText(url),
+    manual(plan) {
+      const dialog = createDialog(plan.dialog);
+      const input = dialog.querySelector("textarea");
+      input.value = url;
+      input.onclick = () => input.select();
+      const done = dialog.querySelector("button");
+      // Tab past the last control can otherwise move focus into browser
+      // chrome, where Escape no longer belongs to the manual copy dialog.
+      dialog.onkeydown = (event) => {
+        if (event.key !== "Tab" || event.ctrlKey || event.metaKey || event.altKey) return;
 
-        const close = () => dialog.close();
-        dialog.onclose = () => {
-          signal.removeEventListener("abort", close);
-          dialog.remove();
-        };
+        if (event.shiftKey && event.target === input) {
+          event.preventDefault();
+          done.focus();
+        } else if (!event.shiftKey && event.target === done) {
+          event.preventDefault();
+          input.focus();
+          input.select();
+        }
+      };
 
-        signal.addEventListener("abort", close, { once: true });
-        document.body.append(dialog);
-        dialog.showModal();
-        input.select();
+      const close = () => dialog.close();
+      dialog.onclose = () => {
+        signal.removeEventListener("abort", close);
+        dialog.remove();
+      };
 
-        return "";
-      } else {
-        // Announce in place unless the trigger has scrolled away or is covered.
-        const rect = button.getBoundingClientRect();
+      signal.addEventListener("abort", close, { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+      input.select();
+    },
+  };
 
-        const target = document.elementFromPoint(
-          rect.left + rect.width / 2,
-          rect.top + rect.height / 2,
-        );
+  const plan = await runEffects(
+    step("start"),
+    handlers,
+    ({ effect }, outcome, result) => step(effect, outcome === "ok" && result !== false, blob?.type),
+    signal,
+  );
 
-        if (!button.contains(target)) return plan.message;
+  if (!plan?.label || signal.aborted) return plan?.message ?? "";
+  // Announce in place unless the trigger has scrolled away or is covered.
+  const rect = button.getBoundingClientRect();
 
-        const stamp = String(performance.now());
-        button.dataset.copied = stamp;
-        receipt.textContent = plan.message;
-        button.dataset.success = plan.label;
-        setTimeout(() => {
-          if (button.dataset.copied !== stamp) return;
-          delete button.dataset.copied;
-          receipt.textContent = "";
-        }, plan.delay);
+  const target = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
 
-        return "";
-      }
-    } catch {
-      plan = step(action, false);
-    }
-  }
+  if (!button.contains(target)) return plan.message;
 
-  return plan.message;
+  const stamp = String(performance.now());
+  button.dataset.copied = stamp;
+  receipt.textContent = plan.message;
+  button.dataset.success = plan.label;
+  setTimeout(() => {
+    if (button.dataset.copied !== stamp) return;
+    delete button.dataset.copied;
+    receipt.textContent = "";
+  }, plan.delay);
+
+  return "";
 }
 
 function installGif(board, button, signal) {

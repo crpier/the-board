@@ -2,7 +2,7 @@ namespace board_blood
 
 @derive(std.Json)
 priv struct CopyPlan {
-    priv action:str,
+    priv effect:str,
     priv message:str,
     priv label:str,
     priv dialog:str,
@@ -39,19 +39,18 @@ priv struct CopyContext {
 // A denied link write is the only path to a manual copy dialog.
 priv fn copy_plan(context:CopyContext,event:str,ok:bool,mime:str) -> CopyPlan {
     let image=context.kind=="image"
-    let plan=CopyPlan {action:"stop",message:"",label:"",dialog:"",delay:2400}
+    let plan=CopyPlan {effect:"",message:"",label:"",dialog:"",delay:2400}
     if !context.current {return plan}
     if !ok {
         if event=="link" && !context.dialog {
-            plan.action="manual"
+            plan.effect="manual"
             plan.dialog=manual_link(image,context.touch,context.mac)
         } else if event=="manual" || event=="link" {plan.message="Couldn’t copy"}
-        else {plan.action="link"}
-    } else if event=="start" {plan.action=if image && context.supported {"fetch"} else {"link"}}
-    else if event=="fetch" {plan.action=if mime=="image/png" {"pixels"} else {"convert"}}
-    else if event=="convert" {plan.action="pixels"}
+        else {plan.effect="link"}
+    } else if event=="start" {plan.effect=if image && context.supported {"fetch"} else {"link"}}
+    else if event=="fetch" {plan.effect=if mime=="image/png" {"pixels"} else {"convert"}}
+    else if event=="convert" {plan.effect="pixels"}
     else if event=="pixels" || event=="link" {
-        plan.action="receipt"
         plan.message=if event=="pixels" {"Image copied"} else if image {"Link copied instead of image"} else {"Link copied"}
         plan.label=if image && event=="link" {"Link copied instead"} else {plan.message.clone()}
     }
@@ -67,7 +66,7 @@ priv fn copy_step(args:Vec<str>) -> str {
 test "manual copy explains the changed payload and device-specific action" {
     let context=CopyContext {kind:"image",current:true,supported:true,dialog:false,touch:true,mac:true}
     let touch=copy_plan(context,"link",false,"")
-    assert touch.action=="manual" && touch.dialog.contains("Copy its link instead") && touch.dialog.contains("Touch and hold")
+    assert touch.effect=="manual" && touch.dialog.contains("Copy its link instead") && touch.dialog.contains("Touch and hold")
     let mac=manual_link(false,false,true)
     assert mac.contains("⌘") && !mac.contains("image")
     assert manual_link(false,false,false).contains("Ctrl")
@@ -77,15 +76,15 @@ test "manual copy explains the changed payload and device-specific action" {
 
 test "clipboard fallback and completion stop when the media changes" {
     let context=CopyContext {kind:"gif",current:true,supported:true,dialog:false,touch:false,mac:false}
-    assert copy_plan(context,"start",true,"").action=="link"
+    assert copy_plan(context,"start",true,"").effect=="link"
     assert copy_plan(context,"link",true,"").message=="Link copied"
     context.kind="image"
-    assert copy_plan(context,"start",true,"").action=="fetch"
-    assert copy_plan(context,"fetch",true,"image/png").action=="pixels"
-    assert copy_plan(context,"convert",false,"").action=="link"
+    assert copy_plan(context,"start",true,"").effect=="fetch"
+    assert copy_plan(context,"fetch",true,"image/png").effect=="pixels"
+    assert copy_plan(context,"convert",false,"").effect=="link"
     let receipt=copy_plan(context,"link",true,"")
-    assert receipt.message=="Link copied instead of image" && receipt.label=="Link copied instead"
+    assert receipt.effect=="" && receipt.message=="Link copied instead of image" && receipt.label=="Link copied instead"
     context.current=false
-    assert copy_plan(context,"link",false,"").action=="stop"
+    assert copy_plan(context,"link",false,"").effect==""
     assert copy_plan(context,"pixels",true,"").message==""
 }
