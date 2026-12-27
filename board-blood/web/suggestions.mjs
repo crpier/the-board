@@ -1,4 +1,4 @@
-import { caretSnapshot, insertAtCaret } from "../platform/dom.mjs";
+import { caretSnapshot, insertAtCaret, subscribe } from "../platform/dom.mjs";
 import { bindCommands, jsonReader, readScope } from "../platform/effects.mjs";
 import { listboxKeys } from "../platform/keyboard.mjs";
 import { mountIsland } from "./islands.mjs";
@@ -9,71 +9,48 @@ export function attachSuggestions(app, board) {
   const input = app.querySelector('nav [role="combobox"]');
   const list = app.querySelector("#suggestions");
   const note = app.querySelector("#search-note");
+  const { form } = input;
+  const done = form.querySelector(".search-done");
   const viewport = window.visualViewport;
+  const invalid = app.querySelector("[data-search-error]");
+  const bindings = board.plan("search-bindings", invalid?.dataset.searchError ?? "");
+  let state = bindings.state;
+  const request = readScope();
+  let island;
+  let snapshot;
 
   for (const remove of app.querySelectorAll("[data-unfiltered]")) {
     remove.search = new URLSearchParams({ q: remove.dataset.unfiltered });
   }
 
-  // Keep the mobile editor open on both correction and completion taps.
-  const retain = (event) => event.preventDefault();
-
-  for (const link of app.querySelectorAll("[data-search-error] .search-formats a"))
-    link.onmousedown = retain;
-  const invalid = app.querySelector("[data-search-error]");
-
-  if (invalid) {
-    input.setCustomValidity(invalid.dataset.searchError);
-    input.ariaInvalid = "true";
-    input.addEventListener("focus", () => input.select(), { once: true });
+  function validate(error) {
+    input.setCustomValidity(error);
+    input.ariaInvalid = error ? "true" : null;
   }
 
+  if (bindings.error) validate(bindings.error);
+
   const keys = listboxKeys(input, list, {
-    decide: (snapshot) =>
-      board.plan("combobox-key", JSON.stringify(snapshot), list.hidden && !note.textContent),
-    close,
+    decide: (key) => board.plan("combobox-key", JSON.stringify(key), list.hidden, note.textContent),
+    close: update,
     refresh: edit,
     onSelect() {
       delete list.dataset.pointer;
     },
   });
 
-  let island;
-  let snapshot;
-  const request = readScope();
-  let cursor;
-
-  function showEdges() {
+  function edges() {
     list.toggleAttribute("data-above", list.scrollTop > 1);
     list.toggleAttribute("data-below", list.scrollTop + list.clientHeight < list.scrollHeight - 1);
   }
-
-  list.onscroll = showEdges;
-  input.onscroll = () => input.toggleAttribute("data-clipped", input.scrollLeft > 1);
 
   // A soft keyboard can cover part of the layout viewport.
   function fitList() {
     if (!viewport) return;
     const bottom = viewport.offsetTop + viewport.height;
     list.style.setProperty("--available", `${bottom - input.getBoundingClientRect().bottom}px`);
-    showEdges();
+    edges();
   }
-
-  function reset() {
-    request.abort();
-    note.textContent = "";
-    delete list.dataset.pointer;
-    keys.reset();
-  }
-
-  function close() {
-    reset();
-    island?.update([]);
-  }
-
-  list.onmousedown = (event) => {
-    if (event.target.closest('[role="option"]')) retain(event);
-  };
 
   const command = bindCommands({
     Get: jsonReader(endpoints, request, {
@@ -82,46 +59,48 @@ export function attachSuggestions(app, board) {
       reply: (value, id) => island.update(value, id),
     }),
     Accept(option) {
-      close();
-      cursor = insertAtCaret(input, option);
+      void update();
+      state.cursor = insertAtCaret(input, option);
 
       if (option.more) edit();
     },
     Notice({ message }) {
       note.textContent = note.dataset[message];
     },
-    Display({ group }) {
+    Display({ group, expanded }) {
       note.textContent = "";
       list.dataset.group = group;
       list.scrollTop = 0;
-      list.hidden = !list.childElementCount;
-      input.ariaExpanded = String(!list.hidden);
+      list.hidden = !expanded;
+      input.ariaExpanded = String(expanded);
 
-      if (!list.hidden) {
+      if (expanded) {
         fitList();
         viewport?.addEventListener("resize", fitList, { signal: request.signal });
       }
     },
   });
 
-  async function lookup() {
-    reset();
-    snapshot = caretSnapshot(input);
-    const plan = board.plan("suggest", ...snapshot.parts);
+  // Dismissals also retire active reads, but never start a cold mount.
+  async function update(plan = "Dismiss", caret) {
+    request.abort();
+    note.textContent = "";
+    delete list.dataset.pointer;
+    keys.reset();
 
-    if (!island && plan.length === 0) return;
+    if (plan === "Dismiss") return island?.update(plan);
+
+    snapshot = caret;
     const signal = request.start();
 
     if (!island) {
       try {
-        const mounted = await mountIsland("suggestions", list, signal, {
-          onCommand: command,
-        });
+        const mounted = await mountIsland("suggestions", list, signal, { onCommand: command });
 
-        if (signal.aborted || !snapshot.current()) return mounted.close();
+        if (signal.aborted || !caret.current()) return mounted.close();
         island = mounted;
       } catch {
-        if (!signal.aborted && snapshot.current()) note.textContent = note.dataset.failed;
+        if (!signal.aborted && caret.current()) note.textContent = note.dataset.failed;
 
         return;
       }
@@ -130,19 +109,16 @@ export function attachSuggestions(app, board) {
     island.update(plan);
   }
 
-  // A parked pointer must not highlight a newly inserted or recycled row.
-  list.onpointermove = (event) => {
-    if (event.pointerType === "mouse") list.dataset.pointer = "";
-  };
-
   function edit(event = { type: "input" }) {
     const source = event.relatedTarget?.dataset;
+    const caret = caretSnapshot(input);
 
     const editor = {
       event: event.type,
+      detail: event.detail,
       start: input.selectionStart,
       end: input.selectionEnd,
-      cursor,
+      state,
       composing: keys.composing,
       focused: document.activeElement === input,
       valid: input.validity.valid,
@@ -151,38 +127,47 @@ export function attachSuggestions(app, board) {
       filter: source?.filter?.length,
     };
 
-    const plan = board.plan("suggestion-flow", JSON.stringify(editor), input.value);
+    const next = board.plan("suggestion-flow", JSON.stringify(editor), ...caret.parts);
+    state = next.state;
 
-    cursor = plan.cursor;
+    if (next.plan) void update(next.plan, caret);
 
-    for (const step of plan.steps) {
-      if (step === "Dismiss") close();
-      else if (step === "Lookup") void lookup();
-      else if (step === "Prevent") event.preventDefault();
-      else if (step.Select) input.setSelectionRange(step.Select.start, step.Select.end);
-      else if (step === "Feedback") note.textContent = input.validationMessage;
-      else if (step.Validate) {
-        const { error } = step.Validate;
-        input.setCustomValidity(error);
-        input.ariaInvalid = error ? "true" : null;
-        note.textContent = error;
-      }
+    if (next.prevent) event.preventDefault();
+
+    if (next.error != null) {
+      validate(next.error);
+      note.textContent = next.error;
+    }
+
+    if (next.feedback) note.textContent = input.validationMessage;
+
+    if (next.focus === "All") input.select();
+
+    if (next.focus?.Range) input.setSelectionRange(next.focus.Range.start, next.focus.Range.end);
+
+    if (next.focus?.Finish) {
+      done.blur();
+
+      if (next.focus.Finish.menu) app.querySelector('nav [popovertarget="menu"]')?.focus();
     }
   }
 
-  for (const type of ["focus", "input", "selectionchange", "blur"])
-    input.addEventListener(type, edit);
-  input.form.onsubmit = edit;
-  input.form.querySelector(".search-done").onclick = (event) => {
-    event.currentTarget.blur();
-
-    if (!event.detail) app.querySelector('nav [popovertarget="menu"]')?.focus();
-  };
-
-  input.onkeydown = keys.keydown;
+  const dispose = subscribe({ app, input, list, done, form }, bindings.events, {
+    edit,
+    keydown: keys.keydown,
+    edges,
+    clip: () => input.toggleAttribute("data-clipped", input.scrollLeft > 1),
+    retain(event) {
+      if (event.target.closest(bindings.retain)) event.preventDefault();
+    },
+    pointer(event) {
+      if (event.pointerType === "mouse") list.dataset.pointer = "";
+    },
+  });
 
   return () => {
-    close();
+    dispose();
+    void update();
     island?.close();
     island = undefined;
   };

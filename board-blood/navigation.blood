@@ -441,11 +441,21 @@ priv struct Lookup { priv label:str, priv request:blood_web.GetJson, priv delay:
 @derive(std.Json)
 priv struct CompletionText { priv before: str, priv after: str, priv more: bool, priv label:str, priv hint:str }
 
-priv fn search_submission(raw:str) -> str {
+priv enum Submission { Empty, Submit, Invalid(str) }
+
+priv fn submission(raw:str) -> Submission {
     let query=raw.trim()
-    if query=="" {return "empty"}
+    if query=="" {return .Empty}
     let terms=parse_search(query)
-    if terms.starts_with("[") {"submit"} else {terms}
+    if terms.starts_with("[") {.Submit} else {.Invalid(move terms)}
+}
+
+priv fn search_submission(raw:str) -> str {
+    match submission(raw) {
+        .Empty => "empty",
+        .Submit => "submit",
+        .Invalid(message) => move message,
+    }
 }
 
 @derive(Copy,std.Json,std.Eq)
@@ -517,11 +527,22 @@ priv fn search_literal(value:str) -> str {
     "\"$literal\""
 }
 
+// The editor sends the tagged plan directly to the island. The standalone
+// suggestions route also serves remote responses and returns bare rows.
+@derive(std.Json)
+priv enum SuggestionPlan { Dismiss, Rows {rows:Vec<CompletionText>}, Remote {lookup:Lookup} }
+
 priv fn suggestions(args: Vec<str>) -> str {
     if args.len()!=3 && args.len()!=4 {return "[]"}
-    let query = args[1]
-    let suffix=args[2]
-    if query.len()+suffix.len()>1024 {return "[]"}
+    match completion_plan(args[1],args[2],args.get_cloned(3)) {
+        .Dismiss => "[]",
+        .Rows {rows} => std.json.encode(rows),
+        .Remote {lookup} => std.json.encode(lookup),
+    }
+}
+
+priv fn completion_plan(query:str,suffix:str,reply:Option<str>) -> SuggestionPlan {
+    if query.len()+suffix.len()>1024 {return .Dismiss}
     let start: u64 = 0
     let quoted = false
     let escaped=false
@@ -534,7 +555,7 @@ priv fn suggestions(args: Vec<str>) -> str {
     let prefix = query[0..start].clone()
     let token = search_text(query[start..query.len()].clone(),false)
     let result: Vec<CompletionText> = []
-    if token == "" && suffix!="" { return "[]" }
+    if token == "" && suffix!="" { return .Dismiss }
     // JS splits at the DOM's UTF-16 caret. Complete the entire token,
     // including the remainder of an escaped or quoted value to its right.
     let end:u64=0
@@ -560,19 +581,19 @@ priv fn suggestions(args: Vec<str>) -> str {
     }
     if token.starts_with("author:") || token.starts_with("tag:") {
         let field = if token.starts_with("author:") { "author:" } else { "tag:" }
-        if args.len()==3 {
+        let .Some(raw)=reply else {
             let endpoint=if field=="author:" {"authors"} else {"tags"}
             let at=if token.len()>field.len() && token.byte(field.len())==34 {field.len()+1} else {field.len()}
             let q=token[at..token.len()].clone().replace("\\\"","\"").replace("\\\\","\\")
             if endpoint=="authors" && q.starts_with("@") {q=q[1..q.len()].clone()}
-            if q.trim()=="" {return "[]"}
+            if q.trim()=="" {return .Dismiss}
             let params: Map<str, str> = Map.new()
             params.insert("q",q.trim())
             let request=blood_web.GetJson {endpoint,query:params,timeout:15000}
             let label=if field=="author:" {"Creators matching “$q”"} else {"Tags matching “$q”"}
-            return std.json.encode(Lookup {label,request,delay:120})
+            return .Remote {lookup:Lookup {label,request,delay:120}}
         }
-        let rows: Vec<Suggestion> = std.json.decode(args[3]) ?? []
+        let rows: Vec<Suggestion> = std.json.decode(raw) ?? []
         for row in rows {
             let value=if row.value.contains(" ") || row.value.contains("\"") || row.value.contains("\\") {
                 search_literal(row.value)
@@ -580,7 +601,7 @@ priv fn suggestions(args: Vec<str>) -> str {
             result.push(CompletionText {before:"$prefix$field$value",after:after.clone(),more:false,label:row.value.clone(),hint:""})
         }
     }
-    std.json.encode(result)
+    if result.is_empty() {.Dismiss} else {.Rows {rows:move result}}
 }
 
 test "remote suggestions plan the normalized query and deadline" {

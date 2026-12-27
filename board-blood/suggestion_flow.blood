@@ -3,121 +3,196 @@ namespace board_blood
 // Keep offsets in DOM units. In particular a filter containing an astral
 // character cannot be selected by adding the byte length of its UTF-8 text.
 @derive(Copy,std.Json)
+priv struct SearchState {
+    priv cursor:Option<u64> = .None,
+    priv correct:bool=false,
+}
+
+@derive(Copy,std.Json)
+priv enum SuggestionEvent { focus, input, selectionchange, submit, blur, click }
+
+@derive(std.Json)
 priv struct SuggestionEditor {
     priv event:SuggestionEvent=.input,
     priv start:u64,
     priv end:u64,
-    priv cursor:Option<u64> = .None,
+    priv state:SearchState=SearchState {},
     priv composing:bool,
     priv focused:bool,
     priv valid:bool,
     priv unchanged:bool,
     priv prefix:u64=0,
     priv filter:u64=0,
+    priv detail:i64=0,
 }
 
 @derive(Copy,std.Json)
-priv enum SuggestionEvent { focus, input, selectionchange, submit, blur }
+priv enum SearchNode { app, input, list, done, form }
+
+@derive(Copy,std.Json)
+priv enum SearchEvent { focus, input, selectionchange, submit, blur, click, keydown, scroll, mousedown, pointermove }
+
+@derive(Copy,std.Json)
+priv enum SearchHandler { edit, keydown, clip, edges, retain, pointer }
+
+// Unlike ordinary forms the combobox also observes selection and pointer
+// movement. Use the same scoped host subscription contract for all of them.
+@derive(Copy,std.Json)
+priv struct SearchBinding {
+    priv target:SearchNode,
+    priv event:SearchEvent,
+    priv action:SearchHandler,
+}
 
 @derive(std.Json)
-priv enum EditorStep {
-    Select {start:u64,end:u64}
-    Feedback
-    Validate {error:str}
-    Lookup
-    Dismiss
-    Prevent
+priv struct SearchBindings {
+    priv events:Vec<SearchBinding>,
+    priv retain:str,
+    priv state:SearchState,
+    priv error:Option<str>,
 }
+
+priv fn search_bindings(error:str) -> SearchBindings {
+    let events:Vec<SearchBinding> = []
+    let edits:Vec<SearchEvent> = [.focus,.input,.selectionchange,.blur]
+    for event in edits {
+        events.push(SearchBinding {target:.input,event,action:.edit})
+    }
+    events.push(SearchBinding {target:.input,event:.keydown,action:.keydown})
+    events.push(SearchBinding {target:.input,event:.scroll,action:.clip})
+    events.push(SearchBinding {target:.form,event:.submit,action:.edit})
+    events.push(SearchBinding {target:.done,event:.click,action:.edit})
+    events.push(SearchBinding {target:.list,event:.scroll,action:.edges})
+    events.push(SearchBinding {target:.app,event:.mousedown,action:.retain})
+    events.push(SearchBinding {target:.list,event:.pointermove,action:.pointer})
+    // Keep the mobile editor open on both correction and completion taps.
+    SearchBindings {
+        events,
+        retain:r#"#suggestions [role="option"], [data-search-error] .search-formats a"#,
+        state:SearchState {correct:error!=""},
+        error:if error=="" {.None} else {.Some(error.clone())},
+    }
+}
+
+@derive(Copy,std.Json)
+priv enum SearchFocus { All, Range {start:u64,end:u64}, Finish {menu:bool} }
 
 @derive(std.Json)
 priv struct SuggestionEdit {
-    priv cursor:Option<u64>,
-    priv steps:Vec<EditorStep> = [],
+    priv state:SearchState,
+    priv focus:Option<SearchFocus> = .None,
+    priv prevent:bool=false,
+    priv feedback:bool=false,
+    priv error:Option<str> = .None,
+    // None leaves even an in-flight lookup alone. Dismiss retires it.
+    priv plan:Option<SuggestionPlan> = .None,
 }
 
-priv fn suggestion_edit(s:SuggestionEditor,value:str) -> SuggestionEdit {
-    let edit=SuggestionEdit {cursor:s.cursor}
+priv fn suggestion_edit(s:SuggestionEditor,before:str,after:str) -> SuggestionEdit {
+    let edit=SuggestionEdit {state:s.state}
     match s.event {
+        .click => {
+            edit.focus=.Some(.Finish {menu:s.detail==0})
+            return edit
+        },
         .focus => {
-            edit.cursor=.Some(s.start)
-            if s.unchanged && s.filter>0 && s.prefix<=std.u64.MAX-s.filter {
-                edit.steps.push(.Select {start:s.prefix,end:s.prefix+s.filter})
-                edit.cursor=.Some(s.prefix)
+            if s.state.correct {
+                edit.focus=.Some(.All)
+                edit.state.correct=false
             }
-            if value!="" {
-                if !s.valid {edit.steps.push(.Feedback)}
+            edit.state.cursor=.Some(s.start)
+            if s.unchanged && s.filter>0 && s.prefix<=std.u64.MAX-s.filter {
+                edit.focus=.Some(.Range {start:s.prefix,end:s.prefix+s.filter})
+                edit.state.cursor=.Some(s.prefix)
+            }
+            if before!="" || after!="" {
+                edit.feedback= !s.valid
                 return edit
             }
         },
-        .selectionchange => {
-            // Reuse the combobox rule so selecting an invalid search does
-            // not erase the correction displayed by the focus event.
-            let cursor=if s.cursor is .Some(pos) {"$pos"} else {""}
-            let action=caret_action(["caret-action","${s.focused}","${s.start}","${s.end}",cursor,"${s.valid}"])
-            if action=="ignore" {return edit}
-            if action!="refresh" {
-                edit.cursor=.None
-                if action=="close" {edit.steps.push(.Dismiss)}
-                return edit
-            }
+        .selectionchange => match caret_action(s) {
+            .Ignore => return edit,
+            .Forget => {edit.state.cursor=.None;return edit},
+            .Dismiss => {edit.state.cursor=.None;edit.plan=.Some(.Dismiss);return edit},
+            .Refresh => (),
         },
         .submit => {
-            let result=search_submission(value)
-            edit.steps.push(.Dismiss)
-            if result!="submit" {
-                edit.steps.push(.Prevent)
-                if result!="empty" {edit.steps.push(.Validate {error:result})}
+            edit.plan=.Some(.Dismiss)
+            match submission("$before$after") {
+                .Empty => edit.prevent=true,
+                .Submit => (),
+                .Invalid(message) => {edit.prevent=true;edit.error=.Some(move message)},
             }
             return edit
         },
-        .blur => {edit.steps.push(.Dismiss);return edit},
+        .blur => {edit.plan=.Some(.Dismiss);return edit},
         .input => (),
     }
-    edit.cursor=.Some(s.start)
-    edit.steps.push(.Validate {error:""})
-    edit.steps.push(if s.composing || s.start!=s.end {.Dismiss} else {.Lookup})
+    edit.state.cursor=.Some(s.start)
+    edit.error=.Some("")
+    edit.plan=.Some(if s.composing || s.start!=s.end {.Dismiss} else {completion_plan(before,after,.None)})
     edit
 }
 
 priv fn suggestion_flow(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
+    if args.len()!=4 {return "invalid"}
     let editor:SuggestionEditor=std.json.decode(args[1]) ?? return "invalid"
-    std.json.encode(suggestion_edit(editor,args[2]))
+    std.json.encode(suggestion_edit(editor,args[2],args[3]))
 }
 
 test "filter selection preserves correction until a collapsed edit" {
     let s=SuggestionEditor {start:0,end:0,composing:false,focused:true,valid:false,unchanged:true,prefix:6,filter:2}
     s.event=.focus
-    let focus=suggestion_edit(s,"title:🌲")
-    assert focus.steps[0] is .Select {start:6,end:8}
-    assert focus.steps[1] is .Feedback
+    let focus=suggestion_edit(s,"title:🌲","")
+    assert focus.focus is .Some(.Range {start:6,end:8}) && focus.feedback
     s.start=6
     s.end=8
     s.event=.selectionchange
-    let selection=suggestion_edit(s,"title:🌲")
-    assert selection.steps.is_empty() && selection.cursor.is_none()
+    s.state=focus.state
+    let selection=suggestion_edit(s,"title:","🌲")
+    assert selection.plan.is_none() && selection.state.cursor.is_none()
+    s.state=selection.state
     s.end=6
-    assert suggestion_edit(s,"title:🌲").steps[1] is .Lookup
+    assert suggestion_edit(s,"typ","").plan is .Some(.Rows {..})
     s.event=.input
     s.composing=true
-    assert suggestion_edit(s,"title:🌲").steps[1] is .Dismiss
+    assert suggestion_edit(s,"typ","").plan is .Some(.Dismiss)
 }
 
 test "search submission closes the list before accepting or rejecting the query" {
-    let s=SuggestionEditor {start:0,end:0,composing:false,focused:true,valid:true,unchanged:false}
-    s.event=.submit
-    let blank=suggestion_edit(s," ")
-    assert blank.steps[0] is .Dismiss && blank.steps[1] is .Prevent && blank.steps.len()==2
-    assert suggestion_edit(s,"type:image").steps.len()==1
-    let rejected=suggestion_edit(s,"type:invalid")
-    assert rejected.steps[2] is .Validate {..}
+    let s=SuggestionEditor {event:.submit,start:0,end:0,composing:false,focused:true,valid:true,unchanged:false}
+    let blank=suggestion_edit(s," ","")
+    assert blank.plan is .Some(.Dismiss) && blank.prevent && blank.error.is_none()
+    let valid=suggestion_edit(s,"type:im","age")
+    assert valid.plan is .Some(.Dismiss) && !valid.prevent
+    let rejected=suggestion_edit(s,"type:","invalid")
+    assert rejected.prevent && rejected.error.is_some()
 }
 
-test "browser selection snapshots omit the cursor before focus and remember zero after focus" {
+test "correction selects once and only keyboard dismissal returns to the menu" {
+    let s=SuggestionEditor {event:.focus,start:0,end:0,composing:false,focused:true,valid:false,unchanged:true}
+    s.state=search_bindings("Check your search").state
+    let first=suggestion_edit(s,"","type:other")
+    assert first.focus is .Some(.All) && first.feedback
+    s.state=first.state
+    assert suggestion_edit(s,"","type:other").focus.is_none()
+    s.event=.click
+    assert suggestion_edit(s,"","").focus is .Some(.Finish {menu:true})
+    s.detail=1
+    assert suggestion_edit(s,"","").focus is .Some(.Finish {menu:false})
+}
+
+test "editor snapshots distinguish a stable zero caret from a fresh or remote lookup" {
     let state=r#"{"event":"focus","start":0,"end":0,"composing":false,"focused":true,"valid":true,"unchanged":true}"#
-    let plan:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",state,""]))?
-    assert plan.cursor is .Some(0) && plan.steps[1] is .Lookup
-    let selection=r#"{"event":"selectionchange","cursor":0,"start":0,"end":0,"composing":false,"focused":true,"valid":true,"unchanged":true}"#
-    let stable:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",selection,""]))?
-    assert stable.steps.is_empty()
+    let plan:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",state,"",""]))?
+    assert plan.state.cursor is .Some(0) && plan.plan is .Some(.Rows {..})
+    let selection=r#"{"event":"selectionchange","state":{"cursor":0},"start":0,"end":0,"composing":false,"focused":true,"valid":true,"unchanged":true}"#
+    let stable:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",selection.clone(),"",""]))?
+    assert stable.plan.is_none()
+    let s:SuggestionEditor=std.json.decode(selection)?
+    s.start=6
+    s.end=6
+    assert suggestion_edit(s,"tag:sa"," type:gif").plan is .Some(.Remote {..})
+    s.focused=false
+    assert suggestion_edit(s,"tag:sa"," type:gif").plan.is_none()
 }
