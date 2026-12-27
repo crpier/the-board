@@ -691,6 +691,48 @@ await test("motion and timing filter near duplicates; differing captions and sta
   assert.equal(run("duplicates", "mod").length, 0);
 });
 
+await test("a stale checkpoint cannot consume a new revision with the same fingerprint", () => {
+  const { db, board } = setup();
+  const fingerprint = JSON.stringify({ algorithm: "phash-dct63-v1", hashes: ["0000000000000000"] });
+  const sample = db.prepare("UPDATE memes SET fingerprint=? WHERE id='p0'");
+  sample.run(fingerprint);
+  const snapshot = { id: "p0", revision: 0, kind: "image", cursor: "", fingerprint };
+  // A crop and subsequent backfill queue a replacement at the same cursor.
+  db.exec("UPDATE memes SET revision=1, fingerprint=NULL WHERE id='p0'");
+  sample.run(fingerprint);
+
+  for (const count of [64, 0]) {
+    const peers = JSON.stringify(
+      Array.from({ length: count }, (_, i) => ({
+        id: `peer${i}`,
+        revision: 0,
+        kind: "image",
+        fingerprint,
+      })),
+    );
+
+    for (const [revision, expectedChanges] of [
+      [0, 0],
+      [1, 1],
+    ]) {
+      const { statements, values } = board.plan(
+        "comparison-writes",
+        JSON.stringify({ ...snapshot, revision, peers }),
+      );
+
+      const { sql, slots } = statements.at(-1);
+      assert.equal(
+        db.prepare(sql).run(...slots.map((key) => values[key])).changes,
+        expectedChanges,
+      );
+    }
+
+    if (count) db.exec("UPDATE comparisons SET cursor='' WHERE post='p0'");
+  }
+
+  db.close();
+});
+
 await test("duplicate pages bound high fan-out without dropping comparisons", () => {
   const { db, run } = setup();
 

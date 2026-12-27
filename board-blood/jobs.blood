@@ -87,8 +87,8 @@ priv fn job_sql(action: str) -> str {
             JOIN memes d ON d.id=p.value->>'peer'
             WHERE m.id=:id AND m.revision=:revision AND m.fingerprint=:fingerprint
               AND d.revision=p.value->>'other' AND d.fingerprint=p.value->>'sample'"#,
-        "compared" => "DELETE FROM comparisons WHERE post=:id AND cursor=:cursor AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND fingerprint=:fingerprint)",
-        "advance" => "UPDATE comparisons SET cursor=:last WHERE post=:id AND cursor=:cursor AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND fingerprint=:fingerprint)",
+        "compared" => "DELETE FROM comparisons WHERE post=:id AND cursor=:cursor AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND revision=:revision AND fingerprint=:fingerprint)",
+        "advance" => "UPDATE comparisons SET cursor=:last WHERE post=:id AND cursor=:cursor AND EXISTS(SELECT 1 FROM memes WHERE id=:id AND revision=:revision AND fingerprint=:fingerprint)",
         "reuse-index" => "UPDATE memes AS m SET (description,ocr,transcript,ai_tags,ai_values,corrected_at,safety,provider,model,indexed,lease,retry_at)=(SELECT description,ocr,transcript,ai_tags,ai_values,corrected_at,safety,provider,model,1,NULL,0 FROM memes d WHERE d.digest=m.digest AND d.indexed=1 AND d.status='ready' ORDER BY d.created,d.id LIMIT 1) WHERE m.id IN (SELECT p.id FROM memes p WHERE p.status='ready' AND p.indexed=0 AND (p.lease IS NULL OR p.retry_at<=:now) AND EXISTS(SELECT 1 FROM memes d WHERE d.digest=p.digest AND d.indexed=1 AND d.status='ready') LIMIT 32)",
         "stage" | "resume-stage" => {
             let guard=creator_guard(action,"publish")

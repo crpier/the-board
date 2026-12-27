@@ -656,7 +656,9 @@ and active file URI to match the original upload. The host
 attempts deletion even when polling or inference fails. Fingerprint comparisons
 use one D1 snapshot for each subject and up to 64 peers. Blood prepares
 one optional bulk insert guarded by both revisions and fingerprints, then
-advances or removes the cursor. The writes run in order, not atomically:
+advances or removes the cursor only for that same subject revision and
+fingerprint. This preserves a replacement job even when a crop produces
+the same sample. The writes run in order, not atomically:
 if interrupted after insertion, a replay ignores existing pairs. Do not expose
 this Worker to public traffic.
 
