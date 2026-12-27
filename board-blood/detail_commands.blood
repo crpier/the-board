@@ -1,0 +1,71 @@
+namespace board_blood
+
+@derive(std.Json)
+priv enum DetailCommand {
+    Refresh {card:DetailCard}
+    Render {status:str, changes:Vec<blood_web.Control<DetailNode>>, clearTimer:bool, timer:Option<DetailTimer>}
+    Read {url:str,deadline:u64}
+    Write {fields:DetailWrite}
+    Dialog {input:DepartureEvent}
+}
+
+@derive(std.Json)
+priv struct DetailReply {
+    priv session:DetailSession,
+    priv effects:Vec<DetailCommand>,
+}
+
+// A read patches the card before enabling its editor. Apply field values
+// without replacing the input nodes; restore focus only after inert/disabled
+// and the comparison's scroll position have settled.
+priv fn detail_commands(previous:DetailSession,move update:DetailUpdate,move card:Option<DetailCard>) -> DetailReply {
+    let effects:Vec<DetailCommand> = []
+    if card is .Some(metadata) {effects.push(.Refresh {card:metadata})}
+    let session=std.mem.replace(mut update.session,DetailSession {})
+    let changes=std.mem.take(mut update.controls)
+    let frozen=previous.phase==.uncertain || previous.phase==.retrying
+    if update.values.is_some() || frozen!=update.freeze {
+        let title=blood_web.Control<DetailNode> {target:.title,readOnly:.Some(update.freeze)}
+        let tags=blood_web.Control<DetailNode> {target:.tags,readOnly:.Some(update.freeze),ariaInvalid:update.invalid}
+        if update.values is .Some(values) {
+            title.value=.Some(values.title.clone())
+            tags.value=.Some(values.tags.clone())
+        }
+        changes.push(title)
+        changes.push(tags)
+    } else if update.invalid.is_some() {
+        changes.push(blood_web.Control {target:.tags,ariaInvalid:update.invalid})
+    }
+    if previous.confirming!=session.confirming {
+        changes.push(blood_web.Control {target:.form,inert:.Some(session.confirming)})
+    }
+    if (previous.phase==.conflict)!=(session.phase==.conflict) {
+        changes.push(blood_web.Control {target:.fields,inert:.Some(session.phase==.conflict)})
+    }
+    if update.focus is .Some(target) {
+        if target==.comparisonTitle {changes.push(blood_web.Control {target:.comparison,scrollTop:.Some(0)})}
+        changes.push(blood_web.Control {target,focus:.Some(true),preventScroll:.Some(target==.heading)})
+    }
+    if !changes.is_empty() || update.clearTimer || update.timer.is_some() {
+        effects.push(.Render {status:update.status.clone(),changes,clearTimer:update.clearTimer,timer:update.timer})
+    }
+    if std.mem.replace(mut update.effect,.None) is .Some(command) {effects.push(command)}
+    DetailReply {session,effects}
+}
+
+test "editor reactivates the form before refocusing the last edited field" {
+    let local=Details {title:"new",tags:"cats"}
+    let state=DetailSession {phase:.edit}
+    let input=DetailInput {event:.tagsFocus,local}
+    let focused=detail_commands(state,detail_step(state,input),.None)
+    assert focused.effects.is_empty()
+    input.event=.escape
+    let prompt=detail_commands(focused.session,detail_step(focused.session,input),.None)
+    assert prompt.session.confirming
+    input.event=.keep
+    let keep=detail_commands(prompt.session,detail_step(prompt.session,input),.None)
+    let .Render {changes,..}=keep.effects[0] else {assert false;return}
+    assert changes[1].target==.form && changes[1].inert==.Some(false)
+    assert changes[2].target==.tags && changes[2].focus==.Some(true) && changes[2].preventScroll==.Some(false)
+    assert keep.effects[1] is .Dialog {input:.Stay}
+}

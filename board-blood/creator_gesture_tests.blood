@@ -1,0 +1,26 @@
+namespace board_blood
+
+test "creator tracks only the captured pointer and restores on lost capture" {
+    let state=Composition {width:500,height:500,selected:0,layers:[caption(500,500,.center)]}
+    let box=StudioRect {left:100.0,top:50.0,width:250.0,height:250.0}
+    let point=PointerSample {type:.pointerdown,pointerId:5,clientX:225.25,clientY:175.5,isPrimary:true,button:0}
+    let raw=std.json.encode(state)
+    let .Some(start)=capture_layer(point,box,false,raw) else {assert false;return}
+    assert (start.select ?? 9)==0 && start.action is .drag
+    point.clientX-=125.0
+    point.type=.pointermove
+    let .Some(.Apply {change})=pointer_step(point,.Some(start),"",false,raw) else {assert false;return}
+    assert change.state.layers[0].x==0 && change.state.layers[0].y==state.layers[0].y
+    assert change.commands.is_empty()
+    point.type=.lostpointercapture
+    point.pointerId=6
+    assert pointer_step(point,.Some(start),"",false,"").is_none()
+    point.pointerId=5
+    let .Some(.Release {restore})=pointer_step(point,.Some(start),"",false,"") else {assert false;return}
+    assert restore
+    assert capture_layer(point,box,false,raw).is_none()
+    let .Some(handle)=capture_layer(point,box,true,raw) else {assert false;return}
+    assert handle.action is .stretch && handle.select.is_none()
+    point.isPrimary=false
+    assert capture_layer(point,box,false,raw).is_none()
+}

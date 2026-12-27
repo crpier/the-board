@@ -1,137 +1,109 @@
 namespace board_blood
 
-// A retained editor can be mounted again before an earlier bitmap decode
-// or PNG export finishes. Tickets belong to the visit as well as the base.
+// Persist only the screen and outstanding operation. Controls and keyboard
+// eligibility are projections, never the next input.
+@derive(Copy,std.Json)
+priv enum StudioScreen { Picker, Editor, Review }
+
+@derive(Copy,std.Eq,std.Json)
+priv enum StudioWork { base, insert, copy, download, details }
+
+@derive(Copy,std.Json)
+priv struct StudioSession {
+    priv ticket:u64=0,
+    priv screen:StudioScreen=.Picker,
+    priv work:Option<StudioWork> = .None,
+}
+
 @derive(std.Json)
 priv struct Studio {
-    priv ticket: u64,
-    priv base: bool,
-    priv review: bool,
-    priv work: str,
-    priv effect: str,
-    priv locked: bool,
-    priv editing: bool,
-    priv pick: bool,
+    priv session:StudioSession,
+    priv base:bool,
+    priv locked:bool,
+    priv pick:bool,
+    priv controls:Vec<blood_web.Control<ReviewNode>>,
 }
 
+priv fn project_studio(session:StudioSession,reset:bool) -> Studio {
+    let locked=session.work.is_some()
+    let review=session.screen is .Review
+    let pick= !locked && !review
+    let controls=if reset {review_controls("Publish meme",false,false)} else {[]}
+    controls.push(blood_web.Control {target:.panel,disabled:.Some(locked),hidden:.Some(!(session.screen is .Editor))})
+    controls.push(blood_web.Control {target:.details,hidden:.Some(!review)})
+    controls.push(blood_web.Control {target:.base,disabled:.Some(!pick)})
+    Studio {session,base:!(session.screen is .Picker),locked,pick,controls}
+}
+
+// A suspended local draft can return, but its outstanding browser work can't.
 priv fn studio_event(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let s:Studio=if args[2]=="" {
-        Studio {ticket:0,base:false,review:false,work:"",effect:"",locked:false,editing:false,pick:true}
-    } else {std.json.decode(args[2]) ?? return "invalid"}
-    let action=args[1]
-    s.effect="ignore"
-    let pending=args[4]!="editable"
-    if action=="discard" || action=="confirmed" {
-        if s.base && !s.locked && (!pending || s.review) {
-            if action=="discard" {s.effect=if pending {"discard-local"} else {"local"}}
-            else if args[3]=="${s.ticket}" {
-                s.ticket+=1
-                s.base=false
-                s.review=false
-                s.effect="clear"
-            }
-        }
-    } else if action=="reset" || action=="leave" {
-        s.ticket+=1
-        s.work=""
-        if action=="reset" {s.base=false;s.review=false}
-    } else if action=="finish" || action=="cancel" {
-        if args[3]=="${s.ticket}" && s.work!="" {
-            if action=="finish" {
-                s.effect=s.work.clone()
-                if s.work=="base" {s.base=true;s.review=false}
-                if s.work=="details" {s.review=true}
-            } else {s.effect="cancel"}
-            s.work=""
-        }
-    } else if action=="back" && s.review && !pending && !s.locked {
-        s.review=false
-        s.effect="edit"
-    } else if s.review && !s.locked && action=="publish" {
-        s.effect=if pending {"retry"} else {"prepare"}
-    } else if s.review && !s.locked && args[4]=="skippable" && action=="skip" {
-        s.effect="accepted"
-    } else if !s.locked && (!s.review || action=="base") && !pending {
-        let next=if action=="paste" {if s.base {"insert"} else {"base"}} else {action.clone()}
-        if next=="base" || s.base && (next=="insert" || next=="details" || next=="download" || next=="copy") {
-            s.ticket+=1
-            s.work=next.clone()
-            s.effect=next
-        } else if s.editing {
-            match action {
-                "caption" | "pair" | "duplicate" | "remove" | "center"=>{s.effect="layer"},
-                _=>(),
-            }
-        }
-    }
-    s.locked=s.work!=""
-    s.editing=s.base && !s.review
-    s.pick= !s.locked && !s.review
-    std.json.encode(s)
+    if args.len()!=3 {return "invalid"}
+    let s:StudioSession=if args[2]=="" {StudioSession {}} else {std.json.decode(args[2]) ?? return "invalid"}
+    s.ticket+=1
+    s.work=.None
+    if args[1]=="reset" {s.screen=.Picker}
+    std.json.encode(project_studio(s,args[1]=="reset"))
 }
 
-test "creator review freezes retries and skip requires a meme receipt" {
-    let args:Vec<str> = ["studio","publish","","","editable"]
-    let empty:Studio=std.json.decode(studio_event(args))?
-    assert empty.effect=="ignore"
-    for action in ["base","finish","details","finish","publish"] {
-        args[1]=action.clone()
-        let next:Studio=std.json.decode(studio_event(args))?
-        args[3]="${next.ticket}"
-        args[2]=std.json.encode(next)
-        if action=="publish" {assert next.effect=="prepare"}
+priv fn start_work(action:str,screen:StudioScreen) -> Option<StudioWork> {
+    if action=="base" {return .Some(.base)}
+    if screen is .Review {return .None}
+    if action=="paste" {return if screen is .Picker {.Some(.base)} else {.Some(.insert)}}
+    if screen is .Picker {return .None}
+    match action {
+        "insert"=>.Some(.insert),
+        "copy"=>.Some(.copy),
+        "download"=>.Some(.download),
+        "details"=>.Some(.details),
+        _=>.None,
     }
-    args[4]="pending"
-    let retry:Studio=std.json.decode(studio_event(args))?
-    assert retry.effect=="retry"
-    args[1]="skip"
-    let refused:Studio=std.json.decode(studio_event(args))?
-    assert refused.effect=="ignore"
-    args[4]="skippable"
-    let accepted:Studio=std.json.decode(studio_event(args))?
-    assert accepted.effect=="accepted"
 }
 
-test "creator commands require an editable base and discard belongs to its visit" {
-    let args:Vec<str> = ["studio","caption","","","editable"]
-    let empty:Studio=std.json.decode(studio_event(args))?
-    assert empty.effect=="ignore"
-    args[1]="base"
-    args[2]=studio_event(args)
-    args[1]="finish"
-    args[3]="1"
-    args[2]=studio_event(args)
-    args[1]="pair"
-    let pair:Studio=std.json.decode(studio_event(args))?
-    assert pair.effect=="layer"
-    args[1]="discard"
-    let confirm:Studio=std.json.decode(studio_event(args))?
-    assert confirm.effect=="local"
-    args[1]="leave"
-    args[2]=studio_event(args)
-    args[1]="confirmed"
-    let stale:Studio=std.json.decode(studio_event(args))?
-    assert stale.base && stale.effect=="ignore"
-    args[3]="2"
-    let cleared:Studio=std.json.decode(studio_event(args))?
-    assert !cleared.base && cleared.effect=="clear"
+priv const discard_warning:str="All layers and publish details will be lost. This can’t be undone."
+
+@derive(std.Json)
+priv struct StudioInput {
+    priv action:str,
+    priv frozen:bool=false,
+    priv layer:str="",
+    priv mime:str="",
+    priv size:u64=0,
+    priv path:str="",
 }
 
-test "creator exports wait for images, stale encodes never open review and pending uploads freeze edits" {
-    let args: Vec<str> = ["studio","paste","","","editable"]
-    for action in ["paste","finish","insert","details","cancel","details","leave","finish","details","finish","paste","back","back"] {
-        args[1]=action.clone()
-        let s:Studio=std.json.decode(studio_event(args))?
-        if s.ticket==1 && action=="paste" {assert s.effect=="base"}
-        if action=="details" && s.ticket==2 {assert s.effect=="ignore" && s.work=="insert"}
-        if action=="finish" && s.ticket==4 {assert !s.review && s.effect=="ignore"}
-        if action=="paste" && s.ticket==5 {assert s.review && s.effect=="ignore";args[4]="pending"}
-        if action=="back" {
-            if args[4]=="pending" {assert s.review;args[4]="editable"}
-            else {assert !s.review && s.base}
+// Resolve button values at the boundary. Layer edits and returning from
+// review run synchronously; only browser work retains a continuation.
+priv fn begin_studio(move s:StudioSession,input:StudioInput) -> StudioPlan {
+    if s.work.is_some() {return StudioPlan {}}
+    let frozen=input.frozen
+    if input.action=="discard" && (s.screen is .Review || s.screen is .Editor && !frozen) {
+        return StudioPlan {effect:.Some(.confirm),label:"Discard composition",
+            dialog:if frozen {"discard-local"} else {"local"},warning:if frozen {""} else {discard_warning},
+            source:.Some(StudioRequest {ticket:s.ticket,task:.Discard})}
+    }
+    if frozen {return StudioPlan {}}
+    if input.action=="back" && s.screen is .Review {
+        s.screen=.Editor
+        return StudioPlan {commands:[.Show {studio:project_studio(s,true)},.Resume {sticky:.selection,desktop:.details}]}
+    }
+    let .Some(work)=start_work(input.action,s.screen) else {
+        if s.screen is .Editor && layer_button(input.action,input.layer) is .Some(edit) {
+            return StudioPlan {commands:[.Edit {edit}]}
         }
-        args[2]=std.json.encode(s)
-        if action!="leave" {args[3]="${s.ticket}"}
+        return StudioPlan {}
     }
+    s.ticket+=1
+    s.work=.Some(work)
+    let next=match work {
+        .copy => StudioPlan {effect:.Some(.copy)},
+        .download | .details => StudioPlan {effect:.Some(.encode),preparing:"Preparing image…",delay:100},
+        .base | .insert => {
+            let check=creator_image(["creator-image",input.mime.clone(),"${input.size}"])
+            if check!="ok" {return cancel_studio(s,check)}
+            StudioPlan {effect:.Some(.identify)}
+        },
+    }
+    next.source=.Some(StudioRequest {ticket:s.ticket,task:.Run {work},mime:input.mime.clone(),path:input.path.clone()})
+    next.commands.push(.Show {studio:project_studio(s,false)})
+    next
 }

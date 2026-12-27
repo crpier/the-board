@@ -1,0 +1,94 @@
+namespace board_blood
+
+// A launch belongs to one history entry, not to the URL. A receipt that
+// arrives off-screen is consumed only on return to its original entry.
+@derive(std.Json)
+priv struct TemplateLaunch {
+    priv ids:Vec<str>,
+    priv frozen:bool,
+    priv loaded:str,
+    priv ticket:u64,
+    priv current:bool,
+    priv event:LaunchEvent,
+}
+
+@derive(std.Json)
+priv enum LaunchEvent {
+    Visit { accepted:str },
+    Published,
+    Clear,
+    Read { path:str, ticket:u64 },
+    Failed { path:str, name:str, message:str },
+}
+
+@derive(std.Json)
+priv struct LaunchPlan {
+    priv clear:bool=false,
+    priv deferReceipt:str="",
+    priv path:str="",
+    priv error:str="",
+}
+
+priv fn template_path(id:str,count:u64,frozen:bool) -> str {
+    if frozen || count!=1 || id=="" || !valid_submission(id) {return ""}
+    "/base/$id"
+}
+
+priv fn launch_path(ids:Vec<str>) -> str {
+    if ids.len()!=1 {return ""}
+    template_path(ids[0],1,false)
+}
+
+priv fn launch_plan(launch:TemplateLaunch) -> LaunchPlan {
+    let candidate=launch_path(launch.ids)
+    let requested=if launch.frozen {""} else {candidate.clone()}
+    match launch.event {
+        .Clear => LaunchPlan {clear:!launch.frozen && !launch.ids.is_empty()},
+        .Published => {
+            if !launch.current {return LaunchPlan {deferReceipt:launch.loaded.clone()}}
+            LaunchPlan {clear:candidate!="" && launch.loaded==candidate}
+        },
+        .Visit {accepted} => {
+            if candidate!="" && candidate==accepted {return LaunchPlan {clear:true}}
+            if requested==launch.loaded {return LaunchPlan {}}
+            LaunchPlan {path:requested}
+        },
+        .Read {path,ticket} if requested==path && launch.ticket==ticket => LaunchPlan {path:requested},
+        .Failed {path,name,message} if requested==path => LaunchPlan {
+            error:if name=="TimeoutError" {"Template timed out. Choose it again to retry."} else {message.clone()},
+        },
+        _ => LaunchPlan {},
+    }
+}
+
+priv fn creator_launch(raw:str) -> str {
+    let launch:TemplateLaunch=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(launch_plan(launch))
+}
+
+test "creator launch consumes only the accepted entry and drops stale reads" {
+    let launch=TemplateLaunch {ids:["picture"],frozen:false,loaded:"",ticket:3,current:true,event:.Visit {accepted:""}}
+    assert launch_plan(launch).path=="/base/picture"
+    launch.event=.Read {path:"/base/picture",ticket:2}
+    assert launch_plan(launch).path==""
+    launch.event=.Read {path:"/base/picture",ticket:3}
+    assert launch_plan(launch).path=="/base/picture"
+    launch.loaded="/base/picture"
+    launch.event=.Visit {accepted:""}
+    assert launch_plan(launch).path==""
+    launch.current=false
+    launch.frozen=true
+    launch.event=.Published
+    assert launch_plan(launch).deferReceipt==launch.loaded && !launch_plan(launch).clear
+    launch.current=true
+    assert launch_plan(launch).clear
+    launch.event=.Visit {accepted:launch.loaded.clone()}
+    assert launch_plan(launch).clear
+    launch.ids=["other"]
+    launch.frozen=false
+    assert !launch_plan(launch).clear && launch_plan(launch).path=="/base/other"
+    launch.ids.push("other")
+    assert launch_plan(launch).path==""
+    launch.event=.Clear
+    assert launch_plan(launch).clear
+}

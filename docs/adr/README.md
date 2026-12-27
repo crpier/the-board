@@ -89,3 +89,4 @@ One file per decision. Numbered sequentially; supersede rather than rewrite past
 - [0076 — Allow bursts of meme uploads](0076-meme-upload-bursts.md)
 - [0077 — Review public Safety Flags without changing access](0077-public-safety-flag-review.md)
 - [0078 — Blood on Cloudflare](0078-blood-runtime.md)
+- [0079 — Keep the Blood web platform independent of application policy](0079-blood-web-platform.md)

@@ -10,7 +10,7 @@ priv fn compare_page(args:Vec<str>) -> str {
     for i in 0..count {
         if similar(left,normalize_sample(args[3+2*i],args[4+2*i])) {matches.push(i)}
     }
-    std.json.encode(ComparisonPage {matches,next:if count<64 {"compared"} else {"advance"}})
+    std.json.encode(ComparisonPage {matches,next:comparison_next(count)})
 }
 
 // Missing frame samples are never evidence of a match.

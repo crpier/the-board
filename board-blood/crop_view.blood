@@ -1,0 +1,218 @@
+namespace board_blood
+
+// Source pixels and measured CSS boxes share a shape. Keep these fractional
+// projections separate from the integer Rect that actually gets saved.
+@derive(Copy,std.Json)
+priv struct CropBox { priv left:f64, priv top:f64, priv width:f64, priv height:f64 }
+
+@derive(std.Json)
+priv struct CropStyle { priv left:str, priv top:str, priv width:str, priv height:str }
+
+@derive(std.Json)
+priv struct CropScroll { priv left:f64, priv top:f64, priv behavior:str }
+
+priv fn crop_percent(box:CropBox, source:CropBox) -> str {
+    std.json.encode(crop_style(box,source))
+}
+
+priv fn crop_style(box:CropBox,source:CropBox) -> CropStyle {
+    CropStyle {
+        left:"${100.0*box.left/source.width}%",top:"${100.0*box.top/source.height}%",
+        width:"${100.0*box.width/source.width}%",height:"${100.0*box.height/source.height}%",
+    }
+}
+
+// Oversized selections reveal a corner, rather than a featureless center.
+priv fn crop_offset(start:f64, extent:f64, room:f64) -> f64 {
+    if start<24.0 || extent>room-48.0 {return start-24.0}
+    std.num.max(0.0,start+extent+24.0-room)
+}
+
+priv fn crop_view(args:Vec<str>) -> str {
+    if args.len()<4 {return "null"}
+    let box:CropBox=std.json.decode(args[2]) ?? return "null"
+    let view:CropBox=std.json.decode(args[3]) ?? return "null"
+    let x=view.left-box.left
+    let y=view.top-box.top
+    match args[1] {
+        "selection"=>crop_percent(box,view),
+        "map"=>{
+            let left=std.num.max(0.0,x)
+            let top=std.num.max(0.0,y)
+            crop_percent(CropBox {left,top,
+                width:std.num.min(box.width,x+view.width)-left,
+                height:std.num.min(box.height,y+view.height)-top},box)
+        },
+        "reveal"=>std.json.encode(CropScroll {
+            left:crop_offset(-x,box.width,view.width),top:crop_offset(-y,box.height,view.height),behavior:"instant"}),
+        "zoom" if args.len()==8=>{
+            // Center on the selection for the first zoom only. After a pan,
+            // keep the viewed source pixel stationary instead.
+            let next:CropBox=std.json.decode(args[4]) ?? return "null"
+            let u=(x+view.width/2.0)/box.width
+            let v=(y+view.height/2.0)/box.height
+            if args[7]=="1" {
+                let r:CropBox=std.json.decode(args[5]) ?? return "null"
+                let source:CropBox=std.json.decode(args[6]) ?? return "null"
+                u=(r.left+r.width/2.0)/source.width
+                v=(r.top+r.height/2.0)/source.height
+            }
+            std.json.encode(CropScroll {left:next.left+u*next.width-view.left-view.width/2.0,
+                top:next.top+v*next.height-view.top-view.height/2.0,behavior:"auto"})
+        },
+        "layout" if args.len()==5=>{
+            let zoom=std.num.parse_f64(args[4]) ?? return "null"
+            let fit=std.num.min((view.width-48.0)/box.width,(view.height-48.0)/box.height)
+            let width="${std.num.max(1.0,box.width*fit*zoom)}px"
+            let height="${std.num.max(1.0,box.height*fit*zoom)}px"
+            std.json.encode(CropSize {width,height})
+        },
+        "resize" | "frame" if args.len()==5=>{
+            let node:CropBox=std.json.decode(args[4]) ?? return "null"
+            crop_motion(box,view,node,args[1]=="resize")
+        },
+        _=>"null",
+    }
+}
+
+// The proof canvas is object-fit:contain; animate its painted pixels only.
+priv fn crop_proof(rect:Rect,view:CropBox) -> CropBox {
+    let box=crop_box(rect)
+    let fit=std.num.min(view.width/box.width,view.height/box.height)
+    let width=box.width*fit
+    let height=box.height*fit
+    CropBox {left:view.left+(view.width-width)/2.0,top:view.top+(view.height-height)/2.0,width,height}
+}
+
+@derive(std.Json)
+priv struct CropSize { priv width:str, priv height:str }
+
+@derive(std.Json)
+priv struct CropMotion {
+    priv transformOrigin:str, priv transform:str, priv duration:u64, priv easing:str,
+}
+
+priv fn crop_motion(from:CropBox,to:CropBox,node:CropBox,resize:bool) -> str {
+    std.json.encode(crop_transform(from,to,node,resize))
+}
+
+priv fn crop_transform(from:CropBox,to:CropBox,node:CropBox,resize:bool) -> Option<CropMotion> {
+    if to.width<=0.0 || to.height<=0.0 {return .None}
+    let sx=from.width/to.width
+    let sy=from.height/to.height
+    let x=from.left-to.left
+    let y=from.top-to.top
+    // Avoid enlarging a tiny crop's handles and shadow into huge layers.
+    if resize {
+        if sx>8.0 || sy>8.0 || (x==0.0 && y==0.0 && sx==1.0 && sy==1.0) {return .None}
+        return .Some(CropMotion {transformOrigin:"top left",duration:140,easing:"ease-out",
+            transform:"translate(${x}px,${y}px) scale($sx,$sy)"})
+    }
+    let scale=std.num.min(sx,sy)
+    if scale>8.0 {return .None}
+    x+=(from.width-to.width)/2.0
+    y+=(from.height-to.height)/2.0
+    .Some(CropMotion {duration:185,easing:"cubic-bezier(.22,.75,.22,1)",
+        transformOrigin:"${to.left+to.width/2.0-node.left}px ${to.top+to.height/2.0-node.top}px",
+        transform:"translate(${x}px,${y}px) scale($scale)"})
+}
+
+@derive(Copy,std.Json)
+priv struct CropCanvas { priv width:u64, priv height:u64 }
+
+priv fn crop_display(w:f64,h:f64) -> CropCanvas {
+    let scale=std.num.min(1.0,std.num.min(1200.0/w,1400.0/h))
+    CropCanvas {width:positive((w*scale+0.5).to_u64()),height:positive((h*scale+0.5).to_u64())}
+}
+
+@derive(std.Json)
+priv struct CropHit { priv grip:str, priv box:CropBox }
+
+// Slim selections can overlap multiple grip hit regions. Break ties in
+// browser hit-test order, falling back to moving the selection itself.
+priv fn crop_hit(x:f64,y:f64,hits:Vec<CropHit>) -> str {
+    let best="move"
+    let distance=0.0
+    for i in 0..hits.len() {
+        let box=hits[i].box
+        let dx=x-box.left-box.width/2.0
+        let dy=y-box.top-box.height/2.0
+        let next=dx*dx+dy*dy
+        if i==0 || next<distance {best=hits[i].grip.clone();distance=next}
+    }
+    best
+}
+
+test "viewport anchors selection on first zoom and respects later panning" {
+    let source=r#"{"left":0,"top":0,"width":400,"height":200}"#
+    let clip=r#"{"left":0,"top":0,"width":100,"height":100}"#
+    let next=r#"{"left":0,"top":0,"width":800,"height":400}"#
+    let args:Vec<str> = ["crop-view","zoom",source.clone(),clip,next,source.clone(),source,"1"]
+    let first:CropScroll=std.json.decode(crop_view(args))?
+    assert first.left==350.0 && first.top==150.0
+    args[7]="2"
+    let later:CropScroll=std.json.decode(crop_view(args))?
+    assert later.left==50.0 && later.top==50.0
+    args[1]="map"
+    let marker:CropStyle=std.json.decode(crop_view(args))?
+    assert marker.width=="25.0%" && marker.height=="50.0%"
+    assert crop_offset(90.0,500.0,400.0)==66.0
+    assert crop_offset(30.0,50.0,100.0)==4.0
+}
+
+test "crop proof uses the painted box; large resize skips animation" {
+    let box=r#"{"left":20,"top":10,"width":100,"height":100,"x":20,"y":10,"right":120,"bottom":110}"#
+    let strip=r#"{"left":0,"top":0,"width":100,"height":10}"#
+    let proof=crop_proof(std.json.decode(strip)?,std.json.decode(box)?)
+    assert proof.top==55.0 && proof.left==20.0 && proof.height==10.0
+    assert crop_view(["crop-view","resize",box.clone(),strip.clone(),strip.clone()])=="null"
+    let canvas=crop_display(1.0,3000.0)
+    assert canvas.width==1 && canvas.height==1400
+}
+
+test "pointer deltas scale from the captured display box into original pixels" {
+    let box=r#"{"left":30,"top":40,"width":100,"height":50}"#
+    let result=adjust_rect(["adjust","400","300",box.clone(),"move","3","4","Freeform","null",box])
+    assert result.contains(r#""left":42"#) && result.contains(r#""top":64"#)
+}
+
+// A CSS transform moves painted pixels, never the canonical selection. The
+// handles are fixed-size targets and must not grow with a scaled parent.
+@derive(std.Json)
+priv struct CropFrame { priv transformOrigin:str, priv transform:str }
+
+@derive(Copy,std.Json)
+priv struct GripFrame { priv opacity:u64, priv offset:f64 }
+
+@derive(std.Json)
+priv struct CropTiming { priv duration:u64, priv easing:str }
+
+@derive(std.Json)
+priv struct CropAnimation {
+    priv frames:Vec<CropFrame>, priv timing:CropTiming, priv handles:Vec<GripFrame>,
+}
+
+@derive(Copy,std.Json)
+priv enum CropTransition { resize, zoom, review, adjust }
+
+@derive(std.Json)
+priv struct CropMeasurements {
+    priv kind:CropTransition, priv prior:CropBox, priv end:CropBox, priv box:CropBox, priv rect:Rect,
+}
+
+priv fn crop_animation(raw:str) -> str {
+    let m:CropMeasurements=std.json.decode(raw) ?? return "null"
+    let from=if m.kind is .adjust {crop_proof(m.rect,m.prior)} else {m.prior}
+    let to=if m.kind is .review {crop_proof(m.rect,m.end)} else {m.end}
+    let .Some(motion)=crop_transform(from,to,m.box,m.kind is .resize) else {return "null"}
+    let handles:Vec<GripFrame> = []
+    if !(m.kind is .review) {
+        handles.push(GripFrame {opacity:0,offset:0.0})
+        handles.push(GripFrame {opacity:0,offset:0.73})
+        handles.push(GripFrame {opacity:1,offset:1.0})
+    }
+    let timing=CropTiming {duration:motion.duration,easing:motion.easing}
+    let frames:Vec<CropFrame> = [CropFrame {transformOrigin:motion.transformOrigin.clone(),transform:motion.transform},
+        CropFrame {transformOrigin:motion.transformOrigin,transform:"none"}]
+    std.json.encode(CropAnimation {frames,timing,handles})
+}

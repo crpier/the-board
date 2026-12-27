@@ -1,8 +1,12 @@
 namespace board_server
 
-@export("board_dispatch")
-pub fn dispatch(input:[u8],mut output:[u8]) -> u32 {
-    board_blood.server(input,mut output)
+priv extern service Host {
+    fn reply(text:[u8]) = "web_reply"
+}
+
+@export("web_dispatch")
+pub fn dispatch(input:[u8]) needs { Host } {
+    Host.reply(board_blood.server(input))
 }
 
 @export("still_format")

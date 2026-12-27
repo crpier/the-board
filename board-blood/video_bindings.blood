@@ -1,0 +1,60 @@
+namespace board_blood
+
+@derive(Copy,std.Json)
+priv enum VideoNode { toggle, sound, screen, retry, video, player, document, reduced, input, window }
+
+@derive(Copy,std.Json,std.Eq)
+priv enum RangeTarget { seek, volume }
+
+@derive(std.Json)
+priv struct VideoBindings {
+    priv events:Vec<blood_web.Subscription<VideoNode,VideoEvent>>,
+    priv ranges:Vec<blood_web.Subscription<VideoNode,VideoEvent>>,
+    priv audio:Vec<VideoEvent>,
+    priv previewInterval:f64,
+}
+
+priv fn video_bindings() -> VideoBindings {
+    VideoBindings {
+        events:[
+            blood_web.Subscription {target:.toggle,event:.click,action:.toggle},
+            blood_web.Subscription {target:.sound,event:.click,action:.sound},
+            blood_web.Subscription {target:.screen,event:.click,action:.screen},
+            blood_web.Subscription {target:.retry,event:.click,action:.retry},
+            blood_web.Subscription {target:.video,event:.click,action:.picture},
+            blood_web.Subscription {target:.video,event:.play,action:.play},
+            blood_web.Subscription {target:.video,event:.pause,action:.pause},
+            blood_web.Subscription {target:.video,event:.playing,action:.playing},
+            blood_web.Subscription {target:.video,event:.emptied,action:.emptied},
+            blood_web.Subscription {target:.video,event:.loadeddata,action:.loadeddata},
+            blood_web.Subscription {target:.video,event:.error,action:.error},
+            blood_web.Subscription {target:.video,event:.waiting,action:.waiting},
+            blood_web.Subscription {target:.video,event:.timeupdate,action:.timeupdate},
+            blood_web.Subscription {target:.video,event:.durationchange,action:.durationchange},
+            blood_web.Subscription {target:.video,event:.seeked,action:.seeked},
+            blood_web.Subscription {target:.video,event:.volumechange,action:.volumechange},
+            blood_web.Subscription {target:.reduced,event:.change,action:.playback},
+            blood_web.Subscription {target:.document,event:.fullscreenchange,action:.fullscreenchange},
+            blood_web.Subscription {target:.player,event:.pointerdown,action:.dismiss},
+        ],
+        ranges:[
+            blood_web.Subscription {target:.input,event:.pointerdown,action:.down},
+            blood_web.Subscription {target:.input,event:.input,action:.input},
+        ],
+        // Never consult synchronous storage on clock or frame updates.
+        audio:[.mount,.toggle,.picture,.sound,.volumechange,.input,.commit,.cancel],
+        previewInterval:0.05,
+    }
+}
+
+// A native range can finish off-track. Track motion only until touch intent
+// is known; mouse input is horizontal from the start.
+priv fn drag_events(touch:bool) -> Vec<blood_web.Subscription<VideoNode,VideoEvent>> {
+    let events:Vec<blood_web.Subscription<VideoNode,VideoEvent>> = [
+        blood_web.Subscription {target:.window,event:.pointerup,action:.commit,capture:true},
+        blood_web.Subscription {target:.window,event:.pointercancel,action:.cancel,capture:true},
+        blood_web.Subscription {target:.window,event:.blur,action:.cancel},
+    ]
+    if touch {events.push(blood_web.Subscription {target:.input,event:.pointermove,action:.moveRange})}
+    events
+}

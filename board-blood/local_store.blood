@@ -1,0 +1,250 @@
+namespace board_blood
+
+// The only evidence about an IndexedDB body that crosses the Wasm boundary.
+// File identity and bytes never leave the browser's native object stores.
+@derive(std.Json)
+priv struct BlobInfo { priv type:str, priv size:u64 }
+
+priv fn matches_blob(blob:Option<BlobInfo>,mime:str,size:u64) -> bool {
+    let .Some(actual)=blob else {return false}
+    actual.type==mime && actual.size==size
+}
+
+// A known row with a missing or mismatched body remains removable by ID.
+// Return one decision per requested blob; never filter or reorder the batch.
+@derive(std.Json)
+priv struct ShareBody {
+    priv type: str,
+    priv size: u64,
+    priv blob: Option<BlobInfo>,
+}
+
+priv fn stored_blobs(raw:str) -> str {
+    let bodies:Vec<ShareBody> = std.json.decode(raw) ?? return unreadable_share
+    body_availability(bodies)
+}
+
+priv fn body_availability(bodies:Vec<ShareBody>) -> str {
+    let available:Vec<bool> = Vec.with_capacity(bodies.len())
+    for body in bodies {
+        available.push(matches_blob(body.blob,body.type,body.size) && upload_file_issue(body.type,body.size).is_none())
+    }
+    std.json.encode(available)
+}
+
+test "missing or mismatched bodies cannot shift a valid neighbor" {
+    let png=r#"{"type":"image/png","size":10}"#
+    let valid_body=r#"{"type":"image/png","size":10,"blob":{"type":"image/png","size":10}}"#
+    let missing=valid_body.replace(png,"null")
+    let mismatch=valid_body.replace(png,r#"{"type":"image/jpeg","size":10}"#)
+    assert stored_blobs("[$missing,$valid_body,$mismatch]")=="[false,true,false]"
+}
+
+// Both installed databases pair a metadata store with out-of-line File keys.
+// A metadata read can yield another batch of requests in the same transaction;
+// it must never be awaited across an event-loop turn.
+@derive(std.Json)
+priv enum LocalOperation {
+    Receive
+    Review
+    Verify {id:str}
+    Forget {id:str}
+    Restore {owner:str}
+    Save {owner:str}
+}
+
+@derive(std.Json)
+priv enum LocalCommand {
+    Scan {markers:bool}
+    Revision {key:str}
+    Get {key:str}
+    ReadFile {key:str,index:u64}
+    Insert {entry:ShareEntry, index:u64}
+    Put {key:str, record:DraftRecord}
+    PutFile {key:str, index:u64}
+    Delete {key:str}
+    DeleteFile {key:str}
+}
+
+@derive(Copy,std.Json)
+priv enum LocalMode { readonly, readwrite }
+
+@derive(std.Json)
+priv struct LocalTransaction {
+    priv database:str,
+    priv name:str,
+    priv keyPath:Option<str> = .None,
+    priv mode:LocalMode,
+    priv commands:Vec<LocalCommand> = [],
+}
+
+priv fn share_store(mode:LocalMode) -> LocalTransaction {
+    LocalTransaction {database:"the-board-share-inbox-v1",name:"entries",keyPath:.Some("id"),mode}
+}
+
+priv fn draft_store(owner:str,mode:LocalMode) -> LocalTransaction {
+    let tx=LocalTransaction {database:"the-board-upload-drafts-v1",name:"drafts",mode}
+    match mode {
+        .readonly => tx.commands.push(.Get {key:owner.clone()}),
+        .readwrite => tx.commands.push(.Revision {key:owner.clone()}),
+    }
+    tx
+}
+
+priv fn local_transaction(operation:LocalOperation) -> LocalTransaction {
+    match operation {
+        .Receive | .Review => {
+            let tx=share_store(if operation is .Receive {.readwrite} else {.readonly})
+            tx.commands.push(.Scan {markers:operation is .Review})
+            tx
+        },
+        .Verify {id} => {
+            let tx=share_store(.readonly)
+            tx.commands.push(.Get {key:id.clone()})
+            tx
+        },
+        .Forget {id} => {
+            let tx=share_store(.readwrite)
+            tx.commands.push(.Delete {key:id.clone()})
+            tx.commands.push(.DeleteFile {key:id.clone()})
+            tx
+        },
+        .Restore {owner} => {
+            let tx=draft_store(owner,.readonly)
+            tx.commands.push(.ReadFile {key:owner.clone(),index:0})
+            tx
+        },
+        .Save {owner} => draft_store(owner,.readwrite),
+    }
+}
+
+priv fn local_open(raw:str) -> str {
+    let operation:LocalOperation=std.json.decode(raw) ?? return "Invalid storage operation."
+    std.json.encode(local_transaction(operation))
+}
+
+// A scan binds the exact receipt snapshot (and, for review, acceptance
+// markers). Saving binds only the current revision, never the existing file.
+@derive(std.Json)
+priv struct IncomingShare { priv batch:str, priv files:Vec<SharedFile> }
+
+@derive(std.Json)
+priv struct ReviewShare { priv mode:str, priv receiptId:str, priv active:Vec<ActiveShare> }
+
+@derive(std.Json)
+priv struct ShareScan { priv rows:Vec<ShareEntry>, priv markers:Vec<str>, priv now:u64 }
+
+// A single IndexedDB snapshot can cover arbitrarily many receipts. Never
+// split membership, duplicate-position detection or quota across pages.
+@derive(std.Json)
+priv enum InboxSnapshot {
+    Receive {payload:IncomingShare, rows:Vec<ShareEntry>, now:u64}
+    Review {payload:ReviewShare, rows:Vec<ShareEntry>, markers:Vec<str>}
+    Bodies {bodies:Vec<ShareBody>}
+}
+
+pub fn inbox_snapshot(input:[u8]) -> str {
+    let root=std.json.Cursor.new(input)
+    let snapshot:InboxSnapshot=root.decode() ?? return invalid_snapshot(root)
+    match move snapshot {
+        .Receive {payload,rows,now} => receive_plan(move rows,payload,now),
+        .Review {payload,rows,markers} => review_inbox(receipt(payload.mode,payload.receiptId),rows,payload.active,move markers),
+        .Bodies {bodies} => body_availability(bodies),
+    }
+}
+
+// Distinguish a malformed multipart selection from damaged local records.
+priv fn invalid_snapshot(root:std.json.Cursor) -> str {
+    let incoming=root.field("Receive") ?? return unreadable_share
+    let payload=incoming.field("payload") ?? return unreadable_share
+    let _files:IncomingShare=payload.decode() ?? return "Only files can be shared."
+    unreadable_share
+}
+
+priv fn receive_plan(move rows:Vec<ShareEntry>,incoming:IncomingShare,now:u64) -> str {
+    match plan_share(move rows,incoming.batch,incoming.files,now) {
+        .Ok(receipt) => std.json.encode(share_commit(move receipt)),
+        .Err(reason) => reason,
+    }
+}
+
+priv fn local_resume(args:Vec<str>) -> str {
+    if args.len()!=4 {return "Invalid storage operation."}
+    let operation:LocalOperation=std.json.decode(args[1]) ?? return "Invalid storage operation."
+    let payload=args[2]
+    let snapshot=args[3]
+    match operation {
+        .Receive => {
+            let incoming:IncomingShare=std.json.decode(payload) ?? return "Only files can be shared."
+            let scan:ShareScan=std.json.decode(snapshot) ?? return unreadable_share
+            receive_plan(move scan.rows,incoming,scan.now)
+        },
+        .Review => {
+            let review:ReviewShare=std.json.decode(payload) ?? return unreadable_share
+            let target=receipt(review.mode,review.receiptId)
+            let scan:ShareScan=std.json.decode(snapshot) ?? return unreadable_share
+            review_inbox(target,scan.rows,review.active,move scan.markers)
+        },
+        .Save {owner} => draft_write(owner,payload,snapshot),
+        .Forget {..} | .Verify {..} | .Restore {..} => "Invalid storage operation.",
+    }
+}
+
+@derive(std.Json)
+priv struct ShareCommit {
+    priv commands:Vec<LocalCommand>,
+    priv response:HttpReply,
+}
+
+priv fn share_commit(move receipt:ShareReceipt) -> ShareCommit {
+    let commands:Vec<LocalCommand> = Vec.with_capacity(receipt.entries.len())
+    for entry in move receipt.entries {
+        let index=commands.len()
+        commands.push(.Insert {entry,index})
+    }
+    let response=HttpReply {status:303}
+    response.headers.insert("Location",receipt.destination)
+    response.headers.insert("Cache-Control","no-store")
+    ShareCommit {commands,response}
+}
+
+priv fn share_rejected(message:str) -> HttpReply {
+    let response=HttpReply {status:400,body:.Some(share_failure(message))}
+    response.headers.insert("Cache-Control","no-store")
+    response.headers.insert("Content-Type","text/plain; charset=utf-8")
+    response.headers.insert("X-Content-Type-Options","nosniff")
+    response
+}
+
+test "storage transactions bind the same owner or share across both stores" {
+    let restore=local_transaction(.Restore {owner:"viewer"})
+    assert restore.mode is .readonly && restore.keyPath.is_none()
+    assert restore.commands[0] is .Get {key:"viewer"} && restore.commands[1] is .ReadFile {key:"viewer",index:0}
+    let save=local_transaction(.Save {owner:"viewer"})
+    assert save.mode is .readwrite && save.commands[0] is .Revision {key:"viewer"}
+    let forget=local_transaction(.Forget {id:"phone"})
+    assert forget.mode is .readwrite && forget.keyPath is .Some("id")
+    assert forget.commands[0] is .Delete {key:"phone"} && forget.commands[1] is .DeleteFile {key:"phone"}
+}
+
+test "storage receiver binds native files in order and rejects mixed forms before insertion" {
+    let incoming=r#"{"batch":"pair","files":[{"id":"one","type":"image/png","size":2,"name":"same"},{"id":"two","type":"image/png","size":1,"name":"same"}]}"#
+    let scan=r#"{"rows":[],"markers":[],"now":123}"#
+    let args:Vec<str> = ["local-resume",r#""Receive""#,incoming,scan]
+    let plan:ShareCommit=std.json.decode(local_resume(args))?
+    assert plan.response.status==303 && plan.response.headers.get("Location")?=="/upload?shared=pair"
+    assert plan.commands.len()==2
+    for i in 0..plan.commands.len() {
+        let .Insert {entry,index}=plan.commands[i] else {fail std.Malformed {at:i}}
+        assert index==i && entry.order==i && entry.batchId=="pair" && entry.receivedAt==123
+    }
+    args[2]=r#"{"batch":"pair","files":[null]}"#
+    assert local_resume(args)=="Only files can be shared."
+}
+
+test "inbox snapshots distinguish invalid parts from invalid stored metadata" {
+    let mixed=r#"{"Receive":{"payload":{"batch":"pair","files":[null]},"rows":[],"now":123}}"#
+    let corrupt=r#"{"Receive":{"payload":{"batch":"pair","files":[]},"rows":[null],"now":123}}"#
+    assert inbox_snapshot(mixed)=="Only files can be shared."
+    assert inbox_snapshot(corrupt)==unreadable_share
+}

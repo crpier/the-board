@@ -6,20 +6,32 @@ uses separate synthetic data and has no public route.
 
 ## Run locally
 
-Use Blood 0.0.23, Clang and `wasm-ld` 23, Node 26 and pnpm. Set
+Use Blood 0.0.25, Clang and `wasm-ld` 23, Node 26 and pnpm. Set
 `BLOOD_WASM_LD` if the matching linker is outside `PATH`. Build the native
 [codec](../board-codec/README.md) before the media test. With the codec prerequisites and root dependencies
 installed, `pnpm test:blood` from the repository root runs the compiler checks,
-builds the codec and all four Wasm targets, then runs the Node suite and
+builds the codec and all seven Wasm targets, then runs the Node suite and
 local Wrangler rehearsal. The Chromium suite below is separate.
 
-`board-blood/workspace.blood` pins all four targets. If the compiler is missing, run
-`blood toolchain install 0.0.23`. Run `blood --version` in this directory
-to check the active compiler. Blood 0.0.23 keeps the compiler store in the
+The [blood_web package](platform/README.md) provides the shared Wasm host,
+typed controls, subscriptions, request plans and Cloudflare adapters. The test
+suite also compiles a separate app without the Board package. Browser builds
+serve the runtime, DOM, keyboard, modal and effects modules under `/platform/`; include nested
+files when verifying the release. The Cloudflare adapter stays server-side.
+
+The [settings and search islands](islands/README.md) use Anomaly's `web`
+package alongside the Board's local `blood_web` bindings. The same workspace
+builds all seven targets. Its menu and confirmations use `web.View` static
+HTML in the main browser module, not a second runtime download. `sh build.sh`
+verifies the framework automatically. For direct compiler commands, prepare
+it first. If the compiler is missing, run
+`blood toolchain install 0.0.25`. Run `blood --version` in this directory
+to check the active compiler. Blood 0.0.25 keeps the compiler store in the
 user cache; warnings about ignoring an older local `.blood/` store are
 expected. Run these commands from `board-blood/`:
 
 ```sh
+sh islands/prepare.sh
 blood check
 blood test
 blood lint
@@ -36,7 +48,9 @@ relative timestamps (hover for the local date), a 500px column at 640–767px, 5
 and full-width mobile media below 640px. The browser suite checks the
 signed-in header and media widths across that breakpoint.
 
-The shell preloads browser Wasm and the regular and bold UI fonts. Upload and
+The shell preloads `opening.mjs` and browser Wasm. One variable Inter font
+covers the UI weights. Native modules are minified individually so dynamic
+imports and the installed share receiver keep their URLs. Upload and
 Create start public editor downloads in parallel with the route read. Only a
 current, authorized visit can mount the editor. A saved manual draft reopens
 its disclosure; phone-share receipts stay separate from the manual form.
@@ -112,29 +126,127 @@ with twenty visible records per page. More rows append in place, and a
 refresh rebuilds the loaded pages from fresh cursors. Admins can remove
 their own role only if the same SQL update finds another administrator.
 
+## Cold homepage
+
+On a direct visit to `/` without query parameters, `web/opening.mjs` requests
+`/api/feed?id=&q=&cursor=` while the application downloads. `X-Board-View:
+feed-v1` asks for the first page as both rows and static Blood markup. This
+uses the same session, audience filter and D1 read as an ordinary feed request.
+The response remains `private, no-store`; never cache it in the shell or
+service worker. Do not mix markup and rows from different reads, including
+in test fixtures. Other routes, refreshes, history traversals and pagination
+use rows alone. Back and Forward avoid painting before position restoration.
+Focus and visibility changes before handoff revoke the opening response;
+activation then requests fresh data. An already focused search opens the
+palette even if nothing has been typed.
+
+The lead image gets priority. Scrolling or activating the application starts
+watching other images and video metadata. Release them as they approach
+within 200 px below the viewport, rather than letting several screens of
+media compete with the first search or settings download. Search and ordinary
+links work before activation. Unbound actions stay inert. The first client
+read consumes the response once and attaches handlers to the existing nodes,
+retaining the reader’s scroll, typed query and decoded picture. A rows-only
+response uses normal client rendering. Ship the matching Worker and assets.
+
+To compare cold visits, run from the root after `pnpm build`:
+
+```sh
+node scripts/browser/cold.mjs 3
+node scripts/browser/cold.mjs 3 slow
+node scripts/browser/cold.mjs 3 immediate
+node scripts/browser/cold.mjs 3 slow immediate
+```
+
+Each sample launches a fresh hardware Chromium profile at 412 × 850 with
+cache and service workers disabled. A loopback proxy gzips text and Wasm.
+The default download is 1 Mbps with 150 ms latency; `slow` is 400 kbps with
+400 ms latency. Compare medians in milliseconds from navigation start:
+`title` approximates the first card heading paint using two animation frames,
+`image` is the first synthetic post image’s Largest Contentful Paint entry,
+`ready` is the mounted feed with the busy state cleared and `wasm` is the end
+of the transfer. `suggestions` includes typing after both paint and activation
+and waiting for a real autocomplete option. The check requires a single feed
+read and a single lead image request. This is a relative lab comparison, not
+a field percentile: the preview uses local SQLite, not the production edge,
+R2 latency, real phones or device CPU throttling.
+
+The default test uses small synthetic media. `immediate` uses a full page
+of synthetic posts with padded 801 KiB images. It taps and types about 150 ms
+after activation **without waiting for image paint**. The image timing can
+therefore be absent. Suggestions must still appear within the existing deadline
+and a distant image must acquire its source on scroll, not before.
+
+## Measuring the implementation
+
+From the repository root, `node scripts/source-mix.mjs` measures the working
+copies of tracked sources under `board-blood` and `board-codec`. Compare
+Blood and JavaScript by nonblank, non-comment lines **and** UTF-8 bytes.
+It also reports the wider share including CSS, HTML and SQL files. These are
+source measurements, not fractions of application behavior or download size.
+
+The count includes local platform adapters, the codec and D1 transfer code.
+It excludes manifests, inline Blood tests, verification, staging, preview,
+offline conversion and build scripts. Inline SQL and markup count as the
+language containing them. Comments and tests use line-based heuristics;
+keep Blood test closing braces in column zero. The fetched framework is not
+part of our source: measure its shipped `blood-dom.mjs` and the compiled
+Wasm files separately when reviewing bundle impact.
+
 ## Runtime boundaries
 
-The library exports `browser`, `canvas`, `server`, `offline` and `still_format`.
+The library exports `browser`, `canvas`, `upload`, `receive_share`, `server`,
+`offline` and `still_format`.
 Each Wasm package exposes its own dispatch entry point; only the browser and
 server expose still-image detection. Helpers and record fields are explicitly
 private. JSON field names remain part of the interface with the host.
 
-`frontend.blood` builds HTML for the feed, post, profile, search, settings,
-creator, upload and admin pages. `backend.blood` builds parameterized D1
-statements including visibility, ownership, report and undo rules. `main.blood`
+`frontend.blood` composes static `web.View` components for the feed, post,
+profile, search, settings shell, creator, upload and admin pages. Pass plain
+text to `v.text` and `v.attr`; use `raw_trusted` only for complete fragments
+already escaped by their renderer. Static views need no island download.
+
+`backend.blood` builds parameterized D1
+statements including visibility, ownership, report and undo rules. For app
+reads, writes and jobs, `statement` returns SQL with positional placeholders,
+ordered slot names and derived values together. Reserve `:name` for slots in
+Board SQL templates. Each occurrence consumes one parameter. The host checks
+for missing bindings and supplies values to D1, never to the SQL text. `main.blood`
 provides a bounded UTF-8 call interface. The Blood workspace builds separate
 entry points around the same library. Browsing uses `dist/board.wasm`.
 Post HTML uses only public, ready metadata, even for signed-in requests.
 The Worker skips session lookup for this shell and reads metadata alongside
 the HTML asset. HEAD needs neither read. Post data and media requests still
 resolve the viewer and enforce audience rules independently.
-Authorized Upload and Create visits load `dist/creator.wasm` alongside
+Authorized Upload and Create visits load `dist/uploads.wasm` and
+`dist/canvas.wasm` respectively alongside
 the route’s JavaScript adapter before showing the editor. A failed
 download can be retried. The compiled module is reused within the tab;
 upload queues share one instance per account and each new composition
-editor receives a fresh instance. `web/bridge.mjs` runs the Wasm constructor
-once per instance and releases scratch buffers even on allocation failure.
-The phone receiver loads only `creator.wasm` for incoming shares.
+editor receives a fresh instance. `platform/runtime.mjs` runs the Wasm constructor
+once per instance and releases the input buffer even if dispatch fails.
+
+The browser, creator, upload, server and converter targets import `env.web_reply`.
+`islands.wasm` has no imports and uses the upstream
+`bw_*` protocol described in the [islands guide](islands/README.md). `web_dispatch` takes a UTF-8
+input slice. Scalar argument arrays are limited to 2 MiB. Worker opening,
+browser mount and append use direct JSON page objects (up to 6 MiB for a
+full page after escaping) rather than re-escaping a serialized row set.
+The upload module also exposes a dedicated `web_snapshot` entry for the
+phone inbox. Blood lends reply bytes to the host for the duration of a
+synchronous call. The bridge reads at most 16 MiB per callback,
+refreshes its memory view on each callback and retains no Wasm pointers.
+An empty reply is an unknown operation, not a successful empty string.
+`verify.mjs` checks the exact import set on the compiled modules. Rebuild and
+package the JavaScript bridge and Wasm targets together; do not mix versions
+across a release. Test a previously installed share receiver after an update.
+
+The current phone receiver uses `uploads.wasm`, with no Canvas imports.
+Keep `creator.wasm` at the old URL for previously installed service workers.
+This seventh target is a zero-import adapter for the original `board_dispatch`
+caller-owned buffer. It delegates only `share-policy`, `receive` and
+`share-failure` to the same Blood logic. `verify-receiver.mjs` exercises the
+old binary interface. This supports incoming shares, not old open editor tabs.
 Blood limits the multipart stream to 101 MiB including framing, then
 checks the 100 MiB file total. If the device receiver misses `/share-target`,
 the server responds with 503 and recovery instructions before reading the
@@ -145,17 +257,34 @@ Blood routes authentication, requires same-origin POSTs for Worker writes,
 checks crop uploads for a still PNG container and selects write errors,
 resource lookups, version checks, HTTP range response metadata,
 sign-in return paths, cookie attributes and registration defaults. Logout
-expires the session and both pending sign-in cookies. The host rejects inconsistent
-storage ranges before sending a body. JavaScript handles DOM events, canvas,
+expires the session and both pending sign-in cookies. On confirmation, the
+browser clears editors and reloads the home entry as a guest.
+`storage_response.blood` validates R2 range metadata. `worker_plans.blood`
+groups search previews by creator, and builds revision-guarded
+comparison writes. An inconsistent storage range stops delivery before any body is sent. JavaScript handles DOM events, canvas,
 fetching, Worker request parsing, input
 size checks, OAuth, Web Crypto, cookie sessions, D1 and R2 calls. A server request
 gets a fresh Wasm instance; browser code has no access to the bindings.
 
+On the client, `mutation.blood` chooses the expected account, target ID,
+receipt format and queued-transfer deadline. It also binds operation names to fixed
+paths, including sign-out, which the Worker handles separately. Ordinary form
+writes are a subset of this map; editor and queue capabilities are not
+ordinary form actions. The browser
+sends native FormData without copying file contents through Wasm. Only
+progress-reporting uploads use XMLHttpRequest. The transport never resends
+an unconfirmed write; receipt recovery belongs to the calling workflow.
+
 `requests.blood` bounds declared request sizes, selects the accepted form
 fields and checks the expected viewer, submission IDs, tags and content
 before writes. Repeated fields and multiple file parts are rejected.
-`transactions.blood` orders file inspection, receipt lookup, quota
-reservation, storage, commit and conflict recovery. A retransmission can
+`http_plan.blood` compiles read batches before D1 execution. The HTTP host
+executes named operations and returns native outcomes to `http-event`.
+Blood supplies the next operation, SQL bindings and failure response. `write_flow.blood`
+and `transactions.blood` order inspection, receipt lookup, quota reservation,
+storage, commit and conflict recovery. A write continuation is private to one
+Worker invocation. Never accept it from a request. D1 remains authoritative;
+only confirmed success can wake optimization. A retransmission can
 reuse a receipt only for matching bytes and a retained post or template.
 Receipt-only resumption checks the same viewer and submission before
 loading a staged object. Only fresh, unreferenced uploads can be deleted
@@ -176,7 +305,90 @@ late completions from a previous visit are ignored. Missing pages retain
 the identity used to compare cached editors against the next viewer.
 Upload and creator transfers bind to the account that started them.
 
+### Where browser decisions live
+
+1. `history.blood`, `return_trail.blood` and `discovery.blood` decide which
+   visits to intercept, which return links to trust, and where a step lands.
+   `page_read.blood` reconciles responses, while `page_mount.blood` chooses
+   the editor, publication handoff and report target. `visits.blood` renders recovery with the reconciled identity.
+   `reading.blood` bounds replay and corrects late layout shifts. The browser owns actual history entries.
+2. `browse_bindings.blood` connects native events to `card_events.blood`,
+   which tracks selection, shortcut chords and swipe state.
+   `motion.blood`, `presentation.blood` and `card_travel.blood` project layout
+   samples into animations. `autoplay.blood` tracks the active player and
+   rejected play attempts. `video_transport.blood` and `player_range.blood`
+   distinguish provisional touches from seek and volume commits. Clipboard
+   effects in `clipboard.blood` start during the user's gesture.
+3. `submit.blood` and `mutation.blood` separate native navigation, editors,
+   pagination and confirmed writes. `completion.blood` checks receipts and
+   selects navigation and feedback. `account_flow.blood` controls focus
+   continuity. `suggestion_flow.blood` and `combobox.blood` coordinate the
+   native search input with the [suggestions island](islands/README.md#autocomplete).
+4. `detail_session.blood` owns edit conflicts and retries. `crop_session.blood`
+   owns gesture rollback, review and transfer decisions. `editor_session.blood`
+   gates departure from both. `artwork.blood` checks SVG metadata and records;
+   native XML parsing and image decoding stay in the host.
+5. `creator_launch.blood` resolves templates and history receipts. `creator_edit.blood`
+   applies layer edits. `creator_work.blood`, `creator_gesture.blood` and
+   `creator_panels.blood` coordinate image import, gestures, export and inspector controls. Canvas
+   drawing, font metrics and live image handles stay in the browser.
+6. `file_drop.blood` gates file access. `draft.blood` plans autosave, submission
+   and recovery. `upload_queue.blood` and `upload_feedback.blood` drive batch
+   controls and receipts. `inbox.blood` and `local_store.blood` validate
+   shared rows and blob metadata. Blood orders record and file operations;
+   the host issues them within one native IndexedDB transaction. A request
+   succeeding is not a commit: wait for the transaction to complete.
+
+### Asynchronous effects
+
+`platform/effects.mjs` runs one named operation at a time from a local handler
+map. The first operation starts immediately so clipboard access can use the
+original gesture. The transition receives the previous plan, `ok` or `error`,
+and the native result. Only explicit snapshots cross into Blood. An empty
+`effect` finishes; aborting drops the result without running a successor.
+Handlers must also pass the signal to cancellable APIs and check it before
+any changes after an internal await. Cancellation does not undo a server write.
+
+1. `application.blood` and `page_read.blood` route page responses and select
+   fresh cursors. `PageAction` dispatches through `bindCommands`. Manual
+   pagination and restored visits borrow the parent generation and reject
+   rows if the mounted depth changed before their response arrived.
+   A background refresh checks visit, read generation, mounted
+   depth and activity after each batch, before replacing the feed. A late
+   completion cannot clear a newer visit's refresh lock or announce an error.
+2. Page reads and suggestion lookups each use their own replaceable read
+   scope. A changed caret or selection also invalidates a delayed lookup.
+   Suggestions use island commands rather than `runEffects`.
+3. `creator.blood` advances the publication plan one transfer or receipt
+   lookup at a time. A confirmed meme survives an independent template
+   failure. `inbox.blood` schedules bounded receipt checks; missed reads do
+   not resend an upload. Polling pauses while hidden and stops on detachment.
+4. `clipboard.blood` chooses image conversion, pixel or link writes and the
+   manual dialog. A change to the source suppresses fallback and feedback.
+
 ### Host responsibilities
+
+The document initializes one browser dispatcher in `web/runtime.mjs`.
+`platform/runtime.mjs` converts scalar arguments to strings for both `board(...)`
+and `board.plan(...)`. The latter decodes structured replies. Native objects
+are rejected; callers explicitly serialize record snapshots.
+Use the raw dispatcher for HTML, text and mixed success/error replies.
+Worker requests and separate canvas instances never share browser state.
+
+`platform/dom.blood` describes changes using a separate node enum per screen.
+The settings form and suggestion list use Anomaly's `web.View` and `IslandHost`.
+`web/account.mjs` forwards native validity, clipping and UTF-16 counts on
+input and invalid events; the preview reads the value locally.
+Search uses `platform/keyboard.mjs` for active-option tracking and scrolling.
+`combobox.blood` caps keyboard selection at 100 suggestions and distinguishes
+closing the list from blurring a search with no outstanding feedback.
+
+`platform/dom.mjs` binds only the nodes the caller supplies. An omitted or
+null property leaves the element alone; false and empty text clear state.
+Keep `ariaDisabled` separate from `disabled` when a pending action must
+stay focusable. The adapter updates text, not HTML, and skips unchanged
+live text. Draft recovery, crop saves, creator publication
+and media retries all use this contract.
 
 Keep decisions that can be tested with plain records in Blood. The host
 executes those decisions and owns the resources for each operation:
@@ -198,6 +410,16 @@ executes those decisions and owns the resources for each operation:
 Local checks use synthetic workflows. They do not certify physical Android
 share delivery or hosted performance. Follow the [device checklist](../docs/pwa-sharing.md#device-verification)
 for installation and sharing checks.
+
+`account.blood` selects focus after queue changes and distinguishes a
+refreshed report from a replacement. The browser applies pending state only
+when submission begins and restores focus after the dialog closes.
+
+`notice.blood` renders receipts. `undo.blood` tracks overlapping focus, hover and press holds against the
+monotonic browser clock. The host schedules the deadline and drives the
+progress animation. Blood supplies report and retry labels, the drop effect
+and the feedback for a confirmed write. A guest drop offers sign-in without
+reading any files.
 
 The most recent undoable deletion shows one dismissible notice for eight
 seconds across internal routes where the Navigation API is available.
@@ -278,7 +500,14 @@ a fresh upload; a competing edit or deletion blocks replacement.
 Cropping preserves the digest used to recognize retries of the initial
 upload. Duplicate detection and indexing use the current image digest.
 
-The creator uses browser font measurements and Blood line layout.
+`creator_paint.blood` orders the entire layer stack in one `paint` call.
+The browser holds the original images, applies full Unicode case conversion
+and caches font measurements. `canvas_image` and `canvas_caption` select
+native resources by layer index for this frame only. `canvas_advance`
+measures text, `canvas_font` applies font size and stroke, and `canvas_line`
+strokes and fills a line. Blood computes wrapping, baselines and inspector
+state and returns changed bounds and the view. Only `canvas.wasm` has these
+five imports; the upload and share receivers never need a drawing context.
 Paste takes the first image file from clipboard items, falling back to the
 file list. Handled events, open modals, dialogs and text editors keep their
 own paste behavior.
@@ -385,6 +614,11 @@ tab-local files detached until a fresh read confirms their owner.
 
 ### Storage maintenance
 
+`maintenance.blood` compiles the ordered lease, cursor, object and backfill
+plans and prepares SQL once per plan. `jobs.blood` supplies job policy. `jobs.mjs` runs the storage operation per row;
+a storage failure does not skip later rows, but a database error stops the
+page. Scheduled maintenance does not implicitly start a backfill.
+
 Storage maintenance checks up to 32 retired keys per invocation. Failed
 deletes retry after one hour without extending upload tickets. An optional
 `MEDIA_SCAN=dedicated` also lists up to 256 objects per invocation, resumes
@@ -438,7 +672,12 @@ has a separate ten-second deadline even if processing fails.
 It accepts at most 20 progress reads and requires the returned file name
 and active file URI to match the original upload. The host
 attempts deletion even when polling or inference fails. Fingerprint comparisons
-use a single Blood call for each page of up to 64 candidates. Do not expose
+use one D1 snapshot for each subject and up to 64 peers. Blood prepares
+one optional bulk insert guarded by both revisions and fingerprints, then
+advances or removes the cursor only for that same subject revision and
+fingerprint. This preserves a replacement job even when a crop produces
+the same sample. The writes run in order, not atomically:
+if interrupted after insertion, a replay ignores existing pairs. Do not expose
 this Worker to public traffic.
 
 `inbox.blood` selects the exact receipt or batch, orders recovery links
@@ -477,7 +716,10 @@ reloading the saved draft. Quick upload stays available during recovery.
 Blood checks the displayed draft against the stored revision, title, raw tags
 and audience before publishing the stored file. An unsaved browser autofill
 change or malformed quoted tag stops the transfer and keeps the editor open.
-Creator and detailed upload share the same metadata validation.
+Adding tag chips preserves the exact CSV. Only removing a chip rewrites
+that list. Incomplete quotes and pastes too large for a bounded chip preview
+stay in the text field. Creator and detailed upload share the same metadata
+validation.
 Blood snapshots the ordered transfer list with each file's title, receipt
 and audience in groups of 128, carrying the audience counts between groups.
 Blood supplies the browser's group size and title read limit. File drops
@@ -495,12 +737,19 @@ the original title and audience. Retry skips accepted rows. Blood checks
 the raw successful response before releasing a file; an empty HTTP 204
 keeps the file available for retry.
 After a detailed upload succeeds, retrying failed IndexedDB cleanup only
-repeats the local write, preserving the link to the accepted post.
+repeats the local write, preserving the link to the accepted post. A newer
+revision in another window replaces retry with a confirmed reload; never
+clear that revision on behalf of the accepted post.
 File drag cues distinguish guest sign-in, phone handoffs and busy transfers.
 Guest drags request copy delivery for the sign-in notice without reading files.
 Blood builds ordered phone receipts and opaque redirect URLs inside the
 pending-byte transaction. A single Blood call checks existing bytes and
-receipt IDs before accepting a new group. Blood uses ordered tree sets for
+receipt IDs before accepting a new group. Receive, review and stored-file
+checks pass typed metadata directly to `web_snapshot`, not through the
+scalar argument limit. The snapshot spans the entire transaction so a batch
+cannot bypass membership or byte checks at a chunk boundary. Replies may
+span multiple UTF-8 slices. As with IndexedDB `getAll()`, available browser
+and Wasm memory still limit very large inboxes. Blood uses ordered tree sets for
 receipt membership, avoiding unseeded hashes in freestanding Wasm. Review
 order still comes from the saved positions. Duplicate positions block only
 the affected review. Gaps after partial cleanup and distinct per-file
@@ -556,7 +805,8 @@ Legacy `type` and `sort` parameters are removed from the homepage in place.
 The homepage shows an accessible loading status, heading and placeholder
 cards during Wasm compilation and the initial read. Retrying a failed read
 preserves in-memory edits and dropped files. A failed Wasm load offers a reload.
-The scoped stylesheets in `web/index.html` follow `board.css`. `motion.mjs`
+`build.sh` concatenates the scoped stylesheets after `board.css` in cascade
+order, serving a single `styles.css`. `motion.mjs`
 handles browser geometry, `account.mjs` handles account focus and form states,
 and the route adapters own their DOM events. See the [product overview](../docs/product-overview.md)
 for the Blood-specific controls, selection and recovery rules.
@@ -632,7 +882,7 @@ also clamps seeks to the known duration and formats the playback clock.
 Pause and seek completion refresh the slider between playback ticks. Focused
 sliders accept session letters while retaining native arrow keys. A guest
 must activate the report link explicitly to start sign-in. Browser
-APIs drive playback. `playback.blood` tracks the owner and attempt number
+APIs drive playback. `autoplay.blood` tracks the owner and attempt number
 for each mounted list. Keyboard selection (including a still image) or
 explicit playback holds priority until scrolling. An audible autoplay
 rejection can retry muted once; a later pause, owner change or page exit
@@ -689,7 +939,7 @@ An account change drops in-memory selections and reopens the current route
 with fresh authorization. Blood also checks role changes when the account
 stays the same. A role change on a secondary read remounts the route
 in the same document, retaining that account's uploads and composition.
-A denied admin refresh clears the mounted controls and
+A denied admin read clears mounted controls even if focus has moved and
 displays the same unavailable page as an unknown route. Navigation cancels
 outstanding page and suggestion reads.
 Blood selects native navigation, cancellation or interception to preserve
@@ -798,8 +1048,10 @@ under three pixels and stays visible near the top or during menu/search use.
 
 ## Offline conversion
 
-`sh build.sh` also builds `offline/convert.wasm`. Only the local converter
-loads it. Blood validates IDs (up to 128 ASCII letters, digits, underscores
+`sh build.sh` also builds `offline/convert.wasm`. Both the local converter
+and `d1.mjs` require it. `transfer.blood` selects the runtime tables, orders
+checks and emits size-bounded SQL. Node owns SQLite, file permissions and
+row-by-row replay verification. Blood validates IDs (up to 128 ASCII letters, digits, underscores
 or hyphens), hashes and inventory records, serializes tags, and selects
 index retry counts and retirement deadlines. `projection.blood` supplies
 the content collection list, validation queries and SQLite mappings.
@@ -877,10 +1129,13 @@ rollback automation. A local conversion cannot authorize a cutover.
 
 From `board-blood/`, run `node smoke-worker.mjs --staging` after building
 and authenticating Wrangler to the staging account. This starts a loopback
-probe with a remote service binding. Only the seven fixture GET requests in
-`stage-probe.mjs` are forwarded. The check compares deployed browser Wasm
-and public WebP bytes to the local build, checks guest search, hidden post
-and media visibility, and verifies preview markup. It does not import data,
+probe with a remote service binding. Only exact asset and fixture GET paths in
+`stage-probe.mjs` are forwarded, without caller cookies or credentials.
+The check compares every deployed asset against `dist/` (including nested
+modules), checks public WebP bytes, guest search, hidden content and preview
+markup, and requests the opening view with a fixed `X-Board-View: feed-v1`
+header. Keep the allowlist aligned with a clean build; `verify-stage.mjs`
+compares the two. It does not import data,
 run maintenance, or deploy the probe. Never expose the probe publicly.
 
 Keep all staging configurations in the ignored `.wrangler/stage/` directory.
@@ -928,7 +1183,8 @@ pnpm dlx wrangler@4.118.0 dev -c .wrangler/stage/browser.json --ip 127.0.0.1 --p
 ```
 
 Open `http://127.0.0.1:8913` on the same machine. The bridge forwards only
-Board cookies and selected request headers, rejects cross-origin writes and
+Board cookies and selected request headers (including `feed-v1` for the feed),
+rejects cross-origin writes and
 leaves OAuth redirects to the browser. The hosted app needs `APP_ORIGIN` set
 to this exact origin. The Google web client redirect is
 `http://127.0.0.1:8913/callback`. Use a separate staging client. Do not sign
@@ -937,7 +1193,9 @@ reuse are agreed. Google subject, name and avatar are persisted in staging D1.
 
 #### Processing and indexing
 
-Build the [native Linux codec](../board-codec/README.md) and copy
+Run `sh build.sh` before packaging **either** Worker: the private codec
+adapter also imports `server/worker.wasm` to select the allowed routes and
+container startup policy. Build the [native Linux codec](../board-codec/README.md) and copy
 `codec.example.json` to `.wrangler/stage/codec.json`. Replace `STAGING_CODEC`
 with the private service name. Use `pnpm dlx wrangler@4.169.1 deploy --dry-run -c .wrangler/stage/codec.json`
 with Docker running. This container configuration requires the newer Wrangler.

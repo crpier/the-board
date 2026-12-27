@@ -1,0 +1,80 @@
+namespace board_blood
+
+// Neither the upload query nor the private binding's credential enters Wasm.
+@derive(std.Json)
+priv struct ProviderRequest {
+    priv origin:str,
+    priv method:str,
+    priv path:str,
+    priv query:bool,
+    priv model:str,
+    priv configured:bool,
+}
+
+@derive(std.Json)
+priv struct ProviderInit { priv method:str, priv redirect:str="error" }
+
+@derive(std.Json)
+priv enum ProviderPlan {
+    refuse {status:u64},
+    forward {target:str,init:ProviderInit,headers:Vec<str>,credential:str},
+}
+
+priv fn provider_plan(args:Vec<str>) -> str {
+    let request:ProviderRequest=std.json.decode(args[1]) ?? return std.json.encode(ProviderPlan.refuse {status:503})
+    std.json.encode(provider_transport(request))
+}
+
+priv fn provider_transport(request:ProviderRequest) -> ProviderPlan {
+    if !request.configured || request.model=="" {return .refuse {status:503}}
+    if request.origin!="https://model.invalid" {return .refuse {status:404}}
+    let path=request.path
+    let method=request.method
+    let upload=method=="POST" && path=="/upload/v1beta/files"
+    if !upload && (request.query || !provider_resource(request)) {return .refuse {status:404}}
+    let headers:Vec<str> = []
+    if method=="POST" {headers.push("content-type")}
+    if upload {
+        for key in ["protocol","command","header-content-length","header-content-type","offset"] {
+            headers.push("x-goog-upload-$key")
+        }
+    }
+    return .forward {
+        target:"https://generativelanguage.googleapis.com$path",init:ProviderInit {method:method.clone()},
+        headers,credential:"x-goog-api-key",
+    }
+}
+
+priv fn provider_resource(request:ProviderRequest) -> bool {
+    match request.method {
+        "GET" | "DELETE"=>{
+            let parts=request.path.split("/")
+            parts.len()==4 && parts[0]=="" && parts[1]=="v1beta" && parts[2]=="files" &&
+                parts[3]!="" && valid_submission(parts[3])
+        },
+        "POST"=>valid_submission(request.model.replace(".","-")) &&
+            request.path=="/v1beta/models/${request.model}:generateContent",
+        _=>false,
+    }
+}
+
+test "provider requests stay on the configured model and Files routes" {
+    let request=ProviderRequest {origin:"https://model.invalid",method:"POST",path:"/v1beta/models/sample.1:generateContent",
+        model:"sample.1",query:false,configured:true}
+    assert provider_transport(request) is .forward {target:"https://generativelanguage.googleapis.com/v1beta/models/sample.1:generateContent",..}
+    request.model="other"
+    assert provider_transport(request) is .refuse {status:404}
+    request.method="DELETE"
+    request.path="/v1beta/files/test"
+    assert provider_transport(request) is .forward {..}
+    request.path="/v1beta/files/"
+    assert provider_transport(request) is .refuse {status:404}
+    request.path="/v1beta/files/test"
+    request.query=true
+    assert provider_transport(request) is .refuse {status:404}
+    request.method="POST"
+    request.path="/upload/v1beta/files"
+    assert provider_transport(request) is .forward {..}
+    request.origin="https://other.invalid"
+    assert provider_transport(request) is .refuse {status:404}
+}

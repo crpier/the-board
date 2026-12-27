@@ -1,319 +1,214 @@
-import { statement } from "./http.mjs";
+import { bindD1 } from "./platform/cloudflare.mjs";
 import { boundedText } from "./response.mjs";
 
-async function processor(env, board, operation, mime, body, signal) {
-  const { endpoint, method, headers, limit, timeout } = JSON.parse(
-    board("processor", operation, mime),
-  );
-
-  signal ??= AbortSignal.timeout(timeout);
-
-  const response = await env.OPTIMIZER.fetch(endpoint, {
-    method,
-    headers: Object.fromEntries(headers),
-    signal,
-    body,
-  });
-
-  return limit ? boundedText(response, limit) : { response, signal };
+// Blood encodes a data-carrying enum as one named variant and its fields.
+function command(plan) {
+  return Object.entries(plan)[0];
 }
 
-async function decodeSample(env, board, key, kind, mime, signal) {
+async function execute(steps, effects) {
+  for (const step of steps) {
+    const [effect, payload] = command(step);
+    await effects[effect](payload);
+  }
+}
+
+// A plan may be shared by parallel leases. Only bind native values on a copy.
+async function send(service, { endpoint, request, timeout, limit }, options) {
+  const init = { ...request, ...options };
+  init.signal ??= AbortSignal.timeout(timeout);
+  const response = await service.fetch(endpoint, init);
+
+  return limit ? boundedText(response, limit) : response;
+}
+
+async function sample(env, board, { request, key, kind, mime }, signal) {
   const media = await env.MEDIA.get(key);
+  const headers = [["Content-Type", media.httpMetadata?.contentType || mime]];
+  const text = await send(env.OPTIMIZER, request, { body: media.body, headers, signal });
 
-  if (!media) throw Error("Missing media");
-
-  const text = await processor(
-    env,
-    board,
-    "fingerprint",
-    media.httpMetadata?.contentType || mime,
-    media.body,
-    signal,
-  );
-
-  if (board("sample", text, kind) === "invalid") throw Error("Invalid fingerprint");
-
-  return text;
+  return board.plan("sample-result", text, kind);
 }
 
-// Explicit operator operation. No model calls, content edits or automatic
-// scans during regular maintenance. Failed items remain eligible on reruns.
 export async function backfillSamples(env, board, cursor = "") {
-  const { results } = await statement(env.DB, board, "missing-samples", { cursor }).all();
-  let attached = 0;
-  let failed = 0;
+  const { results } = await bindD1(env.DB, board.plan("backfill", "samples"), { cursor }).all();
+  const { statement, tasks } = board.plan("sample-page", JSON.stringify(results));
+  const attach = (values) => bindD1(env.DB, statement, values).run();
+  const outcomes = [];
 
-  for (const row of results) {
-    let fingerprint;
-
-    try {
-      fingerprint = await decodeSample(env, board, row.media_key, row.kind, row.mime);
-    } catch {
-      failed++;
-      continue;
-    }
-
-    const result = await statement(env.DB, board, "attach-sample", { ...row, fingerprint }).run();
-    attached += result.meta.changes;
+  for (const { read, values } of tasks) {
+    const fingerprint = await sample(env, board, read).catch(() => null);
+    const result = fingerprint ? await attach({ ...values, fingerprint }) : null;
+    outcomes.push({ id: values.id, changes: result?.meta?.changes ?? result?.changes ?? null });
   }
 
-  return { attached, failed, next: results.at(-1)?.id ?? null };
+  return board.plan("sample-progress", JSON.stringify(outcomes));
 }
 
-async function compare(board, query) {
-  const job = await query("comparison").first();
-
-  if (!job) return;
-  const { results } = await query("samples", job).all();
-
-  const { matches, next } = JSON.parse(
-    board(
-      "compare-page",
-      job.fingerprint,
-      job.kind,
-      ...results.flatMap((row) => [row.fingerprint, row.kind]),
-    ),
-  );
-
-  for (const index of matches) {
-    const row = results[index];
-    await query("similar", {
-      ...job,
-      peer: row.id,
-      other: row.revision,
-      sample: row.fingerprint,
-    }).run();
-  }
-
-  await query(next, { ...job, last: results.at(-1)?.id }).run();
-}
-
-async function optimize(env, board, query, job) {
-  const source = await env.MEDIA.get(job.media_key);
-
-  if (!source) throw Error("Staged media unavailable");
-
-  const { response, signal } = await processor(env, board, "optimize", job.mime, source.body);
-
-  const raw = board(
-    "delivery-plan",
-    String(response.ok),
-    job.kind,
-    response.headers.get("content-type") ?? "",
-    response.headers.get("content-length") ?? "",
-    crypto.randomUUID(),
-  );
-
-  if (raw === "invalid") {
-    await response.body?.cancel();
-    throw Error("Invalid processor response");
-  }
-
-  const { key, mime, size, prefix, steps } = JSON.parse(raw);
-  let saved;
-  let fingerprint = response.headers.get("X-Board-Media-Fingerprint");
-
-  const effects = {
-    retire: () => query("retire", { key }).run(),
-    store: async () => {
-      saved = await env.MEDIA.put(key, response.body, { httpMetadata: { contentType: mime } });
-    },
-    verify: async () => {
-      const sample = await env.MEDIA.get(key, { range: { offset: 0, length: prefix } });
-      const bytes = new Uint8Array(await sample.arrayBuffer());
-
-      const action = board(
-        "delivery-check",
-        job.kind,
-        mime,
-        String(size),
-        String(saved.size),
-        bytes.toHex(),
-        fingerprint ?? "",
-      );
-
-      if (action === "reject") throw Error("Invalid stored delivery");
-
-      if (action === "omit") fingerprint = null;
-
-      if (action === "decode")
-        fingerprint = await decodeSample(env, board, key, job.kind, mime, signal).catch(() => null);
-    },
-    optimized: () => query("optimized", { ...job, key, mime, fingerprint }).run(),
-  };
-
-  for (const step of steps) await effects[step]();
-}
-
-// Large clips stay streamed. The provider binding owns credentials and
-// forwards only the Google Files and inference API paths.
-async function withUploadedFile(board, service, object, mime, consume) {
-  const raw = board("file-service", "start", String(object.size), mime);
-
-  if (raw === "invalid") throw Error("Invalid file upload");
-  const plan = JSON.parse(raw);
-  const signal = AbortSignal.timeout(plan.timeout);
-  const start = await service.fetch(plan.endpoint, { ...plan.start, signal });
-
-  const session = start.headers.get("x-goog-upload-url");
-  await start.body?.cancel();
-
-  if (!start.ok || !session) throw Error("Couldn’t start file upload");
-  const target = new URL(session);
-
-  const destination = board("file-service", "upload", target.origin, target.pathname);
-
-  if (destination === "invalid") throw Error("Invalid file destination");
-
-  const upload = await service.fetch(destination + target.search, {
-    ...plan.upload,
-    signal,
-    body: object.body,
-  });
-
-  let rawFile = await boundedText(upload, plan.limit);
-  const resource = board("file-service", "endpoint", rawFile);
-
-  if (resource === "invalid") throw Error("Invalid file response");
-  const { name, endpoint } = JSON.parse(resource);
+async function optimize(env, board, query, job, source, { request }) {
+  const signal = AbortSignal.timeout(request.timeout);
+  const headers = [["Content-Type", job.mime]];
+  const response = await send(env.OPTIMIZER, request, { body: source.body, headers, signal });
+  let steps;
 
   try {
-    for (let i = 0; ; i++) {
-      const step = board("file-service", "progress", String(i), rawFile, name, mime);
+    steps = board.plan(
+      "delivery-plan",
+      response.ok,
+      JSON.stringify(job),
+      response.headers.get("content-type") ?? "",
+      response.headers.get("content-length") ?? "",
+      crypto.randomUUID(),
+      response.headers.get("X-Board-Media-Fingerprint") ?? "",
+    );
+  } catch (error) {
+    await response.body?.cancel();
+    throw error;
+  }
 
-      if (step.startsWith("[")) return await consume(JSON.parse(step));
+  let saved;
+  await execute(steps, {
+    run: ({ statement, values }) => query(statement, values).run(),
+    async store({ key, options }) {
+      saved = await env.MEDIA.put(key, response.body, options);
+    },
+    async verify({ state, options }) {
+      const probe = await env.MEDIA.get(state.key, options);
+      const hex = new Uint8Array(await probe.arrayBuffer()).toHex();
+      const write = board.plan("delivery-check", JSON.stringify(state), saved.size, hex);
 
-      if (step !== "poll") throw Error("File unavailable");
-      await new Promise((resolve) => setTimeout(resolve, plan.delay));
-      const progress = await service.fetch(endpoint, { method: "GET", signal });
-      rawFile = await boundedText(progress, plan.limit);
+      if (write.sample)
+        write.values.fingerprint = await sample(env, board, write.sample, signal).catch(() => null);
+      await query(write.statement, write.values).run();
+    },
+  });
+}
+
+// Keep the signed query, stream and shared Files deadline in the host.
+async function upload(board, service, object, { start, mime }, consume) {
+  const signal = AbortSignal.timeout(start.timeout);
+  const reply = await send(service, start, { signal });
+  const target = URL.parse(reply.headers.get("x-goog-upload-url") ?? "");
+  await reply.body?.cancel();
+  let read = board.plan("send-file", mime, reply.ok, target?.origin, target?.pathname);
+  read.call.endpoint += target.search;
+  read.call.request.body = object.body;
+  let cleanup;
+
+  try {
+    while (read) {
+      if (read.delay) await new Promise((resolve) => setTimeout(resolve, read.delay));
+      const text = await send(service, read.call, { signal });
+      const [effect, step] = command(board.plan("file-event", JSON.stringify(read.state), text));
+      cleanup = step.cleanup;
+
+      if (effect === "ready") return await consume(step.parts);
+      read = step.next;
     }
+
+    throw Error("File unavailable");
   } finally {
     // Cleanup failure cannot roll back a completed index.
-    await service
-      .fetch(endpoint, { ...plan.cleanup, signal: AbortSignal.timeout(plan.cleanupTimeout) })
-      .then((response) => response.body?.cancel())
-      .catch(() => {});
+    if (cleanup)
+      await send(service, cleanup)
+        .then((response) => response.body?.cancel())
+        .catch(() => {});
   }
 }
 
-async function index(env, board, query, job) {
-  const object = await env.MEDIA.get(job.media_key);
+async function index(env, board, query, job, object, { vocabulary: read }) {
+  const type = object.httpMetadata?.contentType ?? "";
+  const { files, inline, frames } = board.plan("index-input", job.kind, object.size, type);
 
-  if (!object) throw Error("Media unavailable");
-  const mime = object.httpMetadata?.contentType || "application/octet-stream";
-  let parts;
-
-  const input = board("model-input", job.kind, String(object.size));
-
-  if (input === "frames") {
-    const raw = await processor(env, board, "gif-frames", mime, object.body);
-    const frames = board("frame-parts", raw);
-
-    if (frames === "invalid") throw Error("Invalid frames");
-    parts = JSON.parse(frames);
-  } else {
-    if (input === "stream")
-      return withUploadedFile(board, env.GEMINI, object, mime, (media) =>
-        infer(env, board, query, job, media),
-      );
-    const data = new Uint8Array(await object.arrayBuffer()).toBase64();
-    parts = [{ inlineData: { mimeType: mime, data } }];
+  async function infer(parts) {
+    const { vocabulary } = await query(read).first();
+    const plan = board.plan("inference", env.MODEL, JSON.stringify(job), vocabulary, parts.length);
+    plan.body.contents[0].parts.push(...parts);
+    const text = await send(env.GEMINI, plan.call, { body: JSON.stringify(plan.body) });
+    const { statement, values } = board.plan("index-complete", JSON.stringify(plan.commit), text);
+    await query(statement, values).run();
   }
 
-  return infer(env, board, query, job, parts);
-}
+  if (files) return upload(board, env.GEMINI, object, files, infer);
 
-async function infer(env, board, query, job, parts) {
-  const { results } = await query("vocabulary").all();
-  const vocabulary = JSON.stringify(results.map((row) => row.name));
+  if (inline) {
+    inline.part.inlineData.data = new Uint8Array(await object.arrayBuffer()).toBase64();
 
-  const plan = board("inference", env.MODEL, job.kind, vocabulary, String(parts.length));
+    return infer([inline.part]);
+  }
 
-  if (plan === "invalid") throw Error("Invalid model request");
-  const { target, body, provider, model, limit, method, headers, timeout } = JSON.parse(plan);
-  body.contents[0].parts.push(...parts);
+  const text = await send(env.OPTIMIZER, frames.request, { body: object.body });
 
-  const response = await env.GEMINI.fetch(target, {
-    method,
-    headers,
-    signal: AbortSignal.timeout(timeout),
-    body: JSON.stringify(body),
-  });
-
-  const result = board("index-fields", await boundedText(response, limit), job.kind);
-
-  if (result === "invalid") throw Error("Malformed index");
-  await query("index-success", {
-    ...job,
-    ...JSON.parse(result),
-    provider,
-    model,
-  }).run();
+  return infer(board.plan("frame-parts", text));
 }
 
 export async function maintain(env, board, clock = Date.now, trigger = "") {
-  const query = (action, values = {}) =>
-    statement(env.DB, board, action, { ...values, now: clock() });
+  const query = (statement, values) => bindD1(env.DB, statement, { ...values, now: clock() });
 
   async function processOne({ claim, operation, failure }) {
-    const lease = crypto.randomUUID();
-    const row = await query(claim, { lease }).first();
+    const job = await query(claim, { lease: crypto.randomUUID() }).first();
 
-    if (!row) return;
-    const job = { ...row, lease };
+    if (!job) return;
 
     try {
-      await { optimize, index }[operation](env, board, query, job);
+      const object = await env.MEDIA.get(job.media_key);
+      const [effect, plan] = command(operation);
+      await { optimize, index }[effect](env, board, query, job, object, plan);
     } catch {
       await query(failure, job).run();
     }
   }
 
-  const tasks = JSON.parse(
-    board(
-      "maintenance",
-      String(Boolean(env.OPTIMIZER)),
-      String(Boolean(env.GEMINI && env.MODEL)),
-      env.MEDIA_SCAN ?? "",
-      ...(trigger ? [trigger] : []),
-    ),
-  );
+  async function apply({ statements, values }, native) {
+    for (const statement of statements) await query(statement, { ...values, ...native }).run();
+  }
 
-  for (const task of tasks) {
-    if (task.claim) await Promise.all(Array.from({ length: task.workers }, () => processOne(task)));
-    else if (task.operation === "compare") await compare(board, query);
-    else if (task.operation === "scan") {
-      const state = await query("scan").first();
+  const effects = {
+    run: ({ statement }) => query(statement).run(),
+    lease: (job) => Promise.all(Array.from({ length: job.workers }, () => processOne(job))),
+    async reclaim({ read, success, retry }) {
+      const { results } = await query(read).all();
 
-      if (!state) continue;
+      for (const row of results) {
+        let statement = success;
 
-      const page = await env.MEDIA.list({
-        limit: state.page_size,
+        try {
+          await env.MEDIA.delete(row.key);
+        } catch {
+          statement = retry;
+        }
+
+        await query(statement, row).run();
+      }
+    },
+    async compare({ read }) {
+      const page = await query(read).first();
+
+      if (page) await apply(board.plan("comparison-writes", JSON.stringify(page)));
+    },
+    async scan({ read, limit }) {
+      const state = await query(read).first();
+
+      if (!state) return;
+
+      const { objects, truncated, cursor } = await env.MEDIA.list({
+        limit,
         cursor: state.cursor || undefined,
       });
 
-      const objects = page.objects.map(({ key, uploaded }) => ({
-        key,
-        uploaded: uploaded.getTime(),
-      }));
+      const page = objects.map(({ key, uploaded }) => ({ key, uploaded: uploaded.getTime() }));
+      const writes = board.plan("scan-writes", JSON.stringify(state), truncated, cursor ?? "");
+      await apply(writes, { objects: JSON.stringify(page) });
+    },
+  };
 
-      await query("scan-page", { objects: JSON.stringify(objects) }).run();
-      await query("scan-advance", { ...state, next: page.truncated ? page.cursor : "" }).run();
-    } else if (task.operation === "reclaim") {
-      const { results } = await query("reclaim").all();
+  const tasks = board.plan(
+    "maintenance",
+    Boolean(env.OPTIMIZER),
+    Boolean(env.GEMINI && env.MODEL),
+    env.MEDIA_SCAN ?? "",
+    ...(trigger ? [trigger] : []),
+  );
 
-      for (const { media_key: key } of results) {
-        try {
-          await env.MEDIA.delete(key);
-        } catch {
-          await query("reclaim-failed", { key }).run();
-          continue;
-        }
-
-        await query("reclaimed", { key }).run();
-      }
-    } else await query(task.operation).run();
-  }
+  await execute(tasks, effects);
 }

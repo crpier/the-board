@@ -1,0 +1,123 @@
+namespace board_blood
+
+// One pointer owns the original canvas transform until release. Store CSS
+// coordinates (including subpixels), not the last clamped layer position.
+@derive(Copy,std.Json)
+priv enum LayerGesture { drag, stretch }
+
+@derive(Copy,std.Json)
+priv struct Capture {
+    priv id: i64,
+    priv x: f64,
+    priv y: f64,
+    priv width: f64,
+    priv height: f64,
+    priv action: LayerGesture,
+    priv select: Option<u64>,
+}
+
+@derive(Copy,std.Json)
+priv enum PointerEventKind { pointerdown, pointermove, pointerup, pointercancel, lostpointercapture }
+
+@derive(Copy,std.Json)
+priv struct PointerSample {
+    priv pointerId: i64,
+    priv clientX: f64,
+    priv clientY: f64,
+    priv type: PointerEventKind,
+    priv isPrimary: bool,
+    priv button: i64,
+}
+
+@derive(Copy,std.Json)
+priv struct StudioRect {
+    priv left: f64,
+    priv top: f64,
+    priv width: f64,
+    priv height: f64,
+}
+
+priv fn capture_layer(point: PointerSample, box: StudioRect, handle: bool, raw: str) -> Option<Capture> {
+    if !point.isPrimary || point.button!=0 || box.width<=0.0 || box.height<=0.0 {return .None}
+    let action:LayerGesture=if handle {.stretch} else {.drag}
+    let select:Option<u64> = .None
+    if !handle {
+        let state:Composition=std.json.decode(raw) ?? return .None
+        select=layer_target(state,point.clientX-box.left,point.clientY-box.top,box.width,box.height)
+        if select.is_none() {return .None}
+    }
+    .Some(Capture {id:point.pointerId,x:point.clientX,y:point.clientY,width:box.width,height:box.height,action,select})
+}
+
+@derive(std.Json)
+priv enum PointerStep {
+    CaptureLayer { start: Capture, change:Option<CompositionUpdate> },
+    Apply { change:CompositionUpdate },
+    Release { restore: bool },
+}
+
+priv fn pointer_step(point:PointerSample, active:Option<Capture>, box:str, handle:bool, raw:str) -> Option<PointerStep> {
+    let .Some(start)=active else {
+        if !(point.type is .pointerdown) {return .None}
+        let next=capture_layer(point,std.json.decode(box) ?? return .None,handle,raw) ?? return .None
+        let change:Option<CompositionUpdate> = .None
+        if next.select is .Some(index) {
+            let .Ok(selected)=reduce_layer(raw,.Select {index}) else {return .None}
+            change=.Some(move selected)
+        }
+        return .Some(.CaptureLayer {start:next,change})
+    }
+    if point.pointerId!=start.id {return .None}
+    match point.type {
+        .pointermove if start.width>0.0 && start.height>0.0 => {
+            let edit=LayerEdit.Transform {action:start.action,
+                dx:(point.clientX-start.x)/start.width,dy:(point.clientY-start.y)/start.height}
+            let .Ok(change)=reduce_layer(raw,edit) else {return .None}
+            .Some(.Apply {change})
+        },
+        .pointerup => .Some(.Release {restore:false}),
+        .pointercancel | .lostpointercapture => .Some(.Release {restore:true}),
+        _ => .None,
+    }
+}
+
+priv fn creator_pointer(args:Vec<str>) -> str {
+    if args.len()!=6 {return "null"}
+    let point:PointerSample=std.json.decode(args[1]) ?? return "null"
+    let active:Option<Capture> = std.json.decode(args[2]) ?? return "null"
+    std.json.encode(pointer_step(point,active,args[3],args[4]=="true",args[5]))
+}
+
+// Bind inspector samples to their own controls. In particular, changing
+// a review field must never trigger a geometry or typography edit.
+@derive(Copy,std.Json)
+priv enum StudioNode { window, form, workspace, typography, details, templateName, contribute, layerSelect, base, insert, x, y, width }
+
+@derive(Copy,std.Json)
+priv enum StudioListener { tool, select, file, geometry, style, clearHint, invalid, optIn, shortcut, gesture, cancel, paste, warn }
+
+priv fn studio_events() -> Vec<blood_web.Subscription<StudioNode,StudioListener>> {
+    let events:Vec<blood_web.Subscription<StudioNode,StudioListener>> = [
+        blood_web.Subscription {target:.form,event:.click,action:.tool},
+        blood_web.Subscription {target:.form,event:.keydown,action:.shortcut},
+        blood_web.Subscription {target:.layerSelect,event:.change,action:.select},
+        blood_web.Subscription {target:.typography,event:.input,action:.style},
+        blood_web.Subscription {target:.details,event:.input,action:.clearHint},
+        blood_web.Subscription {target:.templateName,event:.invalid,action:.invalid,prevent:true},
+        blood_web.Subscription {target:.contribute,event:.change,action:.optIn},
+        blood_web.Subscription {target:.window,event:.blur,action:.cancel},
+        blood_web.Subscription {target:.window,event:.paste,action:.paste},
+        blood_web.Subscription {target:.window,event:.beforeunload,action:.warn},
+    ]
+    for node in [StudioNode.base,StudioNode.insert] {
+        events.push(blood_web.Subscription {target:node,event:.change,action:.file})
+    }
+    for node in [StudioNode.x,StudioNode.y,StudioNode.width] {
+        events.push(blood_web.Subscription {target:node,event:.focusout,action:.geometry})
+    }
+    let gestures:Vec<blood_web.EventKind> = [.pointerdown,.pointermove,.pointerup,.pointercancel,.lostpointercapture]
+    for event in gestures {
+        events.push(blood_web.Subscription {target:.workspace,event,action:.gesture})
+    }
+    events
+}

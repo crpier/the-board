@@ -1,0 +1,126 @@
+namespace board_blood
+
+// These are the handles available to subscribe() for one page lifetime.
+// Bind native events directly to samplers: pointer moves never hit-test the
+// card tree or cross the bridge for a mouse, pen or unheld touch.
+@derive(Copy,std.Json)
+priv enum BrowseNode { app, header, window, document, mobile, shortcuts, random }
+
+@derive(Copy,std.Json)
+priv enum BrowseSampler {
+    focus, reveal, scroll, observe, keyboard, reset, help, random,
+    editing, touch, drag, suppress,
+}
+
+priv fn browse_bindings(cards:bool,random:bool) -> Vec<blood_web.Subscription<BrowseNode,BrowseSampler>> {
+    let bindings:Vec<blood_web.Subscription<BrowseNode,BrowseSampler>> = [
+        blood_web.Subscription {target:.window,event:.scroll,action:.scroll},
+        blood_web.Subscription {target:.window,event:.resize,action:.observe},
+        blood_web.Subscription {target:.mobile,event:.change,action:.reset},
+        blood_web.Subscription {target:.header,event:.focusin,action:.reveal},
+        blood_web.Subscription {target:.app,event:.focusin,action:.focus},
+        blood_web.Subscription {target:.shortcuts,event:.click,action:.help},
+        blood_web.Subscription {target:.document,event:.keydown,action:.keyboard,capture:true},
+    ]
+    if random {bindings.push(blood_web.Subscription {target:.random,event:.click,action:.random})}
+    if cards {
+        bindings.push(blood_web.Subscription {target:.app,event:.editing,action:.editing})
+        bindings.push(blood_web.Subscription {target:.app,event:.pointerdown,action:.touch})
+        bindings.push(blood_web.Subscription {target:.app,event:.pointerup,action:.touch})
+        bindings.push(blood_web.Subscription {target:.app,event:.pointercancel,action:.touch})
+        bindings.push(blood_web.Subscription {target:.app,event:.pointermove,action:.drag})
+        bindings.push(blood_web.Subscription {target:.app,event:.click,action:.suppress,capture:true})
+    }
+    bindings
+}
+
+// A replacement may move or remove the post. Re-resolve the same control at
+// its new place, never a button selected by user-supplied text or a fallback.
+priv fn restore_controls() -> Vec<str> {
+    let selectors=["h2 a","h3 a",".overflow",".gif",".timestamp","a:has(> img)"]
+    for value in ["share","back","continue","correct","edit","crop-start","hide","delete","remove","report","play","sound","screen"] {
+        selectors.push("button[value=\"$value\"]")
+    }
+    selectors
+}
+
+// Resolve the occupied-card guard at execution time. An action can re-enter
+// through focus, and an open report or editor must not lose its draft.
+priv fn card_action(command:CardCommand,index:i64) -> CardEffect {
+    let ready=":scope:not(:has(details[open] form,details[data-report][open],details[data-editor][open]))"
+    let selector=match command {
+        .Report=>return .Disclose {
+            index,selector:"$ready details:has([value=report])",
+            menu:".commands[popover]:not(:popover-open)",field:"input:not([type=hidden]),select",
+        },
+        .Mute=>".player [value=sound]",
+        .Edit=>"button[value=edit]",
+        .Delete=>"button[value=delete]",
+        .Remove=>"button[value=remove]",
+        .Hide=>"button[value=hide]",
+    }
+    .ClickCard {index,selector:"$ready $selector"}
+}
+
+test "empty mounts keep navigation shortcuts but do not capture pointer gestures" {
+    let bindings=browse_bindings(false,false)
+    for b in bindings {
+        assert !(b.action is .drag) && !(b.action is .random)
+        if b.capture {assert b.action is .keyboard}
+    }
+    let full=browse_bindings(true,true)
+    let last=full[full.len()-1]
+    assert last.action is .suppress && last.capture
+}
+
+// Track an open native popover only. Buttons in the report subtree must
+// not dismiss its draft or hide form validation feedback.
+@derive(Copy,std.Json)
+priv enum MenuAction { position }
+
+@derive(std.Json)
+priv struct MenuBindings {
+    priv watch:Vec<blood_web.Subscription<BrowseNode,MenuAction>>,
+    priv dismiss:str=".commands:popover-open :is(button,a):not([data-report] *)",
+}
+
+priv fn menu_bindings() -> MenuBindings {
+    MenuBindings {watch:[
+        blood_web.Subscription {target:.window,event:.resize,action:.position},
+        blood_web.Subscription {target:.window,event:.scroll,action:.position,passive:true},
+    ]}
+}
+
+// Closed property sets: sampling a key is permitted only outside an editor,
+// and shortcuts must never read the value of the target element.
+@derive(Copy,std.Json)
+priv enum InputField { ctrlKey, altKey, metaKey, shiftKey, key, repeat, isComposing, defaultPrevented, type, isPrimary }
+
+@derive(std.Json)
+priv struct InputBinding {
+    priv fields:Vec<InputField>,
+    priv control:str,
+}
+
+@derive(Copy,std.Json)
+priv struct TouchSample {
+    priv type:TouchPhase,
+    priv isPrimary:bool,
+    priv pointer:i64,
+    priv x:i64,
+    priv y:i64,
+    priv dialog:bool,
+    priv busy:bool,
+    priv discovering:bool,
+    priv fullscreen:bool,
+    priv control:bool,
+}
+
+priv fn touch_input(sample:TouchSample,index:i64) -> TouchEvent {
+    TouchEvent {
+        phase:sample.type,pointer:sample.pointer,primary:sample.isPrimary,
+        card:index>=0,control:sample.control,dialog:sample.dialog,
+        busy:sample.busy || sample.discovering || sample.fullscreen,
+        x:sample.x,y:sample.y,
+    }
+}

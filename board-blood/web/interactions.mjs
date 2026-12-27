@@ -1,11 +1,7 @@
-import {
-  cardAt,
-  cardPlace,
-  animateDisclosure,
-  stepMotion,
-  dragCard,
-  releaseCard,
-} from "./motion.mjs";
+import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
+import { bindCommands, runEffects } from "../platform/effects.mjs";
+import { modalChoice, showDialog } from "../platform/modal.mjs";
+import { cardAt, cardPlace, stepMotion, dragCard, releaseCard } from "./motion.mjs";
 import { cancelStep, discovering, nextPost } from "./navigation.mjs";
 import { preference } from "./preferences.mjs";
 import { attachPlayer } from "./video.mjs";
@@ -15,9 +11,7 @@ export function labelCard(board, card) {
   const title = card.querySelector("h1,h2,h3").textContent;
   const author = card.querySelector('a[href^="/profile/"]').textContent;
 
-  const labels = JSON.parse(
-    board("card-labels", title, author, time.textContent, card.dataset.kind),
-  );
+  const labels = board.plan("card-labels", title, author, time.textContent, card.dataset.kind);
 
   time.parentElement.ariaLabel = labels.open;
   card.querySelector('[value="share"]').ariaLabel = labels.share;
@@ -31,276 +25,225 @@ export function closeConfirmations() {
     dialog.close("no");
 }
 
-export function confirmAction(board, label, action = "local", commit, title) {
-  const content = board("confirmation", action, label);
+function createDialog(content) {
+  const template = document.createElement("template");
+  template.innerHTML = content;
 
-  if (content === "skip") return commit();
-  const dialog = document.createElement("dialog");
-  dialog.dataset.confirmation = "";
-  dialog.innerHTML = content;
-  dialog.setAttribute("aria-labelledby", "confirm-title");
-  dialog.setAttribute("aria-describedby", "confirm-warning");
-
-  if (title) {
-    const subject = document.createElement("p");
-    subject.className = "subject";
-    subject.textContent = title;
-    dialog.querySelector("h2").after(subject);
-    dialog.setAttribute("aria-labelledby", "confirm-title confirm-subject");
-    subject.id = "confirm-subject";
-  }
-
-  let busy = false;
-
-  const decide = (event, value = "", flag = false) =>
-    board("confirm-event", event, String(busy), value, String(flag));
-
-  dialog.onkeydown = (event) => {
-    const modified =
-      event.repeat ||
-      event.isComposing ||
-      event.altKey ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey;
-
-    if (decide("key", event.key, modified) === "block") event.preventDefault();
-  };
-
-  document.body.append(dialog);
-
-  return new Promise((resolve, reject) => {
-    dialog.oncancel = (event) => {
-      if (decide("cancel") === "block") event.preventDefault();
-    };
-
-    dialog.onsubmit = async (event) => {
-      const effect = decide("submit", event.submitter?.value, Boolean(commit));
-
-      if (effect === "native") return;
-      event.preventDefault();
-
-      if (effect !== "commit" || !dialog.open) return;
-      busy = true;
-
-      dialog.setAttribute("aria-busy", "true");
-
-      for (const button of dialog.querySelectorAll("button")) button.ariaDisabled = "true";
-      const status = dialog.querySelector("[role=status]");
-
-      if (status.textContent)
-        dialog.querySelector("[value=yes]").replaceChildren(status.textContent);
-      status.remove();
-
-      try {
-        await commit();
-        dialog.close("yes");
-      } catch (error) {
-        if (!dialog.open) return;
-        dialog.close("no");
-        reject(error);
-      }
-    };
-
-    dialog.onclose = () => {
-      dialog.remove();
-
-      if (document.activeElement === document.body)
-        document.querySelector("#undo-notice [value=restore]")?.focus({ preventScroll: true });
-      resolve(dialog.returnValue === "yes");
-    };
-
-    dialog.showModal();
-  });
+  return template.content.firstElementChild;
 }
 
-async function clipboardImage(media, signal) {
-  await media.decode();
-  signal.throwIfAborted();
-  const canvas = document.createElement("canvas");
+export function confirmAction(board, label, action = "local", commit, title) {
+  const plan = board.plan("confirmation", action, label, title ?? "", Boolean(commit));
+
+  if (!plan) return commit();
+
+  return modalChoice(createDialog(plan.html), plan, commit, () =>
+    document.querySelector(plan.fallback),
+  );
+}
+
+function capture(media, canvas = document.createElement("canvas")) {
   canvas.width = media.naturalWidth;
   canvas.height = media.naturalHeight;
   canvas.getContext("2d").drawImage(media, 0, 0);
 
-  return new Promise((resolve) => canvas.toBlob(resolve));
+  return canvas;
+}
+
+function manualCopy(board, { html, bindings, modifiers }, url, signal) {
+  const dialog = createDialog(html);
+  const textarea = dialog.querySelector("textarea");
+  const nodes = { dialog, textarea, button: dialog.querySelector("button") };
+  textarea.value = url;
+
+  const dispose = subscribe(nodes, bindings, {
+    select: () => textarea.select(),
+    cycle(event) {
+      const { key, shiftKey, target } = event;
+      const modified = modifiers.some((name) => event[name]);
+      const next = board.plan("copy-focus", key, modified, shiftKey, target.localName);
+
+      if (!next) return;
+      event.preventDefault();
+      nodes[next].focus();
+    },
+  });
+
+  showDialog(dialog, dispose, signal);
 }
 
 export async function copyMedia(board, card, signal) {
   const media = card.querySelector("img,video");
   const url = media.src;
-  const supported = Boolean(navigator.clipboard?.write && globalThis.ClipboardItem);
-
-  const step = (event, value = "") =>
-    board(
-      "copy-step",
-      event,
-      String(!signal.aborted && media.isConnected && media.src === url && card.contains(media)),
-      value,
-      String(supported),
-    );
-
   const button = card.querySelector('[value="share"]');
   const receipt = button.nextElementSibling;
-  receipt.textContent = "";
-  delete button.dataset.copied;
-  let action = step("start", card.dataset.kind);
   let blob;
-  let linkFallback = false;
+  let device;
 
-  while (action !== "stop") {
-    try {
-      if (action === "fetch") {
-        const response = await fetch(url, { signal });
+  function advance({ effect, payload }, outcome, result) {
+    const state = {
+      completed: effect,
+      payload,
+      outcome,
+      device,
+      dialog: device && Boolean(document.querySelector("dialog[open]")),
+      visible: result === true,
+      mime: blob?.type,
+      kind: card.dataset.kind,
+      connected: media.isConnected,
+      contained: card.contains(media),
+      unchanged: media.src === url,
+      supported: Boolean(navigator.clipboard?.write && globalThis.ClipboardItem),
+    };
 
-        if (!response.ok) throw Error("Unavailable");
-        blob = await response.blob();
-        action = step("loaded", blob.type);
-      } else if (action === "convert") {
-        blob = await clipboardImage(media, signal);
-        action = step(blob ? "converted" : "unavailable");
-      } else if (action === "pixels") {
-        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-        action = step("pixels");
-      } else if (action === "link") {
-        linkFallback = card.dataset.kind === "image";
-        await navigator.clipboard.writeText(url);
-        action = step("link", card.dataset.kind);
-      } else if (action === "manual") {
-        if (document.querySelector("dialog[open]")) return step("failed");
-        const dialog = document.createElement("dialog");
-        dialog.className = "manual-link";
-        dialog.setAttribute("aria-labelledby", "manual-link-title");
-
-        const device = matchMedia("(pointer: coarse)").matches
-          ? "touch"
-          : /mac/i.test(navigator.platform)
-            ? "mac"
-            : "keyboard";
-
-        dialog.innerHTML = step(linkFallback ? "manual-image" : "manual", device);
-        const input = dialog.querySelector("textarea");
-        input.value = url;
-        input.onclick = () => input.select();
-        const done = dialog.querySelector("button");
-        // Tab past the last control can otherwise move focus into browser
-        // chrome, where Escape no longer belongs to the manual copy dialog.
-        dialog.onkeydown = (event) => {
-          if (event.key !== "Tab" || event.ctrlKey || event.metaKey || event.altKey) return;
-
-          if (event.shiftKey && event.target === input) {
-            event.preventDefault();
-            done.focus();
-          } else if (!event.shiftKey && event.target === done) {
-            event.preventDefault();
-            input.focus();
-            input.select();
-          }
-        };
-
-        const close = () => dialog.close();
-        dialog.onclose = () => {
-          signal.removeEventListener("abort", close);
-          dialog.remove();
-        };
-
-        signal.addEventListener("abort", close, { once: true });
-        document.body.append(dialog);
-        dialog.showModal();
-        input.select();
-
-        return "";
-      } else {
-        // Announce in place unless the trigger has scrolled away or is covered.
-        const rect = button.getBoundingClientRect();
-
-        const target = document.elementFromPoint(
-          rect.left + rect.width / 2,
-          rect.top + rect.height / 2,
-        );
-
-        if (!button.contains(target)) return action;
-
-        const stamp = String(performance.now());
-        button.dataset.copied = stamp;
-        receipt.textContent = action;
-        button.dataset.success = linkFallback ? step("fallback-label") : action;
-        setTimeout(() => {
-          if (button.dataset.copied !== stamp) return;
-          delete button.dataset.copied;
-          receipt.textContent = "";
-        }, 2400);
-
-        return "";
-      }
-    } catch {
-      if (action === "manual") return step("failed");
-      action = step(action === "link" ? "denied" : "unavailable");
-    }
+    return board.plan("copy-step", JSON.stringify(state));
   }
 
-  return "";
+  function clear() {
+    delete button.dataset.copied;
+    receipt.textContent = "";
+  }
+
+  const handlers = {
+    async Fetch() {
+      const response = await fetch(url, { signal });
+      blob = response.ok ? await response.blob() : null;
+    },
+    Decode: () => media.decode(),
+    async Encode() {
+      blob = await new Promise((resolve) => capture(media).toBlob(resolve));
+    },
+    Pixels: ({ format }) => navigator.clipboard.write([new ClipboardItem({ [format]: blob })]),
+    Link: () => navigator.clipboard.writeText(url),
+    Locate() {
+      const { left, top, width, height } = button.getBoundingClientRect();
+
+      return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    },
+    Inspect() {
+      device = {
+        touch: matchMedia("(pointer: coarse)").matches,
+        mac: /mac/i.test(navigator.platform),
+      };
+    },
+    Manual: ({ dialog }) => manualCopy(board, dialog, url, signal),
+    Receipt({ message, label, delay }) {
+      button.dataset.copied = String(window.setTimeout(clear, delay));
+      receipt.textContent = message;
+      button.dataset.success = label;
+    },
+  };
+
+  clearTimeout(Number(button.dataset.copied));
+  clear();
+  const plan = await runEffects(advance({}), handlers, advance, signal);
+
+  return plan?.message ?? "";
 }
 
 function installGif(board, button, signal) {
-  const img = button.querySelector("img");
-  const canvas = button.querySelector("canvas");
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  installPicture(board, button, signal, "Playback");
+}
 
-  function toggle(event) {
-    const label = board(
-      "gif-step",
-      event,
-      String(reduced.matches),
-      String(!canvas.hidden),
-      String(Boolean(img.naturalWidth)),
-    );
+function installPicture(board, root, signal, mode) {
+  const image = root.querySelector("img");
+  const canvas = root.querySelector("canvas");
+  const status = root.querySelector(".media-status");
+  const retry = status?.querySelector("button");
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
 
-    if (label === "keep") return;
-
-    if (label === "Play") {
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      canvas.getContext("2d").drawImage(img, 0, 0);
-    }
-
-    canvas.hidden = label !== "Play";
-    img.ariaHidden = String(!canvas.hidden);
-    button.title = `${label} GIF`;
-    button.setAttribute("aria-label", `${button.title}: ${img.alt}`);
-  }
-
-  button.onclick = () => toggle("click");
-
-  reduced.addEventListener("change", () => toggle("init"), { signal });
-
-  if (button.dataset.initialized) return;
-
-  const init = () => {
-    button.dataset.initialized = "true";
-    toggle("init");
+  const nodes = {
+    image,
+    canvas,
+    status,
+    retry,
+    motion,
+    toggle: root,
+    label: status?.querySelector("span"),
   };
 
-  if (img.complete && img.naturalWidth) init();
-  else img.addEventListener("load", init, { once: true, signal });
+  const apply = bindCommands({
+    Controls: ({ changes }) => applyControls(nodes, changes),
+    Capture: ({ source, target }) => capture(nodes[source], nodes[target]),
+    Initialize: ({ value }) => (root.dataset.initialized = value),
+    Reload: ({ target }) => nodes[target].setAttribute("src", nodes[target].src),
+    Fade: ({ frames, options }) => image.animate(frames, options),
+  });
+
+  function update(event) {
+    const sample = {
+      event,
+      mode,
+      complete: image.complete,
+      width: image.naturalWidth,
+      reduced: motion.matches,
+      initialized: Boolean(root.dataset.initialized),
+      hidden: status?.hidden,
+      retryHidden: retry?.hidden,
+      stopped: !canvas?.hidden,
+      alt: image.alt,
+    };
+
+    const plan = board.plan("picture-step", JSON.stringify(sample));
+
+    if (plan.bindings.length) listen(nodes, plan.bindings, update, signal);
+
+    for (const effect of plan.effects) apply(effect);
+  }
+
+  update("Mount");
 }
 
 export function browse(app, board, route, routeBusy) {
   const controller = new AbortController();
   const { signal } = controller;
-  const detail = route === "meme";
   const cards = [...app.querySelectorAll("article[data-post]")];
   const count = app.querySelector("#post-count");
+  const joined = app.querySelector("time[data-joined]");
+  const previous = app.querySelector('.post-actions [value="back"]');
+  const nav = globalThis.navigation;
+  const entry = previous && nav?.currentEntry;
+  const prior = entry && nav.entries()[entry.index - 1];
+  const path = prior?.url && new URL(prior.url);
+  const first = cards[0]?.dataset;
+  const month = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "long" });
 
-  function updateCount() {
-    if (count)
-      count.textContent = `${cards.length}${app.querySelector('[value="next"]') ? "+" : ""}`;
+  const sample = (event, keys) => Object.fromEntries(keys.map((key) => [key, event[key]]));
+
+  function batch(nodes) {
+    const samples = nodes.map((card) => ({
+      kind: card.dataset.kind,
+      created: card.querySelector("time").dataset.ms,
+      menu: !!card.querySelector(".overflow"),
+    }));
+
+    return { now: Date.now(), cards: samples, more: !!app.querySelector('[value="next"]') };
   }
 
-  updateCount();
-  const joined = app.querySelector("time[data-joined]");
+  const random = app.querySelector('a[href="/random"]');
 
-  if (joined)
-    joined.textContent = `Joined ${new Intl.DateTimeFormat(undefined, { year: "numeric", month: "long" }).format(Number(joined.dataset.joined))}`;
+  const mount = board.plan(
+    "card-mount",
+    JSON.stringify({
+      route,
+      random: Boolean(random),
+      post: first?.post ?? "",
+      kind: first?.kind ?? "",
+      y: scrollY,
+      batch: batch(cards),
+      history: {
+        expected: entry?.getState()?.previousPost ?? "",
+        key: prior?.key ?? "",
+        path: path?.origin === location.origin ? path.pathname : "",
+        current: previous?.dataset.id ?? "",
+      },
+      joined: joined ? month.format(Number(joined.dataset.joined)) : "",
+    }),
+  );
+
+  if (joined) joined.textContent = mount.joined;
+
+  if (previous) previous.disabled = !mount.back;
 
   for (const image of app.querySelectorAll(".avatar img")) {
     image.onerror = () => image.remove();
@@ -315,591 +258,302 @@ export function browse(app, board, route, routeBusy) {
     expanded.ontoggle = () => preference("indexed-context-expanded", expanded.open);
   }
 
-  if (detail && cards.length && !cards[0].querySelector("video")) {
-    const media = cards[0].querySelector("img");
-    const feedback = cards[0].querySelector(".media-status");
-    const retry = feedback.querySelector("button");
+  if (mount.image) installPicture(board, cards[0], signal, mount.image);
 
-    function update(event) {
-      const plan = JSON.parse(
-        board(
-          "media-feedback",
-          event,
-          cards[0].dataset.kind,
-          String(media.complete),
-          String(media.naturalWidth),
-        ),
-      );
-
-      feedback.hidden = !plan.message;
-      feedback.querySelector("span").textContent = plan.message;
-      retry.hidden = !plan.retry;
-
-      if (plan.reload === "image") media.setAttribute("src", media.src);
-    }
-
-    const observe = () => update("observe");
-    media.addEventListener(
-      "load",
-      () => {
-        const loading = !feedback.hidden && retry.hidden;
-        observe();
-
-        if (
-          loading &&
-          cards[0].dataset.kind === "image" &&
-          !matchMedia("(prefers-reduced-motion: reduce)").matches
-        )
-          media.animate([{ opacity: 0.42 }, { opacity: 1 }], { duration: 125, easing: "ease-out" });
-      },
-      { signal },
-    );
-    media.addEventListener("error", observe, { signal });
-    retry.onclick = () => update("retry");
-    observe();
-  }
-
-  const videos = [...app.querySelectorAll("article[data-post] video")];
-  let selected;
-  let selectedY;
-
-  function selectCard(card) {
-    selected = card;
-    selectedY = scrollY;
-    updateArrows();
-  }
-
-  function currentCard() {
-    // A keyboard event can arrive before the next scroll animation frame.
-    if (selected && selectedY !== scrollY) {
-      selected = null;
-      updateArrows();
-    }
-
-    return selected;
-  }
-
-  let playback;
-  let prefixUntil = 0;
-  let swipe;
   let blockedClick;
-  const previous = app.querySelector('.post-actions [value="back"]');
 
-  const nav = globalThis.navigation;
+  if (random) random.href = mount.random;
 
-  if (previous) {
-    const entry = nav?.currentEntry;
-    const prior = entry && nav.entries()[entry.index - 1];
-    const path = prior?.url ? new URL(prior.url) : null;
+  const header = app.querySelector("nav");
+  const mobile = matchMedia(mount.mobile);
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-    previous.disabled =
-      board(
-        "previous-post",
-        entry?.getState()?.previousPost ?? "",
-        prior?.key ?? "",
-        path?.origin === location.origin ? path.pathname : "",
-        previous.dataset.id,
-      ) !== "back";
+  function menuFor({ index }) {
+    const trigger = cards[index].querySelector(".overflow");
+    const menu = cards[index].querySelector(".commands");
+    trigger.popoverTargetElement = menu;
+    let stop;
+
+    function position() {
+      const { top, bottom, right } = trigger.getBoundingClientRect();
+      const anchor = { top, bottom, right, width: innerWidth, height: innerHeight };
+      Object.assign(menu.style, board.plan("action-menu", JSON.stringify(anchor)));
+    }
+
+    menu.onbeforetoggle = ({ newState }) => {
+      stop?.();
+
+      if (newState !== "open") return;
+      position();
+      stop = subscribe({ window }, mount.menu.watch, { position }, signal);
+    };
+
+    menu.onclick = ({ target }) => {
+      if (target.closest(mount.menu.dismiss)) menu.hidePopover();
+    };
   }
 
-  const random = app.querySelector('a[href="/random"]');
+  function help() {
+    const dialog = createDialog(board("shortcuts", ""));
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+  }
 
-  if (detail && random && cards.length) random.href = `/random?exclude=${cards[0].dataset.post}`;
+  // Card indices are append-only for the lifetime of this mount.
+  const players = new Map();
+  const observe = () => autoplay(mount.playback.observe);
+  const observer = new IntersectionObserver(observe, { threshold: mount.playback.threshold });
 
-  if (random)
-    random.onclick = (event) => {
-      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      app.querySelector("#menu")?.hidePopover();
-      nextPost(board, detail ? cards[0]?.dataset.post || "" : "", true).catch((error) => {
+  function playEvent(input) {
+    if (!signal.aborted) send({ Player: { input } });
+  }
+
+  function autoplay({ reason, index }) {
+    if (!players.size) return;
+    const bounds = [];
+
+    for (const [card, { frame }] of players) {
+      const { left, top, right, bottom } = frame.getBoundingClientRect();
+      bounds.push({ index: card, left, top, right, bottom });
+    }
+
+    const viewport = { width: innerWidth, height: innerHeight };
+    const audio = preference("audio") ?? "";
+    playEvent({ Layout: { reason, index, ...viewport, players: bounds, audio } });
+  }
+
+  function shareSound(change) {
+    preference("video-volume", change.level);
+
+    for (const { controls } of players.values()) controls.setSound(change);
+  }
+
+  function attachVideo({ index, selector }) {
+    const video = cards[index].querySelector(selector);
+    const frame = video.closest(".player");
+    observer.observe(frame);
+    const report = (event) => playEvent({ Signal: { report: event, index, paused: video.paused } });
+    const toggle = () => report(mount.playback.toggle);
+    const controls = attachPlayer(board, video, signal, toggle, shareSound);
+    players.set(index, { video, controls, frame });
+    listen({ video }, mount.playback.signals, report, signal);
+  }
+
+  const arrows = app.querySelectorAll(mount.arrow);
+  const move = stepMotion(cards, signal);
+  const indexOfCard = (node) => cards.indexOf(node?.closest("article[data-post]"));
+
+  let stream = mount.initial.state;
+
+  function control({ index, selector }) {
+    const card = cards[index];
+
+    return card?.isConnected ? card.querySelector(selector) : null;
+  }
+
+  const apply = bindCommands({
+    Stamp({ index, age }) {
+      const time = cards[index].querySelector("time");
+      const created = new Date(Number(time.dataset.ms));
+      time.dateTime = created.toISOString();
+      time.title = date.format(created);
+      time.textContent = age;
+      labelCard(board, cards[index]);
+    },
+    Video: attachVideo,
+    Gif: ({ selector, index }) => installGif(board, cards[index].querySelector(selector), signal),
+    Menu: menuFor,
+    Pause: ({ index }) => players.get(index).video.pause(),
+    Refresh: ({ index }) => players.get(index).controls.playback(),
+    Play({ index, muted, fallback }) {
+      const { video } = players.get(index);
+
+      if (muted != null) video.muted = muted;
+      video.play().catch((error) => {
+        if (fallback == null) return;
+
+        const flags = sample(video, mount.playback.flags);
+        const failed = !!video.error;
+        const failure = { index, attempt: fallback, ...flags, failed, error: error?.name ?? "" };
+        playEvent({ Rejected: failure });
+      });
+    },
+    Count({ text }) {
+      if (count) count.textContent = text;
+    },
+    Arrows(enabled) {
+      for (const arrow of arrows) arrow.disabled = !enabled[arrow.dataset.step];
+    },
+    Header: ({ hidden }) => header.classList.toggle("away", hidden),
+    Restore: ({ y }) => scrollTo(0, y),
+    Autoplay: autoplay,
+    Focus: ({ index }) => focusTarget(cards[index].querySelector(mount.title)),
+    Move({ index, inset, gesture }) {
+      move(cards[index], header.offsetHeight + inset, gesture);
+      send({ Moved: { index } });
+    },
+    Click: ({ selector }) => app.querySelector(selector)?.click(),
+    ClickCard: (target) => control(target)?.click(),
+    Disclose(target) {
+      const form = control(target);
+
+      if (!form) return;
+      form.closest(target.menu)?.showPopover();
+      form.open = true;
+      form.querySelector(target.field)?.focus();
+    },
+    Discover({ menu }) {
+      app.querySelector(menu)?.hidePopover();
+      nextPost(board, mount.exclude, true).catch((error) => {
         if (!signal.aborted && error.name !== "AbortError")
           document.querySelector("#status").textContent = error.message;
       });
-    };
-
-  app.addEventListener(
-    "editing",
-    () => {
-      releaseCard(swipe?.card);
-      swipe = null;
     },
-    { signal },
-  );
-  const header = app.querySelector("nav");
-  const mobile = matchMedia("(max-width:639px)");
-  const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-  let openMenu;
-
-  function attachCard(card) {
-    const gif = card.querySelector(".gif");
-
-    if (gif) installGif(board, gif, signal);
-    const time = card.querySelector("time");
-    const created = new Date(Number(time.dataset.ms));
-    time.dateTime = created.toISOString();
-    time.title = date.format(created);
-    time.textContent = board("post-age", String(Math.max(0, Date.now() - created.getTime())));
-    labelCard(board, card);
-    const menu = card.querySelector(".commands");
-    const trigger = card.querySelector(".overflow");
-
-    if (!trigger) return;
-
-    function positionMenu() {
-      const box = trigger.getBoundingClientRect();
-
-      const plan = JSON.parse(
-        board(
-          "action-menu",
-          String(box.top),
-          String(box.bottom),
-          String(innerWidth - box.right),
-          String(innerHeight),
-        ),
-      );
-
-      menu.style.maxHeight = `${plan.height}px`;
-      menu.style.right = `${plan.right}px`;
-      menu.style.top = plan.above ? "auto" : `${plan.offset}px`;
-      menu.style.bottom = plan.above ? `${plan.offset}px` : "auto";
-    }
-
-    animateDisclosure(menu);
-    trigger.popoverTargetElement = menu;
-    menu.onbeforetoggle = (event) => {
-      if (event.newState === "open") {
-        openMenu = positionMenu;
-        positionMenu();
-      } else if (openMenu === positionMenu) openMenu = null;
-    };
-
-    menu.onclick = (event) => {
-      if (
-        menu.matches(":popover-open") &&
-        event.target.closest("button,a") &&
-        !event.target.closest("[data-report]")
-      )
-        menu.hidePopover();
-    };
-  }
-
-  mobile.addEventListener("change", () => header.classList.remove("away"), { signal });
-  const reposition = () => openMenu?.();
-  window.addEventListener("resize", reposition, { signal });
-  window.addEventListener("scroll", reposition, { passive: true, signal });
-  header.addEventListener(
-    "focusin",
-    () => {
-      if (!header.classList.contains("away")) return;
-      header.classList.remove("away");
-
-      // Chromium can scroll a transformed sticky header to the start of the
-      // document before dispatching focusin. Preserve the last reading frame.
-      if (mobile.matches && scrollY === 0 && lastY > 0) scrollTo(0, lastY);
+    Drag: ({ index, offset, y, available }) => dragCard(cards[index], offset, y, available),
+    Release: ({ index }) => releaseCard(cards[index]),
+    Prevent: (_, event) => event.preventDefault(),
+    SuppressClick(_, event) {
+      blockedClick = event.target;
     },
-    { signal },
-  );
+    Search: ({ selector }) => focusTarget(app.querySelector(selector)),
+    Navigate: ({ path }) => location.assign(path),
+  });
 
-  for (const card of cards) attachCard(card);
+  // Commit before applying effects: focus() can synchronously re-enter here.
+  function send(input, event) {
+    const plan = board.plan("card-event", JSON.stringify(input), JSON.stringify(stream), scrollY);
 
-  const help = () => {
-    document.body.insertAdjacentHTML("beforeend", board("shortcuts", ""));
-    const dialog = document.querySelector("#keys");
-    dialog.onclose = () => dialog.remove();
-    dialog.showModal();
-  };
+    stream = plan.state;
 
-  app.querySelector("#shortcuts").onclick = help;
+    for (const effect of plan.effects) apply(effect, event);
 
-  function playEvent(event, video, attempt = "", measurements = []) {
-    if (signal.aborted || !videos.length) return;
-
-    const plan = JSON.parse(
-      board(
-        "playback",
-        event,
-        JSON.stringify(playback) ?? "",
-        String(videos.indexOf(video)),
-        String(video?.paused),
-        String(video?.muted),
-        preference("audio") ?? "",
-        String(attempt),
-        ...measurements,
-      ),
-    );
-
-    playback = plan.state;
-
-    if (plan.select) selectCard(video.closest("article[data-post]"));
-    videos[plan.pause]?.pause();
-
-    if (event !== "depart") controls[plan.pause]?.playback();
-    const next = videos[playback.owner];
-
-    if (!next || plan.action === "keep") return;
-
-    if (plan.action !== "play") next.muted = plan.action === "muted";
-    const ticket = playback.attempt;
-    next.play().catch((error) => {
-      // pause() may reject the promise before its queued pause event.
-      if (error?.name === "AbortError") return;
-
-      if (plan.action === "audible" && !next.error) playEvent("rejected", next, ticket);
-    });
-    // Native play/pause events can lag a rapid keyboard handoff by a frame.
-    controls[playback.owner].playback();
+    return plan;
   }
 
-  function autoplay(event, target = null) {
-    if (!videos.length) return;
-    const measurements = [String(innerWidth), String(innerHeight)];
-
-    for (const video of videos) {
-      const { left, top, right, bottom } = video.closest(".player").getBoundingClientRect();
-      measurements.push(String(left), String(top), String(right), String(bottom));
-    }
-
-    playEvent(event, target, "", measurements);
-  }
-
-  const observer = new IntersectionObserver(() => autoplay("observe"), { threshold: [0, 0.6, 1] });
-  window.addEventListener("resize", () => autoplay("observe"), { signal });
-
-  const controls = [];
-
-  function shareSound(level, muted) {
-    preference("video-volume", level);
-
-    for (const player of controls) player.setSound(level, muted);
-  }
-
-  function attachVideo(video) {
-    observer.observe(video.closest(".player"));
-
-    const player = attachPlayer(board, video, signal, () => playEvent("toggle", video), shareSound);
-
-    controls.push(player);
-    video.addEventListener("play", () => playEvent("playing", video), { signal });
-    video.addEventListener("pause", () => playEvent("paused", video), { signal });
-  }
-
-  for (const video of videos) attachVideo(video);
-
-  let frame = 0;
-  let lastY = scrollY;
-  let headerY = scrollY;
-  window.addEventListener(
-    "scroll",
-    () => {
-      // A second scroll may return to selectedY before the next animation frame.
-      currentCard();
-
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-
-        if (scrollY === lastY) return;
-
-        const motion = board(
-          "header-motion",
-          String(headerY),
-          String(scrollY),
-          String(mobile.matches),
-          String(header.matches(":focus-within") || Boolean(header.querySelector(":popover-open"))),
-        );
-
-        if (motion !== "keep") {
-          headerY = scrollY;
-          header.classList.toggle("away", motion === "hide");
-        }
-
-        lastY = scrollY;
-        autoplay("scroll");
-      });
-    },
-    { passive: true, signal },
-  );
-  app.addEventListener(
-    "focusin",
-    (event) => {
-      if (event.target.closest("[data-step]")) return;
-      const card = event.target.closest("article[data-post]");
-      selectCard(card);
-
-      // Pointer focus precedes click. Let Play issue its sole request inside
-      // that gesture rather than autoplaying and immediately pausing it.
-      if (detail || !card || event.target.matches('[value="play"]:not(:focus-visible)')) return;
-      autoplay("step", card.querySelector("video"));
-    },
-    { signal },
-  );
-
-  const arrows = app.querySelectorAll("[data-step]");
-
-  function updateArrows() {
-    const directions = board(
-      "arrows",
-      route,
-      String(cards.length),
-      String(cards.indexOf(selected)),
-      String(Boolean(previous?.disabled)),
-    );
-
-    for (const arrow of arrows)
-      arrow.disabled = directions !== "both" && directions !== arrow.dataset.step;
-  }
-
-  updateArrows();
+  for (const effect of mount.initial.effects) apply(effect);
 
   for (const arrow of arrows)
-    arrow.onclick = () => {
-      if (!detail && !currentCard()) selectCard(cards[0]);
-      step(arrow.dataset.step === "next");
-    };
+    arrow.onclick = () => send({ Arrow: { direction: arrow.dataset.step } });
 
-  const move = stepMotion(cards, signal);
+  let frame = 0;
 
-  function step(next, gesture = false) {
-    if (detail) {
-      app.querySelector(next ? '[value="continue"]' : '[value="back"]')?.click();
+  const point = (event) => ({
+    pointer: event.pointerId,
+    x: Math.round(event.clientX),
+    y: Math.round(event.clientY),
+  });
 
-      return;
-    }
+  const context = (event, binding) => ({
+    ...sample(event, binding.fields),
+    control: Boolean(event.target.closest(binding.control)),
+    dialog: Boolean(document.querySelector("dialog[open]")),
+    busy: routeBusy(),
+    discovering: discovering(),
+  });
 
-    const focused = document.activeElement?.closest("article[data-post]");
+  const shortcuts = app.querySelector("#shortcuts");
 
-    const index = board(
-      "card-step",
-      next ? "next" : "previous",
-      String(cards.indexOf(currentCard())),
-      String(cards.indexOf(focused)),
-      String(cards.length),
-    );
+  subscribe(
+    { app, header, window, document, mobile, shortcuts, random },
+    mount.bindings,
+    {
+      help,
+      observe,
+      reset: () => send("Breakpoint"),
+      editing: () => send("Editing"),
+      random: (event) => send({ Random: sample(event, mount.modifiers) }, event),
+      scroll() {
+        send("Scroll");
+        frame ||= requestAnimationFrame(() => {
+          frame = 0;
+          send({ Frame: { mobile: mobile.matches, engaged: header.matches(mount.engaged) } });
+        });
+      },
+      reveal: () =>
+        send({ Header: { mobile: mobile.matches, hidden: header.classList.contains("away") } }),
+      focus({ target }) {
+        const index = indexOfCard(target);
+        const arrow = Boolean(target.closest(mount.arrow));
+        send({ Focus: { index, arrow, pointer_play: target.matches(mount.pointer_play) } });
+      },
+      keyboard(event) {
+        const { target } = event;
 
-    const card = cards[index];
+        // Never sample the key or hit-test controls while typing into an editor.
+        if (target.closest(mount.editing) || target.isContentEditable) {
+          if (stream.until) send("CancelPrefix");
 
-    if (!card) return;
-    header.classList.remove("away");
-    card.querySelector(":is(h2,h3) a")?.focus({ preventScroll: true });
-    const offset = app.querySelector("nav").offsetHeight + 12;
-    move(card, offset, gesture);
-    lastY = headerY = scrollY;
-    selectCard(card);
-    autoplay("step", card.querySelector("video"));
-  }
-
-  document.addEventListener(
-    "keydown",
-    (event) => {
-      const editing =
-        Boolean(
-          event.target.closest(
-            "input:not([type=range],[type=checkbox],[type=radio],[type=button],[type=submit],[type=reset]),textarea,select,[role=textbox],[role=dialog],[role=alertdialog]",
-          ),
-        ) || event.target.isContentEditable;
-
-      const { command, until } = JSON.parse(
-        board(
-          "keys",
-          JSON.stringify({
-            key: editing ? "" : event.key,
-            now: Math.floor(performance.now()),
-            until: prefixUntil,
-            shift: event.shiftKey,
-            modified: event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey,
-            repeat: event.repeat,
-            composing: event.isComposing,
-            editing,
-            control: Boolean(event.target.closest("button,a,input,video,audio")),
-            title: Boolean(event.target.closest("article[data-post] :is(h2,h3) a")),
-            dialog: Boolean(document.querySelector("dialog[open]")),
-            busy: routeBusy(),
-            discovering: discovering(),
-          }),
-        ),
-      );
-
-      prefixUntil = until;
-
-      if (command === "ignore") return;
-      event.preventDefault();
-
-      if (command === "prefix") return;
-
-      if (command === "help") return help();
-
-      if (command === "search")
-        return app.querySelector("nav input").focus({ preventScroll: true });
-
-      if (command === "random") return random.click();
-
-      if (command === "home") return location.assign("/");
-
-      if (command === "previous" || command === "next") return step(command === "next");
-      const active = videos[playback?.owner];
-      const playing = active && !active.paused ? active.closest("article[data-post]") : null;
-
-      const target =
-        cards[
-          board(
-            "action-target",
-            command,
-            String(detail),
-            String(cards.indexOf(currentCard())),
-            String(cards.indexOf(playing)),
-            String(routeBusy()),
-          )
-        ];
-
-      if (
-        !target?.isConnected ||
-        target.querySelector(
-          "details[open] form,details[data-report][open],details[data-editor][open]",
-        )
-      )
-        return;
-
-      if (command === "mute") {
-        const video = target.querySelector("video");
-
-        video?.closest(".player")?.querySelector('[value="sound"]').click();
-      } else if (command === "report") {
-        const form = target?.querySelector(`[value="${command}"]`)?.closest("details");
-
-        if (form) {
-          const commands = form.closest(".commands");
-
-          if (commands?.popover && !commands.matches(":popover-open")) commands.showPopover();
-          form.open = true;
-          form.querySelector("input:not([type=hidden]),select")?.focus();
+          return;
         }
-      } else target?.querySelector(`button[value="${command}"]`)?.click();
-    },
-    { signal, capture: true },
-  );
 
-  if (cards.length) {
-    function touch(event) {
-      if (event.type === "pointerdown") blockedClick = null;
+        const active = players.get(stream.playback.owner)?.video;
 
-      if (event.pointerType !== "touch") return;
-      const card = event.target.closest("article[data-post]");
+        const input = {
+          ...context(event, mount.keyboard),
+          now: Math.floor(performance.now()),
+          title: Boolean(target.closest(mount.title_link)),
+        };
 
-      const x = Math.round(event.clientX),
-        y = Math.round(event.clientY);
+        const focused = indexOfCard(document.activeElement);
+        const playing = active?.paused === false;
+        send({ Key: { input, focused, playing } }, event);
+      },
+      touch(event) {
+        if (event.type === "pointerdown") blockedClick = null;
 
-      if (event.type === "pointermove") {
-        if (event.pointerId === swipe?.id)
-          dragCard(
-            swipe.card,
-            Number(board("drag-hint", String(x - swipe.x), String(y - swipe.y))),
-            y,
-            !detail && (x < swipe.x ? swipe.card !== cards.at(-1) : swipe.card !== cards[0]),
-          );
+        if (event.pointerType !== "touch") return;
 
-        return;
-      }
+        const input = {
+          ...context(event, mount.touch),
+          ...point(event),
+          fullscreen: !!document.fullscreenElement,
+        };
 
-      releaseCard(swipe?.card);
-
-      const direction = board(
-        "swipe",
-        JSON.stringify({
-          phase: event.type,
-          pointer: event.pointerId,
-          primary: event.isPrimary,
-          card: Boolean(card),
-          control: Boolean(
-            event.target.closest("button:not(.gif),input,textarea,select,summary,a:not(:has(img))"),
-          ),
-          dialog: Boolean(document.querySelector("dialog[open]")),
-          busy: Boolean(document.fullscreenElement) || routeBusy() || discovering(),
-          x,
-          y,
-          active: swipe?.id ?? -1,
-          start_x: swipe?.x ?? 0,
-          start_y: swipe?.y ?? 0,
-        }),
-      );
-
-      swipe = direction === "start" ? { id: event.pointerId, x, y, card } : null;
-
-      if (direction !== "next" && direction !== "previous") return;
-      blockedClick = event.target;
-
-      if (!detail) {
-        selectCard(card);
-        card?.querySelector(":is(h2,h3) a")?.focus({ preventScroll: true });
-      }
-
-      step(direction === "next", true);
-    }
-
-    for (const phase of ["pointerdown", "pointermove", "pointercancel", "pointerup"])
-      app.addEventListener(phase, touch, { signal });
-    app.addEventListener(
-      "click",
-      (event) => {
+        send({ Touch: { input, index: indexOfCard(event.target) } }, event);
+      },
+      drag(event) {
+        if (event.pointerType === "touch" && stream.press.pointer === event.pointerId)
+          send({ Drag: point(event) });
+      },
+      suppress(event) {
         if (event.detail > 0 && blockedClick === event.target) {
           event.preventDefault();
           event.stopPropagation();
           blockedClick = null;
         }
       },
-      { capture: true, signal },
-    );
-  }
+    },
+    signal,
+  );
 
-  // Appending never changes existing player indices. Keep the Blood owner,
-  // pause lock and pending play attempt attached to the same media elements.
   function append(nodes) {
-    for (const card of nodes) {
-      if (!card.matches("article[data-post]")) continue;
-      cards.push(card);
-      attachCard(card);
-      const video = card.querySelector("video");
-
-      if (video) {
-        videos.push(video);
-        attachVideo(video);
-      }
-    }
-
-    updateCount();
-    updateArrows();
+    const added = [...nodes].filter((node) => node.matches("article[data-post]"));
+    cards.push(...added);
+    send({ Append: { batch: batch(added) } });
   }
 
   function release() {
     cancelStep();
-    playEvent("depart");
+
+    if (players.size) playEvent("Depart");
     controller.abort();
     cancelAnimationFrame(frame);
     observer.disconnect();
   }
 
-  // Only restore an explicit, still-valid target. Focus alone can outlive a
-  // scroll and must never implicitly re-arm a destructive shortcut (#283).
   function rememberFocus() {
-    const card = currentCard();
     const active = document.activeElement;
+    const index = indexOfCard(active);
+    const selector = mount.restore.find((match) => active.matches(match)) ?? null;
+    const { restore } = send({ Remember: { index, selector } });
 
-    if (!card?.contains(active)) return;
-
-    const selector = ["h2 a", "h3 a", ".overflow", ".gif", ".timestamp", "a:has(> img)"].find(
-      (selector) => active.matches(selector),
-    );
-
-    const action = active.matches("button[value]") && active.value;
-
-    if (!selector && !action) return;
-    const place = cardPlace(card);
+    if (!restore) return;
+    const place = cardPlace(cards[index]);
 
     return () => {
-      if (document.activeElement !== document.body) return;
-      const target = cardAt(app, place);
-      target
-        ?.querySelector(selector ?? `button[value="${CSS.escape(action)}"]`)
-        ?.focus({ preventScroll: true });
+      if (document.activeElement === document.body)
+        focusTarget(cardAt(app, place)?.querySelector(restore));
     };
   }
 

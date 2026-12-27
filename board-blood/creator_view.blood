@@ -1,0 +1,173 @@
+namespace board_blood
+
+// Project the final, wrapped layer geometry. Selection chrome and loupe
+// sampling must agree with the pixels painted by the lettering pass.
+@derive(std.Json)
+priv struct Outline {
+    priv left: str,
+    priv top: str,
+    priv width: str,
+    priv height: str,
+}
+
+@derive(std.Json)
+priv struct Loupe {
+    priv horizontal: bool,
+    priv small: bool,
+    priv source: Vec<f64>,
+    priv width: u64,
+    priv height: u64,
+}
+
+priv fn loupe(state:Composition, layer:Layer, ink:f64, stroke:f64) -> Option<Loupe> {
+    let horizontal=state.width>3*state.height
+    let portrait=state.height>3*state.width
+    let small= !horizontal && !portrait && std.num.max(state.width,state.height)<=240
+    if !horizontal && !portrait && !small {return .None}
+    let x=layer.x.to_f64()
+    let width=layer.width.to_f64()
+    let height=layer.height.to_f64()
+    // On panoramas the caption box may span the image for just one word.
+    // Round outwards to keep both sides of the stroke in the detail view.
+    if horizontal && layer.image=="" {
+        let painted=std.num.min(width,ink+2.0*stroke)
+        let extent=painted.to_u64().to_f64()
+        if extent<painted {extent+=1.0}
+        x+=alignment_offset(layer.align,width-extent)
+        if extent>0.0 {width=extent}
+    }
+    let scale=std.num.min(720.0/width,240.0/height)
+    .Some(Loupe {horizontal,small,source:[x,layer.y.to_f64(),width,height],
+        width:positive((width*scale+0.5).to_u64()),height:positive((height*scale+0.5).to_u64())})
+}
+
+@derive(std.Json)
+priv struct CanvasView {
+    priv controls: Vec<blood_web.Control<InspectorNode>> = [],
+    priv centered: bool,
+    priv dimensions: str,
+    priv count: str,
+    priv picker: bool,
+    priv outline: Option<Outline>,
+    priv detail: Option<Loupe>,
+    priv handle: bool,
+}
+
+priv fn percent(value:u64,extent:u64) -> str {
+    "${value.to_f64()*100.0/extent.to_f64()}%"
+}
+
+@derive(Copy,std.Json)
+priv struct DisplaySize { priv width:f64, priv height:f64, priv coarse:bool }
+
+// A CSS resize only changes touch-target clearance. It must not lay out
+// captions again or disturb a partially entered geometry field.
+priv fn canvas_handle(args:Vec<str>) -> str {
+    if args.len()!=3 {return "false"}
+    let state:Composition=std.json.decode(args[1]) ?? return "false"
+    let display:DisplaySize=std.json.decode(args[2]) ?? return "false"
+    std.json.encode(show_handle(state,display))
+}
+
+priv fn show_handle(state:Composition,display:DisplaySize) -> bool {
+    if display.width<=0.0 || display.height<=0.0 {return false}
+    let radius=if display.coarse {22.0} else {16.0}
+    resize_target(state,handle_radius(radius,state.width,display.width),handle_radius(radius,state.height,display.height))=="resize"
+}
+
+priv fn canvas_view(state:Composition,display:DisplaySize,ink:f64,stroke:f64) -> CanvasView {
+    let w=state.width
+    let h=state.height
+    let n=state.layers.len()
+    let view=CanvasView {centered:false,dimensions:"$w × $h px",count:"",picker:n>2,outline:.None,detail:.None,handle:false}
+    if state.selected>=n {return project_canvas(view,state)}
+    let layer=state.layers[state.selected]
+    let middle=2*layer.x+layer.width
+    view.centered=middle+1>=w && middle<=w+1
+    view.dimensions="X ${layer.x} · Y ${layer.y} · ${layer.width} × ${layer.height}"
+    view.count="${state.selected+1}/$n"
+    view.outline=.Some(Outline {left:percent(layer.x,w),top:percent(layer.y,h),width:percent(layer.width,w),height:percent(layer.height,h)})
+    view.detail=loupe(state,layer,ink,stroke)
+    view.handle=show_handle(state,display)
+    project_canvas(view,state)
+}
+
+priv fn project_canvas(move view:CanvasView,state:Composition) -> CanvasView {
+    view.controls=canvas_controls(view,state)
+    view
+}
+
+priv fn handle_radius(radius:f64,pixels:u64,display:f64) -> u64 {
+    let size=radius*pixels.to_f64()/display
+    let units=size.to_u64()
+    if units.to_f64()<size {units+1} else {units}
+}
+
+test "canvas view samples painted panoramic text but keeps the full outline" {
+    let state=Composition {width:1000,height:100,selected:0,layers:[caption(1000,100,.center)]}
+    let plan=canvas_view(state,DisplaySize {width:1000.0,height:100.0,coarse:false},100.2,1.0)
+    assert plan.centered && !plan.handle && !plan.picker && plan.count=="1/1"
+    let .Some(detail)=plan.detail else {assert false;return}
+    assert detail.horizontal && !detail.small && detail.source[0]==448.5 && detail.source[2]==103.0
+    assert detail.width==720 && detail.height==140
+    state.layers[0].image="bitmap"
+    let .Some(image)=loupe(state,state.layers[0],100.2,1.0) else {assert false;return}
+    assert image.source[0]==50.0 && image.source[2]==900.0
+}
+
+// The positional name remains stable while typing, even when wrapping
+// moves the caption into a different third of the image.
+@derive(std.Json)
+priv struct LayerLabel {
+    priv index: u64,
+    priv pressed: bool,
+    priv name: str,
+    priv title: str,
+    priv preview: str,
+    priv option: str,
+}
+
+priv fn layer_label(index:u64,selected:u64,layer:Layer,move name:str) -> LayerLabel {
+    let text=layer.text.trim()
+    let title=if text=="" {name.clone()} else {"$name: $text"}
+    let preview=if text=="" {name.replace(" caption","")} else {"${index+1}. $text"}
+    let option="Layer $title"
+    LayerLabel {index,pressed:index==selected,name,title,preview,option}
+}
+
+test "layer preview updates without renaming or rebuilding during styling" {
+    let state=Composition {width:500,height:500,selected:0,layers:[caption(500,500,.bottom)]}
+    let change:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.Style {caption:"  hey ",fill:"white",stroke:"black",align:.left,uppercase:true,scale:"85",name:"1. Center caption"}))?
+    assert change.commands.len()==2
+    let .Scale {text}=change.commands[0] else {assert false;return}
+    assert text=="85%"
+    let .Label {label}=change.commands[1] else {assert false;return}
+    assert label.preview=="1. hey" && label.option=="Layer 1. Center caption: hey"
+}
+
+// Rebuild controls only on structural changes. Selection and typing preserve
+// the existing strip, including its focus and horizontal scroll position.
+@derive(std.Json)
+priv struct LayerStrip { priv buttons:str, priv options:str }
+
+priv fn layer_strip(state:Composition) -> LayerStrip {
+    let buttons=""
+    let options=""
+    for i in 0..state.layers.len() {
+        let preview=if state.layers[i].image=="" {""} else {r#"<canvas width="48" height="48"></canvas>"#}
+        buttons.push("<button type=\"button\" value=\"select\" data-layer=\"$i\">$preview<span></span></button>")
+        options.push("<option value=\"$i\"></option>")
+    }
+    LayerStrip {buttons,options}
+}
+
+test "layer controls expose positions, never image handles or caption markup" {
+    let state=Composition {width:200,height:200,selected:0,layers:[caption(200,200,.center)]}
+    state.layers[0].text="<hidden>"
+    let strip=layer_strip(state)
+    assert !strip.buttons.contains("hidden") && !strip.buttons.contains("canvas")
+    state.layers[0].image="local-handle"
+    let image=layer_strip(state)
+    assert image.buttons.contains("canvas") && !image.buttons.contains("local-handle")
+    assert image.options==r#"<option value="0"></option>"#
+}

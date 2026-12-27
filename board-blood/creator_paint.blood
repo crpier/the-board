@@ -1,0 +1,52 @@
+namespace board_blood
+
+// Only wrapping changes source geometry during a paint. Return those edits
+// rather than echoing the display-cased captions over the author's text.
+@derive(Copy,std.Json)
+priv struct Wrap { priv index:u64, priv y:u64, priv height:u64 }
+
+@derive(std.Json)
+priv struct CanvasFrame {
+    priv wraps:Vec<Wrap>,
+    priv view:CanvasView,
+}
+
+priv fn paint_frame(args:Vec<str>) -> str needs { Canvas } {
+    if args.len()!=3 {return "invalid"}
+    let state:Composition=std.json.decode(args[1]) ?? return "invalid"
+    let display:DisplaySize=std.json.decode(args[2]) ?? return "invalid"
+    if !valid_creator_size(state.width,state.height) {return "invalid"}
+    for layer in state.layers {
+        if layer.aspect_width==0 {return "invalid"}
+    }
+    std.json.encode(paint_layers(move state,display))
+}
+
+// Draw back to front using the host's immutable snapshot of native handles.
+// Project selection only once the final baselines are known, even if an
+// earlier caption has rewrapped into the selected layer's resize target.
+priv fn paint_layers(move state:Composition,display:DisplaySize) -> CanvasFrame needs { Canvas } {
+    let wraps:Vec<Wrap> = []
+    let ink=0.0
+    let stroke=0.0
+    let panorama=state.width>3*state.height
+    for index in 0..state.layers.len() {
+        let layer=state.layers[index]
+        if layer.image!="" {
+            Canvas.image(index)
+            continue
+        }
+        Canvas.caption(index)
+        let painted=paint_caption(layer,state.height,panorama)
+        if index==state.selected {
+            ink=painted.ink
+            stroke=painted.stroke
+        }
+        if painted.y!=layer.y || painted.height!=layer.height {
+            wraps.push(Wrap {index,y:painted.y,height:painted.height})
+            state.layers[index].y=painted.y
+            state.layers[index].height=painted.height
+        }
+    }
+    CanvasFrame {wraps,view:canvas_view(state,display,ink,stroke)}
+}

@@ -1,3 +1,6 @@
+import { applyControls, subscribe } from "../platform/dom.mjs";
+import { bindCommands, readScope, runEffects } from "../platform/effects.mjs";
+import { bridge } from "./bridge.mjs";
 import { confirmAction } from "./interactions.mjs";
 
 let loadedFont;
@@ -5,17 +8,6 @@ let loadedFont;
 // A receipt may arrive while another history entry is active. Only that
 // original entry should consume the launch, never a new visit to the same URL.
 const acceptedTemplates = new WeakMap();
-
-function clipboardImage(data) {
-  for (const item of data?.items ?? []) {
-    if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
-    const file = item.getAsFile();
-
-    if (file) return file;
-  }
-
-  return Array.from(data?.files ?? []).find((file) => file.type.startsWith("image/"));
-}
 
 // Failed CSS font faces stay failed for the life of the document. Use a
 // fresh face for each retry and retain only a completed load.
@@ -30,80 +22,82 @@ export async function prepareFont(signal) {
   loadedFont = font;
 }
 
-function measureCaption(board, ctx, text) {
-  ctx.font = "1000px Anton, sans-serif";
-  const widths = new Map();
+export function canvasBridge(module, ctx, images, metrics = []) {
+  let layers;
+  let widths;
 
-  function measure(text) {
-    if (!widths.has(text)) widths.set(text, Math.round(ctx.measureText(text).width));
+  const board = bridge(module, {
+    image(index) {
+      const { image, x, y, width, height } = layers[index];
+      ctx.drawImage(images.get(image), x, y, width, height);
+    },
+    caption(index) {
+      const { text, align, color, stroke } = layers[index];
 
-    return widths.get(text);
-  }
+      if (metrics[index]?.text !== text) {
+        metrics[index] = { text, widths: new Map() };
+        ctx.font = "1000px Anton, sans-serif";
+      }
 
-  const words = JSON.parse(board("caption-words", text));
+      widths = metrics[index].widths;
+      ctx.textAlign = align;
+      ctx.strokeStyle = stroke;
+      ctx.fillStyle = color;
+    },
+    advance(text) {
+      if (!widths.has(text)) widths.set(text, Math.round(ctx.measureText(text).width));
 
-  for (const word of words) {
-    word.width = measure(word.text);
+      return widths.get(text);
+    },
+    font(size, stroke) {
+      ctx.font = `${size}px Anton, sans-serif`;
+      ctx.lineWidth = stroke;
+    },
+    line(text, x, y, width, panorama) {
+      ctx.strokeText(text, x, y, width);
+      ctx.fillText(text, x, y, width);
 
-    for (const glyph of word.glyphs) glyph.width = measure(glyph.text);
-  }
+      return panorama ? ctx.measureText(text).width : 0;
+    },
+  });
 
-  return { words: JSON.stringify(words), space: String(measure(" ")) };
+  board.paint = (state, display) => {
+    // Native full Unicode casing can expand a scalar (ß → SS). Keep these
+    // strings local to this frame, separate from the editable captions.
+    layers = state.layers.map((layer) =>
+      layer.uppercase ? { ...layer, text: layer.text.toUpperCase() } : layer,
+    );
+    metrics.length = layers.length;
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    const { wraps, view } = board.plan("paint", JSON.stringify({ ...state, layers }), display);
+    layers = widths = undefined;
+
+    for (const { index, y, height } of wraps) Object.assign(state.layers[index], { y, height });
+
+    return view;
+  };
+
+  return board;
 }
 
-function drawText(board, ctx, layer, metrics, index) {
-  const { width, align, uppercase } = layer;
-  const text = uppercase ? layer.text.toUpperCase() : layer.text;
-
-  // Keep only the current measurement for each layer while dragging.
-  if (metrics[index]?.text !== text) metrics[index] = { text, ...measureCaption(board, ctx, text) };
-  const { words, space } = metrics[index];
-
-  const { size, anchor, stroke, first, step, lines, y, height } = JSON.parse(
-    board("lettering", JSON.stringify(layer), words, space, String(ctx.canvas.height)),
-  );
-
-  layer.y = y;
-  layer.height = height;
-
-  ctx.font = `${size}px Anton, sans-serif`;
-  ctx.textAlign = align;
-  ctx.textBaseline = "middle";
-  ctx.lineJoin = "round";
-  ctx.strokeStyle = layer.stroke;
-  ctx.fillStyle = layer.color;
-  ctx.lineWidth = stroke;
-
-  if (ctx.canvas.width > 3 * ctx.canvas.height) {
-    // On panoramas the box can span the whole image even for one word.
-    // Crop the detail to the painted lines, not the empty part of the box.
-    const ink = Math.max(0, ...lines.map((line) => ctx.measureText(line).width));
-    const extent = Math.min(width, Math.ceil(ink + 2 * stroke));
-    const slack = width - extent;
-    metrics[index].crop = {
-      x: layer.x + (align === "center" ? slack / 2 : align === "right" ? slack : 0),
-      width: extent || width,
-    };
-  }
-
-  for (const [i, line] of lines.entries()) {
-    const baseline = first + i * step;
-    ctx.strokeText(line, anchor, baseline, width);
-    ctx.fillText(line, anchor, baseline, width);
-  }
-}
-
-export function setupCanvas(board, browser) {
+export function setupCanvas(module, browser) {
   const form = document.querySelector("#creator");
   const field = (name) => form.elements.namedItem(name);
   const canvas = form.querySelector("canvas");
   const ctx = canvas.getContext("2d");
-  const outline = form.querySelector(".outline");
-  const panel = form.querySelector("#composition");
-  const selected = form.querySelector("#selected");
-  const details = form.querySelector("#publish-details");
   const images = new Map();
   const metrics = [];
+  const board = canvasBridge(module, ctx, images, metrics);
+  const bindings = board.plan("creator-bindings", "");
+
+  const value = (name) =>
+    field(name).type === "checkbox" ? field(name).checked : field(name).value;
+
+  const values = (names) => Object.fromEntries(names.map((name) => [name, value(name)]));
+
+  const panel = form.querySelector("#composition");
+  const details = form.querySelector("#publish-details");
   const controller = new AbortController();
   const { signal } = controller;
   let state;
@@ -112,28 +106,34 @@ export function setupCanvas(board, browser) {
   let snapshot;
   let submission;
   let original;
-  let post;
-  let publication;
   let pending;
   let loadedTemplate;
-  let templateRequest;
-  const publish = details.querySelector('[value="publish"]');
-  const skip = details.querySelector('[value="skip"]');
-  const discard = details.querySelector('[value="discard"]');
+  const templates = readScope();
+
+  const review = Object.fromEntries(
+    Array.from(details.elements, (node) => [node.name || node.value, node]),
+  );
+
+  Object.assign(review, { panel, details, base: field("base") });
+  const { publish, templateName, contribute } = review;
   const message = details.querySelector('[role="status"]');
   const offer = details.querySelector("#contribute");
-  const workspace = form.querySelector(".workspace");
-  const detail = form.querySelector(".loupe canvas");
-  const chooser = selected.querySelector(".layers");
-  const layerPicker = panel.querySelector(".layer-picker");
-  const layerSelect = layerPicker.querySelector("select");
   const pickerNotice = form.querySelector(".studio-notice");
   const layerNotice = form.querySelector(".layer-notice");
-  const scaleLabel = selected.querySelector(".scale span");
-  const previous = selected.querySelector('[value="previous"]');
-  const next = selected.querySelector('[value="next"]');
-  const dimensions = form.querySelector(".readout span");
+
+  const inspectorNodes = Object.fromEntries(
+    bindings.inspector.map(({ target, selector }) => [target, form.querySelector(selector)]),
+  );
+
+  const { workspace, chooser, outline, layerSelect, scaleLabel, dimensions, addCaption, loupe } =
+    inspectorNodes;
+
+  const detail = loupe.querySelector("canvas");
+  const stage = workspace.parentElement;
+  const sticky = () => getComputedStyle(stage).position === "sticky";
+  const layout = (event) => board("creator-layout", JSON.stringify(event));
   let studio;
+  const session = () => JSON.stringify(studio?.session) ?? "";
   let noticeTimeout;
 
   function feedback(text = "", error = false) {
@@ -144,7 +144,8 @@ export function setupCanvas(board, browser) {
     notice.classList.toggle("error", error);
     notice.textContent = text;
 
-    if (text) noticeTimeout = setTimeout(() => feedback(), error ? 8500 : 3200);
+    if (text)
+      noticeTimeout = setTimeout(() => feedback(), error ? bindings.error : bindings.notice);
   }
 
   function studioError(error) {
@@ -154,16 +155,15 @@ export function setupCanvas(board, browser) {
   function focus(control) {
     if (!form.isConnected) return;
     control.focus({ preventScroll: true });
-    const rect = control.getBoundingClientRect();
-    const stage = workspace.parentElement;
+    const box = control.getBoundingClientRect();
+    const readout = dimensions.parentElement.offsetHeight;
 
-    const offset =
-      panel.contains(control) && getComputedStyle(stage).position === "sticky"
-        ? stage.getBoundingClientRect().bottom + dimensions.parentElement.offsetHeight + 8
-        : 80;
+    const bottom =
+      panel.contains(control) && sticky() ? stage.getBoundingClientRect().bottom : null;
 
-    if (rect.top < offset || rect.bottom > innerHeight - 12)
-      control.scrollIntoView({ block: rect.top < offset ? "start" : "end" });
+    const block = layout({ Focus: { box, readout, stage: bottom, viewport: innerHeight } });
+
+    if (block !== "none") control.scrollIntoView({ block });
   }
 
   // Native Tab navigation can stop behind the sticky canvas because the
@@ -174,14 +174,12 @@ export function setupCanvas(board, browser) {
     ({ target }) => {
       if (!target.matches(".inspector :focus-visible, .export :focus-visible")) return;
       requestAnimationFrame(() => {
-        if (target !== document.activeElement) return;
-        const stage = workspace.parentElement;
+        if (target !== document.activeElement || !sticky()) return;
+        const edge = dimensions.parentElement.getBoundingClientRect().bottom;
+        const top = target.getBoundingClientRect().top;
+        const delta = Number(layout({ Tab: { top, edge } }));
 
-        if (getComputedStyle(stage).position !== "sticky") return;
-        const edge = dimensions.parentElement.getBoundingClientRect().bottom + 16;
-        const overlap = edge - target.getBoundingClientRect().top;
-
-        if (overlap > 0) window.scrollBy(0, -overlap);
+        if (delta) window.scrollBy(0, delta);
       });
     },
     { signal },
@@ -196,52 +194,36 @@ export function setupCanvas(board, browser) {
     if (workspace.hasPointerCapture(id)) workspace.releasePointerCapture(id);
 
     if (cancel) state = JSON.parse(origin);
-    update("select", state.selected);
+    update({ Select: { index: state.selected } });
   }
 
-  function transition(action, ticket = "") {
-    studio = JSON.parse(
-      board(
-        "studio",
-        action,
-        JSON.stringify(studio) ?? "",
-        String(ticket),
-        publication?.mode ?? "editable",
-      ),
-    );
+  function showStudio(next) {
+    studio = next;
 
     if (studio.locked) stopDrag();
-
-    panel.disabled = studio.locked;
-    form.dataset.work = studio.work;
+    applyControls(review, studio.controls);
+    form.dataset.work = studio.session.work ?? "";
     form.setAttribute("aria-busy", String(studio.locked));
-    panel.hidden = !studio.editing;
-    details.hidden = !studio.review;
-    field("base").disabled = !studio.pick;
+  }
 
-    return studio.effect;
+  function transition(action) {
+    showStudio(board.plan("studio", action, session()));
   }
 
   transition("reset");
 
-  function resizeHandle() {
-    if (!base || outline.hidden) return;
-    const box = canvas.getBoundingClientRect();
+  function displaySize() {
+    const { width, height } = canvas.getBoundingClientRect();
 
-    if (!box.width || !box.height) return;
-    const radius = matchMedia("(pointer: coarse)").matches ? 22 : 16;
-    outline.querySelector("span").hidden =
-      board(
-        "target",
-        JSON.stringify(state),
-        "handle",
-        String(Math.ceil((radius * canvas.width) / box.width)),
-        String(Math.ceil((radius * canvas.height) / box.height)),
-      ) !== "resize";
+    return JSON.stringify({ width, height, coarse: matchMedia("(pointer: coarse)").matches });
   }
 
   const observer = new ResizeObserver(() => {
-    resizeHandle();
+    if (base && !outline.hidden) {
+      const handle = board.plan("canvas-handle", JSON.stringify(state), displaySize());
+      inspectorNodes.handle.hidden = !handle;
+    }
+
     // Rotating a phone may move the inspector into its own scrollport.
     const active = document.activeElement;
     const inspector = active?.closest("#composition .inspector");
@@ -249,182 +231,98 @@ export function setupCanvas(board, browser) {
     if (!inspector || inspector.scrollHeight <= inspector.clientHeight) return;
     const box = active.getBoundingClientRect();
     const bounds = inspector.getBoundingClientRect();
-
-    if (box.top < bounds.top || box.bottom > bounds.bottom)
-      inspector.scrollTop += box.top - bounds.top - inspector.clientHeight / 3;
+    const height = inspector.clientHeight;
+    inspector.scrollTop += Number(layout({ Rotate: { box, bounds, height } }));
   });
 
   observer.observe(canvas);
 
   // Sample the flattened artwork, never the selection chrome. Keep this
   // secondary view out of pointer routing, focus order and the export path.
-  function magnify(layer) {
-    const portrait = canvas.height > 3 * canvas.width;
-    const panorama = canvas.width > 3 * canvas.height;
-    const small = Math.max(canvas.width, canvas.height) <= 240;
-    detail.parentElement.hidden = !layer || !(portrait || panorama || small);
-
-    if (detail.parentElement.hidden) return;
-    detail.parentElement.classList.toggle("horizontal", panorama);
-    detail.parentElement.classList.toggle("small", small && !panorama && !portrait);
-    const { y, height } = layer;
-    const { x, width } = panorama && !layer.image ? metrics[state.selected].crop : layer;
-    const scale = Math.min(720 / width, 240 / height);
-    detail.width = Math.max(1, Math.round(width * scale));
-    detail.height = Math.max(1, Math.round(height * scale));
-    detail
-      .getContext("2d")
-      .drawImage(canvas, x, y, width, height, 0, 0, detail.width, detail.height);
+  function magnify(plan) {
+    if (!plan) return;
+    loupe.classList.toggle("horizontal", plan.horizontal);
+    loupe.classList.toggle("small", plan.small);
+    detail.width = plan.width;
+    detail.height = plan.height;
+    detail.getContext("2d").drawImage(canvas, ...plan.source, 0, 0, detail.width, detail.height);
   }
 
   function draw() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(base, 0, 0);
 
-    metrics.length = state.layers.length;
+    const view = board.paint(state, displaySize());
+    workspace.classList.toggle("centered", view.centered);
+    applyControls(inspectorNodes, view.controls);
+    magnify(view.detail);
+    dimensions.dataset.layer = view.count;
 
-    for (const [index, layer] of state.layers.entries()) {
-      if (layer.image)
-        ctx.drawImage(images.get(layer.image), layer.x, layer.y, layer.width, layer.height);
-      else drawText(board, ctx, layer, metrics, index);
-    }
-
-    const layer = state.layers[state.selected];
-    workspace.classList.toggle(
-      "centered",
-      Boolean(layer && Math.abs(2 * layer.x + layer.width - state.width) <= 1),
-    );
-    selected.hidden = outline.hidden = !layer;
-    magnify(layer);
-
-    dimensions.textContent = layer
-      ? `X ${layer.x} · Y ${layer.y} · ${layer.width} × ${layer.height}`
-      : `${state.width} × ${state.height} px`;
-    workspace.ariaLabel = `Meme canvas, ${dimensions.textContent}`;
-    const count = layer ? `${state.selected + 1}/${state.layers.length}` : "";
-    dimensions.dataset.layer = count;
-    layerPicker.hidden = state.layers.length <= 2;
-
-    if (!layerPicker.hidden && layerPicker.firstElementChild.textContent !== count)
-      layerPicker.firstElementChild.textContent = count;
-
-    if (!layer) return;
-    Object.assign(outline.style, {
-      left: `${(layer.x * 100) / state.width}%`,
-      top: `${(layer.y * 100) / state.height}%`,
-      width: `${(layer.width * 100) / state.width}%`,
-      height: `${(layer.height * 100) / state.height}%`,
-    });
-
-    for (const name of ["x", "y", "width"]) field(name).value = String(layer[name]);
-    resizeHandle();
+    Object.assign(outline.style, view.outline);
   }
 
-  // Keep the positional name stable for keyboard navigation while the
-  // strip shows a compact preview of the authored caption.
-  function labelLayer(index, name = chooser.children[index].dataset.name) {
-    const button = chooser.children[index];
-    const text = state.layers[index].text.trim();
-    button.dataset.name = name;
-    button.ariaLabel = button.title = text ? `${name}: ${text}` : name;
-    button.lastChild.textContent = text ? `${index + 1}. ${text}` : name.replace(/ caption$/, "");
-    const option = layerSelect.options[index];
-
-    if (option) option.text = `Layer ${button.title}`;
-  }
-
-  function update(action, a = "", b = "", ...extra) {
-    if (action !== "drag" && action !== "stretch") stopDrag();
-    const origin = dragging?.origin ?? JSON.stringify(state);
-
-    const result = board("compose", origin, action, String(a), String(b), ...extra);
+  function update(edit) {
+    stopDrag();
+    const result = board("compose", JSON.stringify(state), JSON.stringify(edit));
 
     if (!result.startsWith("{")) throw Error(result);
-    const change = JSON.parse(result);
-    state = change.state;
+    applyChange(JSON.parse(result));
+  }
 
-    if (change.release) {
-      images.get(change.release)?.close();
-      images.delete(change.release);
-    }
+  const inspect = bindCommands({
+    Release({ image }) {
+      images.get(image)?.close();
+      images.delete(image);
+    },
+    Rebuild({ strip }) {
+      layerSelect.innerHTML = strip.options;
+      chooser.innerHTML = strip.buttons;
 
-    draw();
-    const current = state.layers[state.selected];
+      for (const thumb of chooser.querySelectorAll("canvas")) {
+        const layer = state.layers[thumb.parentElement.dataset.layer];
+        thumb.getContext("2d").drawImage(images.get(layer.image), 0, 0, thumb.width, thumb.height);
+      }
+    },
+    Scale({ text }) {
+      scaleLabel.textContent = field("scale").ariaValueText = text;
+    },
+    Label({ label }) {
+      const button = chooser.children[label.index];
+      button.ariaPressed = String(label.pressed);
+      button.dataset.name = label.name;
+      button.ariaLabel = button.title = label.title;
+      button.lastChild.textContent = label.preview;
+      layerSelect.options[label.index].text = label.option;
+    },
+    Reveal({ index, refocus }, hadFocus) {
+      const active = chooser.children[index];
 
-    if (!current) {
-      chooser.replaceChildren();
-      focus(panel.querySelector('[value="caption"]'));
-
-      return;
-    }
-
-    if (action === "style" || change.options.length) {
-      scaleLabel.textContent = field("scale").ariaValueText = `${current.scale}%`;
-    }
-
-    if (!change.options.length) {
-      if (action === "style") labelLayer(state.selected);
-
-      return;
-    }
-
-    const refocus = chooser.contains(document.activeElement);
-    previous.disabled = state.selected === 0;
-    next.disabled = state.selected === state.layers.length - 1;
-
-    // Retain the strip and its focus/scroll position through selection,
-    // numeric edits and every keyboard repeat. Only rebuild on structural edits.
-    if (chooser.childElementCount !== change.options.length) {
-      // A native picker gives direct access to every layer when the
-      // two-slot strip can no longer show all choices at once.
-      layerSelect.replaceChildren(...change.options.map((_, i) => new Option("", String(i))));
-      chooser.replaceChildren(
-        ...change.options.map((_, index) => {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.dataset.layer = String(index);
-          button.ariaPressed = String(index === state.selected);
-          const image = images.get(state.layers[index].image);
-
-          if (image) {
-            const thumb = document.createElement("canvas");
-            thumb.width = thumb.height = 48;
-            thumb.getContext("2d").drawImage(image, 0, 0, 48, 48);
-            button.append(thumb);
-          }
-
-          button.append(document.createElement("span"));
-
-          return button;
-        }),
+      if (hadFocus || refocus) focus(active);
+      const { offsetLeft, offsetWidth } = active;
+      const { scrollLeft, clientWidth } = chooser;
+      chooser.scrollLeft = Number(
+        layout({ Strip: { offsetLeft, offsetWidth, scrollLeft, clientWidth } }),
       );
-    }
+    },
+    Inspect: ({ controls }) => applyControls(inspectorNodes, controls),
+    Focus: ({ target }) => focus(inspectorNodes[target]),
+  });
 
-    change.options.forEach((label, index) => {
-      const button = chooser.children[index];
-      button.ariaPressed = String(index === state.selected);
-      labelLayer(index, label);
-    });
-    layerSelect.selectedIndex = state.selected;
-    layerSelect.ariaLabel = `Choose layer, ${state.selected + 1} of ${state.layers.length}`;
-    const active = chooser.children[state.selected];
+  function applyChange({ state: next, commands }) {
+    state = next;
+    draw();
+    const hadFocus = chooser.contains(document.activeElement);
 
-    if (refocus || ["remove", "duplicate", "previous", "next"].includes(action)) focus(active);
+    for (const command of commands) inspect(command, hadFocus);
+  }
 
-    if (
-      active.offsetLeft < chooser.scrollLeft ||
-      active.offsetLeft + active.offsetWidth > chooser.scrollLeft + chooser.clientWidth
-    )
-      chooser.scrollLeft = active.offsetLeft;
-    selected.querySelector(".typography").hidden = Boolean(current.image);
-    field("caption").value = current.text;
-    field("fill").value = current.color;
-    field("stroke").value = current.stroke;
-    field("align").value = current.align;
-    field("uppercase").checked = current.uppercase;
-    field("scale").value = String(current.scale);
+  function replacePreview(file) {
+    const preview = details.querySelector("img");
 
-    if (change.focus) focus(field("caption"));
+    if (preview.src) URL.revokeObjectURL(preview.src);
+
+    if (file) preview.src = URL.createObjectURL(file);
+    else preview.removeAttribute("src");
   }
 
   function reset() {
@@ -443,130 +341,39 @@ export function setupCanvas(board, browser) {
     images.clear();
     metrics.length = 0;
     snapshot = null;
-    original = post = pending = loadedTemplate = null;
-    publication = null;
+    original = pending = loadedTemplate = null;
     details.disabled = false;
-    skip.hidden = true;
-    discard.hidden = true;
-    publish.textContent = "Publish meme";
-    clearHint();
-    field("templateName").required = false;
-    field("templateName").parentElement.hidden = true;
+    hint("reset");
 
-    for (const input of details.querySelectorAll("input,select,textarea,[value=back]"))
-      input.disabled = false;
-    const preview = details.querySelector("img");
-
-    if (preview.src) URL.revokeObjectURL(preview.src);
-    preview.removeAttribute("src");
+    replacePreview();
     form.reset();
   }
 
-  function templateIntent(action, accepted) {
+  function launch(event) {
     const url = new URL(location.href);
-    const ids = url.searchParams.getAll("template");
+    const current = pending?.entry?.key === globalThis.navigation?.currentEntry?.key;
 
-    const effect = board(
-      "template-intent",
-      action,
-      ids[0] ?? "",
-      accepted ?? String(Boolean(pending)),
-      String(ids.length),
-    );
+    const request = {
+      event,
+      ids: url.searchParams.getAll("template"),
+      loaded: loadedTemplate ?? "",
+      ticket: studio.session.ticket,
+      current,
+      frozen: Boolean(pending),
+    };
 
-    if (effect === "clear") {
+    const plan = board.plan("creator-launch", JSON.stringify(request));
+
+    if (plan.deferReceipt) acceptedTemplates.set(pending.entry, plan.deferReceipt);
+
+    if (plan.clear) {
       url.searchParams.delete("template");
       history.replaceState(history.state, "", url);
     }
 
-    return effect;
-  }
+    if (plan.error) studioError(Error(plan.error));
 
-  async function select(file, action, templateId = null) {
-    if (!file) return;
-    const effect = transition(action);
-
-    if (effect === "ignore") return;
-    const request = studio.ticket;
-    feedback();
-
-    try {
-      await decode(file, effect, templateId, request);
-    } catch (error) {
-      if (request === studio.ticket && form.isConnected) throw error;
-    } finally {
-      if (transition("cancel", request) === "cancel")
-        focus(field(effect === "insert" ? "insert" : "base"));
-    }
-  }
-
-  async function decode(file, effect, templateId, request) {
-    const check = board("creator-image", file.type, String(file.size));
-
-    if (check !== "ok") throw Error(check);
-
-    if (browser.still(new Uint8Array(await file.arrayBuffer())) !== file.type)
-      throw Error("Can’t use this file. Pick a still JPG, PNG or WebP.");
-
-    const image = await createImageBitmap(file);
-
-    if (request !== studio.ticket || !form.isConnected) return image.close();
-
-    const initial = board("creator-image", "decoded", String(image.width), String(image.height));
-
-    if (!initial.startsWith("{")) {
-      image.close();
-      throw Error(initial);
-    }
-
-    if (effect === "insert") {
-      const key = crypto.randomUUID();
-      images.set(key, image);
-
-      try {
-        update("insert", image.width, image.height, key);
-        transition("finish", request);
-        focus(chooser.children[state.selected]);
-      } catch (error) {
-        images.delete(key);
-        image.close();
-        throw error;
-      }
-
-      return;
-    }
-
-    if (
-      base &&
-      !(await confirmAction(
-        browser,
-        "Replace the composition",
-        "local",
-        undefined,
-        `All layers and publish details will be lost. This can’t be undone. New image: ${image.width}×${image.height}.`,
-      ))
-    )
-      return image.close();
-
-    if (
-      request !== studio.ticket ||
-      !form.isConnected ||
-      (templateId && templateIntent("load") !== templateId)
-    )
-      return image.close();
-    reset();
-    transition("finish", request);
-
-    if (!templateId) templateIntent("clear");
-    base = image;
-    loadedTemplate = templateId;
-    original = templateId ? null : file;
-    offer.hidden = !original;
-    state = JSON.parse(initial);
-    canvas.width = image.width;
-    canvas.height = image.height;
-    draw();
-    focus(panel.querySelector('[value="caption"]'));
+    return plan.path;
   }
 
   function exportFile() {
@@ -575,319 +382,273 @@ export function setupCanvas(board, browser) {
     );
   }
 
-  async function command(action) {
-    if (details.disabled) return;
-    const effect = transition(action);
+  Object.assign(review, { message, templateLabel: templateName.parentElement });
+  const nodes = { ...review, ...inspectorNodes, window, form };
 
-    feedback();
+  const targets = {
+    ...nodes,
+    details: inspectorNodes.detailsButton,
+    get selection() {
+      return chooser.children[state.selected] || addCaption;
+    },
+  };
 
-    if (effect === "edit") {
-      publish.textContent = "Publish meme";
-      clearHint();
-
-      if (getComputedStyle(workspace.parentElement).position === "sticky") {
-        panel.scrollIntoView({ block: "start" });
-
-        return focus(chooser.children[state.selected] || panel.querySelector('[value="caption"]'));
-      }
-
-      return focus(panel.querySelector('[value="details"]'));
-    }
-
-    if (effect === "layer") return update(action);
-
-    if (effect === "local" || effect === "discard-local") {
-      const { ticket } = studio;
-
-      const accepted = await confirmAction(
-        browser,
-        "Discard composition",
-        effect,
-        undefined,
-        effect === "local"
-          ? "All layers and publish details will be lost. This can’t be undone."
-          : undefined,
-      );
-
-      if (
-        accepted &&
-        form.isConnected &&
-        !details.disabled &&
-        transition("confirmed", ticket) === "clear"
-      ) {
-        reset();
-        templateIntent("clear");
-        focus(field("base"));
-      }
-
-      return;
-    }
-
-    if (effect === "copy") {
-      const request = studio.ticket;
-
-      try {
-        await navigator.clipboard.write([new ClipboardItem({ "image/png": exportFile() })]);
-      } catch {
-        if (transition("cancel", request) === "ignore" || !form.isConnected) return;
-        focus(panel.querySelector('[value="copy"]'));
-        throw Error("Couldn’t copy. Use Download PNG to save the image.");
-      }
-
-      if (transition("finish", request) === "ignore" || !form.isConnected) return;
-      feedback("Image copied");
-      focus(panel.querySelector('[value="copy"]'));
-
-      return;
-    }
-
-    if (effect === "download" || effect === "details") {
-      const request = studio.ticket;
-      let file;
-
-      const preparing = setTimeout(() => {
-        if (studio.ticket === request && form.isConnected) {
-          if (document.activeElement === document.body) workspace.focus({ preventScroll: true });
-          feedback("Preparing image…");
-        }
-      }, 100);
-
-      try {
-        file = await exportFile();
-      } catch (error) {
-        if (transition("cancel", request) !== "ignore" && form.isConnected) {
-          focus(panel.querySelector(`[value="${effect}"]`));
-          throw error;
-        }
-
-        return;
-      } finally {
-        clearTimeout(preparing);
-
-        if (studio.ticket === request) feedback();
-      }
-
-      if (transition("finish", request) === "ignore" || !form.isConnected) return;
-
-      if (effect === "download") {
-        const anchor = document.createElement("a");
-        anchor.download = "meme.png";
-        anchor.href = URL.createObjectURL(file);
-        anchor.click();
-        feedback("PNG download started");
-        focus(panel.querySelector('[value="download"]'));
-        setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
-      } else {
-        snapshot = file;
-        submission = crypto.randomUUID();
-        const preview = details.querySelector("img");
-
-        if (preview.src) URL.revokeObjectURL(preview.src);
-        preview.src = URL.createObjectURL(snapshot);
-
-        if (
-          details.getBoundingClientRect().top < 72 ||
-          getComputedStyle(workspace.parentElement).position === "sticky"
-        )
-          details.scrollIntoView({ block: "start" });
-        focus(field("title"));
-      }
-    }
-  }
-
-  form.onclick = (event) => {
-    const button = event.target.closest('button[type="button"]');
-
-    if (button?.hasAttribute("data-layer")) {
+  const execute = bindCommands({
+    CaptureLayer({ start, change }) {
+      if (change) applyChange(change);
       feedback();
+      workspace.focus({ preventScroll: true });
+      dragging = { id: start.id, start: JSON.stringify(start), origin: JSON.stringify(state) };
+      workspace.dataset.drag = start.action;
+      workspace.setPointerCapture(start.id);
+    },
+    Apply({ change }) {
+      applyChange(change);
+    },
+    Release({ restore }) {
+      stopDrag(restore);
+    },
+    Commit({ refocus }, input) {
+      input.blur();
 
-      return update("select", button.dataset.layer);
-    }
+      if (refocus) focus(input);
+    },
+    Show: ({ studio }) => showStudio(studio),
+    Edit: ({ edit }) => update(edit),
+    Focus: ({ target }) => focus(targets[target]),
+    Notice: ({ text, error }) => feedback(text, error),
+    Resume({ sticky: mobile, desktop }) {
+      hint("clear");
 
-    if (button === previous || button === next) return update(button.value);
+      if (!sticky()) return focus(targets[desktop]);
+      panel.scrollIntoView({ block: "start" });
+      focus(targets[mobile]);
+    },
+    Clear({ launch: event }) {
+      reset();
 
-    if (button) command(button.value).catch(studioError);
-  };
+      if (event) launch(event);
+    },
+    Insert({ width, height }, local) {
+      local.key = crypto.randomUUID();
+      images.set(local.key, local.image);
+      update({ Insert: { image: local.key, width, height } });
+      local.image = null;
+    },
+    Replace({ state: initial, local, path }, resources) {
+      base = resources.image;
+      resources.image = null;
+      loadedTemplate = path;
+      original = local ? resources.file : null;
+      offer.hidden = !local;
+      state = initial;
+      canvas.width = state.width;
+      canvas.height = state.height;
+      draw();
+    },
+    Download({ filename }, { encoded }) {
+      const anchor = document.createElement("a");
+      anchor.download = filename;
+      anchor.href = URL.createObjectURL(encoded);
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
+    },
+    Preview({ margin }, { encoded }) {
+      snapshot = encoded;
+      submission = crypto.randomUUID();
+      replacePreview(snapshot);
 
-  function clearHint() {
-    message.textContent = "";
-    field("templateName").removeAttribute("aria-invalid");
-    field("templateName").removeAttribute("aria-describedby");
-  }
-
-  field("templateName").oninvalid = (event) => {
-    event.preventDefault();
-    message.textContent = "Enter a name for your public template.";
-    event.target.setAttribute("aria-invalid", "true");
-    event.target.setAttribute("aria-describedby", "review-status");
-    focus(event.target);
-  };
-
-  form.onchange = (event) => {
-    const input = event.target;
-
-    if (input === layerSelect) {
-      feedback();
-
-      return update("select", input.value);
-    }
-
-    if (input.name === "contribute") {
-      clearHint();
-      field("templateName").required = input.checked;
-      field("templateName").parentElement.hidden = !input.checked;
-
-      if (input.checked) {
-        field("templateName").focus({ preventScroll: true });
-
-        if (publish.getBoundingClientRect().bottom > innerHeight - 20)
-          publish.scrollIntoView({ block: "end" });
-      }
-    }
-
-    if (input.type === "file") {
-      const file = input.files[0];
-      input.value = "";
-      select(file, input.name).catch(studioError);
-    }
-  };
-
-  form.addEventListener("focusout", ({ target: input }) => {
-    if (input.type !== "number" || input.disabled) return;
-
-    if (input.name === "width") update("size", input.value);
-
-    if (input.name === "x" || input.name === "y")
-      update("move", field("x").value, field("y").value);
+      if (details.getBoundingClientRect().top < margin || sticky())
+        details.scrollIntoView({ block: "start" });
+    },
   });
 
-  form.onkeydown = (event) => {
-    if (chooser.contains(event.target) && ["ArrowLeft", "ArrowRight"].includes(event.key)) {
-      event.preventDefault();
-      update(event.key === "ArrowLeft" ? "previous" : "next");
-    }
+  async function command(action, layer, file, path = "") {
+    if (details.disabled) return;
+    const { type: mime, size } = file ?? {};
+    const input = { action, layer, path, frozen: Boolean(pending), mime, size };
+    const first = board.plan("creator-work", session(), JSON.stringify(input));
+    const local = { file };
+    const apply = (plan) => plan.commands.forEach((command) => execute(command, local));
+    feedback();
+    apply(first);
 
-    if (event.key === "Enter" && !event.isComposing && event.target.type === "number") {
-      event.preventDefault();
-      const input = event.target;
-      input.blur();
-      focus(input);
-    }
-  };
+    if (!first.source) return;
 
-  form.oninput = (event) => {
-    if (details.contains(event.target) && !pending) clearHint();
+    const source = JSON.stringify(first.source);
+    const current = () => first.source.ticket === studio.session.ticket;
 
-    if (!event.target.closest(".typography")) return;
-    update(
-      "style",
-      field("caption").value,
-      field("fill").value,
-      field("stroke").value,
-      field("align").value,
-      String(field("uppercase").checked),
-      field("scale").value,
-    );
-  };
-
-  workspace.onkeydown = (event) => {
-    if (studio.locked || event.isComposing || event.altKey || event.metaKey || event.ctrlKey)
-      return;
-
-    if (event.key === "Escape" && dragging) {
-      event.preventDefault();
-      stopDrag(true);
-    } else if (
-      state.layers.length &&
-      ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "+", "-", "="].includes(event.key)
-    ) {
-      event.preventDefault();
-      update("key", event.key, event.shiftKey);
-    }
-  };
-
-  workspace.onpointerdown = (event) => {
-    if (studio.locked || dragging || !event.isPrimary || event.button !== 0) return;
-
-    if (form.contains(document.activeElement) && document.activeElement.type === "number")
-      document.activeElement.blur();
-    const box = canvas.getBoundingClientRect();
-
-    if (!event.target.matches("span")) {
-      const x = ((event.clientX - box.left) * canvas.width) / box.width;
-      const y = ((event.clientY - box.top) * canvas.height) / box.height;
-
-      const index = board(
-        "target",
-        JSON.stringify(state),
-        "hit",
-        String(Math.floor(x)),
-        String(Math.floor(y)),
+    const plan = (stage) =>
+      board.plan(
+        "creator-work",
+        session(),
+        source,
+        JSON.stringify(stage),
+        path && JSON.stringify(new URL(location.href).searchParams.getAll("template")),
       );
 
-      if (index === "none") return;
-      update("select", index);
-    }
+    const advance = (_, outcome, value) =>
+      plan(outcome === "error" ? { Failed: { message: value.message } } : value);
 
-    feedback();
-    workspace.focus({ preventScroll: true });
-    dragging = {
-      id: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      action: event.target.matches("span") ? "stretch" : "drag",
-      origin: JSON.stringify(state),
-      box,
+    const bitmapSize = () => ({ width: local.image.width, height: local.image.height });
+
+    const handlers = {
+      async identify() {
+        const mime = browser.still(new Uint8Array(await file.arrayBuffer()));
+
+        return { Identified: { mime: mime ?? "" } };
+      },
+      async decode() {
+        local.image = await createImageBitmap(file);
+
+        return { Decoded: bitmapSize() };
+      },
+      async confirm({ label, dialog, warning }) {
+        if (!(await confirmAction(browser, label, dialog, undefined, warning))) return "Cancelled";
+
+        return local.image ? { Approved: bitmapSize() } : "Confirmed";
+      },
+      async copy() {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": exportFile() })]);
+
+        return "Encoded";
+      },
+      async encode() {
+        local.encoded = await exportFile();
+
+        return "Encoded";
+      },
     };
-    workspace.dataset.drag = dragging.action;
-    workspace.setPointerCapture(event.pointerId);
-  };
 
-  workspace.onpointermove = (event) => {
-    if (studio.locked || dragging?.id !== event.pointerId) return;
-    const { box, action, x, y } = dragging;
-    update(action, (event.clientX - x) / box.width, (event.clientY - y) / box.height);
-  };
+    const timer =
+      first.delay &&
+      setTimeout(() => {
+        if (!current() || !form.isConnected) return;
 
-  workspace.onpointerup = (event) => {
-    if (dragging?.id === event.pointerId) stopDrag();
-  };
+        if (document.activeElement === document.body) workspace.focus({ preventScroll: true });
+        feedback(first.preparing);
+      }, first.delay);
 
-  workspace.onpointercancel = workspace.onlostpointercapture = (event) => {
-    if (dragging?.id === event.pointerId) stopDrag(true);
-  };
+    try {
+      const next = await runEffects(first, handlers, advance, signal);
 
-  window.addEventListener("blur", () => stopDrag(true), { signal });
+      if (next && current() && form.isConnected && !details.disabled) apply(next);
+    } finally {
+      clearTimeout(timer);
 
-  window.addEventListener(
-    "paste",
-    (event) => {
-      if (
-        !form.isConnected ||
-        event.defaultPrevented ||
-        !studio.pick ||
-        document.querySelector("dialog:modal") ||
-        (event.target instanceof Element &&
-          event.target.closest(
-            "input:not([type=file]),textarea,[contenteditable]:not([contenteditable=false]),[role=textbox],dialog,[role=dialog],[role=alertdialog]",
-          ))
-      )
-        return;
-      const file = clipboardImage(event.clipboardData);
+      if (local.image && local.key) images.delete(local.key);
+      local.image?.close();
 
-      if (file) {
-        event.preventDefault();
-        select(file, "paste").catch(studioError);
-      }
+      if (studio.locked && current()) apply(plan("Cancelled"));
+    }
+  }
+
+  function revealPublish(margin) {
+    if (margin && form.isConnected && publish.getBoundingClientRect().bottom > innerHeight - margin)
+      publish.scrollIntoView({ block: "end" });
+  }
+
+  function hint(action) {
+    const view = board.plan("template-field", action, contribute.checked);
+    applyControls(review, view.controls);
+
+    if (view.invalid) templateName.setAttribute("aria-describedby", message.id);
+    else templateName.removeAttribute("aria-describedby");
+
+    if (view.focus) focus(templateName);
+    revealPublish(view.reveal);
+  }
+
+  function shortcut(event) {
+    const scope = event.target.closest("[data-keys]")?.dataset.keys;
+
+    if (!scope || studio.locked) return;
+    const key = JSON.stringify(event, bindings.keyboard);
+    const action = board.plan("creator-key", key, Boolean(dragging), state.layers.length, scope);
+
+    if (!action) return;
+    event.preventDefault();
+    execute(action, event.target);
+  }
+
+  function gesture(event) {
+    if (studio.locked || (!dragging && event.type !== "pointerdown")) return;
+
+    if (!dragging && event.isPrimary && !event.button)
+      form.querySelector('input[type="number"]:focus')?.blur();
+    const sample = JSON.stringify(event, bindings.pointer);
+    const start = dragging?.start ?? "null";
+    const box = dragging ? "" : JSON.stringify(canvas.getBoundingClientRect());
+
+    const origin = dragging?.origin ?? JSON.stringify(state);
+    const handle = event.target.matches("span");
+    const step = board.plan("creator-pointer", sample, start, box, handle, origin);
+
+    if (step) execute(step);
+  }
+
+  function paste(event) {
+    if (!form.isConnected || event.defaultPrevented || !event.clipboardData) return;
+    const { items, files } = event.clipboardData;
+    const sources = [...(items ?? []), ...(files ?? [])];
+    const modal = Boolean(document.querySelector("dialog:modal"));
+    const excluded = Boolean(event.target.closest?.(bindings.pasteExclusions));
+    const types = sources.map((item) => (item.kind === "string" ? "" : item.type));
+
+    const candidates = board.plan(
+      "creator-paste",
+      JSON.stringify({ pick: studio.pick, modal, excluded, types }),
+    );
+
+    for (const index of candidates) {
+      const item = sources[index];
+      const file = item.getAsFile ? item.getAsFile() : item;
+
+      if (!file) continue;
+      event.preventDefault();
+      command("paste", undefined, file).catch(studioError);
+      break;
+    }
+  }
+
+  subscribe(
+    nodes,
+    bindings.events,
+    {
+      shortcut,
+      gesture,
+      paste,
+      cancel: () => stopDrag(true),
+      invalid: () => hint("invalid"),
+      optIn: () => hint("change"),
+      clearHint: () => {
+        if (!pending) hint("clear");
+      },
+      warn(event) {
+        if (studio.base) event.preventDefault();
+      },
+      tool({ target }) {
+        const button = target.closest('button[type="button"]');
+
+        if (button) command(button.value, button.dataset.layer).catch(studioError);
+      },
+      select: () => command("select", layerSelect.value).catch(studioError),
+      file({ target: input }) {
+        const file = input.files[0];
+        input.value = "";
+
+        if (file) command(input.name, undefined, file).catch(studioError);
+      },
+      geometry({ target: input }) {
+        if (!input.disabled)
+          update({ Geometry: { field: input.name, ...values(bindings.geometry) } });
+      },
+      style() {
+        const name = chooser.children[state.selected].dataset.name;
+        update({ Style: { ...values(bindings.typography), name } });
+      },
     },
-    { signal },
-  );
-  window.addEventListener(
-    "beforeunload",
-    (event) => {
-      if (base) event.preventDefault();
-    },
-    { signal },
+    signal,
   );
 
   async function loadTemplate() {
@@ -900,204 +661,92 @@ export function setupCanvas(board, browser) {
 
       if (navigation.currentEntry !== entry || !form.isConnected) return;
       acceptedTemplates.delete(entry);
-      templateIntent("accepted", accepted);
     }
 
-    const path = templateIntent("load");
+    const path = launch({ Visit: { accepted: accepted ?? "" } });
 
-    if (path === "keep" || path === loadedTemplate) return;
-    const request = studio.ticket;
-    templateRequest?.abort();
-    const read = new AbortController();
-    templateRequest = read;
-    const timeout = AbortSignal.timeout(Number(browser("editor-deadline", "template")));
+    if (!path) return;
+    const ticket = studio.session.ticket;
+    const read = templates.start();
+    const timeout = AbortSignal.timeout(bindings.templateTimeout);
 
     try {
       const response = await fetch(path, {
-        signal: AbortSignal.any([signal, read.signal, timeout]),
+        signal: AbortSignal.any([signal, read, timeout]),
       });
 
-      if (!response.ok) throw Error("Template unavailable.");
+      if (!response.ok) throw Error(bindings.unavailable);
       const file = await response.blob();
 
-      if (request === studio.ticket && form.isConnected && templateIntent("load") === path)
-        await select(file, "base", path);
-    } catch (error) {
-      if (
-        !signal.aborted &&
-        !read.signal.aborted &&
-        form.isConnected &&
-        templateIntent("load") === path
-      )
-        studioError(
-          error.name === "TimeoutError"
-            ? Error("Template timed out. Choose it again to retry.")
-            : error,
-        );
-    } finally {
-      if (templateRequest === read) templateRequest = null;
+      if (!read.aborted && form.isConnected && launch({ Read: { ticket, path } }))
+        await command("base", undefined, file, path);
+    } catch ({ name, message }) {
+      if (!signal.aborted && !read.aborted && form.isConnected)
+        launch({ Failed: { path, name, message } });
     }
   }
 
   void loadTemplate();
 
-  function advance(event, value = "") {
-    publication = JSON.parse(
-      board("publication", event, JSON.stringify(publication?.state) ?? "", value),
-    );
-
-    return publication;
-  }
-
   async function submit(action, transfer) {
     if (!snapshot || details.disabled) return;
-    const effect = transition(action);
+    const metadata = { submission, size: snapshot.size, local: Boolean(original) };
+    const draft = pending ? "" : JSON.stringify({ ...values(bindings.review), ...metadata });
+    const first = board.plan("creator-submit", action, session(), pending?.state ?? "", draft);
 
-    if (effect === "ignore") return;
+    if (!first) return;
 
-    if (effect === "accepted") return post;
+    if (first.forms.length) pending = { entry: globalThis.navigation?.currentEntry };
+    const files = { snapshot, original };
 
-    if (effect === "prepare") {
-      const request = board(
-        "creator-request",
-        JSON.stringify({
-          title: field("title").value,
-          tags: field("tags").value,
-          visibility: field("visibility").value,
-          submission,
-          size: snapshot.size,
-          local: Boolean(original),
-          contribute: field("contribute").checked,
-          name: field("templateName").value,
-        }),
-      );
+    for (const { operation, fields, file, filename } of first.forms) {
+      const body = new FormData();
 
-      if (!request.startsWith("{")) {
-        message.textContent = request;
-        focus(message);
+      for (const [key, value] of fields) body.set(key, value);
 
-        return;
-      }
-
-      const metadata = JSON.parse(request);
-      const meme = new FormData();
-
-      for (const [key, value] of Object.entries(metadata.meme)) meme.set(key, value);
-      meme.set("file", snapshot, "meme.png");
-      let template;
-
-      if (metadata.template) {
-        template = new FormData();
-        template.set("file", original, "base");
-        template.set("name", metadata.template);
-        template.set("submission", submission);
-      }
-
-      pending = { publish: meme, template, entry: globalThis.navigation?.currentEntry };
-      advance("start", String(Boolean(template)));
+      if (file) body.set("file", files[file], filename);
+      pending[operation] = body;
     }
 
-    details.disabled = true;
-    message.textContent = "";
-    message.focus({ preventScroll: true });
-    const work = publication;
-    const errors = [];
+    function send({ action, form, timeout, controls }) {
+      applyControls(review, controls);
 
-    async function send({ operation, steps }) {
-      const fields = pending[operation];
-      const token = new FormData();
-      token.set("submission", submission);
-      fields.set("creator", "1");
+      return transfer(
+        action,
+        pending[form],
+        AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+      );
+    }
 
-      for (const { action, upload, lookup, timeout } of steps) {
-        // The transfer plan distinguishes a receipt lookup from a new
-        // upload. Keep the same status target through both phases.
-        publish.textContent = lookup ? "Checking…" : "Publishing…";
-        message.textContent = lookup
-          ? "Checking whether your upload was saved…"
-          : operation === "template"
-            ? "Saving your template…"
-            : "Sending the finished image…";
-        const request = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-        const result = await transfer(action, upload ? fields : token, request);
-        signal.throwIfAborted();
-        const reply = board("upload-reply", action, String(lookup), JSON.stringify(result));
+    function advance({ state }, outcome, result) {
+      const failed = outcome === "error";
 
-        if (reply.startsWith("{")) return JSON.parse(reply);
-
-        if (reply !== "continue") throw Error(reply);
-      }
-
-      throw Error("Upload unavailable. Retry to upload again.");
+      return board.plan(
+        "publication",
+        outcome,
+        JSON.stringify(state),
+        failed ? (result.upload ?? result.status ?? result.name) : JSON.stringify(result),
+        failed ? String(result.message) : "",
+      );
     }
 
     try {
-      for (const task of work.transfers) {
-        try {
-          const result = await send(task);
+      const next = await runEffects(first, { transfer: send }, advance, signal);
 
-          advance(task.operation);
+      if (!next || signal.aborted) return;
 
-          if (task.operation === "publish") post = result;
-        } catch (error) {
-          if (signal.aborted) return;
+      if (next.launch) launch(next.launch);
 
-          const recovery = advance(
-            "failed",
-            `${task.operation}:${error.upload ?? error.status ?? error.name}`,
-          );
+      if (next.mode === "accepted") return next.state.post;
 
-          if (recovery.unlock) {
-            pending = null;
-            // Only a definitive rejection can reopen editing. Keep the
-            // snapshot and submission key in review for an immediate retry.
-            message.textContent = recovery.message;
-            publish.textContent = recovery.label;
-            focus(message);
-
-            return;
-          }
-
-          errors.push(recovery.message || `${task.label}: ${error.message}`);
-        }
-      }
-
-      const next = advance("settled");
-
-      if (!next.transfers.length) {
-        if (loadedTemplate) {
-          if (pending.entry?.key === globalThis.navigation?.currentEntry?.key)
-            templateIntent("accepted", loadedTemplate);
-          else acceptedTemplates.set(pending.entry, loadedTemplate);
-        }
-
-        return post;
-      }
-
-      message.textContent = errors.join("\n");
-
-      if (next.message) {
-        const receipt = document.createElement("strong");
-        receipt.textContent = next.message;
-        message.append(receipt);
-      }
-
-      skip.hidden = !next.skip;
-      discard.hidden = !next.discard;
-      publish.textContent = next.label;
+      if (next.mode === "editable") pending = null;
+      else pending.state = JSON.stringify(next.state);
+      applyControls(review, next.controls);
+      message.innerHTML = next.status;
       focus(message);
-
-      for (const input of details.querySelectorAll("input,select,textarea,[value=back]"))
-        input.disabled = true;
+      revealPublish(next.reveal);
     } finally {
       details.disabled = false;
-
-      if (
-        message.textContent &&
-        form.isConnected &&
-        publish.getBoundingClientRect().bottom > innerHeight - 12
-      )
-        publish.scrollIntoView({ block: "end" });
     }
   }
 
@@ -1109,10 +758,10 @@ export function setupCanvas(board, browser) {
       reset();
       void loadTemplate();
 
-      return board("upload-receipt", result.id, String(result.processing), "creator", "");
+      return board("upload-receipt", result.id, result.processing, "creator", "");
     },
     suspend() {
-      templateRequest?.abort();
+      templates.abort();
       stopDrag(true);
       feedback();
       transition("leave");

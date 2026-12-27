@@ -1,0 +1,23 @@
+namespace board_upload
+
+priv extern service Host {
+    fn reply(text:[u8]) = "web_reply"
+}
+
+@export("web_dispatch")
+pub fn dispatch(input:[u8]) needs { Host } {
+    Host.reply(board_blood.upload(input))
+}
+
+// Only the installed inbox can grow across deliveries. Keep its typed
+// snapshots separate from scalar requests, even on this same instance.
+@export("web_snapshot")
+pub fn snapshot(input:[u8]) needs { Host } {
+    let result=board_blood.inbox_snapshot(input)
+    let start:u64=0
+    while start<result.len() {
+        let stop=result.floor_char_boundary(std.num.min(result.len(),start+16*1048576))
+        Host.reply(result[start..stop])
+        start=stop
+    }
+}

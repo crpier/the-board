@@ -1,0 +1,130 @@
+namespace board_blood
+
+// Keep application event routing beside the notice clock. The browser
+// supplies pointer identity and focus containment, not the meaning of a click.
+@derive(Copy,std.Json)
+priv enum UndoTarget { window, toast, action, dismiss }
+
+@derive(Copy,std.Json)
+priv enum UndoIntent {
+    press, release, blur, enter, leave, focus, exit, key, dismiss, restore,
+}
+
+@derive(std.Json)
+priv struct UndoMount {
+    priv events:Vec<blood_web.Subscription<UndoTarget,UndoIntent>>,
+    priv keys:Vec<str>,
+    priv confirmation:str="dialog[data-confirmation][open]",
+}
+
+priv fn undo_mount() -> UndoMount {
+    UndoMount {
+        keys:["pointerId","isPrimary","button","pointerType","key","repeat","isComposing"],
+        events:[
+            blood_web.Subscription {target:.toast,event:.pointerdown,action:.press},
+            blood_web.Subscription {target:.window,event:.pointerup,action:.release},
+            blood_web.Subscription {target:.window,event:.pointercancel,action:.release},
+            blood_web.Subscription {target:.window,event:.blur,action:.blur},
+            blood_web.Subscription {target:.toast,event:.pointerenter,action:.enter},
+            blood_web.Subscription {target:.toast,event:.pointerleave,action:.leave},
+            blood_web.Subscription {target:.toast,event:.focusin,action:.focus},
+            blood_web.Subscription {target:.toast,event:.focusout,action:.exit},
+            blood_web.Subscription {target:.action,event:.keydown,action:.key},
+            blood_web.Subscription {target:.action,event:.click,action:.restore},
+            blood_web.Subscription {target:.dismiss,event:.click,action:.dismiss},
+        ],
+    }
+}
+
+@derive(std.Json)
+priv struct UndoSample {
+    priv pointerId:i64=0,
+    priv isPrimary:bool=false,
+    priv button:i64=0,
+    priv pointerType:str="",
+    priv key:str="",
+    priv repeat:bool=false,
+    priv isComposing:bool=false,
+}
+
+priv fn undo_intent(intent:UndoIntent,s:UndoSample,action:bool,inside:bool) -> UndoEvent {
+    match intent {
+        .press=>.Press {id:s.pointerId,primary:s.isPrimary,button:s.button},
+        .release=>.Release {id:s.pointerId},
+        .blur=>.Blur,
+        .enter=>.Hover {inside:true,kind:s.pointerType.clone()},
+        .leave=>.Hover {inside:false,kind:s.pointerType.clone()},
+        .focus=>.Focus {action},
+        .exit=>.Leave {inside},
+        .key=>.Key {key:s.key.clone(),repeat:s.repeat,composing:s.isComposing},
+        .dismiss=>.Dismiss,
+        .restore=>.Restore,
+    }
+}
+
+// Release the acquired visit even when the notice has already been replaced.
+// This is why the release event travels with the effect rather than the slot.
+@derive(std.Json)
+priv struct UndoLease {
+    priv state:Application,
+    priv release:TabEvent,
+}
+
+@derive(std.Json)
+priv struct UndoResponse {
+    priv view:UndoPlan,
+    priv lease:Option<UndoLease> = .None,
+}
+
+priv fn claim_undo(slot:UndoSlot,site:UndoSite,state:Application,owner:str,transferring:bool) -> UndoResponse {
+    let next=transition(state.clone(),.Restore {owner:owner.clone(),transferring})
+    if next.effect=="ignore" || slot.phase==.closed || slot.phase==.restoring {
+        return UndoResponse {view:UndoPlan {slot}}
+    }
+    let lease=UndoLease {state:next.state.clone(),release:.Written {visit:state.visit}}
+    UndoResponse {view:undo_step(slot,.Pending,site),lease:.Some(lease)}
+}
+
+@derive(std.Json)
+priv struct UndoDispatch {
+    priv event:Option<UndoEvent> = .None,
+    priv intent:Option<UndoIntent> = .None,
+    priv sample:str="{}",
+    priv action:bool=false,
+    priv inside:bool=false,
+    priv slot:UndoSlot = UndoSlot {duration:0,remaining:0},
+    priv site:UndoSite,
+    priv owner:str,
+    priv state:Application,
+    priv transferring:bool,
+}
+
+priv fn dispatch_undo(raw:str) -> str {
+    let input:UndoDispatch=std.json.decode(raw) ?? return "invalid"
+    let event=if input.intent is .Some(intent) {
+        let sample:UndoSample=std.json.decode(input.sample) ?? return "invalid"
+        undo_intent(intent,sample,input.action,input.inside)
+    } else {input.event.clone() ?? return "invalid"}
+    if event is .Restore {
+        return std.json.encode(claim_undo(input.slot,input.site,input.state,input.owner,input.transferring))
+    }
+    std.json.encode(UndoResponse {view:undo_step(input.slot,event,input.site)})
+}
+
+test "undo leases reject another user, a stale click and concurrent transfers" {
+    let state=initial_application()
+    state.account="owner"
+    state.visit=8
+    let slot=UndoSlot {duration:8000,remaining:600}
+    let site=UndoSite {now:1}
+    assert claim_undo(slot,site,state,"other",false).lease.is_none()
+    assert claim_undo(slot,site,state,"owner",true).lease.is_none()
+    let accepted=claim_undo(slot,site,state,"owner",false)
+    assert accepted.view.slot.phase==.restoring
+    let .Some(lease)=accepted.lease else {assert false;return}
+    assert lease.state.busy && lease.state.writes==1
+    assert claim_undo(accepted.view.slot,site,state,"owner",false).lease.is_none()
+    assert transition(lease.state.clone(),lease.release).state.writes==0
+    slot.phase=.closed
+    assert claim_undo(slot,site,state,"owner",false).lease.is_none()
+}

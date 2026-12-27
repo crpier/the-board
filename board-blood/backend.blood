@@ -42,34 +42,61 @@ priv struct StatementPlan {
     priv names: str,
     priv tag_values: str,
     priv format_filter: str,
+    priv sql: str="",
+    priv slots: Vec<str> = [],
 }
 
 priv fn statement_plan(action:str,q:str,tags:str) -> str {
+    match plan_statement(action,q,tags) {
+        .Ok(plan)=>std.json.encode(plan),
+        .Err(reason)=>reason,
+    }
+}
+
+priv fn plan_statement(action:str,q:str,tags:str) -> Result<StatementPlan,str> {
     let plan=StatementPlan {action:action.clone(),terms:"",names:"",tag_values:"",format_filter:""}
     match action {
         "authors"=>{
             let prefix=if q.starts_with("@") {q[1..q.len()].clone()} else {q.clone()}
             plan.names=parse_terms(prefix.replace(":"," ").replace("\""," "),true)
-            if !plan.names.starts_with("[") {return plan.names}
+            if !plan.names.starts_with("[") {return .Err(plan.names)}
         },
         "publish" | "edit" | "stage" | "resume-publish" | "resume-stage" | "index-success" | "correct" => {plan.tag_values=canonical_tags(tags)},
         "search" | "people" => {
             plan.names=parse_terms(q,true)
-            if !plan.names.starts_with("[") {return plan.names}
+            if !plan.names.starts_with("[") {return .Err(plan.names)}
             if action=="search" {
                 plan.format_filter=only_format(plan.names)
                 if plan.format_filter!="" {
                     plan.action="format-search"
-                    return std.json.encode(plan)
+                    return prepare_statement(move plan)
                 }
                 plan.terms=parse_search(q)
-                if !plan.terms.starts_with("[") {return plan.terms}
+                if !plan.terms.starts_with("[") {return .Err(plan.terms)}
                 if plan.terms=="[]" {plan.action="feed"}
             }
         },
         _=>(),
     }
-    std.json.encode(plan)
+    prepare_statement(move plan)
+}
+
+priv fn prepare_statement(move plan:StatementPlan) -> Result<StatementPlan,str> {
+    let source=query(plan.action)
+    if source.is_empty() {return .Err("")}
+    let template=blood_web.d1_template(source)
+    plan.sql=std.mem.take(mut template.sql)
+    plan.slots=std.mem.take(mut template.slots)
+    .Ok(plan)
+}
+
+test "D1 binding order follows the resolved query, never search text" {
+    let feed:StatementPlan=std.json.decode(statement_plan("search"," ",""))?
+    assert feed.sql==query("feed").replace(":viewer","?").replace(":cursor","?")
+    assert feed.slots.len()==11 && feed.slots[0]=="viewer"
+    let edit:StatementPlan=std.json.decode(statement_plan("edit","","quoted :viewer"))?
+    assert edit.slots.contains("tag_values") && !edit.sql.contains("quoted")
+    assert !edit.sql.contains(":tag_values") && edit.tag_values.contains(":viewer")
 }
 
 test "search plans keep literal creator terms and filter empty queries" {
@@ -130,13 +157,13 @@ priv fn query(action: str) -> str {
     let source = "FROM memes m JOIN users u ON u.id=m.author WHERE $visible"
     let posts = "SELECT m.created,$columns,$alternate $source"
     match action {
-        "identity" => "SELECT viewer,admin FROM sessions JOIN users ON viewer=users.id WHERE digest=? AND expires>?",
-        "logout" => "DELETE FROM sessions WHERE digest=?",
-        "register" => "INSERT INTO users(id,google_sub,name,admin) VALUES(?,?,?,NOT EXISTS(SELECT 1 FROM users)) ON CONFLICT(google_sub) DO NOTHING",
-        "avatar" => "UPDATE users SET avatar=? WHERE google_sub=?",
+        "identity" => auth_statement(.identity).sql,
+        "logout" => auth_statement(.logout).sql,
+        "register" => auth_statement(.register).sql,
+        "avatar" => auth_statement(.avatar).sql,
         "settings" => "SELECT id,name,avatar,joined FROM users WHERE id=:viewer",
         "profile-header" => "SELECT id,name,avatar,joined FROM users WHERE id=:id",
-        "session" => "INSERT INTO sessions(digest,viewer,expires) SELECT ?,id,? FROM users WHERE google_sub=?",
+        "session" => auth_statement(.session).sql,
         "unfurl" => "SELECT title,kind,revision FROM memes WHERE id=:id AND status='ready' AND visibility='public'",
         "feed" => "$posts$representative$page",
         // A format alone browses the feed. Keep its audience representative

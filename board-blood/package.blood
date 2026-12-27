@@ -1,5 +1,6 @@
 Package {
     name: "board_blood"
     version: "0.1.0"
+    deps: [Dep { name: "blood_web" }, Dep { name: "web" }]
     caps: []
 }

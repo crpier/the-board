@@ -1,0 +1,248 @@
+namespace board_blood
+
+// One read of layout per batch. Only send animations for cards crossing the
+// viewport; indices refer to the host's snapshot, never to persistent post data.
+@derive(std.Json)
+priv struct CardBounds { priv top:f64, priv bottom:f64, priv place:str="" }
+
+@derive(std.Json)
+priv struct MotionOptions {
+    priv duration:u64,
+    priv easing:str="cubic-bezier(.22,.68,.25,1)",
+    priv id:str="",
+    priv fill:str="auto",
+}
+
+// Omit unused properties entirely: even an empty keyframe list participates
+// in Web Animations property processing.
+@derive(std.Json)
+priv struct CardFrames {
+    @std.Json(omit_empty) priv transform:Vec<str> = [],
+    @std.Json(omit_empty) priv color:Vec<str> = [],
+    @std.Json(omit_empty) priv translate:Vec<str> = [],
+    @std.Json(omit_empty) priv opacity:Vec<str> = [],
+    @std.Json(omit_empty) priv height:Vec<str> = [],
+    @std.Json(omit_empty) priv overflow:Vec<str> = [],
+    @std.Json(omit_empty) priv clipPath:Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct CardMotion {
+    priv index:u64,
+    priv frames:CardFrames,
+    priv options:MotionOptions,
+    priv replace:bool=false,
+}
+
+priv fn pixels(n:f64) -> str {"${std.json.encode(n)}px"}
+
+priv fn slide_home(index:u64,from:str,options:MotionOptions) -> CardMotion {
+    let frames=CardFrames {translate:[from.clone(),"0 0"]}
+    CardMotion {index,frames,options:options.clone()}
+}
+
+priv fn arrival(index:u64,x:f64,y:f64,opacity:str) -> CardMotion {
+    let result=slide_home(index,"${pixels(x)} ${pixels(y)}",MotionOptions {
+        id:"arrive",duration:180,easing:"cubic-bezier(.17,.8,.25,1)"})
+    result.replace=true
+    result.frames.opacity=[opacity.clone(),"1"]
+    result
+}
+
+priv fn resize_frame(index:u64,start:f64,end:f64,options:MotionOptions) -> CardMotion {
+    let frames=CardFrames {height:[pixels(start),pixels(end)],overflow:["clip","clip"]}
+    CardMotion {index,frames,options:options.clone()}
+}
+
+// Browser measurements are specific to a layout transition. Never treat a
+// missing measurement as a zero-height article or an unmeasured scroll.
+@derive(std.Json)
+priv struct StepSample {
+    priv before:f64,
+    priv after:f64,
+    priv interrupted:bool,
+    priv dragged:i64= -1,
+    priv translate:str="",
+    priv cards:Vec<CardBounds>,
+}
+
+@derive(std.Json)
+priv struct LayoutSample {
+    priv viewport:f64,
+    priv cards:Vec<CardBounds>,
+}
+
+@derive(std.Json)
+priv struct ArrivalSample {
+    priv transition:ScreenTransition,
+    priv media_top:Option<f64> = .None,
+    priv heading:bool,
+    priv detail:Option<f64> = .None,
+}
+
+@derive(std.Json)
+priv enum MotionEvent {
+    Step {sample:StepSample},
+    Reflow {prior:LayoutSample, cards:Vec<CardBounds>},
+    Arrive {sample:ArrivalSample},
+    Disclosure {before:f64, after:f64},
+    Release {translate:str},
+}
+
+priv fn step_frames(viewport:f64,s:StepSample) -> Vec<CardMotion> {
+    let delta=s.before-s.after
+    if delta> -2.0 && delta<2.0 {return []}
+    let travel=std.num.clamp(delta,-viewport,viewport)
+    let residual=s.translate.split(" ")
+    let options=MotionOptions {duration:195}
+    if s.interrupted {options.easing="cubic-bezier(.25,.3,.28,1)"}
+    let result:Vec<CardMotion> = []
+    for i in 0..s.cards.len() {
+        let card=s.cards[i]
+        if std.num.min(card.top,card.top+travel)>=viewport || std.num.max(card.bottom,card.bottom+travel)<=0.0 {continue}
+        let dragged=i.to_i64()==s.dragged
+        let x=if dragged {drag_axis(residual,0)} else {0.0}
+        let y=if dragged {travel+drag_axis(residual,1)} else {travel}
+        result.push(slide_home(i,"${pixels(x)} ${pixels(y)}",options))
+    }
+    result
+}
+
+priv fn reflow_frames(viewport:f64,prior:LayoutSample,cards:Vec<CardBounds>) -> Vec<CardMotion> {
+    let visible:Map<str,f64> = Map.new()
+    for card in prior.cards {
+        if card.bottom>0.0 && card.top<prior.viewport {visible.insert(card.place.clone(),card.top)}
+    }
+    let result:Vec<CardMotion> = []
+    for i in 0..cards.len() {
+        let card=cards[i]
+        if card.top>=viewport || card.bottom<=0.0 {continue}
+        if visible.lookup(card.place) is .Some(top) {
+            let delta=std.num.clamp(top-card.top,-48.0,120.0)
+            if delta!=0.0 {result.push(arrival(i,0.0,delta,"0.88"))}
+        } else {
+            // Open a new card in place, never over the heading.
+            let reveal=arrival(i,0.0,0.0,"0.55")
+            reveal.frames.clipPath=["inset(0 0 48px)","inset(0)"]
+            result.push(reveal)
+        }
+    }
+    result
+}
+
+// Resolve just one destination. A shared card wins only when its new image
+// exists; a fresh read may instead have returned a different article or page.
+priv fn arrival_frames(viewport:f64,s:ArrivalSample) -> Vec<CardMotion> {
+    if s.transition.shared is .Some(from) {
+        if s.media_top is .Some(top) {
+            return [arrival(0,0.0,std.num.clamp(from.top-top,-48.0,48.0),"1")]
+        }
+    }
+    let .Some(height)=s.detail else {
+        return if s.heading {[arrival(2,0.0,4.0,"0.9")]} else {[]}
+    }
+    let result:Vec<CardMotion> = [arrival(1,s.transition.direction*14.0,0.0,"0.8")]
+    // Only interpolate nearby heights. Clip the frame, never scale the image.
+    if s.transition.before is .Some(start) {
+        let limit=viewport*0.65
+        let delta=start-height
+        if start!=0.0 && delta> -limit && delta<limit {
+            result.push(resize_frame(1,start,height,MotionOptions {duration:185}))
+        }
+    }
+    result
+}
+
+priv fn card_frames(viewport:f64,event:MotionEvent) -> Vec<CardMotion> {
+    if viewport<0.0 {return []}
+    match event {
+        .Step {sample}=>step_frames(viewport,sample),
+        .Reflow {prior,cards}=>reflow_frames(viewport,prior,cards),
+        .Arrive {sample}=>arrival_frames(viewport,sample),
+        .Disclosure {before,after}=>[resize_frame(0,before,after,MotionOptions {
+            id:report_animation,duration:165,easing:"cubic-bezier(.2,.7,.25,1)"})],
+        .Release {translate}=>[slide_home(0,translate,MotionOptions {id:release_animation,duration:145,easing:"ease-out"})],
+    }
+}
+
+priv const release_animation:str="return-drag"
+priv const report_animation:str="expand-report"
+
+priv fn motion_plan(args:Vec<str>) -> str {
+    if args.len()!=3 {return "[]"}
+    let viewport=std.num.parse_f64(args[1]) ?? return "[]"
+    let event:MotionEvent=std.json.decode(args[2]) ?? return "[]"
+    std.json.encode(card_frames(viewport,event))
+}
+
+test "steps skip subpixel drift and offscreen cards, continue from dragged coordinates" {
+    let event:MotionEvent=std.json.decode(r#"{"Step":{"sample":{"before":900,"after":0,"interrupted":false,"cards":[{"top":-720,"bottom":-610},{"top":-590,"bottom":-400},{"top":20,"bottom":80}],"dragged":1,"translate":"-24px -12px"}}}"#)?
+    let steps=card_frames(600.0,event)
+    assert steps.len()==2 && steps[0].index==1
+    let drag=steps[0].frames.translate
+    assert drag[0]=="-24.0px 588.0px"
+    let .Step {sample}=event else {assert false; return}
+    let drift=sample.clone()
+    drift.after=899.5
+    assert step_frames(600.0,drift).is_empty()
+}
+
+test "reflow distinguishes retained cards, new cards and cards outside the new viewport" {
+    let event:MotionEvent=std.json.decode(r#"{"Reflow":{"prior":{"viewport":800,"cards":[{"top":300,"bottom":400,"place":"a"}]},"cards":[{"top":10,"bottom":40,"place":"a"},{"top":60,"bottom":90,"place":"b"},{"top":100,"bottom":200,"place":"c"}]}}"#)?
+    let changes=card_frames(100.0,event)
+    assert changes.len()==2 && !changes[1].frames.clipPath.is_empty()
+    let positions=changes[0].frames.translate
+    assert positions[0]=="0.0px 120.0px"
+}
+
+test "arrivals prefer shared media, fall back to a heading and limit frame stretching" {
+    let event:MotionEvent=std.json.decode(r#"{"Arrive":{"sample":{"transition":{"direction":1,"before":800},"heading":false}}}"#)?
+    assert card_frames(800.0,event).is_empty()
+    let s=ArrivalSample {transition:ScreenTransition {direction:1.0,before:.Some(800.0)},heading:true}
+    assert arrival_frames(800.0,s)[0].index==2
+    s.detail=.Some(280.0)
+    assert arrival_frames(800.0,s).len()==1
+    s.detail=.Some(281.0)
+    let detail=arrival_frames(800.0,s)
+    assert detail.len()==2 && detail[1].index==1 && !detail[1].replace
+    s.transition.shared=.Some(SharedMedia {source:"post",top:320.0})
+    assert arrival_frames(800.0,s)[0].index==1
+    s.media_top=.Some(40.0)
+    let shared=arrival_frames(800.0,s)
+    assert shared.len()==1 && shared[0].index==0 && shared[0].replace
+    let translate=shared[0].frames.translate
+    assert translate[0]=="0.0px 48.0px"
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum DragCommit {next, previous}
+
+@derive(std.Json)
+priv struct CardDrag {priv translate:str, priv commit:Option<DragCommit>}
+
+priv fn drag_feedback(args:Vec<str>) -> str {
+    let x=std.num.parse_f64(args[1]) ?? 0.0
+    let commit=args.len()==3 && args[2]=="true" && (x<= -18.0 || x>=18.0)
+    let lift=if !commit {0.0} else if x<0.0 {(x+18.0)*2.0} else {(x-18.0)*2.0}
+    let direction:Option<DragCommit>=if !commit {.None} else if x<0.0 {.Some(.next)} else {.Some(.previous)}
+    std.json.encode(CardDrag {translate:"${pixels(x)} ${pixels(lift)}",commit:direction})
+}
+
+// Read the card's top *after* applying the lift.
+priv fn drag_marker(args:Vec<str>) -> str {
+    if args.len()!=5 {return "28px"}
+    let y=std.num.parse_f64(args[1]) ?? 0.0
+    let viewport=std.num.parse_f64(args[2]) ?? 0.0
+    let height=std.num.parse_f64(args[3]) ?? 0.0
+    let top=std.num.parse_f64(args[4]) ?? 0.0
+    let target=std.num.min(viewport-36.0,std.num.max(100.0,y))-top
+    pixels(std.num.max(28.0,std.num.min(height-28.0,target)))
+}
+
+test "drag commitment requires a neighbor and keeps the marker inside the lifted card" {
+    let next:CardDrag=std.json.decode(drag_feedback(["drag-feedback","-28","true"]))?
+    assert next.commit==.Some(.next) && next.translate=="-28.0px -20.0px"
+    let blocked:CardDrag=std.json.decode(drag_feedback(["drag-feedback","-28","false"]))?
+    assert blocked.commit.is_none() && blocked.translate=="-28.0px 0.0px"
+    assert drag_marker(["drag-marker","300","600","200","100"])=="172.0px"
+}

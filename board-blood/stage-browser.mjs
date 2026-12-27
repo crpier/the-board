@@ -21,6 +21,9 @@ export default {
       if (value) headers.set(key, value);
     }
 
+    if (url.pathname === "/api/feed" && request.headers.get("X-Board-View") === "feed-v1")
+      headers.set("X-Board-View", "feed-v1");
+
     const cookies = (request.headers.get("Cookie") ?? "")
       .split(/;\s*/)
       .filter((item) => /^__Host-board(?:-state|-return)?=/.test(item));

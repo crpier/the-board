@@ -7,16 +7,16 @@ priv struct Person { priv author: str, priv name: str, priv avatar: str }
 @derive(std.Json)
 priv struct People { priv identities:Vec<Person>, priv previews:Vec<Post> }
 
-priv fn avatar(name:str,picture:str) -> str {
+priv fn avatar(mut v:web.View<u32>,name:str,picture:str) {
     let end:u64=1
     while end<name.len() && name.byte(end)>=128 && name.byte(end)<192 {end+=1}
-    let initial=if name=="" {"?"} else {escape(name[0..end].clone())}
-    let html="<span class=\"avatar\" aria-hidden=\"true\">$initial"
-    if picture.starts_with("https://lh3.googleusercontent.com/") {
-        html.push("<img alt=\"\" referrerpolicy=\"no-referrer\" src=\"${escape(picture)}\">")
+    v.span { v =>
+        v.class("avatar"); v.aria_hidden()
+        v.text(if name=="" {"?"} else {name[0..end].clone()})
+        if picture.starts_with("https://lh3.googleusercontent.com/") {
+            v.el("img") { v => v.alt(""); v.attr("referrerpolicy","no-referrer"); v.src(picture) }
+        }
     }
-    html.push("</span>")
-    html
 }
 
 priv fn concise(text:str) -> str {
@@ -34,34 +34,7 @@ priv fn accessible_text(post:Post,fallback:str) -> str {
         text.push("Text: ${concise(post.ocr)}")
     }
     if text=="" {return fallback.clone()}
-    escape(text)
-}
-
-// A legacy link can arrive on a separate origin. Never derive the redirect
-// destination from a query parameter or use the legacy host for media.
-priv fn preview_target(args:Vec<str>) -> str {
-    if args.len()!=4 || args[1]!=args[2] || args[2]=="" || args[1]==args[3] {return "shell"}
-    if !args[3].starts_with("https://") {return "invalid"}
-    "redirect"
-}
-
-priv fn unfurl(args: Vec<str>) -> str {
-    let title = if args[1]=="" { "The Board" } else { escape(args[1]) }
-    let post=args[4]!="" && valid_submission(args[4])
-    let target=escape(if post {"${args[3]}/meme/${args[4]}"} else {"${args[3]}/"})
-    let html = "<title>$title</title><meta property=\"og:title\" content=\"$title\"><meta name=\"twitter:title\" content=\"$title\">"
-    if args[2]!="" {html.push("<meta property=\"og:url\" content=\"$target\">")}
-    if (args[2]=="image" || args[2]=="gif") && post {
-        let parsed:Option<u64> = try std.num.parse_u64(args[5])
-        if parsed is .Some(revision) {
-            let url = escape("${args[3]}${post_media(args[4],revision)}")
-            html.push("<meta property=\"og:image\" content=\"$url\"><meta name=\"twitter:image\" content=\"$url\"><meta name=\"twitter:card\" content=\"summary_large_image\">")
-        }
-    }
-    if args[6]=="redirect" {
-        return "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">$html<meta http-equiv=\"refresh\" content=\"0;url=$target\"><body><a href=\"$target\">Open The Board</a></body></html>"
-    }
-    html
+    text
 }
 
 @derive(std.Json)
@@ -89,23 +62,37 @@ priv struct Post {
     priv original: str,
 }
 
-priv fn button(action: str, label: str, id: str) -> str {
-    let key=match action {"edit"=>"e", "hide"=>"x", "delete"=>"d", "remove"=>"Shift+d", _=>""}
-    let shortcut=if key=="" {""} else {" aria-keyshortcuts=\"$key\""}
-    "<button name=\"action\" value=\"$action\" data-id=\"$id\"$shortcut>$label</button>"
+priv fn action_attrs(mut v:web.View<u32>,action:str,id:str) {
+    v.name_attr("action"); v.attr("value",action); v.data("id",id)
+}
+
+priv fn button(mut v:web.View<u32>,action:str,label:str,id:str) {
+    v.button { v =>
+        action_attrs(mut v,action,id)
+        let key=match action {"edit"=>"e", "hide"=>"x", "delete"=>"d", "remove"=>"Shift+d", _=>""}
+        if key!="" {v.aria("keyshortcuts",key)}
+        if action=="report" || action=="flag" {
+            v.data("sending","Submitting…"); v.data("retry","Retry report")
+        } else if action=="retry-optimization" {v.data("sending","Retrying…")}
+        v.text(label)
+    }
+}
+
+priv fn next_page(mut v:web.View<u32>,label:str,id:str,review:bool) {
+    v.form { v =>
+        v.bool_attr("data-account-more",review)
+        button(mut v,"next",label,id)
+    }
 }
 
 // Refresh only metadata when opening the editor. Replacing the whole card
 // would detach playback controls and the dialog's current focus target.
-priv fn editor_card(args:Vec<str>) -> str {
-    if args.len()!=5 || args[2]=="" {return "unavailable"}
-    let rows: Vec<Post> = std.json.decode(args[3]) ?? return "unavailable"
-    if rows.len()!=1 || rows[0].id!=args[1] || rows[0].author!=args[2] {return "unavailable"}
-    let post=rows[0]
+priv fn editor_card(post:Post,paused:bool) -> DetailCard {
     let title=card_title(post)
     let alt=accessible_text(post,title)
-    let gif=if args[4]=="true" {"Play"} else {"Stop"}
-    "<span data-image-link=\"${image_link(title,alt)}\">$title</span><img alt=\"$alt\" aria-label=\"$gif GIF: $alt\">${tag_links(post.tags)}"
+    let gif=if paused {"Play"} else {"Stop"}
+    DetailCard {name:post.name.clone(),imageLink:image_link(title,alt),gif:"$gif GIF: $alt",
+        links:tag_links(post.tags),title,alt}
 }
 
 priv fn image_link(title:str,alt:str) -> str {
@@ -113,7 +100,7 @@ priv fn image_link(title:str,alt:str) -> str {
 }
 
 priv fn card_title(post:Post) -> str {
-    if post.title.is_empty() { "Untitled meme" } else { escape(post.title) }
+    if post.title.is_empty() { "Untitled meme" } else { post.title.clone() }
 }
 
 priv fn post_age(ms:u64) -> str {
@@ -147,98 +134,223 @@ priv fn card_labels(args:Vec<str>) -> str {
 }
 
 @derive(Copy)
-priv enum CardPlacement {Detail, Overview, Group}
+priv enum CardPlacement {Detail, Overview, Group, Safety}
 
-priv fn card(post: Post, viewer: str, admin_view: bool, placement:CardPlacement, context: CardContext) -> str {
+priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:CardPlacement,context:CardContext) {
     let detail=placement is .Detail
-    let id = escape(post.id)
-    let title = card_title(post)
-    let alt = accessible_text(post,title)
-    let url = "/meme/$id"
+    let title=card_title(post)
+    let url="/meme/${post.id}"
     if context.transcript {url.push("?focus=transcript")}
-    let source = post_media(id,post.revision)
-    let html = "<article data-post=\"$id\" data-revision=\"${post.revision}\" data-kind=\"${post.kind}\">"
-    let heading=if context.heading=="" { title.clone() } else { context.heading.clone() }
-    if detail { html.push("<h1>$title</h1>") }
-    else if placement is .Group { html.push("<h3><a href=\"$url\">$heading</a></h3>") }
-    else { html.push("<h2><a href=\"$url\">$heading</a></h2>") }
-    html.push("<div class=\"byline\"><a href=\"/profile/${escape(post.author)}\">${escape(post.name)}</a>")
-    html.push(" <a class=\"timestamp\" href=\"$url\"><time data-ms=\"${post.created.to_i64()}\"></time></a>")
-    if viewer != "" {
-        html.push(if post.visibility == "public" { r#" <span class="audience" role="img" aria-label="Visible to everyone"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"/><ellipse cx="8" cy="8" rx="3" ry="7"/><path d="M1 8h14"/></svg>Public</span>"# } else { r#" <span class="audience restricted"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="7" width="10" height="8" rx="1"/><path d="M5 7V4a3 3 0 0 1 6 0v3"/></svg>Signed-in only</span>"# })
-    }
-    html.push("</div>")
-    if !detail {html.push(context.content)}
-    if detail && post.kind!="video" {html.push(r#"<div class="media-status" role="status"><span>Loading media…</span><button hidden type="button">Retry media</button></div>"#)}
-    if post.kind == "video" {
-        html.push(player(source,alt))
-        if detail {
-            let transcript = if post.transcript != "" { marked_transcript(post.transcript,context.content) } else if post.indexed == 1 { "No speech detected." } else { "Transcript unavailable until indexing completes." }
-            html.push("<section aria-labelledby=\"video-transcript\"><h2 id=\"video-transcript\">Video transcript</h2><p>$transcript</p></section>")
+    v.article { v =>
+        v.data("post",post.id); v.data("revision","${post.revision}"); v.data("kind",post.kind)
+        if detail {v.h1 { v => v.text(title) }}
+        else {
+            let level=if placement is .Group {"h3"} else {"h2"}
+            v.el(level) { v =>
+                v.a(url) { v =>
+                    if context.heading=="" {v.text(title)}
+                    else {v.raw_html(web.SafeHtml.raw_trusted(context.heading.clone()))}
+                }
+            }
         }
-    } else {
-        let image = "<img loading=\"lazy\" src=\"$source\" alt=\"$alt\">"
-        if post.kind == "gif" { html.push("<button class=\"gif\" type=\"button\" title=\"Stop GIF\" aria-label=\"Stop GIF: $alt\">$image<canvas hidden></canvas></button>") }
-        else if detail { html.push(image) }
-        else { html.push("<a href=\"$url\" aria-label=\"${image_link(title,alt)}\">$image</a>") }
-    }
-    html.push(tag_links(post.tags))
-    if post.original!="" && (admin_view || viewer==post.author) {
-        html.push("<p>Exact duplicate · <a href=\"/meme/${escape(post.original)}\">View original post</a></p>")
-    }
-    if post.alternates == 1 { html.push("<a href=\"/alternates/$id\">Other posts with this media</a>") }
-    let has_index=post.indexed==1 || post.description!="" || post.ocr!="" || post.ai_tags!="" || post.provider!="" || post.safety!="" || post.corrected==1
-    if detail && has_index {
-        let subject=text_subject(post.kind)
-        let label="Text in $subject"
-        html.push("<details data-index><summary>Description, text in $subject &amp; tags</summary>")
-        html.push("<h2>Description</h2><p>${escape(post.description)}</p><h2>$label</h2><p>${escape(post.ocr)}</p>")
-        html.push("<h2>Indexed tags</h2>${tag_links(post.ai_tags)}")
-        if post.provider != "" { html.push("<p>Indexed by ${escape(post.provider)} ${escape(post.model)}</p>") }
-        if post.safety != "" { html.push("<p>Safety: ${escape(post.safety)}</p>") }
-        if post.corrected==1 {html.push("<p>Index corrected by an owner</p>")}
-        if viewer == post.author && post.indexed == 1 {
-            html.push("<form><input type=\"hidden\" name=\"revision\" value=\"${post.revision}\"><label>Description<textarea name=\"description\">${escape(post.description)}</textarea></label><label>$label<textarea name=\"ocr\">${escape(post.ocr)}</textarea></label><label>Transcript<textarea name=\"transcript\">${escape(post.transcript)}</textarea></label><label>AI tags<input name=\"ai_tags\" value=\"${escape(post.ai_tags)}\"></label>${button("correct","Save corrections",id)}</form>")
+        byline(mut v,post,url,viewer!="")
+        if placement is .Safety {
+            v.p { v =>
+                v.class("review-flag"); account_icon(mut v,"safety")
+                v.span { v =>
+                    v.text("Flagged for review")
+                    if post.safety!="" {v.text(": "); v.strong { v => v.text(post.safety) }}
+                }
+            }
         }
-        html.push("</details>")
+        // Only search highlights here. On detail pages
+        // context.content is a query, never markup, even for video transcripts.
+        if !detail && context.content!="" {v.raw_html(web.SafeHtml.raw_trusted(context.content.clone()))}
+        card_media(mut v,post,title,url,detail,context.content)
+        v.raw_html(web.SafeHtml.raw_trusted(tag_links(post.tags)))
+        if post.original!="" && (admin_view || viewer==post.author) {
+            v.p { v =>
+                v.text("Exact duplicate · ")
+                v.a("/meme/${post.original}") { v => v.text("View original post") }
+            }
+        }
+        if post.alternates==1 {v.a("/alternates/${post.id}") { v => v.text("Other posts with this media") }}
+        if detail {post_index(mut v,post,viewer)}
+        post_actions(mut v,post,viewer,admin_view,detail)
     }
-    html.push("<div class=\"post-actions\"><form>")
-    let progress=if post.kind=="image" {"Copying image…"} else {"Copying link…"}
-    html.push("<button name=\"action\" value=\"share\" data-id=\"$id\" data-progress=\"$progress\"><span>${copy_label(post.kind)}</span></button><span class=\"sr-only\" role=\"status\"></span>")
     if detail {
-        html.push("<span hidden>${button("back","Previous",id)}${button("continue","Next meme",id)}</span>")
+        v.details { v =>
+            v.class("desktop")
+            v.summary { v => v.text("Keyboard shortcuts") }
+            v.p { v => v.text("J / L Next · H / K Previous · X Hide · D Delete · Shift+D Remove permanently · E Edit · R Report · M Sound") }
+        }
     }
-    html.push("</form>")
+}
+
+priv fn byline(mut v:web.View<u32>,post:Post,url:str,signed_in:bool) {
+    v.div { v =>
+        v.class("byline")
+        v.a("/profile/${post.author}") { v => v.text(post.name) }
+        v.text(" ")
+        v.el("a") { v =>
+            v.class("timestamp"); v.href(url)
+            v.time_el { v => v.data("ms","${post.created.to_i64()}") }
+        }
+        if signed_in {
+            v.text(" ")
+            v.span { v =>
+                if post.visibility=="public" {
+                    v.class("audience"); v.role("img"); v.aria_label("Visible to everyone")
+                    v.svg("0 0 16 16") { v =>
+                        v.aria_hidden()
+                        v.svg_circle { v => v.attr("cx","8"); v.attr("cy","8"); v.attr("r","7") }
+                        v.svg_ellipse { v => v.attr("cx","8"); v.attr("cy","8"); v.attr("rx","3"); v.attr("ry","7") }
+                        v.svg_path("M1 8h14")
+                    }
+                    v.text("Public")
+                } else {
+                    v.class("audience restricted")
+                    v.svg("0 0 16 16") { v =>
+                        v.aria_hidden()
+                        v.svg_rect { v => v.attr("x","3"); v.attr("y","7"); v.width_attr("10"); v.height_attr("8"); v.attr("rx","1") }
+                        v.svg_path("M5 7V4a3 3 0 0 1 6 0v3")
+                    }
+                    v.text("Signed-in only")
+                }
+            }
+        }
+    }
+}
+
+priv fn card_image(mut v:web.View<u32>,source:str,alt:str) {
+    v.el("img") { v => v.attr("loading","lazy"); v.src(source); v.alt(alt) }
+}
+
+priv fn card_media(mut v:web.View<u32>,post:Post,title:str,url:str,detail:bool,query:str) {
+    let source=post_media(post.id,post.revision)
+    let alt=accessible_text(post,title)
+    if post.kind=="video" {
+        player_view(mut v,source,alt)
+        if detail {
+            v.section { v =>
+                v.aria("labelledby","video-transcript")
+                v.h2 { v => v.id("video-transcript"); v.text("Video transcript") }
+                v.p { v =>
+                    if post.transcript!="" {v.raw_html(web.SafeHtml.raw_trusted(marked_transcript(post.transcript,query)))}
+                    else if post.indexed==1 {v.text("No speech detected.")}
+                    else {v.text("Transcript unavailable until indexing completes.")}
+                }
+            }
+        }
+        return
+    }
+    if detail {
+        v.div { v =>
+            v.class("media-status"); v.role("status")
+            v.span { v => v.text("Loading media…") }
+            v.button { v => v.hidden(true); v.type_attr("button"); v.text("Retry media") }
+        }
+    }
+    if post.kind=="gif" {
+        v.button { v =>
+            v.class("gif"); v.type_attr("button"); v.title_attr("Stop GIF"); v.aria_label("Stop GIF: $alt")
+            card_image(mut v,source,alt)
+            v.canvas { v => v.hidden(true) }
+        }
+    } else if detail {card_image(mut v,source,alt)}
+    else {v.a(url) { v => v.aria_label(image_link(title,alt)); card_image(mut v,source,alt) }}
+}
+
+priv fn correction(mut v:web.View<u32>,label:str,name:str,value:str) {
+    v.label { v =>
+        v.text(label)
+        v.textarea { v => v.name_attr(name); v.text(value) }
+    }
+}
+
+priv fn post_index(mut v:web.View<u32>,post:Post,viewer:str) {
+    let has_index=post.indexed==1 || post.description!="" || post.ocr!="" || post.ai_tags!="" || post.provider!="" || post.safety!="" || post.corrected==1
+    if !has_index {return}
+    let subject=text_subject(post.kind)
+    let label="Text in $subject"
+    v.details { v =>
+        v.bool_attr("data-index",true)
+        v.summary { v => v.text("Description, text in $subject & tags") }
+        v.h2 { v => v.text("Description") }
+        v.p { v => v.text(post.description) }
+        v.h2 { v => v.text(label) }
+        v.p { v => v.text(post.ocr) }
+        v.h2 { v => v.text("Indexed tags") }
+        v.raw_html(web.SafeHtml.raw_trusted(tag_links(post.ai_tags)))
+        if post.provider!="" {v.p { v => v.text("Indexed by ${post.provider} ${post.model}") }}
+        if post.safety!="" {v.p { v => v.text("Safety: ${post.safety}") }}
+        if post.corrected==1 {v.p { v => v.text("Index corrected by an owner") }}
+        if viewer==post.author && post.indexed==1 {
+            v.form { v =>
+                v.input { v => v.type_attr("hidden"); v.name_attr("revision"); v.attr("value","${post.revision}") }
+                correction(mut v,"Description","description",post.description)
+                correction(mut v,label,"ocr",post.ocr)
+                correction(mut v,"Transcript","transcript",post.transcript)
+                v.label { v =>
+                    v.text("AI tags")
+                    v.input { v => v.name_attr("ai_tags"); v.attr("value",post.ai_tags) }
+                }
+                button(mut v,"correct","Save corrections",post.id)
+            }
+        }
+    }
+}
+
+priv fn post_actions(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,detail:bool) {
     let reported=viewer!="" && viewer!=post.author && post.reported==1
-    if reported {html.push(r#"<p class="report-receipt" role="status" tabindex="-1">Report submitted</p>"#)}
-    if !reported || admin_view {html.push(post_commands(post,viewer,admin_view,id,reported))}
-    html.push("</div></article>")
-    if detail {html.push("<details class=\"desktop\"><summary>Keyboard shortcuts</summary><p>J / L Next · H / K Previous · X Hide · D Delete · Shift+D Remove permanently · E Edit · R Report · M Sound</p></details>")}
-    html
+    v.div { v =>
+        v.class("post-actions")
+        v.form { v =>
+            v.button { v =>
+                action_attrs(mut v,"share",post.id)
+                v.data("progress",if post.kind=="image" {"Copying image…"} else {"Copying link…"})
+                v.span { v => v.text(copy_label(post.kind)) }
+            }
+            v.span { v => v.class("sr-only"); v.role("status") }
+            if detail {
+                v.span { v =>
+                    v.hidden(true)
+                    button(mut v,"back","Previous",post.id)
+                    button(mut v,"continue","Next meme",post.id)
+                }
+            }
+        }
+        if reported {
+            v.p { v => v.class("report-receipt"); v.role("status"); v.tabindex("-1"); v.text("Report submitted") }
+        }
+        if !reported || admin_view {post_commands(mut v,post,viewer,admin_view,reported)}
+    }
 }
 
-priv fn post_commands(post: Post, viewer: str, admin_view: bool, id: str, reported: bool) -> str {
-    let html="<button class=\"overflow\" type=\"button\" aria-label=\"Post actions\">•••</button><div class=\"commands\" popover>"
-    // Implicit Enter in report details must submit only the report. Admin
-    // actions must never serialize the report draft or its validation state.
-    if !reported && viewer!="" && viewer!=post.author {
-        html.push(report_form("report","Report",id))
+priv fn post_commands(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,reported:bool) {
+    v.button { v => v.class("overflow"); v.type_attr("button"); v.aria_label("Post actions"); v.text("•••") }
+    v.div { v =>
+        v.class("commands"); v.popover()
+        // Implicit Enter in report details must submit only the report. Admin
+        // actions must never serialize the report draft or its validation state.
+        if !reported && viewer!="" && viewer!=post.author {report_form(mut v,"report","Report",post.id)}
+        v.form { v =>
+            if viewer==post.author {
+                button(mut v,"edit","Edit details",post.id)
+                if post.kind=="image" {button(mut v,"crop-start","Edit image",post.id)}
+            } else if viewer=="" {
+                v.el("a") { v =>
+                    v.data("login-report",post.id); v.href("/login?return=%2Fmeme%2F${post.id}%3Freport%3D1"); v.text("Report")
+                }
+            }
+            if (viewer==post.author || admin_view) && post.visibility=="public" {button(mut v,"hide","Hide",post.id)}
+            if viewer==post.author {button(mut v,"delete","Delete",post.id)}
+            if admin_view {button(mut v,"remove","Remove permanently",post.id)}
+        }
     }
-    html.push("<form>")
-    if viewer == post.author {
-        html.push(button("edit","Edit details",id))
-        if post.kind == "image" { html.push(button("crop-start","Edit image",id)) }
-    } else if viewer == "" {
-        html.push("<a data-login-report=\"$id\" href=\"/login?return=%2Fmeme%2F$id%3Freport%3D1\">Report</a>")
-    }
-    if (viewer == post.author || admin_view) && post.visibility == "public" { html.push(button("hide","Hide",id)) }
-    if viewer == post.author {html.push(button("delete","Delete",id))}
-    if admin_view { html.push(button("remove","Remove permanently",id)) }
-    html.push("</form></div>")
-    html
 }
 
-priv fn account_icon(symbol:str) -> str {
+priv fn account_icon(mut v:web.View<u32>,symbol:str) {
     let path=match symbol {
         "reports"=>"M4 21V4h10l1 3h5l-2 4 2 4h-7l-1-3H4",
         "safety"=>"M12 2 4 5v6q0 7 8 11 8-4 8-11V5z M12 8v4m0 4h.01",
@@ -251,34 +363,54 @@ priv fn account_icon(symbol:str) -> str {
         "clear"=>"M21 12a9 9 0 1 1-9-9q2 0 4 1M8 11l4 4 9-10",
         _=>"M4 12h16m-6-6 6 6-6 6",
     }
-    "<svg class=\"account-icon\" aria-hidden=\"true\" width=\"20\" height=\"20\" viewBox=\"0 0 24 24\"><path d=\"$path\"/></svg>"
+    v.el("svg") { v =>
+        v.class("account-icon"); v.aria_hidden(); v.width_attr("20"); v.height_attr("20"); v.attr("viewBox","0 0 24 24")
+        v.svg_path(path)
+    }
 }
 
-priv fn review_link(route:str,key:str,label:str) -> str {
+priv fn review_link(mut v:web.View<u32>,route:str,key:str,label:str) {
     let url=match key {"users"=>"/admin/users", "reports"=>"/admin", _=>"/admin?tab=$key"}
-    let current=if key==route {" aria-current=\"page\""} else {""}
-    let text=if key=="duplicates" {r#"<span>Duplicates</span><span class="short-label">Dupes</span>"#} else {label}
-    "<a href=\"$url\"$current>${account_icon(key)}$text</a>"
+    v.a(url) { v =>
+        account_link(mut v,.Tab(key.clone()))
+        if key==route {v.aria("current","page")}
+        account_icon(mut v,key)
+        if key=="duplicates" {
+            v.span { v => v.text(label) }
+            v.span { v => v.class("short-label"); v.text("Dupes") }
+        } else {v.text(label)}
+    }
 }
 
-priv fn review_header(route:str,title:str,note:str) -> str {
-    let html=r#"<header class="review-head"><div role="navigation" aria-label="Administration" class="review-tabs">"#
-    html.push(review_link(route,"reports","Reports"))
-    html.push(review_link(route,"safety","Safety"))
-    html.push(review_link(route,"duplicates","Duplicates"))
-    html.push(review_link(route,"failures","Failures"))
-    html.push(review_link(route,"users","Users"))
-    html.push("</div><h1 tabindex=\"-1\">$title</h1>")
-    if note!="" {html.push("<p>$note</p>")}
-    html.push("</header>")
-    html
+priv fn review_header(mut v:web.View<u32>,route:str,title:str,note:str) {
+    v.header { v =>
+        v.class("review-head")
+        v.div { v =>
+            v.role("navigation"); v.aria_label("Administration"); v.class("review-tabs")
+            review_link(mut v,route,"reports","Reports")
+            review_link(mut v,route,"safety","Safety")
+            review_link(mut v,route,"duplicates","Duplicates")
+            review_link(mut v,route,"failures","Failures")
+            review_link(mut v,route,"users","Users")
+        }
+        account_title(mut v,title)
+        if note!="" {v.p { v => v.text(note) }}
+    }
 }
 
-priv fn review_empty(message:str) -> str {
-    "<p class=\"review-empty\" tabindex=\"-1\">${account_icon("clear")}$message</p>"
+priv fn review_empty(mut v:web.View<u32>,message:str) {
+    v.p { v => v.class("review-empty"); v.tabindex("-1"); account_icon(mut v,"clear"); v.text(message) }
 }
 
-priv fn signin_page(intent:str) -> str {
+priv fn account_title(mut v:web.View<u32>,title:str) {
+    v.h1 { v => v.tabindex("-1"); v.text(title) }
+}
+
+priv fn browse_latest(mut v:web.View<u32>) {
+    v.a("/") { v => v.text("Browse latest memes "); account_icon(mut v,"arrow") }
+}
+
+priv fn signin_page(mut v:web.View<u32>,intent:str) {
     let title=match intent {
         "settings"=>"Edit your display name",
         "upload"=>"Upload a post",
@@ -291,272 +423,529 @@ priv fn signin_page(intent:str) -> str {
         "create"=>"Sign in to use the meme editor.",
         _=>"This page is for members only.",
     }
-    "<section class=\"account-panel\">${account_icon("signin")}<h1 tabindex=\"-1\">$title</h1><p>$note</p><a class=\"account-primary\" href=\"/login\" data-pending=\"Signing in…\">Sign in to continue ${account_icon("arrow")}</a></section>"
-}
-
-priv fn house_rules() -> str {
-    let html="<section class=\"account-panel\">${account_icon("rules")}<h1 tabindex=\"-1\">House rules</h1>"
-    html.push(r#"<ol><li><strong>Share responsibly</strong>Only post content you have the right to share. Illegal content is prohibited.</li><li><strong>Respect others</strong>No harassment or hate speech.</li><li><strong>Keep the feed fresh</strong>Avoid spam and repeated posts.</li></ol><p>Automated safety flags are advisory. Moderators make the final decision on hiding or deleting posts.</p>"#)
-    html.push("<a href=\"/\">Browse latest memes ${account_icon("arrow")}</a></section>")
-    html
-}
-
-priv fn settings_page(viewer:str,data:str) -> str {
-    let members: Vec<Profile> = std.json.decode(data) ?? []
-    let name=if members.len()>0 {escape(members[0].name)} else {""}
-    let html="<section class=\"account-panel\"><h1 tabindex=\"-1\">Settings</h1>"
-    if members.len()>0 {
-        let layout=if members[0].name.len()>28 {" account-id-long"} else {""}
-        html.push("<a data-account-return=\"profile\" class=\"account-id$layout\" href=\"/profile/${escape(viewer)}\">${avatar(members[0].name,members[0].avatar)}<span><strong>$name</strong>View profile</span>${account_icon("arrow")}</a>")
+    v.section { v =>
+        v.class("account-panel")
+        account_icon(mut v,"signin")
+        account_title(mut v,title)
+        v.p { v => v.text(note) }
+        v.el("a") { v =>
+            v.class("account-primary"); v.href("/login"); account_link(mut v,.Login)
+            v.text("Sign in to continue "); account_icon(mut v,"arrow")
+        }
     }
-    html.push("<form data-account-action class=\"account-settings\"><label for=\"display-name\">Display name</label><input id=\"display-name\" name=\"name\" autocomplete=\"nickname\" value=\"$name\" required pattern=\".*\\S.*\" maxlength=\"80\" aria-describedby=\"name-hint\">")
-    html.push(r#"<div id="name-hint"><span>Visible on your posts.</span><span data-dirty hidden>Save before leaving.</span><span role="alert" hidden>Use at least one non-space character.</span><output data-write-error hidden></output><small></small></div>"#)
-    html.push(r#"<div class="name-preview" hidden>Unsaved name<strong dir="auto"></strong></div><button name="action" value="rename" data-pending="Saving…">Save</button></form></section>"#)
-    html
 }
 
-priv fn report_row(r: Report) -> str {
-    let link = if r.meme == "" { "/create?template=${escape(r.template)}" } else { "/meme/${escape(r.meme)}" }
+priv fn house_rules(mut v:web.View<u32>) {
+    v.section { v =>
+        v.class("account-panel")
+        account_icon(mut v,"rules")
+        account_title(mut v,"House rules")
+        v.ol { v =>
+            v.li { v =>
+                v.strong { v => v.text("Share responsibly") }
+                v.text("Only post content you have the right to share. Illegal content is prohibited.")
+            }
+            v.li { v => v.strong { v => v.text("Respect others") }; v.text("No harassment or hate speech.") }
+            v.li { v => v.strong { v => v.text("Keep the feed fresh") }; v.text("Avoid spam and repeated posts.") }
+        }
+        v.p { v => v.text("Automated safety flags are advisory. Moderators make the final decision on hiding or deleting posts.") }
+        browse_latest(mut v)
+    }
+}
+
+priv fn settings_page(mut v:web.View<u32>,viewer:str,data:std.json.Cursor) {
+    let members:Vec<Profile> = data.decode() ?? []
+    v.section { v =>
+        v.class("account-panel")
+        account_title(mut v,"Settings")
+        if !members.is_empty() {
+            let member=members[0]
+            let layout=if member.name.len()>28 {" account-id-long"} else {""}
+            v.el("a") { v =>
+                v.data("account-return","profile"); v.class("account-id$layout"); v.href("/profile/$viewer")
+                avatar(mut v,member.name,member.avatar)
+                v.span { v => v.strong { v => v.text(member.name) }; v.text("View profile") }
+                account_icon(mut v,"arrow")
+            }
+        }
+    }
+}
+
+priv fn review_refresh(mut v:web.View<u32>,url:str,label:str) {
+    v.el("a") { v =>
+        v.class("review-refresh"); v.href(url); account_link(mut v,.Refresh)
+        v.span { v => v.text(label) }
+        v.span { v => v.text("Refreshing…") }
+    }
+}
+
+priv fn report_row(mut v:web.View<u32>,r:Report) {
+    let link=if r.meme=="" {"/create?template=${r.template}"} else {"/meme/${r.meme}"}
     let reason=match r.reason {
         "hate_speech"=>"Hate speech", "illegal_content"=>"Illegal content", "harassment"=>"Harassment",
-        "spam"=>"Spam", "other"=>"Other", _=>escape(r.reason),
+        "spam"=>"Spam", "other"=>"Other", _=>r.reason.clone(),
     }
     let kind=if r.meme=="" {"Open template"} else if r.visibility=="public" {"Open public post"} else {"Open post · Members only"}
-    let title=if r.title=="" {"Untitled post"} else {escape(r.title)}
-    let source=if r.meme=="" {"/base/${escape(r.template)}"} else {post_media(escape(r.meme),r.revision)}
-    let preview=if r.kind=="video" {
-        "<video muted playsinline preload=\"metadata\" aria-hidden=\"true\" src=\"$source\"></video>"
-    } else {"<img loading=\"lazy\" alt=\"\" src=\"$source\">"}
-    let html="<form class=\"review-report\" data-account-action data-page-action><input type=\"hidden\" name=\"report\" value=\"${escape(r.id)}\"><a aria-describedby=\"report-note-${escape(r.id)} reason-${escape(r.id)}\" data-account-return=\"report-${escape(r.id)}\" href=\"$link\">$preview<span>$kind<strong><bdi>$title</bdi></strong></span>${account_icon("arrow")}</a>"
-    html.push("<p><b>$reason</b> · Reported by <bdi>${escape(r.reporter)}</bdi></p>")
-    html.push("<p id=\"reason-${escape(r.id)}\">${escape(r.details)}</p>")
-    html.push("<div><button name=\"action\" value=\"dismiss\" data-id=\"${escape(r.id)}\" data-pending=\"Closing…\">Dismiss</button>")
-    if r.meme != "" {
-        if r.visibility=="public" {html.push(button("report-hide","Hide",escape(r.meme)))}
-        html.push(button("report-remove","Remove permanently",escape(r.meme)))
-    } else { html.push(button("report-discard","Remove template",escape(r.template))) }
-    html.push("</div><output id=\"report-note-${escape(r.id)}\" data-write-error data-checked=\"This report is still open.\" data-replaced=\"Different report · Previous report no longer listed.\" hidden></output>")
-    html.push(r#"<a class="review-refresh" href="/admin"><span>Refresh reports</span><span>Refreshing…</span></a></form>"#)
-    html
+    let title=if r.title=="" {"Untitled post"} else {r.title.clone()}
+    let source=if r.meme=="" {"/base/${r.template}"} else {post_media(r.meme,r.revision)}
+    v.form { v =>
+        v.data("queue-key",r.id); v.class("review-report"); v.bool_attr("data-account-action",true)
+        v.input { v => v.type_attr("hidden"); v.name_attr("report"); v.attr("value",r.id) }
+        v.el("a") { v =>
+            v.aria("describedby","report-note-${r.id} reason-${r.id}"); v.data("account-return","report-${r.id}"); v.href(link)
+            if r.kind=="video" {
+                v.video { v =>
+                    v.bool_attr("muted",true); v.bool_attr("playsinline",true); v.attr("preload","metadata"); v.aria_hidden(); v.src(source)
+                }
+            } else {v.el("img") { v => v.attr("loading","lazy"); v.alt(""); v.src(source) }}
+            v.span { v => v.text(kind); v.strong { v => v.el("bdi") { v => v.text(title) } } }
+            account_icon(mut v,"arrow")
+        }
+        v.p { v =>
+            v.el("b") { v => v.text(reason) }
+            v.text(" · Reported by ")
+            v.el("bdi") { v => v.text(r.reporter) }
+        }
+        v.p { v => v.id("reason-${r.id}"); v.text(r.details) }
+        v.div { v =>
+            v.button { v => action_attrs(mut v,"dismiss",r.id); v.data("pending","Closing…"); v.text("Dismiss") }
+            if r.meme!="" {
+                if r.visibility=="public" {button(mut v,"report-hide","Hide",r.meme)}
+                button(mut v,"report-remove","Remove permanently",r.meme)
+            } else {button(mut v,"report-discard","Remove template",r.template)}
+        }
+        v.el("output") { v =>
+            v.id("report-note-${r.id}"); v.bool_attr("data-write-error",true)
+            v.data("same","This report is still open."); v.data("replaced","Different report · Previous report no longer listed."); v.hidden(true)
+        }
+        review_refresh(mut v,"/admin","Refresh reports")
+    }
 }
 
-priv fn render(args: Vec<str>) -> str {
-    if args.len() != 6 && args.len() != 7 { return "" }
-    let route = args[1]
-    let viewer = args[2]
-    let is_admin = args[3] == "1"
-    let html = navbar(viewer,is_admin,if route=="create" || route=="signin" {""} else {args[5].clone()})
-    html.push("<main>")
-    if route=="feed" || route=="profile" || route=="search" || route=="alternates" || route=="meme" {
-        html.push(r#"<div class="arrows"><button type="button" aria-label="Previous post" title="Previous post (K)" data-step="previous"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-6 7 6 7"/></svg></button><button type="button" aria-label="Next post" title="Next post (J)" data-step="next"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l6 7 -6 7"/></svg></button></div>"#)
+priv fn member_row(mut v:web.View<u32>,user:Member,viewer:str) {
+    let layout=if user.name.len()>28 {" member-long"} else {""}
+    let marker=if user.id==viewer {" (you)"} else {""}
+    let role=if user.admin==1 {"Admin"} else {"User"}
+    let action=if user.admin==1 {"demote"} else {"promote"}
+    let label=if user.admin==1 {"Remove admin"} else {"Make admin"}
+    v.form { v =>
+        v.bool_attr("data-account-action",true); v.class("member$layout")
+        v.data("confirm","$label: ${user.name}$marker · ID: ${user.id}")
+        v.div { v =>
+            v.strong { v => v.el("bdi") { v => v.text(user.name) }; v.text(marker) }
+            v.span { v => v.text("$role · ID: "); v.el("bdi") { v => v.text(user.id) } }
+        }
+        v.button { v =>
+            action_attrs(mut v,action,user.id)
+            v.aria("describedby","role-note-${user.id}"); v.aria_label("$label: ${user.name}$marker. ID: ${user.id}. Current role: $role.")
+            v.text(label)
+        }
+        if user.id==viewer {v.small { v => v.text("Removing your admin access closes these tools for you.") }}
+        v.el("output") { v => v.id("role-note-${user.id}"); v.bool_attr("data-write-error",true); v.hidden(true) }
     }
-    if route == "progress" {
-        let queue: Vec<Progress> = std.json.decode(args[4]) ?? []
-        let unavailable="<h1>Upload unavailable.</h1><a href=\"/upload\">Back to uploads</a>"
-        html.push("<section class=\"upload-stage\" aria-live=\"polite\">")
-        if queue.len() == 0 { html.push(unavailable) }
+}
+
+priv fn retry_index(mut v:web.View<u32>,post:Post) {
+    let title=card_title(post)
+    v.form { v =>
+        v.data("queue-key",post.id); v.class("review-retry"); v.bool_attr("data-account-action",true)
+        v.strong { v => v.text("Indexing failed · $title") }
+        v.button { v =>
+            action_attrs(mut v,"reindex",post.id)
+            v.aria_label("Retry indexing: $title"); v.aria("describedby","retry-note-${post.id}"); v.data("pending","Queuing…")
+            v.text("Retry indexing")
+        }
+        v.el("output") { v =>
+            v.id("retry-note-${post.id}"); v.bool_attr("data-write-error",true)
+            v.data("same","Still listed as failed. You can retry indexing.")
+            v.data("replaced","Previous post no longer listed. Now showing: $title"); v.hidden(true)
+        }
+        review_refresh(mut v,"/admin?tab=failures","Refresh queue")
+    }
+}
+
+priv fn post_arrow(mut v:web.View<u32>,previous:bool) {
+    let step=if previous {"previous"} else {"next"}
+    let label=if previous {"Previous post"} else {"Next post"}
+    let key=if previous {"K"} else {"J"}
+    let path=if previous {"M15 5l-6 7 6 7"} else {"M9 5l6 7 -6 7"}
+    v.button { v =>
+        v.type_attr("button"); v.aria_label(label); v.title_attr("$label ($key)"); v.data("step",step)
+        v.el("svg") { v =>
+            v.aria_hidden(); v.width_attr("24"); v.height_attr("24"); v.attr("viewBox","0 0 24 24")
+            v.attr("fill","none"); v.attr("stroke","currentColor"); v.attr("stroke-width","2")
+            v.attr("stroke-linecap","round"); v.attr("stroke-linejoin","round")
+            v.svg_path(path)
+        }
+    }
+}
+
+priv fn unavailable_upload(mut v:web.View<u32>) {
+    v.h1 { v => v.text("Upload unavailable.") }
+    v.a("/upload") { v => v.text("Back to uploads") }
+}
+
+priv fn progress_page(mut v:web.View<u32>,data:std.json.Cursor) {
+    let queue:Vec<Progress> = data.decode() ?? []
+    v.section { v =>
+        v.class("upload-stage"); v.aria("live","polite")
+        if queue.is_empty() {unavailable_upload(mut v)}
         for item in queue {
-            let key = escape(item.id)
-            if item.status == "ready" {
-                html.push("<h1>Published</h1><p>Your meme is ready to view.</p><a href=\"/meme/$key\">View meme</a>")
-            } else if item.status == "failed" {
-                html.push("<h1>Processing failed</h1><p>No need to resend your file.</p><form>${button("retry-optimization","Retry processing",key)}</form>")
+            if item.status=="ready" {
+                v.h1 { v => v.text("Published") }
+                v.p { v => v.text("Your meme is ready to view.") }
+                v.a("/meme/${item.id}") { v => v.text("View meme") }
+            } else if item.status=="failed" {
+                v.h1 { v => v.text("Processing failed") }
+                v.p { v => v.text("No need to resend your file.") }
+                v.form { v => button(mut v,"retry-optimization","Retry processing",item.id) }
             } else if item.status=="processing" {
-                html.push("<h1 data-poll-ms=\"3000\">Processing media</h1><p>Upload received. This page updates automatically.</p><a href=\"/progress/$key\">Refresh status</a>")
-            } else { html.push(unavailable) }
+                v.h1 { v => v.data("poll-ms","3000"); v.text("Processing media") }
+                v.p { v => v.text("Upload received. This page updates automatically.") }
+                v.a("/progress/${item.id}") { v => v.text("Refresh status") }
+            } else {unavailable_upload(mut v)}
         }
-        html.push("</section>")
-    } else if route == "signin" {
-        html.push(signin_page(args[5]))
-    } else if route == "about" {
-        html.push(house_rules())
-    } else if route == "settings" {
-        html.push(settings_page(viewer,args[4]))
-    } else if route == "invalid" {
-        let reason=if args.len()==7 && args[6]!="" {args[6].clone()} else {search_submission(args[5])}
-        let message=match reason {"submit" | "empty"=>"Check your search and try again.",_=>reason.clone()}
-        html.push("<section class=\"search-state\" data-search-error=\"${escape(message)}\">")
-        if args[5].starts_with("type:") && !args[5].contains(" ") {
-            html.push("<h1>Choose a format</h1><p>${format_links("")}</p>")
+    }
+}
+
+priv fn invalid_search(mut v:web.View<u32>,q:str,error:str) {
+    let reason=if error!="" {error.clone()} else {search_submission(q)}
+    let message=match reason {"submit" | "empty"=>"Check your search and try again.",_=>reason.clone()}
+    v.section { v =>
+        v.class("search-state"); v.data("search-error",message)
+        if q.starts_with("type:") && !q.contains(" ") {
+            v.h1 { v => v.text("Choose a format") }
+            v.p { v => format_choices(mut v,"") }
         } else {
-            html.push(r#"<h1>Edit search</h1><p>Try <code>type:image</code> for images or <code>author:&quot;Display Name&quot;</code> for a creator. Wrap phrases in double quotes.</p>"#)
+            v.h1 { v => v.text("Edit search") }
+            v.p { v =>
+                v.text("Try ")
+                v.code { v => v.text("type:image") }
+                v.text(" for images or ")
+                v.code { v => v.text(r#"author:"Display Name""#) }
+                v.text(" for a creator. Wrap phrases in double quotes.")
+            }
         }
-        html.push(r#"<a href="/">Browse latest memes</a></section>"#)
-    } else if route == "upload" {
-        html.push(upload_page())
-    } else if route == "create" {
-        html.push(creator(args[4],viewer,is_admin,args[5]))
-    } else if route == "duplicates" && is_admin {
-        html.push(comparison_queue(args[4],viewer))
-    } else if route == "users" {
-        let rows: Vec<Member> = std.json.decode(args[4]) ?? []
-        html.push(review_header(route,"Users","At least one account must remain an admin."))
-        for i in 0..bounded(rows.len(),20) {
-            let user=rows[i]
-            let name=escape(user.name)
-            let layout=if user.name.len()>28 {" member-long"} else {""}
-            let profile_id=escape(user.id)
-            let marker=if user.id==viewer {" (you)"} else {""}
-            let role=if user.admin==1 {"Admin"} else {"User"}
-            let action=if user.admin==1 {"demote"} else {"promote"}
-            let label=if user.admin==1 {"Remove admin"} else {"Make admin"}
-            html.push("<form data-page-action data-account-action class=\"member$layout\" data-confirm=\"$label: $name$marker · ID: $profile_id\"><div><strong><bdi>$name</bdi>$marker</strong><span>$role · ID: <bdi>$profile_id</bdi></span></div>")
-            html.push("<button name=\"action\" value=\"$action\" data-id=\"${escape(user.id)}\" aria-describedby=\"role-note-${escape(user.id)}\" aria-label=\"$label: $name$marker. ID: $profile_id. Current role: $role.\">$label</button>")
-            if user.id==viewer {html.push(r#"<small>Removing your admin access closes these tools for you.</small>"#)}
-            html.push("<output id=\"role-note-${escape(user.id)}\" data-write-error hidden></output></form>")
+        v.a("/") { v => v.text("Browse latest memes") }
+    }
+}
+
+// Render the same feed on either side of the network without linking the
+// editor, moderation and other route views into the Worker.
+@derive(std.Json)
+priv struct OpeningFeed {
+    priv viewer:str,
+    priv admin:u64,
+    priv rows:Vec<Post>,
+}
+
+priv fn opening_feed(input:[u8]) -> str fails { std.json.Bad } {
+    let data:OpeningFeed=std.json.decode_bytes(input)?
+    let page=PageView {route:.feed,viewer:data.viewer.clone(),admin:data.admin,q:""}
+    let v=web.View.new<u32>()
+    navbar(mut v,page.viewer,page.admin==1,"")
+    v.main_el { v =>
+        feed_arrows(mut v)
+        latest(mut v,page,data.rows)
+    }
+    v.render_html(.Static)
+}
+
+priv fn feed_arrows(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("arrows")
+        post_arrow(mut v,true)
+        post_arrow(mut v,false)
+    }
+}
+
+@derive(std.Json)
+priv struct PageView {
+    priv route:PageRoute,
+    priv viewer:str,
+    priv admin:u64,
+    priv q:str,
+    priv origin:str="",
+    priv append:bool=false,
+}
+
+// The route determines the row schema. Keep the array borrowed until the
+// selected renderer decodes it; never quote an entire JSON page as a string.
+priv fn page_record(input:[u8]) -> str fails { std.json.Bad } {
+    let record=std.json.Cursor.new(input)
+    let page:PageView=record.field("page")?.decode()?
+    if page.append && !stream_route(page.route) {return ""}
+    let people=if !page.append && (page.route==.search || page.route==.profile) {
+        record.field("people") ?? std.json.Cursor.new("[]")
+    } else {std.json.Cursor.new("[]")}
+    render_page(page,record.field("rows")?,people)
+}
+
+priv fn render(args:Vec<str>) -> str {
+    if args.len()!=6 && args.len()!=7 {return ""}
+    let route=args[1]
+    let extra=if args.len()==7 {args[6].clone()} else {""}
+    // Recovery screens are local transitions, not addressable page routes.
+    if route=="signin" || route=="invalid" {
+        let v=web.View.new<u32>()
+        navbar(mut v,args[2],args[3]=="1",if route=="signin" {""} else {args[5].clone()})
+        v.main_el { v =>
+            if route=="signin" {signin_page(mut v,args[5])}
+            else {invalid_search(mut v,args[5],extra)}
         }
-        if rows.len()>20 {html.push("<form>${button("next","More users",escape(rows[19].id))}</form>")}
-    } else if route == "reports" {
-        let rows: Vec<Report> = std.json.decode(args[4]) ?? []
-        html.push(review_header(route,"Open reports",if rows.is_empty() {""} else {"Open a post or template to review it before taking action."}))
-        if rows.is_empty() {html.push(review_empty("No open reports."))}
-        for i in 0..bounded(rows.len(),20) {html.push(report_row(rows[i]))}
-        if rows.len()>20 {html.push("<form>${button("next","More reports",escape(rows[19].id))}</form>")}
+        return v.render_html(.Static)
+    }
+    let selected:PageRoute=std.json.decode(std.json.encode(route)) ?? return ""
+    let page=PageView {route:selected,viewer:args[2].clone(),admin:if args[3]=="1" {1} else {0},
+        q:args[5].clone(),origin:if selected==.meme {extra.clone()} else {""}}
+    render_page(page,std.json.Cursor.new(args[4]),std.json.Cursor.new(extra))
+}
+
+priv fn render_page(page:PageView,data:std.json.Cursor,people:std.json.Cursor) -> str {
+    let route=page.route
+    let viewer=page.viewer
+    let is_admin=page.admin==1
+    let v=web.View.new<u32>()
+    if !page.append {navbar(mut v,viewer,is_admin,if route==.create {""} else {page.q.clone()})}
+    // Keep the main scope for link binding, but emit only the new entries
+    // and their continuation. The host can insert all children in order.
+    v.main_el { v =>
+        match route {
+            .progress => progress_page(mut v,data),
+            .about => house_rules(mut v),
+            .settings => settings_page(mut v,viewer,data),
+            .upload => upload_page(mut v),
+            .create => creator(mut v,data,viewer,is_admin,page.q),
+            .duplicates if is_admin => comparison_queue(mut v,data,viewer,page.append),
+            .users => {
+                let rows:Vec<Member> = data.decode() ?? []
+                if !page.append {review_header(mut v,"users","Users","At least one account must remain an admin.")}
+                for i in 0..bounded(rows.len(),20) {member_row(mut v,rows[i],viewer)}
+                if rows.len()>20 {next_page(mut v,"More users",rows[19].id,true)}
+            },
+            .reports => {
+                let rows:Vec<Report> = data.decode() ?? []
+                if !page.append {
+                    review_header(mut v,"reports","Open reports",if rows.is_empty() {""} else {"Open a post or template to review it before taking action."})
+                    if rows.is_empty() {review_empty(mut v,"No open reports.")}
+                }
+                for i in 0..bounded(rows.len(),20) {report_row(mut v,rows[i])}
+                if rows.len()>20 {next_page(mut v,"More reports",rows[19].id,true)}
+            },
+            .feed | .profile | .search | .alternates | .meme => {
+                if !page.append {feed_arrows(mut v)}
+                feed(mut v,page,data.decode() ?? [],people)
+            },
+            .safety | .failures | .duplicates | .random | .missing => feed(mut v,page,data.decode() ?? [],people),
+        }
+    }
+    v.render_html(.Static)
+}
+
+priv fn profile_header(mut v:web.View<u32>,profile:Profile,viewer:str) {
+    let layout=if profile.name.len()>28 {" profile-long"} else {""}
+    v.header { v =>
+        v.class("profile account-profile$layout")
+        avatar(mut v,profile.name,profile.avatar)
+        v.div { v =>
+            account_title(mut v,profile.name)
+            if profile.joined>0 {
+                v.time_el { v => v.data("joined","${profile.joined}") }
+                v.text(" ")
+            }
+        }
+        if viewer==profile.id {
+            v.el("a") { v =>
+                v.data("account-return","edit"); v.href("/settings"); account_icon(mut v,"edit"); v.text("Edit profile")
+            }
+        }
+    }
+}
+
+priv fn empty_feed(mut v:web.View<u32>,profile:bool,guest:bool) {
+    v.section { v =>
+        v.class("empty")
+        v.span { v =>
+            v.class("board-mark"); v.aria_hidden()
+            for _ in 0..4 {v.el("i") { _ => () }}
+        }
+        if profile {
+            v.h2 { v => v.text("No posts to show") }
+            v.p { v => v.text("Posts you can see from this creator will appear here.") }
+            v.a("/") { v => v.text("Browse latest memes") }
+        } else {
+            v.h2 { v => v.text("No posts yet") }
+            v.p { v => v.text("Share the first meme on the board.") }
+            let href=if guest {"/login?return=%2Fupload"} else {"/upload"}
+            v.a(href) { v => v.text(if guest {"Sign in to post"} else {"Upload a meme"}) }
+        }
+    }
+}
+
+priv fn latest(mut v:web.View<u32>,page:PageView,rows:Vec<Post>) {
+    if !page.append {
+        v.h1 { v => v.text("Latest memes") }
+        if rows.is_empty() {empty_feed(mut v,false,page.viewer=="")}
+    }
+    post_entries(mut v,page,rows,[])
+}
+
+priv fn feed(mut v:web.View<u32>,page:PageView,rows:Vec<Post>,people:std.json.Cursor) {
+    let route=page.route
+    if route==.feed {latest(mut v,page,rows); return}
+    let terms:Vec<Clause> = []
+    if page.append {
+        if route==.search {terms=std.json.decode(parse_search(page.q)) ?? []}
+        post_entries(mut v,page,rows,terms)
+        return
+    }
+    if route==.meme || route==.profile {
+        let profiles:Vec<Profile> = []
+        if route==.profile {
+            profiles=people.decode() ?? []
+            if profiles.is_empty() {
+                v.section { v =>
+                    v.class("account-panel")
+                    account_title(mut v,"Profile unavailable")
+                    v.p { v => v.text("We couldn’t find this profile.") }
+                    browse_latest(mut v)
+                }
+                return
+            }
+        }
+        v.a("/") { v => v.id("return"); v.text("Back to latest memes") }
+        for profile in profiles {profile_header(mut v,profile,page.viewer)}
+    }
+    if route==.profile {v.h2 { v => v.text("Posts "); v.span { v => v.id("post-count") } }}
+    if route==.safety {review_header(mut v,"safety","Safety flags",if rows.is_empty() {""} else {"A flag suggests review, not a violation."})}
+    if route==.failures {review_header(mut v,"failures","Indexing failures",if rows.is_empty() {""} else {"Retry indexing below each post to queue it again."})}
+    if route==.alternates {v.h1 { v => v.text("Other posts with this media") }}
+    if route==.search {
+        terms=search_results(mut v,page,people,rows.len())
+    } else if route==.profile && rows.is_empty() {empty_feed(mut v,true,page.viewer=="")}
+    else if rows.is_empty() && (route==.safety || route==.failures) {
+        review_empty(mut v,if route==.safety {"No safety flags."} else {"No indexing failures."})
+    } else if rows.is_empty() {v.p { v => v.text("Nothing to show.") }}
+    post_entries(mut v,page,rows,terms)
+}
+
+priv fn post_entries(mut v:web.View<u32>,page:PageView,rows:Vec<Post>,terms:Vec<Clause>) {
+    let route=page.route
+    let viewer=page.viewer
+    let is_admin=page.admin==1
+    for i in 0..bounded(rows.len(),20) {
+        if route==.safety && is_admin {
+            card(mut v,rows[i],viewer,true,.Safety,plain_context(""))
+        } else if route==.meme {
+            card(mut v,rows[i],viewer,is_admin,.Detail,plain_context(page.origin.clone()))
+        } else {
+            let placement:CardPlacement=if route==.search {.Group} else {.Overview}
+            card(mut v,rows[i],viewer,is_admin,placement,match_context(rows[i],terms))
+        }
+        if route==.failures {retry_index(mut v,rows[i])}
+    }
+    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id,route==.safety || route==.failures)}
+}
+
+priv fn people_section(mut v:web.View<u32>,people:Vec<Person>,matches:u64) {
+    v.section { v =>
+        v.class("search-people")
+        v.h2 { v => v.text("People") }
+        if matches>0 {
+            v.el("a") { v =>
+                v.class("search-jump"); v.href("#content-matches"); v.text("Jump to content ")
+                v.span { v => v.text(if matches>20 {"20+"} else {"$matches"}) }
+                v.el("svg") { v => v.aria_hidden(); v.attr("viewBox","0 0 20 20"); v.svg_path("M10 3v14m-5-5 5 5 5-5") }
+            }
+        }
+        v.div { v =>
+            for person in people {
+                v.el("a") { v =>
+                    v.class("profile"); v.href("/profile/${person.author}")
+                    avatar(mut v,person.name,person.avatar)
+                    v.el("bdi") { v => v.title_attr(person.name); v.text(person.name) }
+                    v.el("svg") { v => v.aria_hidden(); v.attr("viewBox","0 0 20 20"); v.svg_path("m8 5 5 5-5 5") }
+                }
+            }
+        }
+    }
+}
+
+priv fn search_results(mut v:web.View<u32>,page:PageView,people:std.json.Cursor,count:u64) -> Vec<Clause> {
+    let text_search=false
+    let parts=QueryParts {filters:[],refinements:[]}
+    let terms:Vec<Clause> = std.json.decode(parse_with_parts(page.q,false,mut parts)) ?? []
+    for term in terms {
+        if term.field!="type" {text_search=true}
+    }
+    let results:People=people.decode() ?? People {identities:[],previews:[]}
+    let no_people=results.identities.is_empty()
+    if count==0 && no_people {
+        v.raw_html(web.SafeHtml.raw_trusted(search_empty(page.q,terms,parts.filters)))
     } else {
-        let rows: Vec<Post> = std.json.decode(args[4]) ?? []
-        let terms: Vec<Clause> = []
-        if route == "feed" {
-            html.push("<h1>Latest memes</h1>")
-            if rows.is_empty(){
-                let href=if viewer=="" {"/login?return=%2Fupload"} else {"/upload"}
-                let label=if viewer=="" {"Sign in to post"} else {"Upload a meme"}
-                html.push("<section class=\"empty\"><span class=\"board-mark\" aria-hidden=\"true\"><i></i><i></i><i></i><i></i></span><h2>No posts yet</h2><p>Share the first meme on the board.</p><a href=\"$href\">$label</a></section>")
-            }
-        }
-        if route == "meme" { html.push("<a href=\"/\" id=\"return\">Back to latest memes</a>") }
-        if route == "profile" {
-            if args.len()==7 {
-                let profiles: Vec<Profile> = std.json.decode(args[6]) ?? []
-                if profiles.is_empty() {
-                    html.push("<section class=\"account-panel\"><h1 tabindex=\"-1\">Profile unavailable</h1><p>We couldn’t find this profile.</p><a href=\"/\">Browse latest memes ${account_icon("arrow")}</a></section></main>")
-                    return html
-                }
-                html.push(r#"<a href="/" id="return">Back to latest memes</a>"#)
-                for profile in profiles {
-                    let layout=if profile.name.len()>28 {" profile-long"} else {""}
-                    html.push("<header class=\"profile account-profile$layout\">${avatar(profile.name,profile.avatar)}<div><h1 tabindex=\"-1\">${escape(profile.name)}</h1>")
-                    if profile.joined>0 {html.push("<time data-joined=\"${profile.joined}\"></time> ")}
-                    html.push("</div>")
-                    if viewer==profile.id {html.push("<a data-account-return=\"edit\" href=\"/settings\">${account_icon("edit")}Edit profile</a>")}
-                    html.push("</header>")
-                }
-            }
-            html.push("<h2>Posts <span id=\"post-count\"></span></h2>")
-        }
-        if route == "safety" { html.push(review_header(route,"Safety flags",if rows.is_empty() {""} else {"A flag suggests review, not a violation."})) }
-        if route == "failures" { html.push(review_header(route,"Indexing failures",if rows.is_empty() {""} else {"Retry indexing below each post to queue it again."})) }
-        if route == "alternates" { html.push("<h1>Other posts with this media</h1>") }
-        if route == "search" {
-            let text_search=false
-            let parts=QueryParts {filters:[],refinements:[]}
-            terms = std.json.decode(parse_with_parts(args[5],false,mut parts)) ?? []
+        v.raw_html(web.SafeHtml.raw_trusted(search_heading(page.q,terms,parts,text_search && no_people)))
+    }
+    if !no_people {
+        people_section(mut v,results.identities,if text_search {count} else {0})
+        if count==0 && results.previews.is_empty() && !parts.filters.is_empty() {
             for term in terms {
-                if term.field!="type" {text_search=true}
-            }
-            let results=People {identities:[],previews:[]}
-            if args.len()==7 {results=std.json.decode(args[6]) ?? People {identities:[],previews:[]}}
-            let people=results.identities
-            if rows.is_empty() && people.is_empty() {
-                html.push(search_empty(args[5],terms,parts.filters))
-            } else {
-                html.push(search_heading(args[5],terms,parts,text_search && people.is_empty()))
-            }
-            if !people.is_empty() {
-                html.push(r#"<section class="search-people"><h2>People</h2>"#)
-                if text_search && !rows.is_empty() {
-                    let count=if rows.len()>20 {"20+"} else {"${rows.len()}"}
-                    html.push("<a class=\"search-jump\" href=\"#content-matches\">Jump to content <span>$count</span>")
-                    html.push(r#"<svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14m-5-5 5 5 5-5"/></svg></a>"#)
+                if term.field!="type" {continue}
+                v.p { v =>
+                    v.class("no-previews"); v.text("No matching ${format_plural(term.value)}. ")
+                    v.a(with_query("/search","q",without_filters(page.q,parts.filters))) { v => v.text("Show all formats") }
                 }
-                html.push("<div>")
-                for person in people {
-                    html.push("<a class=\"profile\" href=\"/profile/${escape(person.author)}\">${avatar(person.name,person.avatar)}<bdi title=\"${escape(person.name)}\">${escape(person.name)}</bdi><svg aria-hidden=\"true\" viewBox=\"0 0 20 20\"><path d=\"m8 5 5 5-5 5\"/></svg></a>")
-                }
-                html.push("</div></section>")
-                if rows.is_empty() && results.previews.is_empty() && !parts.filters.is_empty() {
-                    for term in terms {
-                        if term.field!="type" {continue}
-                        let label=format_plural(term.value)
-                        let other=escape(without_filters(args[5],parts.filters))
-                        html.push("<p class=\"no-previews\">No matching $label. <a href=\"/search\" data-unfiltered=\"$other\">Show all formats</a></p>")
-                        break
-                    }
-                }
-            }
-            if !results.previews.is_empty() {
-                html.push(r#"<h2 class="search-group">From matching creators</h2>"#)
-                for post in results.previews { html.push(card(post,viewer,is_admin,.Group,plain_context(""))) }
-            }
-            if !text_search && !terms.is_empty() && !rows.is_empty() {
-                html.push("<h2 class=\"search-group\">Latest ${format_plural(terms[0].value)}</h2>")
-            }
-            if text_search && !rows.is_empty() {
-                let style=if people.is_empty() {" class=\"sr-only\""} else {" class=\"search-group\" id=\"content-matches\" tabindex=\"-1\""}
-                html.push("<h2$style>Content matches</h2>")
-            }
-        } else if route=="profile" && rows.is_empty() {
-            html.push(r#"<section class="empty"><span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><h2>No posts to show</h2><p>Posts you can see from this creator will appear here.</p><a href="/">Browse latest memes</a></section>"#)
-        } else if rows.is_empty() && (route=="safety" || route=="failures") {
-            let message=match route {"safety"=>"No safety flags.", _=>"No indexing failures."}
-            html.push(review_empty(message))
-        } else if route!="feed" && rows.len() == 0 { html.push("<p>Nothing to show.</p>") }
-        for i in 0..rows.len() {
-            if i == 20 {
-                html.push("<form>${button("next","Next page",escape(rows[19].id))}</form>")
                 break
             }
-            if route=="safety" && is_admin {
-                let reason=if rows[i].safety=="" {""} else {": <strong>${escape(rows[i].safety)}</strong>"}
-                let flag="<p class=\"review-flag\">${account_icon("safety")}<span>Flagged for review$reason</span></p>"
-                html.push(card(rows[i],viewer,true,.Overview,plain_context(flag)))
-            } else if route=="meme" && args.len()==7 {
-                html.push(card(rows[i],viewer,is_admin,.Detail,plain_context(args[6].clone())))
-            } else {
-                let placement:CardPlacement=if route=="meme" {.Detail} else if route=="search" {.Group} else {.Overview}
-                html.push(card(rows[i], viewer, is_admin, placement, match_context(rows[i],terms)))
-            }
-            if route == "failures" {
-                let title=card_title(rows[i])
-                let key=escape(rows[i].id)
-                html.push("<form class=\"review-retry\" data-account-action data-page-action><strong>Indexing failed · $title</strong>")
-                html.push("<button name=\"action\" value=\"reindex\" data-id=\"$key\" aria-label=\"Retry indexing: $title\" aria-describedby=\"retry-note-$key\" data-pending=\"Queuing…\">Retry indexing</button>")
-                html.push("<output id=\"retry-note-$key\" data-write-error data-checked=\"Still listed as failed. You can retry indexing.\" data-replaced=\"Previous post no longer listed. Now showing: $title\" hidden></output>")
-                html.push(r#"<a class="review-refresh" href="/admin?tab=failures"><span>Refresh queue</span><span>Refreshing…</span></a></form>"#)
-            }
         }
     }
-    html.push("</main>")
-    html
+    if !results.previews.is_empty() {
+        v.h2 { v => v.class("search-group"); v.text("From matching creators") }
+        for post in results.previews {card(mut v,post,page.viewer,page.admin==1,.Group,plain_context(""))}
+    }
+    if !text_search && !terms.is_empty() && count>0 {
+        v.h2 { v => v.class("search-group"); v.text("Latest ${format_plural(terms[0].value)}") }
+    }
+    if text_search && count>0 {
+        v.h2 { v =>
+            if no_people {v.class("sr-only")} else {v.class("search-group"); v.id("content-matches"); v.tabindex("-1")}
+            v.text("Content matches")
+        }
+    }
+    terms
 }
 
 @derive(std.Json)
 priv struct Comparison { priv id:str, priv previews:str, priv caption_match:u64 }
 
-priv fn comparison_queue(data:str,viewer:str) -> str {
-    let rows: Vec<Comparison> = std.json.decode(data) ?? []
+priv fn comparison_queue(mut v:web.View<u32>,data:std.json.Cursor,viewer:str,append:bool) {
+    let rows: Vec<Comparison> = data.decode() ?? []
     let note=if rows.is_empty() {""} else {"Compare captions and audio before taking action. Suggestions never change visibility or group posts automatically."}
-    let html=review_header("duplicates","Duplicate suggestions",note)
-    if rows.is_empty() {html.push(review_empty("No duplicate suggestions."))}
+    if !append {
+        review_header(mut v,"duplicates","Duplicate suggestions",note)
+        if rows.is_empty() {review_empty(mut v,"No duplicate suggestions.")}
+    }
     for i in 0..bounded(rows.len(),20) {
-        let pair: Vec<Post> = std.json.decode(rows[i].previews) ?? []
+        let pair:Vec<Post> = std.json.decode(rows[i].previews) ?? []
         if pair.len()!=2 {continue}
         let caption=if rows[i].caption_match==1 {"Indexed captions match"} else {"Caption comparison unavailable"}
-        html.push("<section class=\"comparison\"><p>$caption</p>")
-        for j in 0..2 {
-            let post=pair[j]
-            let label=if j==0 {"Source post"} else {"Possible match"}
-            let kind=match post.kind {"video"=>"Video","gif"=>"GIF",_=>"Image"}
-            // A post can recur in other pairs. Give each side a distinct
-            // reading position without changing the post ID used by actions.
-            let place="${j}_${pair[0].id.len()}_${escape(pair[0].id)}${escape(pair[1].id)}"
-            html.push("<div data-place=\"$place\"><h2>$label <span>· $kind</span></h2>")
-            html.push(card(post,viewer,true,.Group,plain_context("")))
-            html.push("</div>")
+        v.section { v =>
+            v.class("comparison")
+            v.p { v => v.text(caption) }
+            for j in 0..2 {
+                let post=pair[j]
+                let label=if j==0 {"Source post"} else {"Possible match"}
+                let kind=match post.kind {"video"=>"Video","gif"=>"GIF",_=>"Image"}
+                // A post can recur in other pairs. Give each side a distinct
+                // reading position without changing the post ID used by actions.
+                v.div { v =>
+                    v.data("place","${j}_${pair[0].id.len()}_${pair[0].id}${pair[1].id}")
+                    v.h2 { v => v.text("$label "); v.span { v => v.text("· $kind") } }
+                    card(mut v,post,viewer,true,.Group,plain_context(""))
+                }
+            }
         }
-        html.push("</section>")
     }
-    if rows.len()>20 {html.push("<form>${button("next","Next page",escape(rows[19].id))}</form>")}
-    html
+    if rows.len()>20 {next_page(mut v,"Next page",rows[19].id,true)}
 }
 
 @derive(std.Json)
@@ -582,48 +971,144 @@ priv struct Member { priv id: str, priv name: str, priv admin: u64 }
 @derive(std.Json)
 priv struct Template { priv id: str, priv name: str, priv author: str }
 
-priv fn report_form(action:str,label:str,id:str) -> str {
-    let fields=r#"<form>
-          <label>Reason<select name="reason"><option value="spam">Spam</option>
-          <option value="harassment">Harassment</option><option value="hate_speech">Hate speech</option>
-          <option value="illegal_content">Illegal content</option><option value="other">Other</option></select></label>
-          <label>Details (optional)<input name="details" placeholder="Add context"></label><small>Reports go to the board admins for review.</small><output role="alert" data-write-error hidden></output>"#
-    let shortcut=if action=="report" {" aria-keyshortcuts=\"r\""} else {""}
-    "<details data-report><summary$shortcut>$label</summary>$fields${button(action,"Submit report",id)}</form></details>"
+priv fn report_option(mut v:web.View<u32>,value:str,label:str) {
+    v.option { v => v.attr("value",value); v.text(label) }
 }
 
-priv fn creator(data: str, viewer: str, is_admin: bool, q:str) -> str {
-    let rows: Vec<Template> = std.json.decode(data) ?? []
-    let html = "<h1>Create meme</h1>"
-    html.push(composition_form())
-    if q=="" {html.push("<h2>Templates</h2>")}
-    else if rows.is_empty(){html.push(r#"<h2 tabindex="-1" data-visit-focus>Template search</h2>"#)}
-    else {
-        let count=if rows.len()>20 {"20+ templates"} else if rows.len()==1 {"1 template"} else {"${rows.len()} templates"}
-        html.push("<h2 tabindex=\"-1\" data-visit-focus>$count for “${escape(q)}”</h2>")
+priv fn report_form(mut v:web.View<u32>,action:str,label:str,id:str) {
+    v.details { v =>
+        v.bool_attr("data-report",true)
+        v.summary { v =>
+            if action=="report" {v.aria("keyshortcuts","r")}
+            v.text(label)
+        }
+        v.form { v =>
+            v.text("\n          ")
+            v.label { v =>
+                v.text("Reason")
+                v.select { v =>
+                    v.name_attr("reason")
+                    report_option(mut v,"spam","Spam")
+                    v.text("\n          ")
+                    report_option(mut v,"harassment","Harassment")
+                    report_option(mut v,"hate_speech","Hate speech")
+                    v.text("\n          ")
+                    report_option(mut v,"illegal_content","Illegal content")
+                    report_option(mut v,"other","Other")
+                }
+            }
+            v.text("\n          ")
+            v.label { v =>
+                v.text("Details (optional)")
+                v.input { v => v.name_attr("details"); v.placeholder("Add context") }
+            }
+            v.small { v => v.text("Reports go to the board admins for review.") }
+            v.el("output") { v => v.role("alert"); v.bool_attr("data-write-error",true); v.hidden(true) }
+            button(mut v,action,"Submit report",id)
+        }
+    }
+}
+
+priv fn template_card(mut v:web.View<u32>,row:Template,can_delete:bool) {
+    let menu="template-actions-${row.id}"
+    v.article { v =>
+        v.data("template",row.id)
+        v.a("/create?template=${row.id}") { v =>
+            v.span { v => v.text("Use") }
+            v.text(" ")
+            v.span { v => v.title_attr(row.name); v.text(row.name) }
+            card_image(mut v,"/base/${row.id}",row.name)
+        }
+        v.button { v =>
+            v.type_attr("button"); v.class("template-trigger"); v.popover_target(menu)
+            v.aria_label("Template actions: ${row.name}"); v.text("Template actions")
+        }
+        v.div { v =>
+            v.id(menu); v.class("template-menu"); v.popover()
+            v.header { v =>
+                v.strong { v => v.text(row.name) }
+                v.button { v =>
+                    v.type_attr("button"); v.popover_target(menu); v.attr("popovertargetaction","hide")
+                    v.bool_attr("autofocus",true); v.aria_label("Close template actions"); v.text("×")
+                }
+            }
+            report_form(mut v,"flag","Report template",row.id)
+            if can_delete {v.form { v => button(mut v,"discard","Delete template",row.id) }}
+        }
+    }
+}
+
+priv fn creator(mut v:web.View<u32>,data:std.json.Cursor,viewer:str,is_admin:bool,q:str) {
+    let rows:Vec<Template> = data.decode() ?? []
+    v.h1 { v => v.text("Create meme") }
+    composition_form(mut v)
+    v.h2 { v =>
+        if q=="" {v.text("Templates")}
+        else {
+            v.tabindex("-1"); v.bool_attr("data-visit-focus",true)
+            if rows.is_empty() {v.text("Template search")}
+            else {
+                let count=if rows.len()>20 {"20+ templates"} else if rows.len()==1 {"1 template"} else {"${rows.len()} templates"}
+                v.text("$count for “$q”")
+            }
+        }
     }
     if !rows.is_empty() || q!="" {
-        let clear=if q!="" && !rows.is_empty() {r#"<a href="/create">Clear</a>"#} else {""}
-        html.push("<form action=\"/create\"><input type=\"search\" name=\"q\" value=\"${escape(q)}\" placeholder=\"Search templates\" aria-label=\"Search templates\"><button aria-label=\"Search templates\">Search</button>$clear</form>")
+        v.form { v =>
+            v.attr("action","/create")
+            v.input { v =>
+                v.type_attr("search"); v.name_attr("q"); v.attr("value",q)
+                v.placeholder("Search templates"); v.aria_label("Search templates")
+            }
+            v.button { v => v.aria_label("Search templates"); v.text("Search") }
+            if q!="" && !rows.is_empty() {v.a("/create") { v => v.text("Clear") }}
+        }
     }
-    html.push("<div class=\"templates\">")
-    if rows.is_empty() {
-        if q=="" {html.push(r#"<div class="empty"><strong>No templates yet</strong><p>Share your base image as a template when you publish.</p></div>"#)}
-        else {html.push(r#"<div class="empty"><strong>No matching templates</strong><a href="/create">Clear search</a></div>"#)}
+    v.div { v =>
+        v.class("templates")
+        if rows.is_empty() {
+            v.div { v =>
+                v.class("empty")
+                if q=="" {
+                    v.strong { v => v.text("No templates yet") }
+                    v.p { v => v.text("Share your base image as a template when you publish.") }
+                } else {
+                    v.strong { v => v.text("No matching templates") }
+                    v.a("/create") { v => v.text("Clear search") }
+                }
+            }
+        }
+        for i in 0..bounded(rows.len(),20) {template_card(mut v,rows[i],rows[i].author==viewer || is_admin)}
     }
-    for i in 0..bounded(rows.len(),20) {
-        let row=rows[i]
-        let id = escape(row.id)
-        let name = escape(row.name)
-        html.push("<article data-template=\"$id\"><a href=\"/create?template=$id\"><span>Use</span> <span title=\"$name\">$name</span><img loading=\"lazy\" src=\"/base/$id\" alt=\"$name\"></a>")
-        let menu="template-actions-$id"
-        html.push("<button type=\"button\" class=\"template-trigger\" popovertarget=\"$menu\" aria-label=\"Template actions: $name\">Template actions</button>")
-        html.push("<div id=\"$menu\" class=\"template-menu\" popover><header><strong>$name</strong><button type=\"button\" popovertarget=\"$menu\" popovertargetaction=\"hide\" autofocus aria-label=\"Close template actions\">×</button></header>")
-        html.push(report_form("flag","Report template",id))
-        if row.author == viewer || is_admin { html.push("<form>${button("discard","Delete template",id)}</form>") }
-        html.push("</div></article>")
-    }
-    html.push("</div>")
-    if rows.len()>20 {html.push("<form>${button("next","More templates",escape(rows[19].id))}</form>")}
-    html
+    if rows.len()>20 {next_page(mut v,"More templates",rows[19].id,false)}
+}
+
+test "detail queries stay out of markup and corrections keep plain text" {
+    let rows=r#"[{"id":"a&b","created":10,"title":"<title>","author":"a","name":"A&B","kind":"video","visibility":"public","tags":"","description":"</textarea>&","transcript":"Fish & chips","ocr":"","ai_tags":"","indexed":1,"corrected":0,"revision":7,"provider":"","model":"","safety":"","reported":0,"alternates":0,"original":""}]"#
+    let html=render(["view","meme","a","0",rows,"","<img onerror=bad>"])
+    assert !html.contains("onerror")
+    assert html.contains(r#"<h1>&lt;title&gt;</h1>"#)
+    assert html.contains(r#"<video src="/media/post/a&amp;b?v=7" aria-label="&lt;/textarea&gt;&amp;""#)
+    assert html.contains(r#"<textarea name="description">&lt;/textarea&gt;&amp;</textarea>"#)
+    assert html.contains(r#"<textarea name="transcript">Fish &amp; chips</textarea>"#)
+    assert !html.contains("data-b=")
+}
+
+test "template report and delete submit independently" {
+    let v=web.View.new<u32>()
+    template_card(mut v,Template {id:"a&b",name:"<sample>",author:"a"},true)
+    let html=v.render_html(.Static)
+    assert html.contains(r#"<span>Use</span> <span title="&lt;sample&gt;">&lt;sample&gt;</span>"#)
+    assert html.contains(r#"<summary>Report template</summary><form>"#)
+    assert html.contains(r#"data-retry="Retry report">Submit report</button></form></details><form><button name="action" value="discard" data-id="a&amp;b">Delete template</button></form>"#)
+}
+
+test "page records distinguish initial headers from continuation entries" {
+    let profile=page_record(r#"{"page":{"route":"profile","viewer":"","admin":0,"q":""},"people":[{"id":"a","name":"Example","avatar":"","joined":0}],"rows":[]}"#)?
+    assert profile.contains("Example") && profile.contains("No posts to show")
+    let tail=page_record(r#"{"page":{"route":"profile","viewer":"","admin":0,"q":"","append":true},"rows":[]}"#)?
+    assert tail=="<main></main>"
+    let users=page_record(r#"{"page":{"route":"users","viewer":"a","admin":1,"q":"","append":true},"rows":[{"id":"b","name":"Sample","admin":0}]}"#)?
+    assert users.contains("Sample") && !users.contains("review-head")
+    assert page_record(r#"{"page":{"route":"meme","viewer":"","admin":0,"q":"","append":true},"rows":[]}"#)?==""
 }

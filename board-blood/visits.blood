@@ -1,0 +1,283 @@
+namespace board_blood
+
+// Keep focused queue links mounted throughout a slow read; a shared-media
+// opening instead overlays the existing screen until the new read completes.
+@derive(std.Json)
+priv struct VisitSnapshot {
+    priv queue:str="",
+    priv tabs:bool=false,
+    priv heading:bool=false,
+    priv focused:bool=false,
+    priv transition:ScreenTransition,
+    priv detail:bool=false,
+    priv back:bool=false,
+    priv reduced:bool=false,
+}
+
+// Select the live handles once. In particular, never look up the blocked
+// nodes again after mounting a shell: the new screen may already be live.
+@derive(std.Json)
+priv struct VisitBindings {
+    priv outgoing:str="main",
+    priv nav:str="nav",
+    priv layers:str=":popover-open",
+    priv tabs:str=".review-tabs:focus-within",
+    priv queue:str=r#"[aria-busy="true"]"#,
+    priv heading:str="[data-loading-queue]",
+}
+
+@derive(Copy,std.Json)
+priv enum VisitNode {heading, nav, outgoing}
+
+@derive(std.Json)
+priv enum VisitCommand {
+    Depart {selector:str, animations:Vec<CardMotion>},
+    Controls {changes:Vec<blood_web.Control<VisitNode>>},
+    Inert {value:bool},
+    Busy {value:Option<str>},
+    Overlay {html:str},
+    Dismiss,
+    RemoveBlocked,
+    Queue {heading:str, html:str},
+    Replace {html:str},
+    Back {selector:str},
+    Scroll {top:u64},
+}
+
+@derive(std.Json)
+priv struct VisitPlan {
+    priv delay:u64=160,
+    priv blocked:Option<str> = .None,
+    priv begin:Vec<VisitCommand> = [],
+    priv slow:Vec<VisitCommand> = [],
+    priv release:Vec<VisitCommand> = [],
+}
+
+priv fn visit_back(cancellable:bool) -> str {
+    if cancellable {r#"<button type="button" class="cancel-visit">Back</button>"#} else {""}
+}
+
+priv fn visit_status(mut v:web.View<u32>,detail:bool,cancellable:bool) {
+    if cancellable {
+        v.button { v =>
+            v.type_attr("button")
+            v.class("cancel-visit")
+            v.text("Back")
+        }
+    }
+    v.p { v =>
+        v.role("status")
+        v.text(if detail {"Loading meme…"} else {"Loading…"})
+    }
+}
+
+priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
+    let v=web.View.new<u32>()
+    if overlay {
+        v.div { v =>
+            v.class("opening")
+            visit_status(mut v,detail,cancellable)
+        }
+    } else {
+        v.main_el { v =>
+            v.aria("busy","true")
+            visit_status(mut v,detail,cancellable)
+            v.div { v => v.class("placeholder"); v.aria_hidden() }
+        }
+    }
+    v.render_html(.Static)
+}
+
+priv fn pending_visit(s:VisitSnapshot) -> VisitPlan {
+    let shared=s.transition.shared.is_some()
+    let plan=VisitPlan {}
+    if !shared && !s.reduced {
+        let frames=CardFrames {translate:["0 0","${pixels(-s.transition.direction*12.0)} 0"],opacity:["1","0.7"]}
+        let options=MotionOptions {duration:135,fill:"forwards",easing:"ease-out"}
+        plan.begin.push(.Depart {selector:detail_article,animations:[CardMotion {index:0,frames,options}]})
+    }
+    let label=if s.queue!="" {"Loading ${s.queue}…"} else {"Loading…"}
+    if s.tabs {
+        plan.blocked=.Some(":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])")
+        if s.heading {
+            plan.begin.push(.Controls {changes:[blood_web.Control {target:.heading,text:.Some(label.clone())}]})
+        }
+    } else if s.focused {
+        // Move focus before blocking its old owner.
+        plan.begin.push(.Controls {changes:[blood_web.Control {target:.nav,tabIndex:.Some(-1),focus:.Some(true)}]})
+    }
+    plan.begin.push(.Inert {value:true})
+    plan.begin.push(.Busy {value:.Some("true")})
+
+    if shared {
+        plan.slow.push(.Overlay {html:visit_shell(s.detail,true,s.back)})
+        plan.release.push(.Dismiss)
+    } else if s.tabs {
+        let heading=if s.heading {""} else {"<h1 data-loading-queue>${escape(label)}</h1>"}
+        plan.slow.push(.RemoveBlocked)
+        plan.slow.push(.Controls {changes:[blood_web.Control {target:.outgoing,ariaBusy:.Some(true)}]})
+        plan.slow.push(.Queue {heading,html:visit_back(s.back)})
+    } else {
+        plan.slow.push(.Replace {html:visit_shell(s.detail,false,s.back)})
+    }
+    if s.back {plan.slow.push(.Back {selector:".cancel-visit"})}
+    if !shared {plan.slow.push(.Scroll {top:0})}
+    plan.release.push(.Inert {value:false})
+    plan.release.push(.Busy {value:.None})
+    plan
+}
+
+priv fn visit_plan(raw:str) -> str {
+    let snapshot:VisitSnapshot=std.json.decode(raw) ?? return "null"
+    std.json.encode(pending_visit(snapshot))
+}
+
+// A comparison can contain the same post twice. Resolve the opener's
+// exact card before falling back to targets in the mounted document.
+@derive(std.Json)
+priv struct VisitFocus {
+    priv selector:str,
+    priv card:bool=false,
+    priv block:str="",
+    priv native:str="",
+}
+
+priv fn focus_order(return_link:bool) -> Vec<VisitFocus> {
+    let order:Vec<VisitFocus> = [VisitFocus {card:true,selector:":is(h2,h3) a"}]
+    if return_link {order.push(VisitFocus {selector:"[data-opener]",block:"nearest"})}
+    for selector in ["[data-visit-focus]","main h1","main h2","main"] {
+        order.push(VisitFocus {selector:selector.clone(),native:"a,button,input"})
+    }
+    order
+}
+
+test "focus prefers the precise card, revealing a return link only when declared" {
+    let order=focus_order(true)
+    assert order[0].card && order[0].native==""
+    assert order[1].selector=="[data-opener]" && order[1].block=="nearest"
+    let fallback=focus_order(false)
+    assert fallback[1].selector=="[data-visit-focus]" && fallback[1].native.contains("input")
+}
+
+test "pending queue headings escape visible text and preserve focused tabs across visits" {
+    let s=VisitSnapshot {transition:ScreenTransition {direction:0.0},queue:"<queue>",tabs:true,back:true,focused:true}
+    let pending=pending_visit(s)
+    let .Queue {heading,html}=pending.slow[2] else {assert false; return}
+    assert heading.contains("Loading &lt;queue&gt;…") && (pending.blocked ?? "").contains(".review-tabs")
+    assert html.contains("cancel-visit") && !html.contains("placeholder")
+    assert pending.begin[1] is .Inert {value:true}
+    assert pending.slow[0] is .RemoveBlocked
+    assert pending.slow[3] is .Back {..} && pending.slow[4] is .Scroll {..}
+    s.heading=true
+    s.back=false
+    let repeated=pending_visit(s)
+    let .Queue {heading:next,html:back}=repeated.slow[2] else {assert false; return}
+    let .Controls {changes}=repeated.begin[1] else {assert false; return}
+    assert next=="" && back=="" && changes[0].text==.Some("Loading <queue>…")
+    assert repeated.slow[3] is .Scroll {..}
+}
+
+test "shared openings keep the outgoing layout and reduced motion skips departure" {
+    let shared=SharedMedia {source:"post",top:20.0}
+    let s=VisitSnapshot {transition:ScreenTransition {direction:1.0,shared:.Some(shared)},detail:true,focused:true}
+    let overlay=pending_visit(s)
+    let .Overlay {html}=overlay.slow[0] else {assert false; return}
+    let .Controls {changes}=overlay.begin[0] else {assert false; return}
+    assert changes[0].focus==.Some(true) && changes[0].tabIndex==.Some(-1)
+    assert overlay.begin[1] is .Inert {value:true}
+    assert overlay.slow.len()==1 && overlay.release[0] is .Dismiss
+    assert overlay.release[1] is .Inert {value:false}
+    assert html.contains("Loading meme…") && !html.contains("placeholder") && !html.contains("cancel-visit")
+    s.transition.shared=.None
+    let shell=pending_visit(s)
+    let .Replace {html:replacement}=shell.slow[0] else {assert false; return}
+    assert shell.slow[1] is .Scroll {..} && replacement.contains("placeholder")
+    let .Depart {animations,..}=shell.begin[0] else {assert false; return}
+    assert animations[0].frames.translate[1]=="-12.0px 0"
+    s.reduced=true
+    assert pending_visit(s).begin[0] is .Controls {..}
+}
+
+// A missing page says nothing about the identity behind retained drafts.
+// A sign-in challenge, in contrast, must detach those editors immediately.
+@derive(std.Json)
+priv struct RecoveryPage {
+    priv html:str,
+    priv focus:str="",
+    priv title:str="",
+    priv login:str="",
+    priv browse:bool=true,
+    priv prevent_scroll:bool=false,
+}
+
+priv fn unavailable_page() -> str {
+    let v=web.View.new<u32>()
+    v.main_el { v =>
+        v.class("unavailable")
+        v.text("\n        ")
+        v.section { v =>
+            v.class("empty")
+            v.text("\n          ")
+            v.span { v =>
+                v.class("board-mark")
+                v.aria_hidden()
+                for i in 0..4 {v.el("i") { _ => () }}
+            }
+            v.text("\n          ")
+            v.h1 { v => v.tabindex("-1"); v.text("Page unavailable.") }
+            v.text("\n          ")
+            v.p { v => v.text("This page may have moved or you may not have access.") }
+            v.text("\n          ")
+            v.a("/") { v => v.text("Browse latest memes") }
+            v.text("\n        ")
+        }
+        v.text("\n      ")
+    }
+    v.render_html(.Static)
+}
+
+priv enum PageFailure {
+    Missing
+    Challenge {route:str, target:str}
+    InvalidSearch {query:str, reason:str}
+}
+
+// Recovery is part of the read result. Render it under the reconciled
+// identity, never an identity supplied by a later host callback.
+priv fn recover_page(mut next:PageCommand,failure:PageFailure) {
+    next.state.loaded=false
+    next.state.pages=1
+    let page=match failure {
+        .Missing=>{
+            RecoveryPage {browse:false,focus:"h1",prevent_scroll:true,title:"The Board",html:unavailable_page()}
+        },
+        .Challenge {route,target}=>{
+            next.state.account=""
+            next.state.role=0
+            next.reset=true
+            RecoveryPage {login:login_destination(target),html:render(["view","signin","","0","[]",route.clone()])}
+        },
+        .InvalidSearch {query,reason}=>{
+            let html=render(["view","invalid",next.state.account.clone(),"${next.state.role}","[]",query.clone(),reason.clone()])
+            RecoveryPage {focus:"input[type=search]",html}
+        },
+    }
+    next.action=.Some(.Recover {page})
+}
+
+test "a missing page keeps editors but never displays previous viewer details" {
+    let state=initial_application()
+    state.account="prior-viewer"
+    state.role=1
+    let next=PageCommand {state}
+    recover_page(mut next,.Missing)
+    let .Some(.Recover {page:missing})=next.action.clone() else {assert false;return}
+    assert !missing.browse && !next.reset && !missing.html.contains("prior-viewer")
+    recover_page(mut next,.InvalidSearch {query:"bad",reason:"<error>"})
+    let .Some(.Recover {page:search})=next.action.clone() else {assert false;return}
+    assert search.browse && search.html.contains("&lt;error&gt;")
+    recover_page(mut next,.Challenge {route:"upload",target:"/upload"})
+    let .Some(.Recover {page:signin})=next.action.clone() else {assert false;return}
+    assert next.reset && signin.login=="/upload" && !signin.html.contains("prior-viewer")
+    assert next.state.role==0 && next.state.account==""
+}

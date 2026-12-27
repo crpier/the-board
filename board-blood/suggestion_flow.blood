@@ -1,0 +1,229 @@
+namespace board_blood
+
+// Offsets are DOM units. Selecting an astral filter by UTF-8 byte length
+// would extend the selection into the next clause.
+@derive(Copy,std.Json)
+priv struct SearchState {
+    priv cursor:Option<u64> = .None,
+    priv correct:bool=false,
+}
+
+@derive(Copy,std.Json)
+priv enum SuggestionEvent { focus, input, selectionchange, submit, blur, click }
+
+@derive(std.Json)
+priv struct SuggestionEditor {
+    priv event:SuggestionEvent=.input,
+    priv start:u64,
+    priv end:u64,
+    priv units:u64,
+    priv state:SearchState=SearchState {},
+    priv composing:bool,
+    priv focused:bool,
+    priv valid:bool,
+    priv message:str="",
+    priv unchanged:bool,
+    priv prefix:u64=0,
+    priv filter:u64=0,
+    priv detail:i64=0,
+}
+
+@derive(Copy,std.Json)
+priv enum SearchNode { app, input, list, done, form, note, menu }
+
+@derive(Copy,std.Json)
+priv enum SearchHandler { edit, keydown, clip, edges, retain, pointer }
+
+@derive(std.Json)
+priv struct SearchBindings {
+    priv events:Vec<blood_web.Subscription<SearchNode,SearchHandler>>,
+    priv retain:str,
+    priv state:SearchState,
+    priv initial:Vec<SearchCommand>,
+    priv dismiss:SuggestionPlan=.Dismiss,
+    // CSS heights round to pixels, while scroll offsets can be fractional.
+    priv scrollTolerance:u64=1,
+}
+
+priv fn search_bindings(error:str) -> SearchBindings {
+    let events:Vec<blood_web.Subscription<SearchNode,SearchHandler>> = [
+        blood_web.Subscription {target:.input,event:.focus,action:.edit},
+        blood_web.Subscription {target:.input,event:.input,action:.edit},
+        blood_web.Subscription {target:.input,event:.selectionchange,action:.edit},
+        blood_web.Subscription {target:.input,event:.blur,action:.edit},
+        blood_web.Subscription {target:.input,event:.keydown,action:.keydown},
+        blood_web.Subscription {target:.input,event:.scroll,action:.clip,passive:true},
+        blood_web.Subscription {target:.form,event:.submit,action:.edit},
+        blood_web.Subscription {target:.done,event:.click,action:.edit},
+        blood_web.Subscription {target:.list,event:.scroll,action:.edges,passive:true},
+        blood_web.Subscription {target:.app,event:.mousedown,action:.retain},
+        blood_web.Subscription {target:.list,event:.pointermove,action:.pointer},
+    ]
+    let initial:Vec<SearchCommand> = []
+    if error!="" {initial.push(search_validity(error,false))}
+    SearchBindings {
+        events, initial, state:SearchState {correct:error!=""},
+        // Keep the mobile editor open on both correction and completion taps.
+        retain:r#"#suggestions [role="option"], [data-search-error] .search-formats a"#,
+    }
+}
+
+// A cold dismissal must never download the island. Start and dismiss both
+// retire the last read and clear the live region before any new feedback.
+@derive(std.Json)
+priv enum SearchCommand {
+    Dismiss
+    Start {plan:SuggestionPlan}
+    Controls {changes:Vec<blood_web.Control<SearchNode>>}
+    Select {start:u64,end:u64}
+}
+
+@derive(std.Json)
+priv struct SuggestionEdit {
+    priv state:SearchState,
+    priv prevent:bool=false,
+    priv commands:Vec<SearchCommand> = [],
+}
+
+priv fn search_validity(message:str,announce:bool) -> SearchCommand {
+    let changes:Vec<blood_web.Control<SearchNode>> = [
+        blood_web.Control {target:.input,customValidity:.Some(message.clone()),ariaInvalid:.Some(message!="")},
+    ]
+    if announce {changes.push(blood_web.Control {target:.note,text:.Some(message.clone())})}
+    .Controls {changes}
+}
+
+priv fn suggestion_edit(s:SuggestionEditor,before:str,after:str) -> SuggestionEdit {
+    let edit=SuggestionEdit {state:s.state}
+    match s.event {
+        .click => {
+            let changes:Vec<blood_web.Control<SearchNode>> = [
+                blood_web.Control {target:.done,blur:.Some(true)},
+            ]
+            if s.detail==0 {
+                changes.push(blood_web.Control {target:.menu,focus:.Some(true),preventScroll:.Some(false)})
+            }
+            edit.commands.push(.Controls {changes})
+            return edit
+        },
+        .focus => {
+            edit.state.cursor=.Some(s.start)
+            if !s.valid {
+                edit.commands.push(.Controls {changes:[blood_web.Control {target:.note,text:.Some(s.message.clone())}]})
+            }
+            if s.unchanged && s.filter>0 && s.prefix<=s.units && s.filter<=s.units-s.prefix {
+                edit.commands.push(.Select {start:s.prefix,end:s.prefix+s.filter})
+                edit.state.cursor=.Some(s.prefix)
+            } else if s.state.correct {
+                edit.commands.push(.Select {start:0,end:s.units})
+            }
+            edit.state.correct=false
+            if s.units!=0 {return edit}
+        },
+        .selectionchange => match caret_action(s) {
+            .Ignore => return edit,
+            .Forget => {edit.state.cursor=.None;return edit},
+            .Dismiss => {edit.state.cursor=.None;edit.commands.push(.Dismiss);return edit},
+            .Refresh => (),
+        },
+        .submit => {
+            edit.commands.push(.Dismiss)
+            match submission("$before$after") {
+                .Empty => edit.prevent=true,
+                .Submit => (),
+                .Invalid(message) => {edit.prevent=true;edit.commands.push(search_validity(message,true))},
+            }
+            return edit
+        },
+        .blur => {edit.commands.push(.Dismiss);return edit},
+        .input => (),
+    }
+    edit.state.cursor=.Some(s.start)
+    let plan=if s.composing || s.start!=s.end {SuggestionPlan.Dismiss} else {completion_plan(before,after,.None)}
+    if plan is .Dismiss {edit.commands.push(.Dismiss)} else {edit.commands.push(.Start {plan})}
+    edit.commands.push(search_validity("",true))
+    edit
+}
+
+priv fn suggestion_flow(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let editor:SuggestionEditor=std.json.decode(args[1]) ?? return "invalid"
+    std.json.encode(suggestion_edit(editor,args[2],args[3]))
+}
+
+// The visual viewport may shrink or pan when the soft keyboard appears.
+// Read scroll metrics only after applying the new height to the list.
+@derive(Copy,std.Json)
+priv struct SearchViewport { priv offsetTop:f64, priv height:f64, priv bottom:f64 }
+
+priv fn search_space(raw:str) -> str {
+    let v:SearchViewport=std.json.decode(raw) ?? return "100vh"
+    pixels(v.offsetTop+v.height-v.bottom)
+}
+
+test "soft keyboard offsets include the panned viewport and preserve fractional pixels" {
+    assert search_space(r#"{"offsetTop":20.25,"height":320,"bottom":70}"#)=="270.25px"
+}
+
+test "filter selection preserves correction until a collapsed edit" {
+    let s=SuggestionEditor {start:0,end:0,units:8,composing:false,focused:true,valid:false,unchanged:true,prefix:6,filter:2}
+    s.event=.focus
+    let focus=suggestion_edit(s,"title:🌲","")
+    assert focus.commands[0] is .Controls {..} && focus.commands[1] is .Select {start:6,end:8}
+    s.start=6
+    s.end=8
+    s.event=.selectionchange
+    s.state=focus.state
+    let selection=suggestion_edit(s,"title:","🌲")
+    assert selection.commands.is_empty() && selection.state.cursor.is_none()
+    s.state=selection.state
+    s.end=6
+    assert suggestion_edit(s,"typ","").commands[0] is .Start {plan:.Rows {..}}
+    s.event=.input
+    s.composing=true
+    assert suggestion_edit(s,"typ","").commands[0] is .Dismiss
+}
+
+test "search submission closes the list before accepting or rejecting the query" {
+    let s=SuggestionEditor {event:.submit,start:0,end:0,units:1,composing:false,focused:true,valid:true,unchanged:false}
+    let blank=suggestion_edit(s," ","")
+    assert blank.commands[0] is .Dismiss && blank.prevent && blank.commands.len()==1
+    let valid=suggestion_edit(s,"type:im","age")
+    assert valid.commands[0] is .Dismiss && !valid.prevent
+    let rejected=suggestion_edit(s,"type:","invalid")
+    assert rejected.prevent && rejected.commands[0] is .Dismiss
+    let .Controls {changes}=rejected.commands[1] else {assert false;return}
+    assert changes[0].ariaInvalid is .Some(true) && changes[1].text==changes[0].customValidity
+}
+
+test "correction selects once and only keyboard dismissal returns to the menu" {
+    let s=SuggestionEditor {event:.focus,start:0,end:0,units:10,composing:false,focused:true,valid:false,unchanged:true}
+    s.state=search_bindings("Check your search").state
+    let first=suggestion_edit(s,"","type:other")
+    assert first.commands[1] is .Select {start:0,end:10}
+    s.state=first.state
+    assert suggestion_edit(s,"","type:other").commands.len()==1
+    s.event=.click
+    let .Controls {changes}=suggestion_edit(s,"","").commands[0] else {assert false;return}
+    assert changes[0].blur is .Some(true) && changes[1].target is .menu && changes[1].focus is .Some(true)
+    s.detail=1
+    let .Controls {changes:touch}=suggestion_edit(s,"","").commands[0] else {assert false;return}
+    assert touch.len()==1 && touch[0].blur is .Some(true)
+}
+
+test "editor snapshots distinguish a stable zero caret from a fresh or remote lookup" {
+    let state=r#"{"event":"focus","start":0,"end":0,"units":0,"composing":false,"focused":true,"valid":true,"unchanged":true}"#
+    let plan:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",state,"",""]))?
+    assert plan.state.cursor is .Some(0) && plan.commands[0] is .Start {plan:.Rows {..}}
+    let .Controls {changes}=plan.commands[1] else {assert false;return}
+    assert changes[0].ariaInvalid is .Some(false) && changes[1].text is .Some("")
+    let selection=r#"{"event":"selectionchange","state":{"cursor":0},"start":0,"end":0,"units":0,"composing":false,"focused":true,"valid":true,"unchanged":true}"#
+    let stable:SuggestionEdit=std.json.decode(suggestion_flow(["suggestion-flow",selection.clone(),"",""]))?
+    assert stable.commands.is_empty()
+    let s:SuggestionEditor=std.json.decode(selection)?
+    s.start=6
+    s.end=6
+    assert suggestion_edit(s,"tag:sa"," type:gif").commands[0] is .Start {plan:.Remote {..}}
+    s.focused=false
+    assert suggestion_edit(s,"tag:sa"," type:gif").commands.is_empty()
+}

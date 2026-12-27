@@ -1,0 +1,122 @@
+namespace board_blood
+
+// A drag exposes its types, not its contents. Even after drop, a guest or
+// a busy queue must never ask the host to enumerate the attached files.
+@derive(Copy,std.Json)
+priv enum DropEvent { dragover, drop }
+
+@derive(std.Json)
+priv struct DropSite {
+    priv event:DropEvent,
+    priv route:str,
+    priv path:str,
+    priv signed:bool,
+    priv busy:bool,
+    priv dialog:bool,
+    priv mounted:bool,
+    priv handoff:bool,
+}
+
+@derive(Copy,std.Json)
+priv enum DropTarget {
+    blocked
+    transfer
+    login
+    phone
+    queue
+    page
+}
+
+priv fn drop_route(route:str) -> bool {
+    match route {
+        "feed" | "meme" | "search" | "upload" => true,
+        _ => false,
+    }
+}
+
+priv fn drop_target(site:DropSite) -> DropTarget {
+    if site.dialog || !drop_route(site.route) {return .blocked}
+    let upload = site.route == "upload"
+    if site.busy || (upload && site.signed && !site.mounted) {return .transfer}
+    if !site.signed {return .login}
+    if !upload {return .page}
+    if site.handoff {.phone} else {.queue}
+}
+
+@derive(std.Json)
+priv struct DropFiles {
+    priv destination:str,
+    priv remember:bool,
+    priv empty:str = "Open the folder and drop the files themselves.",
+}
+
+@derive(std.Json)
+priv struct DropPlan {
+    priv effect:str = "none",
+    priv prompt:str = "",
+    priv message:str = "",
+    priv files:Option<DropFiles> = .None,
+}
+
+priv fn drop_login(site:DropSite) -> str {
+    let target = if site.route == "upload" {login_destination(site.path)} else {"/upload"}
+    let v = web.View.new<u32>()
+    v.a(with_query("/login","return",target)) { v => v.text("Sign in to upload") }
+    v.text(" and choose or drop your files again.")
+    v.render_html(.Static)
+}
+
+priv fn drop_plan(site:DropSite) -> DropPlan {
+    let target = drop_target(site)
+    let prompt = match target {
+        .blocked => return DropPlan {},
+        .transfer => "Finish the current transfer before adding files.",
+        .phone => "Open manual upload to add more files.",
+        .login => "Sign in to upload, then choose or drop your files again.",
+        .queue | .page => "Drop files to review before publishing",
+    }
+    if site.event is .dragover {
+        let effect = match target {
+            .queue | .page | .login => "copy",
+            _ => "none",
+        }
+        return DropPlan {prompt,effect}
+    }
+    match target {
+        .queue | .page => {
+            let files = DropFiles {
+                destination:if target is .queue {""} else {"/upload"},
+                remember:site.route == "feed" || site.route == "search",
+            }
+            DropPlan {files:.Some(files)}
+        },
+        .login => DropPlan {message:drop_login(site)},
+        _ => DropPlan {message:escape(prompt)},
+    }
+}
+
+priv fn drop_policy(raw:str) -> str {
+    let site:DropSite = std.json.decode(raw) ?? return "invalid"
+    std.json.encode(drop_plan(site))
+}
+
+test "drop requires a mounted manual queue before appending" {
+    let site = DropSite {event:.drop,route:"upload",path:"/upload",signed:true,
+        busy:false,dialog:false,mounted:false,handoff:false}
+    assert drop_target(site) is .transfer && drop_plan(site).files.is_none()
+    site.mounted = true
+    assert drop_target(site) is .queue && drop_plan(site).files.is_some()
+    site.handoff = true
+    assert drop_target(site) is .phone && drop_plan(site).files.is_none()
+    site.route = "feed"
+    let .Some(open) = drop_plan(site).files else {assert false;return}
+    assert open.remember && open.destination == "/upload"
+    site.signed = false
+    let guest = drop_plan(site)
+    assert guest.message.contains("Sign in") && guest.files.is_none()
+    site.event = .dragover
+    let hover = drop_plan(site)
+    assert hover.effect == "copy" && hover.files.is_none()
+    site.dialog = true
+    assert drop_plan(site).effect == "none"
+}

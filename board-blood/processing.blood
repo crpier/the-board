@@ -11,17 +11,58 @@ priv struct ProcessorRequest {
     priv timeout: u64,
 }
 
+@derive(std.Json)
+priv struct ServiceRequest {
+    priv method:str,
+    priv headers:Map<str,str>,
+    priv body:Option<str> = .None,
+}
+
+// Shared service binding shape. A zero limit leaves the response stream
+// with the caller (binary output or headers only), never an unbounded read.
+@derive(std.Json)
+priv struct ServiceCall {
+    priv endpoint:str,
+    priv request:ServiceRequest,
+    priv timeout:u64,
+    priv limit:u64=0,
+}
+
+@derive(Copy)
+priv enum Processor { optimize, fingerprint, frames }
+
+priv fn processor_operation(name:str) -> Option<Processor> {
+    match name {
+        "optimize"=>.Some(.optimize),
+        "fingerprint"=>.Some(.fingerprint),
+        "gif-frames"=>.Some(.frames),
+        _=>.None,
+    }
+}
+
+priv fn processor(operation:Processor,mime:str) -> ServiceCall {
+    let name=match operation {
+        .optimize=>"optimize", .fingerprint=>"fingerprint", .frames=>"gif-frames",
+    }
+    let limit:u64=match operation {
+        .optimize=>0, .fingerprint=>1024, .frames=>1200100,
+    }
+    let headers:Map<str,str> = Map.new()
+    if mime!="" {headers.insert("Content-Type",mime.clone())}
+    ServiceCall {
+        endpoint:"https://processor.invalid/$name",
+        request:ServiceRequest {method:"POST",headers},limit,timeout:165000,
+    }
+}
+
 priv fn processor_request(args:Vec<str>) -> str {
     if args.len()!=3 {return "invalid"}
-    let limit:u64=match args[1] {
-        "optimize"=>0,
-        "fingerprint"=>1024,
-        "gif-frames"=>1200100,
-        _=>return "invalid",
-    }
-    let headers: Vec<Vec<str>> = []
-    headers.push(["Content-Type",args[2].clone()])
-    std.json.encode(ProcessorRequest {endpoint:"https://processor.invalid/${args[1]}",method:"POST",headers,limit,timeout:165000})
+    let .Some(operation)=processor_operation(args[1]) else {return "invalid"}
+    let call=processor(operation,args[2])
+    std.json.encode(ProcessorRequest {
+        endpoint:call.endpoint,method:call.request.method,headers:[["Content-Type",args[2].clone()]],
+        limit:call.limit,timeout:call.timeout,
+    })
 }
 
 @derive(std.Json)
@@ -54,16 +95,48 @@ test "processor requests accept only known operations and bounded JPEG sample ar
 // Keep object streams on the host. A delivery object starts out retired
 // and can only be attached after checking the stored length and signature.
 @derive(std.Json)
-priv struct DeliveryPlan {
-    priv key: str,
-    priv mime: str,
-    priv size: u64,
-    priv prefix: u64,
-    priv steps: Vec<str>,
+priv struct DeliveryMetadata { priv contentType:str }
+@derive(Copy,std.Json)
+priv struct DeliveryRange { priv offset:u64=0, priv length:u64=12 }
+
+@derive(std.Json)
+priv struct DeliveryKey { priv key:str }
+@derive(std.Json)
+priv struct StoreOptions { priv httpMetadata:DeliveryMetadata }
+@derive(Copy,std.Json)
+priv struct ProbeOptions { priv range:DeliveryRange }
+
+// A fresh key is retired before streaming the body. The second stage only
+// produces a write for the original lease once the stored bytes check out.
+@derive(std.Json)
+priv struct DeliveryReceipt {
+    priv job:JobLease, priv key:str, priv mime:str, priv size:u64,
+    priv fingerprint:Option<str>,
+}
+
+@derive(std.Json)
+priv enum DeliveryStep {
+    run { statement:blood_web.D1Template, values:DeliveryKey },
+    store { key:str, options:StoreOptions },
+    verify { state:DeliveryReceipt, options:ProbeOptions },
+}
+
+@derive(std.Json)
+priv struct DeliveryFields {
+    priv id:str, priv revision:u64, priv lease:str, priv key:str,
+    priv mime:str, priv fingerprint:Option<str>,
+}
+
+@derive(std.Json)
+priv struct DeliveryWrite {
+    priv statement:blood_web.D1Template,
+    priv values:DeliveryFields,
+    priv sample:Option<SampleRead>,
 }
 
 priv fn delivery_plan(args:Vec<str>) -> str {
-    if args.len()!=6 || args[1]!="true" || args[5]=="" || !valid_submission(args[5]) {return "invalid"}
+    if args.len()!=7 || args[1]!="true" || args[5]=="" || !valid_submission(args[5]) {return "invalid"}
+    let job:JobLease=std.json.decode(args[2]) ?? return "invalid"
     let mime=std.text.ascii_lower_str(args[3].split(";")[0].trim())
     let kind=match mime {
         "image/png" | "image/jpeg" | "image/webp"=>"image",
@@ -72,30 +145,61 @@ priv fn delivery_plan(args:Vec<str>) -> str {
         _=>return "invalid",
     }
     let size=std.num.parse_u64(args[4]) ?? return "invalid"
-    if kind!=args[2] || size<12 || file_error(mime,args[4])!="ok" {return "invalid"}
-    let steps: Vec<str> = []
-    for step in ["retire","store","verify","optimized"] {steps.push(step.clone())}
-    std.json.encode(DeliveryPlan {key:"memes/${args[5]}",mime,size,prefix:12,steps})
+    if kind!=job.kind || size<12 || file_error(mime,args[4])!="ok" {return "invalid"}
+    let key="memes/${args[5]}"
+    let options=StoreOptions {httpMetadata:DeliveryMetadata {contentType:mime.clone()}}
+    let state=DeliveryReceipt {job,key:key.clone(),mime,size,fingerprint:valid_sample(args[6],kind)}
+    let steps:Vec<DeliveryStep> = [
+        .run {statement:job_statement("retire"),values:DeliveryKey {key:key.clone()}},
+        .store {key,options},
+        .verify {state,options:ProbeOptions {range:DeliveryRange {}}},
+    ]
+    std.json.encode(steps)
 }
 
 priv fn delivery_check(args:Vec<str>) -> str {
-    if args.len()!=7 || args[3]!=args[4] || classify(args[2],args[5])!=args[1] {return "reject"}
-    if normalize_sample(args[6],args[1])!="invalid" {return "inline"}
-    // Missing or malformed optional metadata must not fail the conversion.
-    if args[1]=="image" {"omit"} else {"decode"}
+    if args.len()!=4 {return "invalid"}
+    let state:DeliveryReceipt=std.json.decode(args[1]) ?? return "invalid"
+    if args[2]!="${state.size}" || classify(state.mime,args[3])!=state.job.kind {return "invalid"}
+    // Only motion gets a second decode when optional metadata is missing.
+    let sample:Option<SampleRead> = if state.fingerprint.is_none() && state.job.kind!="image" {
+        .Some(sample_read(state.key,state.job.kind,.Some(state.mime.clone())))
+    } else {.None}
+    let values=DeliveryFields {
+        id:state.job.id,revision:state.job.revision,lease:state.job.lease,key:state.key,
+        mime:state.mime,fingerprint:state.fingerprint,
+    }
+    std.json.encode(DeliveryWrite {statement:job_statement("optimized"),values,sample})
 }
 
 test "delivery validates kind before storage and stored bytes before attachment" {
-    let request: Vec<str> = std.json.decode(r#"["delivery","true","video","Video/MP4; extra=test","123","sample"]"#)?
-    let plan:DeliveryPlan=std.json.decode(delivery_plan(request))?
-    assert plan.key=="memes/sample" && plan.mime=="video/mp4" && plan.prefix==12
-    request[2]="image"
+    let job=JobLease {id:"post",revision:2,kind:"video",lease:"claimed"}
+    let request:Vec<str> = ["delivery","true",std.json.encode(job),"Video/MP4; extra=test","123","sample","broken"]
+    let steps:Vec<DeliveryStep> = std.json.decode(delivery_plan(request))?
+    let .run {values,..}=steps[0] else {assert false;return}
+    let .store {key,..}=steps[1] else {assert false;return}
+    let .verify {state,options}=steps[2] else {assert false;return}
+    assert values.key==key && key==state.key && state.mime=="video/mp4"
+    assert options.range.offset==0 && options.range.length==12
+    let stored:Vec<str> = ["check",std.json.encode(state),"123","000000186674797069736f6d"]
+    let write:DeliveryWrite=std.json.decode(delivery_check(stored))?
+    assert write.sample.is_some() && write.values.lease=="claimed" && write.values.revision==2
+    stored[2]="122"
+    assert delivery_check(stored)=="invalid"
+    stored[2]="123"
+    stored[3]="89504e470d0a1a0a0000000d"
+    assert delivery_check(stored)=="invalid"
+    job.kind="image"
+    request[2]=std.json.encode(job)
     assert delivery_plan(request)=="invalid"
-    let stored: Vec<str> = std.json.decode(r#"["check","video","video/mp4","123","123","000000186674797069736f6d","broken"]"#)?
-    assert delivery_check(stored)=="decode"
-    stored[4]="122"
-    assert delivery_check(stored)=="reject"
-    stored[4]="123"
-    stored[5]="89504e470d0a1a0a0000000d"
-    assert delivery_check(stored)=="reject"
+    request[3]="image/png"
+    let still:Vec<DeliveryStep> = std.json.decode(delivery_plan(request))?
+    let .verify {state:image,..}=still[2] else {assert false;return}
+    stored[1]=std.json.encode(image)
+    let ready:DeliveryWrite=std.json.decode(delivery_check(stored))?
+    assert ready.sample.is_none() && ready.values.fingerprint.is_none()
+    request[6]=r#"{"algorithm":"phash-dct63-v1","durationMs":null,"hashes":[null]}"#
+    let inline:Vec<DeliveryStep> = std.json.decode(delivery_plan(request))?
+    let .verify {state:sampled,..}=inline[2] else {assert false;return}
+    assert (sampled.fingerprint ?? "")==request[6]
 }

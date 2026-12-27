@@ -1,0 +1,132 @@
+namespace board_blood
+
+// Only presentation keys survive a mount. The host associates a Return
+// command with the actual NavigationHistoryEntry, not its mutable URL.
+@derive(std.Json)
+priv enum AccountCommand {
+    Heading {selector:str}
+    Tab {key:str}
+    Return {key:str}
+    Confirm {index:i64, selector:str, result:ReviewResult}
+    Align {index:i64}
+    Land {index:i64, selector:str, returned:bool, fallback:Vec<str>}
+    Appended {selector:str, fallback:Vec<str>}
+    Focus {control:AccountControl}
+    Reveal {selector:str}
+}
+
+@derive(std.Json)
+priv struct AccountFocus {
+    priv initial:bool=true,
+    priv follow:Option<str> = .None,
+}
+
+@derive(std.Json)
+priv enum AccountEvent {
+    Click {tab:str, keyboard:bool, busy:bool, origin:str, report:str, top:f64, bottom:f64, height:f64}
+    Focus {busy:bool, tab:str}
+    Mount {ready:bool, settings:bool, busy:bool, idle:bool}
+}
+
+@derive(std.Json)
+priv struct AccountChange {
+    priv state:AccountFocus,
+    priv prevent:bool=false,
+    priv remember:Option<AccountCommand> = .None,
+    priv commands:Vec<AccountCommand> = [],
+}
+
+priv fn account_change(move state:AccountFocus,event:AccountEvent) -> AccountChange {
+    let next=AccountChange {state:move state}
+    match event {
+        .Click {tab,keyboard,busy,origin,report,top,bottom,height} => {
+            if busy {
+                next.prevent=true
+                return next
+            }
+            // Return to a visible report link, not an action which may no
+            // longer apply after switching queues and navigating back.
+            let key=if tab!="" && report!="" && top>=0.0 && bottom<=height {report.clone()} else {origin.clone()}
+            if key!="" {next.remember=.Some(.Return {key})}
+            next.state.follow=if keyboard && tab!="" {.Some(tab.clone())} else {.None}
+        },
+        .Focus {busy,tab} => {
+            if busy && next.state.follow.is_some() {
+                next.state.follow=if tab=="" {.None} else {.Some(tab.clone())}
+            }
+        },
+        .Mount {ready,settings,busy,idle} => {
+            if next.state.initial && settings && !busy && idle {
+                next.commands.push(.Heading {selector:".account-panel h1"})
+            }
+            if ready {
+                next.state.initial=false
+                if next.state.follow is .Some(key) {
+                    next.commands.push(.Tab {key:key.clone()})
+                    next.state.follow=.None
+                }
+            }
+        },
+    }
+    next
+}
+
+// Align after exposing the live status, before scrolling the focus target
+// into view. The host keeps the original pixel offset and the fresh nodes.
+priv fn refreshed(position:i64,count:i64,found:i64) -> Vec<AccountCommand> {
+    let same=found>=0 && found<count
+    let row=review_destination(.Write,if same {found} else {position},count)
+    let commands:Vec<AccountCommand> = []
+    if row.index>=0 {
+        let result:ReviewResult=if same {.same} else {.replaced}
+        commands.push(.Confirm {index:row.index,selector:"output[data-same]",result})
+        commands.push(.Align {index:row.index})
+    }
+    commands.push(.Land {index:row.index,selector:row.target,returned:true,fallback:[".review-empty"]})
+    commands
+}
+
+priv fn account_flow(args:Vec<str>) -> str {
+    match args[1] {
+        "bindings" => std.json.encode(account_bindings(args.len()==3 && args[2]=="true")),
+        "write" if args.len()==3 => {
+            let start:AccountWrite=std.json.decode(args[2]) ?? return "invalid"
+            std.json.encode(account_lease(start))
+        },
+        "restore" if args.len()==3 => {
+            let snapshot:AccountRestore=std.json.decode(args[2]) ?? return "invalid"
+            std.json.encode(account_restore(snapshot))
+        },
+        "refresh" if args.len()==5 => std.json.encode(refreshed(std.num.parse_i64(args[2]) ?? -1,
+            std.num.parse_i64(args[3]) ?? 0,std.num.parse_i64(args[4]) ?? -1)),
+        "change" if args.len()==4 => {
+            let state:AccountFocus=std.json.decode(args[2]) ?? return "invalid"
+            let event:AccountEvent=std.json.decode(args[3]) ?? return "invalid"
+            std.json.encode(account_change(move state,event))
+        },
+        _ => "invalid",
+    }
+}
+
+test "queue tabs follow keyboard changes through loading and consume the destination once" {
+    let click=account_change(AccountFocus {},.Click {tab:"reports",keyboard:true,busy:false,
+        origin:"",report:"report-1",top:20.0,bottom:400.0,height:500.0})
+    assert click.remember is .Some(.Return {key:"report-1"})
+    let focus=account_change(click.state.clone(),.Focus {busy:true,tab:"failures"})
+    let loading=account_change(focus.state.clone(),.Mount {ready:false,settings:false,busy:true,idle:true})
+    assert loading.commands.is_empty() && loading.state.initial
+    let ready=AccountEvent.Mount {ready:true,settings:false,busy:false,idle:true}
+    let landed=account_change(loading.state.clone(),ready)
+    assert landed.commands[0] is .Tab {key:"failures"} && !landed.state.initial
+    assert account_change(landed.state.clone(),ready).commands.is_empty()
+}
+
+test "account host snapshots skip hidden reports and do not steal settings focus" {
+    let click=account_flow(["account-flow","change","{}",
+        r#"{"Click":{"tab":"reports","keyboard":false,"busy":false,"origin":"","report":"report-1","top":-0.5,"bottom":90,"height":100}}"#])
+    let result:AccountChange=std.json.decode(click)?
+    assert result.remember.is_none() && result.state.follow.is_none()
+    let mount=AccountEvent.Mount {ready:true,settings:true,busy:false,idle:true}
+    let first=account_change(result.state.clone(),mount)
+    assert first.commands[0] is .Heading {..} && account_change(first.state.clone(),mount).commands.is_empty()
+}

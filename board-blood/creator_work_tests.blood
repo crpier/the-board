@@ -1,0 +1,87 @@
+namespace board_blood
+
+test "studio imports validate bytes, recheck template identity after approval and reject stale bitmaps" {
+    let input=StudioInput {action:"base",mime:"image/png",size:100,path:"/base/one"}
+    let first=begin_studio(StudioSession {},input)
+    let .Some(source)=first.source else {assert false;return}
+    let .Show {studio}=first.commands[0] else {assert false;return}
+    let s=studio.session
+    assert first.effect is .Some(.identify) && studio.locked && !studio.pick
+    let mismatch=plan_work(s,source,.Identified {mime:"image/jpeg"},input.path)
+    assert mismatch.commands[1] is .Focus {target:.base} && mismatch.commands[2] is .Notice {error:true,..}
+    assert plan_work(s,source,.Identified {mime:"image/png"},input.path).effect is .Some(.decode)
+    let too_large=plan_work(s,source,.Decoded {width:16000001,height:1},input.path)
+    let .Notice {text,..}=too_large.commands[2] else {assert false;return}
+    assert text==creator_size_error
+    let decoded=StudioResult.Decoded {width:300,height:200}
+    let ready=plan_work(s,source,decoded,input.path)
+    assert ready.commands[0] is .Clear {launch:.None} && ready.commands[2] is .Replace {local:false,..}
+    s.screen=.Editor
+    let replace=plan_work(s,source,decoded,input.path)
+    assert replace.effect is .Some(.confirm) && replace.warning.contains("300×200") && replace.commands.is_empty()
+    let ok=StudioResult.Approved {width:300,height:200}
+    let stale=plan_work(s,source,ok,"/base/two")
+    assert stale.commands.len()==2 && stale.commands[1] is .Focus {target:.base}
+    assert plan_work(s,source,ok,input.path).commands[2] is .Replace {local:false,..}
+    s.ticket+=1
+    assert plan_work(s,source,ok,input.path).commands.is_empty()
+}
+
+test "studio clipboard preserves activation and exports settle only once on their own visit" {
+    let editor=StudioSession {ticket:3,screen:.Editor}
+    let copy:StudioPlan=std.json.decode(creator_work(["creator-work",std.json.encode(editor),r#"{"action":"copy"}"#]))?
+    assert copy.effect is .Some(.copy) && copy.delay==0
+    let .Some(source)=copy.source else {assert false;return}
+    let .Show {studio}=copy.commands[0] else {assert false;return}
+    let s=studio.session
+    assert s.ticket==4 && s.work is .Some(.copy)
+    assert begin_studio(s,StudioInput {action:"details"}).source.is_none()
+    let failed=plan_work(s,source,.Failed {message:"denied"},"")
+    let .Notice {text,error}=failed.commands[2] else {assert false;return}
+    assert error && text.contains("Download PNG")
+    let done=plan_work(s,source,.Encoded,"")
+    assert done.commands[2] is .Focus {target:.copy}
+    let .Show {studio:finished}=done.commands[0] else {assert false;return}
+    assert plan_work(finished.session,source,.Encoded,"").commands.is_empty()
+    let left:Studio=std.json.decode(studio_event(["studio","leave",std.json.encode(s)]))?
+    assert !left.locked && left.base && plan_work(left.session,source,.Encoded,"").commands.is_empty()
+}
+
+test "studio local paste, insertion and editor tools use distinct command sequences" {
+    let paste=StudioInput {action:"paste",mime:"image/png",size:100}
+    let first=begin_studio(StudioSession {},paste)
+    let .Some(source)=first.source else {assert false;return}
+    let .Show {studio}=first.commands[0] else {assert false;return}
+    let decoded=StudioResult.Decoded {width:500,height:300}
+    let ready=plan_work(studio.session,source,decoded,"")
+    assert ready.commands[0] is .Clear {launch:.Some(.Clear)} && ready.commands[2] is .Replace {local:true,..}
+    let .Show {studio:editor}=ready.commands[1] else {assert false;return}
+    assert editor.base && editor.pick && !editor.locked
+    let pair=begin_studio(editor.session,StudioInput {action:"pair"})
+    assert pair.commands[0] is .Edit {edit:.pair} && pair.effect.is_none()
+    let layer=begin_studio(editor.session,paste)
+    let .Show {studio:working}=layer.commands[0] else {assert false;return}
+    let .Some(insert)=layer.source else {assert false;return}
+    let next=plan_work(working.session,insert,decoded,"")
+    assert next.commands[0] is .Insert {width:500,height:300} && next.commands[2] is .Focus {target:.selection}
+}
+
+test "studio review freezes editing and discard is scoped to the visit" {
+    let first=begin_studio(StudioSession {screen:.Editor},StudioInput {action:"details"})
+    assert first.effect is .Some(.encode) && first.delay>0
+    let .Some(source)=first.source else {assert false;return}
+    let .Show {studio}=first.commands[0] else {assert false;return}
+    let ready=plan_work(studio.session,source,.Encoded,"")
+    let .Show {studio:review}=ready.commands[0] else {assert false;return}
+    let s=review.session
+    assert s.screen is .Review && ready.commands[2] is .Preview {..} && ready.commands[3] is .Focus {target:.title}
+    assert begin_studio(s,StudioInput {action:"back",frozen:true}).commands.is_empty()
+    assert begin_studio(s,StudioInput {action:"back"}).commands[1] is .Resume {..}
+    let prompt=begin_studio(s,StudioInput {action:"discard",frozen:true})
+    assert prompt.dialog=="discard-local" && prompt.warning==""
+    let .Some(discard)=prompt.source else {assert false;return}
+    assert plan_work(s,discard,.Cancelled,"").commands.is_empty()
+    assert plan_work(s,discard,.Confirmed,"").commands[1] is .Clear {launch:.Some(.Clear)}
+    s.ticket+=1
+    assert plan_work(s,discard,.Confirmed,"").commands.is_empty()
+}

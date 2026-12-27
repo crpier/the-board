@@ -1,32 +1,15 @@
 namespace board_blood
 
+@derive(Copy,std.Json)
+priv enum ReviewNode { panel, details, base, publish, skip, discard, title, tags, visibility, contribute, templateName, back, templateLabel, message }
+
 // A URL may request one base. Publication, replacement or discard
 // consumes that request; adding a layer does not change the base.
 priv fn template_intent(args:Vec<str>) -> str {
     if args.len()!=5 {return "keep"}
-    if args[1]=="accepted" {
-        return if args[4]=="1" && args[3]=="/base/${args[2]}" {"clear"} else {"keep"}
-    }
-    if args[3]=="true" {return "keep"}
-    if args[1]=="clear" {return if args[4]=="0" {"keep"} else {"clear"}}
-    if args[4]!="1" || args[1]!="load" {return "keep"}
-    let id=args[2]
-    if id=="" || !valid_submission(id) {return "keep"}
-    "/base/$id"
-}
-
-test "ambiguous or frozen template requests leave the composition alone" {
-    let args: Vec<str> = std.json.decode(r#"["template-intent","load","base","false","1"]"#)?
-    assert template_intent(args)=="/base/base"
-    assert template_intent(["template-intent","accepted","base","/base/base","1"])=="clear"
-    assert template_intent(["template-intent","accepted","new","/base/base","1"])=="keep"
-    args[3]="true"
-    assert template_intent(args)=="keep"
-    args[3]="false"
-    args[4]="2"
-    assert template_intent(args)=="keep"
-    args[1]="clear"
-    assert template_intent(args)=="clear"
+    if args[1]!="load" {return "keep"}
+    let path=template_path(args[2],std.num.parse_u64(args[4]) ?? 0,args[3]=="true")
+    if path=="" {"keep"} else {path}
 }
 
 @derive(std.Json)
@@ -38,24 +21,55 @@ priv struct CreatorRequest {
     priv size: u64,
     priv local: bool,
     priv contribute: bool,
-    priv name: str,
+    priv templateName: str,
 }
 
-@derive(std.Json)
-priv struct CreatorSubmission { priv meme: MemeFields, priv template: str }
+@derive(Copy,std.Json)
+priv enum PublicationForm { receipt, publish, template }
 
-priv fn creator_request(raw:str) -> str {
-    let request:CreatorRequest=std.json.decode(raw) ?? return "Incomplete publication."
+@derive(Copy,std.Json)
+priv enum PublicationFile { snapshot, original }
+
+@derive(std.Json)
+priv struct CreatorForm {
+    priv operation: PublicationForm,
+    priv fields: Vec<Vec<str>>,
+    priv file: Option<PublicationFile> = .None,
+    priv filename: str,
+}
+
+priv fn invalid_review(message:str) -> Pending {
+    Pending {state:Publication {requested:false},mode:.editable,status:escape(message)}
+}
+
+priv fn creator_request(raw:str) -> Pending {
+    let request:CreatorRequest=std.json.decode(raw) ?? return invalid_review("Incomplete publication.")
     let error=file_error("image/png","${request.size}")
-    if error!="ok" {return error}
+    if error!="ok" {return invalid_review(error)}
     let meme=MemeFields {title:request.title,tags:request.tags,visibility:request.visibility,submission:request.submission}
     let validation=prepare_meme(mut meme)
-    if validation!="ok" {return validation}
-    let template=if request.local && request.contribute {request.name.trim()} else {""}
+    if validation!="ok" {return invalid_review(validation)}
+    let template=if request.local && request.contribute {request.templateName.trim()} else {""}
     if request.local && request.contribute && (template=="" || template.len()>120) {
-        return "Enter a template name up to 120 bytes."
+        return invalid_review("Enter a template name up to 120 bytes.")
     }
-    std.json.encode(CreatorSubmission {meme,template})
+    // Freeze both uploads and the lookup token under one submission ID.
+    // Only the browser holds the actual files; retries reuse the same forms.
+    let forms:Vec<CreatorForm> = []
+    forms.push(CreatorForm {operation:.receipt,fields:[["submission",meme.submission.clone()]],filename:""})
+    forms.push(CreatorForm {operation:.publish,file:.Some(.snapshot),filename:"meme.png",fields:[
+        ["title",meme.title],["tags",meme.tags],["visibility",meme.visibility],
+        ["submission",meme.submission.clone()],["creator","1"],
+    ]})
+    let requested=template!=""
+    if requested {
+        forms.push(CreatorForm {operation:.template,file:.Some(.original),filename:"base",fields:[
+            ["name",template],["submission",meme.submission],["creator","1"],
+        ]})
+    }
+    let plan=publication_plan(Publication {requested})
+    plan.forms=move forms
+    plan
 }
 
 priv fn creator_image(args:Vec<str>) -> str {
@@ -66,149 +80,284 @@ priv fn creator_image(args:Vec<str>) -> str {
     if args.len()!=4 {return "Invalid image."}
     let width=std.num.parse_u64(args[2]) ?? 0
     let height=std.num.parse_u64(args[3]) ?? 0
-    if width>16000000 || height>16000000 || width==0 || height==0 || width*height>16000000 {
-        return "Use an image up to 16 megapixels."
-    }
+    if !valid_creator_size(width,height) {return creator_size_error}
     std.json.encode(Composition {width,height,layers:[],selected:0})
 }
 
 test "a library base cannot be republished as a template" {
-    let raw=r#"{"title":"  New ","tags":"red,red","visibility":"hidden","submission":"test","size":128,"local":false,"contribute":true,"name":"Base"}"#
-    let result:CreatorSubmission=std.json.decode(creator_request(raw))?
-    assert result.template=="" && result.meme.title=="New" && result.meme.tags=="red"
-    let local:CreatorSubmission=std.json.decode(creator_request(raw.replace("false","true")))?
-    assert local.template=="Base" && local.meme.visibility=="hidden"
+    let raw=r#"{"title":"  New ","tags":"red,red","visibility":"hidden","submission":"test","size":128,"local":false,"contribute":true,"templateName":"Base"}"#
+    let result=creator_request(raw)
+    assert result.forms.len()==2 && !result.state.requested
+    assert result.forms[1].fields[0][1]=="New" && result.forms[1].fields[1][1]=="red"
+    let local=creator_request(raw.replace("false","true"))
+    assert local.forms.len()==3 && local.state.requested
+    assert local.forms[2].fields[0][1]=="Base" && local.forms[1].fields[2][1]=="hidden"
+    assert local.forms[2].fields[1][1]==local.forms[0].fields[0][1]
 }
 
-// Each submission has two independent receipts. Never resend an accepted
-// component, even if its sibling failed or the response was interrupted.
-@derive(std.Json)
-priv struct CreatorStep {
-    priv action: str,
-    priv upload: bool,
-    priv lookup: bool,
-    priv timeout: u64,
-}
-@derive(std.Json)
-priv struct CreatorTransfer {
-    priv operation: str,
-    priv label: str,
-    priv steps: Vec<CreatorStep>,
-}
+// Each submission has two independent receipts. Only the current operation
+// and phase cross the host boundary; the original forms stay in the browser.
+@derive(Copy,std.Json)
+priv enum PublicationPhase { Upload, Confirm, Lookup, Settled }
 
-priv fn creator_steps(operation:str,retry:bool) -> CreatorTransfer {
-    let resume=if operation=="publish" {"resume-meme"} else {"resume-template"}
-    let label=if operation=="publish" {"Meme"} else {"Template"}
-    let steps: Vec<CreatorStep> = []
-    if retry {steps.push(CreatorStep {action:resume.clone(),upload:false,lookup:true,timeout:30000})}
-    steps.push(CreatorStep {action:operation.clone(),upload:true,lookup:false,timeout:300000})
-    steps.push(CreatorStep {action:resume,upload:false,lookup:false,timeout:30000})
-    CreatorTransfer {operation:operation.clone(),label,steps}
-}
+@derive(Copy,std.Json)
+priv enum PublicationTarget { Meme, Template }
 
-test "creator retries check the matching receipt before transmitting bytes" {
-    let first=creator_steps("publish",false).steps
-    assert first.len()==2 && first[0].upload && first[0].action=="publish"
-    assert !first[1].lookup && !first[1].upload && first[1].action=="resume-meme"
-    let retry=creator_steps("template",true).steps
-    assert retry.len()==3 && retry[0].lookup && retry[0].action=="resume-template"
-    assert retry[1].upload && retry[1].timeout==300000 && retry[1].action=="template"
-    assert !retry[2].lookup && !retry[2].upload && retry[2].timeout==30000
-    assert retry[2].action=="resume-template"
-}
+@derive(Copy,std.Json)
+priv enum ReviewMode { editable, pending, skippable, accepted }
 
 @derive(std.Json)
 priv struct Publication {
-    priv post: bool,
     priv requested: bool,
-    priv saved: bool,
-    priv attempted: bool,
-    priv failure: str,
+    priv post: Option<AcceptedUpload> = .None,
+    priv saved: bool = false,
+    priv attempted: bool = false,
+    priv errors: str = "",
+    priv target: PublicationTarget = .Meme,
+    priv phase: PublicationPhase = .Upload,
 }
+
+@derive(Copy,std.Json)
+priv enum PublicationEffect { transfer }
+
 @derive(std.Json)
 priv struct Pending {
-    priv mode: str,
-    priv transfers: Vec<CreatorTransfer>,
-    priv skip: bool,
-    priv discard: bool,
-    priv label: str,
-    priv unlock: bool,
-    priv message: str,
     priv state: Publication,
+    priv effect: Option<PublicationEffect> = .None,
+    priv mode: ReviewMode = .pending,
+    priv forms: Vec<CreatorForm> = [],
+    priv action: str = "",
+    priv form: PublicationForm = .receipt,
+    priv launch:Option<LaunchEvent> = .None,
+    priv reveal:u64=0,
+    priv timeout: u64 = 0,
+    priv controls: Vec<blood_web.Control<ReviewNode>> = [],
+    priv status: str = "",
+}
+
+priv fn publication_action(p:Publication) -> str {
+    match p.target {
+        .Meme => if p.phase is .Upload {"publish"} else {"resume-meme"},
+        .Template => if p.phase is .Upload {"template"} else {"resume-template"},
+    }
+}
+
+priv fn publication_plan(move p:Publication) -> Pending {
+    let upload=p.phase is .Upload
+    let lookup=p.phase is .Lookup
+    let action=publication_action(p)
+    let message=if lookup {"Checking whether your upload was saved…"}
+        else if p.target is .Meme {"Sending the finished image…"} else {"Saving your template…"}
+    let form:PublicationForm=if !upload {.receipt} else if p.target is .Meme {.publish} else {.template}
+    let label=if lookup {"Checking…"} else {"Publishing…"}
+    Pending {effect:.Some(.transfer),form,action,timeout:if upload {300000} else {30000},state:p,controls:[
+        blood_web.Control {target:.publish,text:.Some(label)},
+        blood_web.Control {target:.message,text:.Some(message)},
+    ]}
+}
+
+// Only a definitive rejection can reopen editing. Otherwise freeze every
+// field used by the retained forms while keeping receipt actions available.
+priv fn review_controls(label:str,skip:bool,discard:bool) -> Vec<blood_web.Control<ReviewNode>> {
+    let changes:Vec<blood_web.Control<ReviewNode>> = [
+        blood_web.Control {target:.publish,text:.Some(label.clone())},
+        blood_web.Control {target:.skip,hidden:.Some(!skip)},
+        blood_web.Control {target:.discard,hidden:.Some(!discard)},
+    ]
+    let fields:Vec<ReviewNode> = [.title,.tags,.visibility,.contribute,.templateName,.back]
+    for target in fields {
+        changes.push(blood_web.Control {target,disabled:.Some(discard)})
+    }
+    changes
+}
+
+priv fn publication_failure(p:Publication,code:str,detail:str) -> str {
+    let meme=p.target is .Meme
+    if code=="TimeoutError" {return "Confirmation timed out. Retry to check the receipt."}
+    if code.starts_with("5") || code=="TypeError" {
+        return if meme {"Post unconfirmed. We’ll check on retry."} else {"Template unconfirmed. We’ll check on retry."}
+    }
+    if meme {"Meme: $detail"} else {"Template: $detail"}
+}
+
+priv fn settle_publication(move p:Publication) -> Pending {
+    p.attempted=true
+    p.phase=.Settled
+    let post=p.post.is_some()
+    if post && (!p.requested || p.saved) {return Pending {mode:.accepted,launch:.Some(.Published),state:p}}
+    // Retry clears this attempt's errors, never its confirmed receipts.
+    let status=escape(p.errors)
+    p.errors=""
+    if post {status.push("<strong>Meme accepted.</strong>")}
+    else if p.saved {status.push("<strong>Template saved.</strong>")}
+    let label=if post {"Retry template"} else if p.saved {"Retry meme"} else {"Publish meme"}
+    Pending {mode:if post {.skippable} else {.pending},controls:review_controls(label,post,true),status,reveal:12,state:p}
+}
+
+// A retained submission never samples editable fields again. Derive skip
+// from the actual receipts, not from a button or a browser-provided mode.
+priv fn submit_review(s:StudioSession,action:str,prior:str,draft:str) -> Option<Pending> {
+    if !(s.screen is .Review) || s.work.is_some() {return .None}
+    if prior=="" {
+        if action!="publish" {return .None}
+        return .Some(creator_request(draft))
+    }
+    let p:Publication=std.json.decode(prior) ?? return .None
+    if !p.attempted || !(p.phase is .Settled) || p.post.is_some() && (!p.requested || p.saved) {return .None}
+    if action=="skip" && p.post.is_some() {return .Some(Pending {mode:.accepted,state:p})}
+    if action!="publish" {return .None}
+    p.target=if p.post.is_some() {.Template} else {.Meme}
+    p.phase=.Lookup
+    .Some(publication_plan(move p))
+}
+
+priv fn creator_submit(args:Vec<str>) -> str {
+    if args.len()!=5 {return "null"}
+    let s:StudioSession=std.json.decode(args[2]) ?? return "null"
+    let .Some(plan)=submit_review(s,args[1],args[3],args[4]) else {return "null"}
+    if plan.effect.is_some() {
+        plan.controls.push(blood_web.Control {target:.details,disabled:.Some(true)})
+        plan.controls.push(blood_web.Control {target:.message,focus:.Some(true)})
+    }
+    std.json.encode(plan)
 }
 
 priv fn publication_event(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let state:Publication=if args[1]=="start" {
-        Publication {post:false,requested:args[3]=="true",saved:false,attempted:false,failure:""}
-    } else {std.json.decode(args[2]) ?? return "invalid"}
-    state.failure=""
-    match args[1] {
-        "start"=>(),
-        "publish"=>{state.post=true},
-        "template"=>{if !state.requested {return "invalid"};state.saved=true},
-        "failed"=>{state.failure=args[3].clone()},
-        "settled"=>{state.attempted=true},
-        _=>return "invalid",
-    }
-    publication(std.json.encode(state))
-}
-
-priv fn publication(json:str) -> str {
-    let p:Publication=std.json.decode(json) ?? return "invalid"
-    // A later rejection cannot rule out acceptance of an earlier request.
-    let unlock= !p.attempted && !p.post && !p.saved && p.failure=="publish:uncommitted"
-    let template=p.requested && !p.saved && !unlock
-    let label=if unlock {"Retry publish"} else if p.post && template {"Retry template"} else if p.saved && !p.post {"Retry meme"} else {"Publish meme"}
-    let transfers: Vec<CreatorTransfer> = []
-    if !unlock && !p.post {transfers.push(creator_steps("publish",p.attempted))}
-    if template {transfers.push(creator_steps("template",p.attempted))}
-    let message=if unlock {"Image upload failed. Your composition is still editable."}
-        else if p.failure.ends_with(":TimeoutError") {"Confirmation timed out. Retry to check the receipt."}
-        else if p.failure.contains(":5") || p.failure.ends_with(":TypeError") {
-            if p.failure.starts_with("publish:") {"Post unconfirmed. We’ll check on retry."}
-            else {"Template unconfirmed. We’ll check on retry."}
+    if args.len()!=5 {return "invalid"}
+    let p:Publication=std.json.decode(args[2]) ?? return "invalid"
+    if p.phase is .Settled {return "invalid"}
+    let detail=""
+    if args[1]=="ok" {
+        let lookup=p.phase is .Lookup
+        let reply=upload_reply(["upload-reply",publication_action(p),"$lookup",args[3].clone()])
+        if reply=="continue" {
+            p.phase=if lookup {.Upload} else {.Confirm}
+            return std.json.encode(publication_plan(move p))
         }
-        else if p.failure!="" {""}
-        else if p.post {"Meme accepted."} else if p.saved {"Template saved."} else {""}
-    let discard=p.attempted && !transfers.is_empty() && !unlock
-    let mode=if unlock {"editable"} else if p.post && template {"skippable"} else {"pending"}
-    std.json.encode(Pending {mode,transfers,skip:p.post && template,discard,label,unlock,message,state:p})
+        if reply.starts_with("{") {
+            if p.target is .Meme {p.post=.Some(std.json.decode(reply) ?? return "invalid")}
+            else {p.saved=true}
+        } else {detail=publication_failure(p,"",reply)}
+    } else if args[1]=="error" {
+        // A later rejection cannot rule out acceptance of an earlier request.
+        if !p.attempted && p.target is .Meme && args[3]=="uncommitted" {
+            return std.json.encode(Pending {mode:.editable,controls:review_controls("Retry publish",false,false),
+                reveal:12,status:"Image upload failed. Your composition is still editable.",state:p})
+        }
+        detail=publication_failure(p,args[3],args[4])
+    } else {return "invalid"}
+    if detail!="" {
+        if p.errors!="" {p.errors.push("\n")}
+        p.errors.push(detail)
+    }
+    // An uncertain meme does not prevent an independent template attempt.
+    if p.target is .Meme && p.requested && !p.saved {
+        p.target=.Template
+        p.phase=if p.attempted {.Lookup} else {.Upload}
+        return std.json.encode(publication_plan(move p))
+    }
+    std.json.encode(settle_publication(move p))
 }
 
-test "discard is available after an uncertain submission until all receipts arrive" {
-    let p=Publication {post:false,requested:true,saved:false,attempted:false,failure:""}
-    let initial:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !initial.discard
-    p.attempted=true
-    p.saved=true
-    let partial:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert partial.discard && !partial.skip
-    p.post=true
-    let accepted:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !accepted.discard
+priv fn publication_result(plan:Pending,move event:str,move value:str,move detail:str) -> Pending fails { std.json.Bad } {
+    if event=="retry" {
+        return std.json.decode(creator_submit(["creator-submit","publish",std.json.encode(StudioSession {screen:.Review}),std.json.encode(plan.state),""]))?
+    }
+    std.json.decode(publication_event(["publication",event,std.json.encode(plan.state),value,detail]))?
 }
 
-test "creator retries only the missing receipt" {
-    let pending:Pending=std.json.decode(publication(r#"{"post":true,"requested":true,"saved":false,"attempted":true,"failure":""}"#))?
-    assert pending.message=="Meme accepted."
-    assert pending.skip && pending.transfers.len()==1 && pending.transfers[0].operation=="template"
-    let other:Pending=std.json.decode(publication(r#"{"post":false,"requested":true,"saved":true,"attempted":true,"failure":""}"#))?
-    assert other.message=="Template saved."
-    assert !other.skip && other.transfers.len()==1 && other.transfers[0].operation=="publish"
-    let p=Publication {post:false,requested:true,saved:false,attempted:false,failure:"template:uncommitted"}
-    let template_error:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !template_error.unlock
-    p.failure="publish:uncommitted"
-    let first:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert first.unlock && first.transfers.len()==0 && first.mode=="editable" && first.label=="Retry publish"
-    p.failure="publish:503"
-    let uncertain:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !uncertain.unlock && uncertain.message=="Post unconfirmed. We’ll check on retry."
-    p.failure="publish:uncommitted"
-    p.attempted=true
-    let retry:Pending=std.json.decode(publication(std.json.encode(p)))?
-    assert !retry.unlock && retry.transfers.len()==2
+test "creator submit gates transfer, frozen retries and skipping on real receipts" {
+    let review=StudioSession {screen:.Review}
+    let draft=r#"{"title":"New","tags":"","visibility":"hidden","submission":"test","size":128,"local":true,"contribute":true,"templateName":"Base"}"#
+    assert submit_review(StudioSession {},"publish","",draft).is_none()
+    assert submit_review(review,"skip","",draft).is_none()
+    let .Some(invalid)=submit_review(review,"publish","","{}") else {assert false;return}
+    assert invalid.mode is .editable && invalid.forms.is_empty() && invalid.status!=""
+    let first:Pending=std.json.decode(creator_submit(["creator-submit","publish",std.json.encode(review),"",draft]))?
+    assert first.forms.len()==3 && first.effect.is_some()
+    let uncertain=publication_result(first,"error","TimeoutError","")?
+    let failed=publication_result(uncertain,"error","503","")?
+    assert submit_review(review,"skip",std.json.encode(failed.state),"").is_none()
+    let template=publication_result(first,"ok",r#"{"id":"post","processing":true}"# ,"")?
+    let partial=publication_result(template,"error","503","")?
+    let prior=std.json.encode(partial.state)
+    let .Some(skip)=submit_review(review,"skip",prior,"") else {assert false;return}
+    assert skip.mode is .accepted && skip.launch.is_none() && skip.state.post.is_some()
+    let .Some(retry)=submit_review(review,"publish",prior,"ignored") else {assert false;return}
+    assert retry.forms.is_empty() && retry.form is .receipt && retry.state.target is .Template
+    let accepted=publication_result(retry,"ok",r#"{"id":"base","processing":false}"# ,"")?
+    assert accepted.launch is .Some(.Published) && accepted.mode is .accepted
+}
+
+test "creator verifies staged uploads and retains the meme through template retry" {
+    let first=publication_plan(Publication {requested:true})
+    assert first.effect is .Some(.transfer) && first.action=="publish" && (first.form is .publish) && first.timeout==300000
+    let confirm=publication_result(first,"ok",r#"{"staged":true}"#,"")?
+    assert confirm.action=="resume-meme" && (confirm.form is .receipt) && confirm.timeout==30000
+    let template=publication_result(confirm,"ok",r#"{"id":"post","processing":true}"#,"")?
+    assert template.action=="template" && (template.form is .template)
+    let partial=publication_result(template,"error","400","<bad>")?
+    assert partial.effect.is_none() && partial.mode is .skippable
+    assert partial.status=="Template: &lt;bad&gt;<strong>Meme accepted.</strong>"
+    assert !partial.controls.is_empty()
+    for change in partial.controls {
+        if change.target is .back {assert change.disabled ?? false}
+        if change.target is .skip {assert !(change.hidden ?? true)}
+        if change.target is .discard {assert !(change.hidden ?? true)}
+    }
+    let lookup=publication_result(partial,"retry","","")?
+    assert lookup.action=="resume-template" && (lookup.controls[0].text ?? "")=="Checking…"
+    let resend=publication_result(lookup,"ok",r#"{"missing":true}"#,"")?
+    assert resend.action=="template" && resend.timeout==300000
+    let check=publication_result(resend,"ok",r#"{"staged":true}"#,"")?
+    assert check.action=="resume-template" && (check.controls[0].text ?? "")=="Publishing…"
+    let accepted=publication_result(check,"ok",r#"{"id":"base","processing":false}"#,"")?
+    assert accepted.effect.is_none() && accepted.mode is .accepted && accepted.controls.is_empty()
+    assert std.json.encode(accepted.state.post)==r#"{"id":"post","processing":true}"#
+}
+
+test "creator reports both failures once and looks up only missing receipts" {
+    let first=publication_plan(Publication {requested:true})
+    let second=publication_result(first,"error","400","Invalid title")?
+    assert second.action=="template"
+    let retry=publication_result(second,"error","503","Unavailable")?
+    assert retry.effect.is_none() && retry.status=="Meme: Invalid title\nTemplate unconfirmed. We’ll check on retry."
+    let meme=publication_result(retry,"retry","","")?
+    assert meme.action=="resume-meme"
+    let base=publication_result(meme,"error","TimeoutError","")?
+    assert base.action=="resume-template"
+    let partial=publication_result(base,"ok",r#"{"id":"base","processing":false}"#,"")?
+    assert partial.mode is .pending && partial.status=="Confirmation timed out. Retry to check the receipt.<strong>Template saved.</strong>"
+    let lookup=publication_result(partial,"retry","","")?
+    assert lookup.action=="resume-meme"
+    let done=publication_result(lookup,"ok",r#"{"id":"post","processing":false}"#,"")?
+    assert done.mode is .accepted && done.effect.is_none()
+}
+
+test "only a definitive first rejection reopens editing and stops the template" {
+    let start=publication_plan(Publication {requested:true})
+    let rejected=publication_result(start,"error","uncommitted","")?
+    assert rejected.effect.is_none() && rejected.mode is .editable && rejected.status.contains("still editable")
+    let confirm=publication_result(publication_plan(Publication {requested:false}),"ok",r#"{"staged":true}"#,"")?
+    let missing=publication_result(confirm,"ok",r#"{"missing":true}"#,"")?
+    assert missing.effect.is_none() && missing.status=="Meme: Upload unavailable. Retry to upload again."
+    let lookup=publication_result(missing,"retry","","")?
+    let resend=publication_result(lookup,"ok",r#"{"missing":true}"#,"")?
+    let uncertain=publication_result(resend,"error","uncommitted","Rejected")?
+    assert uncertain.mode is .pending && uncertain.status=="Meme: Rejected"
+}
+
+@derive(Copy,std.Json)
+priv enum CaptionAlign { left, center, right }
+
+// The text anchor and the panorama's sample origin must use the same
+// fraction of their available horizontal space.
+priv fn alignment_offset(align:CaptionAlign,space:f64) -> f64 {
+    match align { .left=>0.0, .center=>space/2.0, .right=>space }
+}
+
+priv fn alignment_label(align:CaptionAlign) -> str {
+    match align { .left=>"left", .center=>"center", .right=>"right" }
 }
 
 // Coordinates and type size are stored in original pixels. Browser zoom only
@@ -225,26 +374,22 @@ priv struct Layer {
     priv aspect_height: u64,
     priv color: str,
     priv stroke: str,
-    priv align: str,
+    priv align: CaptionAlign,
     priv uppercase: bool,
     priv scale: u64,
 }
 
-@derive(std.Json)
 priv struct Glyph { priv text: str, priv width: u64 }
-@derive(std.Json)
 priv struct Measured {
     priv text: str,
     priv width: u64,
     priv newline: bool,
     priv glyphs: Vec<Glyph>,
 }
-@derive(std.Json)
 priv struct Lettering {
     priv size: f64,
     priv anchor: f64,
-    priv first: f64,
-    priv step: f64,
+    priv baselines: Vec<f64>,
     priv stroke: f64,
     priv lines: Vec<str>,
     priv y: u64,
@@ -253,7 +398,7 @@ priv struct Lettering {
 
 // Canvas only supplies advances. Preserve explicit line breaks (including
 // empty lines) while collapsing other whitespace into inter-word gaps.
-priv fn caption_words(text:str) -> str {
+priv fn caption_words(text:str) -> Vec<Measured> {
     let words: Vec<Measured> = []
     let newline=false
     for line in text.split("\n") {
@@ -275,11 +420,11 @@ priv fn caption_words(text:str) -> str {
         if first {words.push(Measured {text:"",width:0,newline,glyphs:[]})}
         newline=true
     }
-    std.json.encode(words)
+    words
 }
 
 test "caption measurement preserves emoji clusters, accents and trailing blank lines" {
-    let words: Vec<Measured> = std.json.decode(caption_words("  👩‍💻\té \n\n hello  world\n"))?
+    let words: Vec<Measured> = caption_words("  👩‍💻\té \n\n hello  world\n")
     assert words.len()==6 && words[0].glyphs.len()==1 && words[1].glyphs.len()==1
     assert words[2].newline && words[2].text=="" && words[3].newline && !words[4].newline
     assert words[5].newline && words[5].text==""
@@ -287,13 +432,39 @@ test "caption measurement preserves emoji clusters, accents and trailing blank l
 
 // Canvas supplies advances in thousandths of an em. Keep wrapping and
 // baseline placement in source coordinates for both preview and download.
-priv fn lettering(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let layer:Layer=std.json.decode(args[1]) ?? return "invalid"
-    let words: Vec<Measured> = std.json.decode(args[2]) ?? return "invalid"
-    let space=std.num.parse_u64(args[3]) ?? 0
-    let canvas=std.num.parse_u64(args[4]) ?? return "invalid"
-    if canvas==0 || layer.aspect_width==0 {return "invalid"}
+pub service Canvas {
+    fn caption(index:u64)
+    fn image(index:u64)
+    fn advance(text:str) -> u64
+    fn font(size:f64,stroke:f64)
+    fn line(text:str,x:f64,y:f64,width:f64,panorama:bool) -> f64
+}
+
+@derive(Copy)
+priv struct Painted {
+    priv y:u64,
+    priv height:u64,
+    priv ink:f64,
+    priv stroke:f64,
+}
+
+priv fn paint_caption(layer:Layer,canvas:u64,panorama:bool) -> Painted needs { Canvas } {
+    let words=caption_words(layer.text)
+    for word in mut words {
+        word.width=Canvas.advance(word.text)
+        for glyph in mut word.glyphs {glyph.width=Canvas.advance(glyph.text)}
+    }
+    let layout=lettering(layer,words,Canvas.advance(" "),canvas)
+    Canvas.font(layout.size,layout.stroke)
+    let ink:f64=0.0
+    for i in 0..layout.lines.len() {
+        let width=Canvas.line(layout.lines[i],layout.anchor,layout.baselines[i],layer.width.to_f64(),panorama)
+        if width>ink {ink=width}
+    }
+    Painted {y:layout.y,height:layout.height,ink,stroke:if panorama {layout.stroke} else {0.0}}
+}
+
+priv fn lettering(layer:Layer,words:Vec<Measured>,space:u64,canvas:u64) -> Lettering {
     // Scale from the original single line, never from a previous wrap.
     // A longer caption grows upward near the bottom edge before shrinking.
     let base=positive((layer.aspect_height*layer.width+layer.aspect_width/2)/layer.aspect_width)
@@ -334,35 +505,32 @@ priv fn lettering(args:Vec<str>) -> str {
     let y=if layer.y+layer.height==canvas {canvas-height} else {bounded(layer.y,canvas-height)}
     let step=height.to_f64()/lines.len().to_f64()
     let first=y.to_f64()+step/2.0
-    let anchor=layer.x.to_f64()
-    if layer.align=="center" {anchor+=layer.width.to_f64()/2.0}
-    if layer.align=="right" {anchor+=layer.width.to_f64()}
+    let anchor=layer.x.to_f64()+alignment_offset(layer.align,layer.width.to_f64())
     let font=step/1.15
     let stroke=if font<12.0 {1.0} else {font*0.09}
-    std.json.encode(Lettering { size:font,anchor,first,step,stroke,lines,y,height })
+    let baselines:Vec<f64> = []
+    for i in 0..lines.len() {baselines.push(first+i.to_f64()*step)}
+    Lettering { size:font,anchor,baselines,stroke,lines,y,height }
 }
 
 test "caption layout keeps explicit blank lines and centers the text" {
-    let layer=caption(500,500,"top")
-    let args: Vec<str> = []
-    args.push("lettering")
-    args.push(std.json.encode(layer))
-    args.push(r#"[{"text":"a","width":400,"newline":false,"glyphs":[]},{"text":"","width":0,"newline":true,"glyphs":[]},{"text":"b","width":400,"newline":true,"glyphs":[]}]"#)
-    args.push("200")
-    args.push("500")
-    let layout:Lettering=std.json.decode(lettering(args))?
+    let layer=caption(500,500,.top)
+    let words=caption_words("a\n\nb")
+    words[0].width=400
+    words[2].width=400
+    let layout=lettering(layer,words,200,500)
     assert layout.lines.len()==3 && layout.lines[1]=="" && layout.anchor==250.0
     layer.y=420
-    args[1]=std.json.encode(layer)
-    args[2]=r#"[{"text":"ab","width":9000,"newline":false,"glyphs":[{"text":"a","width":4500},{"text":"b","width":4500}]}]"#
-    let wrapped:Lettering=std.json.decode(lettering(args))?
+    let long=caption_words("ab")
+    long[0].width=9000
+    for glyph in mut long[0].glyphs {glyph.width=4500}
+    let wrapped=lettering(layer,long,200,500)
     assert wrapped.lines.len()==2 && wrapped.lines[1]=="b"
     assert wrapped.y+wrapped.height==500 && wrapped.y<420
     layer.scale=50
     layer.y=wrapped.y
     layer.height=wrapped.height
-    args[1]=std.json.encode(layer)
-    let smaller:Lettering=std.json.decode(lettering(args))?
+    let smaller=lettering(layer,long,200,500)
     assert smaller.lines.len()==1 && smaller.size<wrapped.size
     assert smaller.y+smaller.height==500
 }
@@ -377,8 +545,7 @@ priv struct Composition {
 
 // Use the original layer for every sample. Reversing a drag after reaching
 // an edge should recover the original position and image aspect ratio.
-priv fn drag_delta(raw:str,extent:u64) -> i64 {
-    let fraction=std.num.parse_f64(raw) ?? 0.0
+priv fn drag_delta(fraction:f64,extent:u64) -> i64 {
     if fraction<= -1.0 {return -extent.to_i64()}
     if fraction>=1.0 {return extent.to_i64()}
     let pixels=fraction*extent.to_f64()
@@ -387,34 +554,36 @@ priv fn drag_delta(raw:str,extent:u64) -> i64 {
 
 test "creator drag scales from the initial layer and clamps both edges" {
     let layers: Vec<Layer> = []
-    layers.push(caption(500,500,"center"))
+    layers.push(caption(500,500,.center))
     let state=Composition {width:500,height:500,selected:0,layers}
-    let args: Vec<str> = std.json.decode(r#"["compose","","drag","0.8","-1.2"]"#)?
-    args[1]=std.json.encode(state)
-    let moved:CompositionUpdate=std.json.decode(compose(args))?
-    assert moved.state.layers[0].x==50 && moved.state.layers[0].y==0 && moved.options.is_empty()
-    args[2]="stretch"
-    args[3]="-0.25"
-    let sized:CompositionUpdate=std.json.decode(compose(args))?
+    let raw=std.json.encode(state)
+    let moved:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.8,dy: -1.2}))?
+    assert moved.state.layers[0].x==50 && moved.state.layers[0].y==0 && moved.commands.is_empty()
+    let sized:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.stretch,dx: -0.25,dy:0.0}))?
     assert sized.state.layers[0].width==325
 }
 
-// Pointer coordinates and handle radii arrive in natural image pixels.
-// The handle must leave room to grab the layer and avoid adjacent layers.
-priv fn layer_target(args:Vec<str>) -> str {
-    if args.len()!=5 {return "none"}
-    let state:Composition=std.json.decode(args[1]) ?? return "none"
-    let x=std.num.parse_u64(args[3]) ?? return "none"
-    let y=std.num.parse_u64(args[4]) ?? return "none"
-    if args[2]=="hit" {
-        let i=state.layers.len()
-        while i>0 {
-            i-=1
-            let l=state.layers[i]
-            if x>=l.x && y>=l.y && x<l.x+l.width && y<l.y+l.height {return "$i"}
-        }
-        return "none"
+// A hit arrives in CSS pixels relative to the canvas. Use the same image
+// extent as the composition, excluding the right and bottom edges.
+priv fn canvas_pixel(position:f64,size:f64,extent:u64) -> u64 {
+    if !(position>=0.0 && position<size) {return extent}
+    (position*extent.to_f64()/size).to_u64()
+}
+
+priv fn layer_target(state:Composition,left:f64,top:f64,width:f64,height:f64) -> Option<u64> {
+    let x=canvas_pixel(left,width,state.width)
+    let y=canvas_pixel(top,height,state.height)
+    if x>=state.width || y>=state.height {return .None}
+    let i=state.layers.len()
+    while i>0 {
+        i-=1
+        let l=state.layers[i]
+        if x>=l.x && y>=l.y && x<l.x+l.width && y<l.y+l.height {return .Some(i)}
     }
+    .None
+}
+
+priv fn resize_target(state:Composition,x:u64,y:u64) -> str {
     if state.selected>=state.layers.len() {return "none"}
     let layer=state.layers[state.selected]
     if layer.width<2*x || layer.height<2*y {return "none"}
@@ -436,24 +605,16 @@ priv fn layer_target(args:Vec<str>) -> str {
 
 test "topmost caption wins and crowded resize controls stay hidden" {
     let layers: Vec<Layer> = []
-    layers.push(caption(500,500,"center"))
+    layers.push(caption(500,500,.center))
     let state=Composition {width:500,height:500,selected:0,layers}
-    let args: Vec<str> = std.json.decode(r#"["target","","handle","16","16"]"#)?
-    args[1]=std.json.encode(state)
-    assert layer_target(args)=="resize"
-    state.layers.push(caption(500,500,"center"))
-    args[1]=std.json.encode(state)
-    assert layer_target(args)=="none"
-    args[2]="hit"
-    args[3]="250"
-    args[4]="250"
-    assert layer_target(args)=="1"
+    assert resize_target(state,16,16)=="resize"
+    state.layers.push(caption(500,500,.center))
+    assert resize_target(state,16,16)=="none"
+    assert (layer_target(state,125.0,125.0,250.0,250.0) ?? 0)==1
+    assert layer_target(state,-0.1,125.0,250.0,250.0).is_none()
+    assert layer_target(state,125.0,125.0,0.0,250.0).is_none()
     state.layers[1].width=250
-    args[1]=std.json.encode(state)
-    args[2]="handle"
-    args[3]="16"
-    args[4]="16"
-    assert layer_target(args)=="resize"
+    assert resize_target(state,16,16)=="resize"
 }
 
 priv fn bounded(value: u64, limit: u64) -> u64 {
@@ -464,12 +625,15 @@ priv fn positive(value: u64) -> u64 {
     if value == 0 { 1 } else { value }
 }
 
-priv fn caption(w: u64, h: u64, at: str) -> Layer {
+@derive(Copy)
+priv enum CaptionPosition { top, center, bottom }
+
+priv fn caption(w: u64, h: u64, at: CaptionPosition) -> Layer {
     let height = positive(bounded(h/5, w/7))
-    let y = if at == "top" { h/30 } else if at == "bottom" { h-height-h/30 } else { (h-height)/2 }
+    let y = match at { .top => h/30, .bottom => h-height-h/30, .center => (h-height)/2 }
     let width=w-2*(w/20)
     Layer { image:"", text:"", x:w/20, y, width, height,aspect_width:width,aspect_height:height,
-        color:"#ffffff",stroke:"#000000",align:"center",uppercase:true,scale:100 }
+        color:"#ffffff",stroke:"#000000",align:.center,uppercase:true,scale:100 }
 }
 
 priv fn place(mut layer: Layer,w: u64,h: u64,x: u64,y: u64) {
@@ -499,7 +663,7 @@ priv fn resize(mut layer: Layer,w: u64,h: u64,size: u64) {
 }
 
 test "one pixel resize does not replace the original image aspect" {
-    let layer=caption(512,512,"center")
+    let layer=caption(512,512,.center)
     layer.aspect_width=160
     layer.aspect_height=90
     resize(mut layer,512,512,1)
@@ -511,43 +675,23 @@ test "one pixel resize does not replace the original image aspect" {
 @derive(std.Json)
 priv struct CompositionUpdate {
     priv state: Composition,
-    priv options: Vec<str>,
-    priv focus: bool,
-    priv release: str,
-}
-
-// Dragging or typing must leave the active controls intact. Duplicate image
-// layers share a bitmap until the last reference is removed.
-priv fn layer_update(move state:Composition,action:str,move removed:str) -> str {
-    let options: Vec<str> = []
-    let release=move removed
-    match action {
-        "style" | "drag" | "stretch"=>(),
-        _=>{
-            let images=Set.new<str>()
-            for layer in state.layers {
-                if layer.image==release {release=""}
-                let kind=if layer.image!="" {if images.insert(layer.image.clone()) {"Image"} else {"Image copy"}}
-                    else if layer.y < state.height/3 {"Top caption"}
-                    else if layer.y + layer.height > 2*state.height/3 {"Bottom caption"}
-                    else {"Center caption"}
-                options.push("${options.len()+1}. $kind")
-            }
-        },
-    }
-    let focus=action=="caption" || action=="pair"
-    std.json.encode(CompositionUpdate {state,options,focus,release})
+    priv commands: Vec<InspectorCommand>,
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {
-    let args: Vec<str> = std.json.decode(r#"["compose","","insert","50","50","bitmap"]"#)?
-    args[1]=creator_image(std.json.decode(r#"["creator-image","decoded","500","500"]"#)?)
-    for action in ["insert","duplicate","remove","remove"] {
-        args[2]=action.clone()
-        let change:CompositionUpdate=std.json.decode(compose(args))?
-        if change.state.layers.is_empty() {assert change.release=="bitmap"}
-        else {assert change.release=="" && change.options[0]=="1. Image"}
-        args[1]=std.json.encode(change.state)
+    let raw=creator_image(["creator-image","decoded","500","500"])
+    let edits:Vec<LayerEdit> = [.Insert {image:"bitmap",width:50,height:50},.duplicate,.remove,.remove]
+    for edit in edits {
+        let change:CompositionUpdate=std.json.decode(apply_edit(raw,edit))?
+        if change.state.layers.is_empty() {
+            let .Release {image}=change.commands[0] else {assert false;return}
+            assert image=="bitmap" && change.commands[2] is .Focus {target:.addCaption}
+        } else {
+            assert change.commands[0] is .Rebuild {..}
+            let .Label {label}=change.commands[2] else {assert false;return}
+            assert label.name=="1. Image"
+        }
+        raw=std.json.encode(change.state)
     }
 }
 
@@ -572,8 +716,8 @@ priv fn insert_image(mut layer:Layer,state:Composition) {
 }
 
 test "inserted image fits the free space in a landscape caption pair" {
-    let state=Composition {width:800,height:550,selected:0,layers:[caption(800,550,"top"),caption(800,550,"bottom")]}
-    let layer=caption(800,550,"center")
+    let state=Composition {width:800,height:550,selected:0,layers:[caption(800,550,.top),caption(800,550,.bottom)]}
+    let layer=caption(800,550,.center)
     layer.image="image"
     layer.x=0
     layer.y=0
@@ -584,76 +728,11 @@ test "inserted image fits the free space in a landscape caption pair" {
     assert layer.y>state.layers[0].y+state.layers[0].height
     state.layers.push(layer.clone())
     state.selected=2
-    let copy:CompositionUpdate=std.json.decode(compose(["compose",std.json.encode(state),"duplicate","",""]))?
-    assert copy.options[3]=="4. Image copy"
+    let copy:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.duplicate))?
+    let .Label {label}=copy.commands[5] else {assert false;return}
+    assert label.name=="4. Image copy"
     assert copy.state.layers[3].x==layer.x+layer.width/2
-    assert layer_target(["target",std.json.encode(copy.state),"handle","22","22"])=="resize"
-}
-
-priv fn compose(args: Vec<str>) -> str {
-    if args.len() < 5 { return "Invalid composition." }
-    let state: Composition = std.json.decode(args[1]) ?? return "Unrecognized composition."
-    let w = state.width
-    let h = state.height
-    if w == 0 || h == 0 || w > 100000 || h > 100000 || w*h > 16000000 { return "Use an image up to 16 megapixels." }
-    let action = args[2]
-    let x = std.num.parse_u64(args[3]) ?? 0
-    let y = std.num.parse_u64(args[4]) ?? 0
-    let n = state.layers.len()
-    if action == "pair" || action == "caption" || action == "insert" {
-        if n>=64 || (n==63 && action=="pair") { return "Too many layers." }
-        state.selected = n
-        if action == "pair" {
-            state.layers.push(caption(w,h,"top"))
-            state.layers.push(caption(w,h,"bottom"))
-        } else if action == "caption" { state.layers.push(caption(w,h,"center")) }
-        else {
-            if args.len() < 6 || x == 0 || y == 0 || x > 100000 || y > 100000 { return "Invalid image." }
-            let layer = caption(w,h,"center")
-            layer.image = args[5].clone()
-            layer.x = 0
-            layer.y = 0
-            layer.width = x
-            layer.height = y
-            layer.aspect_width=x
-            layer.aspect_height=y
-            insert_image(mut layer,state)
-            state.layers.push(move layer)
-        }
-    } else if action == "select" && x < n { state.selected = x }
-    else if action=="previous" && state.selected>0 {state.selected-=1}
-    else if action=="next" && state.selected+1<n {state.selected+=1}
-    else if state.selected < n {
-        let i = state.selected
-        let layer=state.layers[i]
-        if layer.aspect_width==0 || layer.aspect_height==0 || layer.aspect_width>100000 || layer.aspect_height>100000 {return "Invalid aspect ratio."}
-        if layer.width == 0 || layer.height == 0 || layer.width > w || layer.height > h || layer.x > w-layer.width || layer.y > h-layer.height { return "Layer outside the image." }
-        match action {
-            "duplicate" => {
-                if n >= 64 { return "Too many layers." }
-                let copy=layer.clone()
-                // Keep image copies visually distinct without stepping into
-                // captions immediately below a newly fitted image.
-                let offset=if copy.image!="" && copy.width*5<=w*2 {positive(copy.width/2)} else {positive(w/20)}
-                if copy.x+copy.width+offset<=w {copy.x+=offset}
-                else if copy.x>=offset {copy.x-=offset}
-                let down=if copy.image=="" {h/20} else {h/60}
-                copy.y = bounded(copy.y+down,h-copy.height)
-                state.selected = n
-                state.layers.push(move copy)
-            },
-            "remove" => {
-                let removed=state.layers.remove(i) ?? return "Invalid layer."
-                state.selected = if i > 0 { i-1 } else { 0 }
-                return layer_update(move state,action,removed.image)
-            },
-            _ => {
-                if action=="style" && args.len()!=9 {return "Invalid style."}
-                edit_layer(mut state.layers[i],args,w,h)
-            },
-        }
-    }
-    layer_update(move state,action,"")
+    assert resize_target(copy.state,22,22)=="resize"
 }
 
 priv fn settled_pixel(raw:str,previous:u64,extent:u64) -> u64 {
@@ -664,157 +743,429 @@ priv fn settled_pixel(raw:str,previous:u64,extent:u64) -> u64 {
 }
 
 test "creator geometry restores incomplete entries and rounds before clamping" {
-    let layer=caption(500,500,"center")
+    let layer=caption(500,500,.center)
     let before=layer.clone()
-    edit_layer(mut layer,["compose","","size","",""],500,500)
-    edit_layer(mut layer,["compose","","move","","-"],500,500)
+    edit_layer(mut layer,.Geometry {field:.width,x:"",y:"",width:""},500,500)
+    edit_layer(mut layer,.Geometry {field:.x,x:"",y:"-",width:""},500,500)
     assert layer.width==before.width && layer.x==before.x && layer.y==before.y
-    edit_layer(mut layer,["compose","","size","32.5",""],500,500)
-    edit_layer(mut layer,["compose","","move","12.4","900"],500,500)
+    edit_layer(mut layer,.Geometry {field:.width,x:"",y:"",width:"32.5"},500,500)
+    edit_layer(mut layer,.Geometry {field:.x,x:"12.4",y:"900",width:""},500,500)
     assert layer.width==33 && layer.x==12 && layer.y==500-layer.height
 }
 
-priv fn edit_layer(mut layer:Layer,args:Vec<str>,w:u64,h:u64) {
-    match args[2] {
-        "drag" => {
-            let left=shift_edge(layer.x,drag_delta(args[3],w),0,w-layer.width)
-            let top=shift_edge(layer.y,drag_delta(args[4],h),0,h-layer.height)
-            place(mut layer,w,h,left,top)
-        },
-        "stretch" => {
-            let width=shift_edge(layer.width,drag_delta(args[3],w),1,w-layer.x)
-            resize(mut layer,w,h,width)
-        },
-        "key" => {
-            let step:i64=if args[4]=="true" {10} else {1}
-            match args[3] {
-                "ArrowLeft" => {layer.x=shift_edge(layer.x,-step,0,w-layer.width)},
-                "ArrowRight" => {layer.x=shift_edge(layer.x,step,0,w-layer.width)},
-                "ArrowUp" => {layer.y=shift_edge(layer.y,-step,0,h-layer.height)},
-                "ArrowDown" => {layer.y=shift_edge(layer.y,step,0,h-layer.height)},
-                "+" | "=" | "-" => {
-                    let delta=if args[3]=="-" {-step} else {step}
-                    let width=shift_edge(layer.width,delta,1,w-layer.x)
-                    resize(mut layer,w,h,width)
-                },
-                _ => (),
-            }
-        },
-        "move" => {
-            let x=settled_pixel(args[3],layer.x,w)
-            let y=settled_pixel(args[4],layer.y,h)
-            place(mut layer,w,h,x,y)
-        },
-        "size" => {
-            let width=settled_pixel(args[3],layer.width,w)
-            if width!=layer.width {resize(mut layer,w,h,width)}
-        },
-        "center" => { layer.x = (w-layer.width)/2 },
-        "style" => {
-            layer.text = args[3].clone()
-            layer.color = args[4].clone()
-            layer.stroke = args[5].clone()
-            layer.align = args[6].clone()
-            layer.uppercase = args[7] == "true"
-            layer.scale=std.num.clamp(std.num.parse_u64(args[8]) ?? 100,50,150)
-        },
-        _ => (),
-    }
-}
-
 test "keyboard movement and scaling respect image bounds" {
-    let layer=caption(500,500,"center")
-    let args:Vec<str> = ["compose","","key","ArrowDown","true"]
+    let layer=caption(500,500,.center)
     let before=layer.y
-    edit_layer(mut layer,args,500,500)
+    edit_layer(mut layer,.Move {dx:0,dy:10},500,500)
     assert layer.y==before+10
-    args[3]="-"
     layer.width=3
-    edit_layer(mut layer,args,500,500)
+    edit_layer(mut layer,.Resize {delta: -10},500,500)
     assert layer.width==1
-    args[3]="ArrowLeft"
     layer.x=2
-    edit_layer(mut layer,args,500,500)
+    edit_layer(mut layer,.Move {dx: -10,dy:0},500,500)
     assert layer.x==0
 }
 
-priv fn composition_form() -> str {
-    r#"<form id="creator">
-      <label class="picker">
-        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>
-        <strong>Start with an image</strong><small>Paste from your clipboard or pick a JPG, PNG or WebP</small>
-        <span>Choose image</span><span class="replace-image">Replace</span><input aria-label="Base image" name="base" type="file" accept="image/png,image/webp,image/jpeg"></label>
-      <div class="studio-notice" role="status"></div>
-      <fieldset hidden id="composition">
-        <legend class="sr-only">Composition</legend>
-        <div class="inspector">
-          <div class="tools add">
-            <button type="button" value="caption"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 8V4h16v4M12 4v16m-4 0h8"/></svg>Add caption</button>
-            <button type="button" value="pair"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 8h8m-8 8h8"/></svg>Add top + bottom</button>
-            <label class="file-button"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 4H6Q3 4 3 7v11q0 3 3 3h11q3 0 3-3v-5M3 17l6-6 4 4 2-2 5 5M18 2v8m-4-4h8"/></svg>Add image<input name="insert" type="file" accept="image/png,image/webp,image/jpeg"></label>
-          </div>
-          <div class="layer-intro">
-            <svg aria-hidden="true" viewBox="0 0 40 40"><path d="M3 13 20 4l17 9-17 9zM3 20l17 9 17-9M3 27l17 9 17-9"/></svg>
-            <strong>Build your layers</strong><span>Add text or paste an image, then drag it into place.</span>
-          </div>
-          <fieldset id="selected" hidden>
-            <legend class="sr-only">Selected layer</legend>
-            <div class="strip">
-              <button type="button" value="previous" aria-label="Previous layer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></svg></button>
-              <div class="layers" role="group" aria-label="Layers"></div>
-              <button type="button" value="next" aria-label="Next layer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-            </div>
-            <div class="typography">
-              <label>Caption<textarea name="caption" maxlength="2000" placeholder="Write your caption…"></textarea></label>
-              <label class="scale">Type size<input type="range" id="studio-scale" name="scale" min="50" max="150" value="100"><span aria-hidden="true">100%</span></label>
-              <label>Text color<input type="color" name="fill"></label>
-              <label>Outline<input type="color" name="stroke"></label>
-              <label>Alignment<select name="align"><option>left</option><option>center</option><option>right</option></select></label>
-              <label>Uppercase<input type="checkbox" name="uppercase"></label>
-            </div>
-            <div class="coordinates"><label>Left<input name="x" type="number" min="0"></label>
-            <label>Top<input name="y" type="number" min="0"></label>
-            <label>Width<input name="width" type="number" min="1"></label></div>
-            <div class="tools arrange"><button type="button" value="center">Center horizontally</button>
-            <button type="button" value="duplicate">Duplicate</button>
-            <button type="button" value="remove">Remove layer</button></div>
-          </fieldset>
-        </div>
-        <div class="artboard">
-          <div class="stage">
-            <div class="workspace" tabindex="0" role="group" aria-label="Meme canvas" aria-describedby="move-help">
-              <canvas></canvas><div class="outline" hidden><span title="Drag horizontally to resize"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 8-4 4 4 4m6-8 4 4-4 4"/></svg></span></div>
-            </div>
-            <div class="loupe" hidden aria-hidden="true">Layer detail<canvas></canvas></div>
-          </div>
-          <div class="readout"><span></span>
-            <label class="layer-picker" hidden><strong aria-hidden="true"></strong><select name="layer" aria-label="Choose layer"></select></label>
-            <div class="layer-notice" role="status"></div><span id="move-help">Arrows move · + / − resize · 1 px or Shift for 10 px</span></div>
-          <div class="tools export">
-            <button type="button" value="discard">Discard</button>
-            <button type="button" value="copy"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 16q-1-1-1-3V6q0-3 3-3h7q2 0 3 1"/></svg>Copy image</button>
-            <button type="button" value="download"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2"/></svg>Download PNG</button>
-            <button type="button" value="details" aria-label="Review &amp; publish">Review<span>&amp; publish</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
-          </div>
-        </div>
-      </fieldset>
-      <fieldset id="publish-details" hidden><legend class="sr-only">Publish meme</legend>
-        <div class="stage"><img alt="Finished meme"></div>
-        <div class="inspector">
-          <h2>Review &amp; publish</h2>
-          <label>Title<input name="title" placeholder="Title"></label>
-          <div class="metadata">
-            <label>Tags<textarea name="tags" rows="2" placeholder="cats, pottery"></textarea></label>
-            <label>Meme audience<select name="visibility"><option value="public">Public</option><option value="hidden">Signed-in only</option></select></label>
-          </div>
-          <div id="contribute"><label><input type="checkbox" name="contribute"><span>Save this image as a template <strong>(public)</strong></span></label>
-            <p>If saved as a template, the original is public. Captions and added images are excluded.</p>
-            <label hidden>Template name (required)<input name="templateName" maxlength="120"></label></div>
-          <p id="review-status" role="status" tabindex="-1"></p>
-          <div class="tools"><button type="button" value="back">Back to composition</button><button value="publish">Publish meme</button>
-          <button value="skip" hidden aria-label="View meme without retrying the template">View meme</button>
-          <button type="button" value="discard" hidden>Discard local draft</button></div>
-        </div>
-      </fieldset>
-    </form>"#
+// Build the nested controls in one static tree. Whitespace nodes preserve the
+// form’s existing text boundaries, including the split review label.
+priv fn composition_form(mut v:web.View<u32>) {
+    v.form { v =>
+        v.id("creator")
+        v.text("\n      ")
+        v.label { v =>
+            v.class("picker")
+            v.text("\n        ")
+            v.svg("0 0 24 24") { v =>
+                v.aria_hidden()
+                image_frame(mut v)
+                v.svg_circle { v => v.attr("cx","9"); v.attr("cy","9"); v.attr("r","2") }
+                v.svg_path("m4 18 5-5 3 3 4-5 5 6")
+            }
+            v.text("\n        ")
+            v.strong { v => v.text("Start with an image") }
+            v.small { v => v.text("Paste from your clipboard or pick a JPG, PNG or WebP") }
+            v.text("\n        ")
+            v.span { v => v.text("Choose image") }
+            v.span { v => v.class("replace-image"); v.text("Replace") }
+            image_input(mut v,"base")
+        }
+        v.text("\n      ")
+        v.div { v => v.class("studio-notice"); v.role("status") }
+        v.text("\n      ")
+        v.fieldset { v =>
+            v.hidden(true)
+            v.id("composition")
+            v.text("\n        ")
+            studio_legend(mut v,"Composition")
+            v.text("\n        ")
+            layer_inspector_view(mut v)
+            v.text("\n        ")
+            artboard(mut v)
+            v.text("\n      ")
+        }
+        v.text("\n      ")
+        publish_details(mut v)
+        v.text("\n    ")
+    }
+}
+
+priv fn studio_legend(mut v:web.View<u32>,label:str) {
+    v.legend { v => v.class("sr-only"); v.text(label) }
+}
+
+priv fn image_input(mut v:web.View<u32>,name:str) {
+    v.input { v =>
+        if name=="base" {v.aria_label("Base image")}
+        v.name_attr(name)
+        v.type_attr("file")
+        v.attr("accept","image/png,image/webp,image/jpeg")
+    }
+}
+
+priv fn image_frame(mut v:web.View<u32>) {
+    v.svg_rect { v =>
+        v.attr("x","3"); v.attr("y","3")
+        v.width_attr("18"); v.height_attr("18"); v.attr("rx","3")
+    }
+}
+
+priv fn studio_icon(mut v:web.View<u32>,path:str) {
+    v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path(path) }
+}
+
+// Only publish and skip submit the form. Editing commands use their button value.
+priv fn studio_button(mut v:web.View<u32>,action:str,label:str) {
+    v.button { v => v.type_attr("button"); v.attr("value",action); v.text(label) }
+}
+
+priv fn layer_inspector_view(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("inspector")
+        v.text("\n          ")
+        v.div { v =>
+            v.class("tools add")
+            v.text("\n            ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","caption")
+                studio_icon(mut v,"M4 8V4h16v4M12 4v16m-4 0h8")
+                v.text("Add caption")
+            }
+            v.text("\n            ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","pair")
+                v.svg("0 0 24 24") { v =>
+                    v.aria_hidden()
+                    image_frame(mut v)
+                    v.svg_path("M8 8h8m-8 8h8")
+                }
+                v.text("Add top + bottom")
+            }
+            v.text("\n            ")
+            v.label { v =>
+                v.class("file-button")
+                studio_icon(mut v,"M11 4H6Q3 4 3 7v11q0 3 3 3h11q3 0 3-3v-5M3 17l6-6 4 4 2-2 5 5M18 2v8m-4-4h8")
+                v.text("Add image")
+                image_input(mut v,"insert")
+            }
+            v.text("\n          ")
+        }
+        v.text("\n          ")
+        v.div { v =>
+            v.class("layer-intro")
+            v.text("\n            ")
+            v.svg("0 0 40 40") { v =>
+                v.aria_hidden()
+                v.svg_path("M3 13 20 4l17 9-17 9zM3 20l17 9 17-9M3 27l17 9 17-9")
+            }
+            v.text("\n            ")
+            v.strong { v => v.text("Build your layers") }
+            v.span { v => v.text("Add text or paste an image, then drag it into place.") }
+            v.text("\n          ")
+        }
+        v.text("\n          ")
+        selected_layer(mut v)
+        v.text("\n        ")
+    }
+}
+
+priv fn selected_layer(mut v:web.View<u32>) {
+    v.fieldset { v =>
+        v.id("selected"); v.hidden(true)
+        v.text("\n            ")
+        studio_legend(mut v,"Selected layer")
+        v.text("\n            ")
+        v.div { v =>
+            v.class("strip")
+            v.text("\n              ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","previous"); v.aria_label("Previous layer")
+                studio_icon(mut v,"m15 6-6 6 6 6")
+            }
+            v.text("\n              ")
+            v.div { v => v.class("layers"); v.data("keys","layers"); v.role("group"); v.aria_label("Layers") }
+            v.text("\n              ")
+            v.button { v =>
+                v.type_attr("button"); v.attr("value","next"); v.aria_label("Next layer")
+                studio_icon(mut v,"m9 6 6 6-6 6")
+            }
+            v.text("\n            ")
+        }
+        v.text("\n            ")
+        caption_controls(mut v)
+        v.text("\n            ")
+        v.div { v =>
+            v.class("coordinates"); v.data("keys","number")
+            coordinate_input(mut v,"Left","x","0")
+            v.text("\n            ")
+            coordinate_input(mut v,"Top","y","0")
+            v.text("\n            ")
+            coordinate_input(mut v,"Width","width","1")
+        }
+        v.text("\n            ")
+        v.div { v =>
+            v.class("tools arrange")
+            studio_button(mut v,"center","Center horizontally")
+            v.text("\n            ")
+            studio_button(mut v,"duplicate","Duplicate")
+            v.text("\n            ")
+            studio_button(mut v,"remove","Remove layer")
+        }
+        v.text("\n          ")
+    }
+}
+
+priv fn coordinate_input(mut v:web.View<u32>,label:str,name:str,min:str) {
+    v.label { v =>
+        v.text(label)
+        v.input { v => v.name_attr(name); v.type_attr("number"); v.attr("min",min) }
+    }
+}
+
+priv fn caption_controls(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("typography")
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Caption")
+            v.textarea { v => v.name_attr("caption"); v.attr("maxlength","2000"); v.placeholder("Write your caption…") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.class("scale"); v.text("Type size")
+            v.input { v =>
+                v.type_attr("range"); v.id("studio-scale"); v.name_attr("scale")
+                v.attr("min","50"); v.attr("max","150"); v.attr("value","100")
+            }
+            v.span { v => v.aria_hidden(); v.text("100%") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Text color")
+            v.input { v => v.type_attr("color"); v.name_attr("fill") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Outline")
+            v.input { v => v.type_attr("color"); v.name_attr("stroke") }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Alignment")
+            v.select { v =>
+                v.name_attr("align")
+                let options:Vec<CaptionAlign> = [.left,.center,.right]
+                for align in options {v.option { v => v.text(alignment_label(align)) }}
+            }
+        }
+        v.text("\n              ")
+        v.label { v =>
+            v.text("Uppercase")
+            v.input { v => v.type_attr("checkbox"); v.name_attr("uppercase") }
+        }
+        v.text("\n            ")
+    }
+}
+
+priv fn artboard(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("artboard")
+        v.text("\n          ")
+        v.div { v =>
+            v.class("stage")
+            v.text("\n            ")
+            v.div { v =>
+                v.class("workspace"); v.data("keys","canvas"); v.tabindex("0")
+                v.role("group"); v.aria_label("Meme canvas"); v.aria("describedby","move-help")
+                v.text("\n              ")
+                v.canvas { _ => () }
+                v.div { v =>
+                    v.class("outline"); v.hidden(true)
+                    v.span { v =>
+                        v.title_attr("Drag horizontally to resize")
+                        studio_icon(mut v,"m9 8-4 4 4 4m6-8 4 4-4 4")
+                    }
+                }
+                v.text("\n            ")
+            }
+            v.text("\n            ")
+            v.div { v =>
+                v.class("loupe"); v.hidden(true); v.aria_hidden()
+                v.text("Layer detail")
+                v.canvas { _ => () }
+            }
+            v.text("\n          ")
+        }
+        v.text("\n          ")
+        v.div { v =>
+            v.class("readout")
+            v.span { _ => () }
+            v.text("\n            ")
+            v.label { v =>
+                v.class("layer-picker"); v.hidden(true)
+                v.strong { v => v.aria_hidden() }
+                v.select { v => v.name_attr("layer"); v.aria_label("Choose layer") }
+            }
+            v.text("\n            ")
+            v.div { v => v.class("layer-notice"); v.role("status") }
+            v.span { v => v.id("move-help"); v.text("Arrows move · + / − resize · 1 px or Shift for 10 px") }
+        }
+        v.text("\n          ")
+        export_controls(mut v)
+        v.text("\n        ")
+    }
+}
+
+priv fn export_controls(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("tools export")
+        v.text("\n            ")
+        studio_button(mut v,"discard","Discard")
+        v.text("\n            ")
+        v.button { v =>
+            v.type_attr("button"); v.attr("value","copy")
+            v.svg("0 0 24 24") { v =>
+                v.aria_hidden()
+                v.svg_rect { v =>
+                    v.attr("x","8"); v.attr("y","8")
+                    v.width_attr("13"); v.height_attr("13"); v.attr("rx","3")
+                }
+                v.svg_path("M4 16q-1-1-1-3V6q0-3 3-3h7q2 0 3 1")
+            }
+            v.text("Copy image")
+        }
+        v.text("\n            ")
+        v.button { v =>
+            v.type_attr("button"); v.attr("value","download")
+            studio_icon(mut v,"M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2")
+            v.text("Download PNG")
+        }
+        v.text("\n            ")
+        v.button { v =>
+            v.type_attr("button"); v.attr("value","details"); v.aria_label("Review & publish")
+            v.text("Review")
+            v.span { v => v.text("& publish") }
+            studio_icon(mut v,"M4 12h16m-7-7 7 7-7 7")
+        }
+        v.text("\n          ")
+    }
+}
+
+priv fn publish_details(mut v:web.View<u32>) {
+    v.fieldset { v =>
+        v.id("publish-details"); v.hidden(true)
+        studio_legend(mut v,"Publish meme")
+        v.text("\n        ")
+        v.div { v =>
+            v.class("stage")
+            v.el("img") { v => v.alt("Finished meme") }
+        }
+        v.text("\n        ")
+        v.div { v =>
+            v.class("inspector")
+            v.text("\n          ")
+            v.h2 { v => v.text("Review & publish") }
+            v.text("\n          ")
+            v.label { v =>
+                v.text("Title")
+                v.input { v => v.name_attr("title"); v.placeholder("Title") }
+            }
+            v.text("\n          ")
+            v.div { v =>
+                v.class("metadata")
+                v.text("\n            ")
+                v.label { v =>
+                    v.text("Tags")
+                    v.textarea { v => v.name_attr("tags"); v.attr("rows","2"); v.placeholder("cats, pottery") }
+                }
+                v.text("\n            ")
+                v.label { v =>
+                    v.text("Meme audience")
+                    v.select { v =>
+                        v.name_attr("visibility")
+                        v.option { v => v.attr("value","public"); v.text("Public") }
+                        v.option { v => v.attr("value","hidden"); v.text("Signed-in only") }
+                    }
+                }
+                v.text("\n          ")
+            }
+            v.text("\n          ")
+            template_controls(mut v)
+            v.text("\n          ")
+            v.p { v => v.id("review-status"); v.role("status"); v.tabindex("-1") }
+            v.text("\n          ")
+            v.div { v =>
+                v.class("tools")
+                studio_button(mut v,"back","Back to composition")
+                v.button { v => v.attr("value","publish"); v.text("Publish meme") }
+                v.text("\n          ")
+                v.button { v =>
+                    v.attr("value","skip"); v.hidden(true)
+                    v.aria_label("View meme without retrying the template")
+                    v.text("View meme")
+                }
+                v.text("\n          ")
+                v.button { v =>
+                    v.type_attr("button"); v.attr("value","discard"); v.hidden(true)
+                    v.text("Discard local draft")
+                }
+            }
+            v.text("\n        ")
+        }
+        v.text("\n      ")
+    }
+}
+
+priv fn template_controls(mut v:web.View<u32>) {
+    v.div { v =>
+        v.id("contribute")
+        v.label { v =>
+            v.input { v => v.type_attr("checkbox"); v.name_attr("contribute") }
+            v.span { v =>
+                v.text("Save this image as a template ")
+                v.strong { v => v.text("(public)") }
+            }
+        }
+        v.text("\n            ")
+        v.p { v => v.text("If saved as a template, the original is public. Captions and added images are excluded.") }
+        v.text("\n            ")
+        v.label { v =>
+            v.hidden(true); v.text("Template name (required)")
+            v.input { v =>
+                v.name_attr("templateName")
+                v.attr("maxlength","120")
+            }
+        }
+    }
+}
+
+test "creator keeps editing commands separate from native review submission" {
+    let v=web.View.new<u32>()
+    composition_form(mut v)
+    let html=v.render_html(.Static)
+    assert html.contains(r#"<button type="button" value="details" aria-label="Review &amp; publish">Review<span>&amp; publish</span>"#)
+    assert html.contains(r#"<button value="publish">Publish meme</button>"#)
+    assert html.contains(r#"<button value="skip" hidden"#)
+    assert html.contains(r#"<button type="button" value="discard" hidden>Discard local draft</button>"#)
+    assert html.contains(r#"data-keys="canvas" tabindex="0" role="group" aria-label="Meme canvas" aria-describedby="move-help""#)
+    assert !html.contains("data-b=") && !html.contains("data-bw-")
 }

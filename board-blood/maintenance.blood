@@ -1,0 +1,156 @@
+namespace board_blood
+
+// Compile each static statement once per plan, not once per worker, object
+// or match. D1 returns the actual lease as part of each claimed row.
+priv fn job_statement(action:str) -> blood_web.D1Template {
+    blood_web.d1_template(query(action))
+}
+
+@derive(std.Json)
+priv enum JobOperation {
+    optimize { request:ServiceCall },
+    index { vocabulary:blood_web.D1Template },
+}
+
+// A failed backfill sample has no failure write. It remains missing for
+// the next operator pass, unlike a failed deletion which gets a retry time.
+@derive(std.Json)
+priv struct SampleRead {
+    priv key:str, priv kind:str, priv mime:Option<str>, priv request:ServiceCall,
+}
+
+priv fn sample_read(key:str,kind:str,mime:Option<str>) -> SampleRead {
+    SampleRead {key:key.clone(),kind:kind.clone(),mime:mime.clone(),request:processor(.fingerprint,"")}
+}
+
+priv fn valid_sample(raw:str,kind:str) -> Option<str> {
+    if normalize_sample(raw,kind)=="invalid" {return .None}
+    return .Some(raw.clone())
+}
+
+@derive(std.Json)
+priv struct MissingSample {
+    priv id:str, priv revision:u64, priv media_key:str, priv kind:str, priv mime:Option<str>,
+}
+@derive(std.Json)
+priv struct SampleGuard { priv id:str, priv revision:u64, priv media_key:str }
+@derive(std.Json)
+priv struct SampleTask { priv read:SampleRead, priv values:SampleGuard }
+@derive(std.Json)
+priv struct SampleBatch {
+    priv statement:blood_web.D1Template, priv tasks:Vec<SampleTask>,
+}
+
+priv fn sample_backfill(raw:str) -> str {
+    let rows:Vec<MissingSample> = std.json.decode(raw) ?? return "invalid"
+    let tasks:Vec<SampleTask> = []
+    for row in rows {
+        let read=sample_read(row.media_key,row.kind,row.mime)
+        let values=SampleGuard {id:row.id.clone(),revision:row.revision,media_key:row.media_key.clone()}
+        tasks.push(SampleTask {read,values})
+    }
+    std.json.encode(SampleBatch {statement:job_statement("attach-sample"),tasks})
+}
+
+// A zero-row CAS means the source changed; it is not a processor failure.
+// Move past all attempted IDs, including failures, to avoid a stuck page.
+@derive(std.Json)
+priv struct SampleOutcome { priv id:str, priv changes:Option<u64> }
+@derive(std.Json)
+priv struct SampleProgress {
+    priv attached:u64=0, priv failed:u64=0, priv next:Option<str> = .None,
+}
+
+priv fn sample_progress(raw:str) -> str {
+    let rows:Vec<SampleOutcome> = std.json.decode(raw) ?? return "invalid"
+    let progress=SampleProgress {}
+    for row in rows {
+        if row.changes is .Some(count) {progress.attached+=count}
+        else {progress.failed+=1}
+        progress.next=.Some(row.id.clone())
+    }
+    std.json.encode(progress)
+}
+
+test "operator pages retain the source guard even with missing MIME metadata" {
+    let raw=r#"[{"id":"a","revision":4,"media_key":"original","kind":"image","mime":null}]"#
+    let page:SampleBatch=std.json.decode(sample_backfill(raw))?
+    assert page.tasks.len()==1
+    assert page.tasks[0].read.mime.is_none() && page.tasks[0].read.key==page.tasks[0].values.media_key
+    assert page.tasks[0].values.revision==4 && valid_sample("invalid","image").is_none()
+    let outcomes=r#"[{"id":"a","changes":1},{"id":"b","changes":0},{"id":"c","changes":null}]"#
+    let result:SampleProgress=std.json.decode(sample_progress(outcomes))?
+    assert result.attached==1 && result.failed==1 && (result.next ?? "")=="c"
+    let empty:SampleProgress=std.json.decode(sample_progress("[]"))?
+    assert empty.next.is_none() && empty.attached==0 && empty.failed==0
+}
+
+@derive(std.Json)
+priv enum Maintenance {
+    run { statement:blood_web.D1Template },
+    lease {
+        operation:JobOperation,workers:u64,
+        claim:blood_web.D1Template,failure:blood_web.D1Template,
+    },
+    compare { read:blood_web.D1Template },
+    scan { read:blood_web.D1Template, limit:u64 },
+    reclaim { read:blood_web.D1Template, success:blood_web.D1Template, retry:blood_web.D1Template },
+}
+
+// Each command is a barrier: finish all optimization claims before reuse,
+// and reuse before inference. Upload wakes never do scheduled work.
+priv fn maintenance(args:Vec<str>) -> str {
+    let immediate=args.len()==5 && args[4]=="upload"
+    if !immediate && args.len()!=4 {return "[]"}
+    let optimize=args[1]=="true"
+    let tasks:Vec<Maintenance> = []
+    if optimize {
+        tasks.push(.lease {
+            operation:.optimize(processor(.optimize,"")), workers:if immediate {1} else {3},
+            claim:job_statement("lease-optimization"),failure:job_statement("optimization-failed"),
+        })
+    }
+    if immediate {return std.json.encode(tasks)}
+    tasks.push(.run(job_statement("reuse-index")))
+    tasks.push(.compare(job_statement("comparison")))
+    if args[2]=="true" {
+        let claim=if optimize {"lease-index"} else {"lease-direct-index"}
+        tasks.push(.lease {
+            operation:.index(job_statement("vocabulary")),workers:1,
+            claim:job_statement(claim),failure:job_statement("index-failure"),
+        })
+    }
+    for action in ["expire-sessions","expire-crops","expire-creator"] {
+        tasks.push(.run(job_statement(action)))
+    }
+    tasks.push(.reclaim {
+        retry:job_statement("reclaim-failed"),
+        read:job_statement("reclaim"),success:job_statement("reclaimed"),
+    })
+    if args[3]=="dedicated" {
+        tasks.push(.scan {read:job_statement("scan"),limit:256})
+    }
+    std.json.encode(tasks)
+}
+
+test "maintenance keeps upload wakes isolated and gates optional providers" {
+    let args:Vec<str> = ["maintenance","false","true",""]
+    let direct:Vec<Maintenance> = std.json.decode(maintenance(args))?
+    assert direct.len()==7 && direct[0] is .run(_) && direct[1] is .compare(_)
+    let .lease {claim,..}=direct[2] else {assert false;return}
+    assert claim.sql.contains("kind<>'gif'")
+    args[1]="true"
+    args[3]="dedicated"
+    let scheduled:Vec<Maintenance> = std.json.decode(maintenance(args))?
+    assert scheduled.len()==9 && scheduled[8] is .scan {limit:256,..}
+    assert scheduled[7] is .reclaim {..}
+    let .lease {workers,operation,..}=scheduled[0] else {assert false;return}
+    assert workers==3 && operation is .optimize(_)
+    let .lease {claim:index,workers:slots,..}=scheduled[3] else {assert false;return}
+    assert slots==1 && !index.sql.contains("kind<>'gif'")
+    args.push("upload")
+    let queued:Vec<Maintenance> = std.json.decode(maintenance(args))?
+    assert queued.len()==1 && queued[0] is .lease {workers:1,..}
+    args[1]="false"
+    assert maintenance(args)=="[]"
+}

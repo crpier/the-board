@@ -1,0 +1,279 @@
+namespace board_blood
+
+// Native event names are also the wire vocabulary. All handlers run in the
+// original gesture's turn; a deferred effect would lose user activation.
+@derive(Copy,std.Json,std.Eq)
+priv enum VideoEvent {
+    mount, playback, play, pause, playing, emptied, loadeddata, error, waiting,
+    buffering, clear, timeupdate, durationchange, seeked, volumechange,
+    fullscreenchange, denied, retry, toggle, picture, sound, screen, shared,
+    down, moveRange, input, commit, cancel, dismiss, dispose,
+}
+
+@derive(std.Json)
+priv struct VideoSample {
+    priv event:VideoEvent,
+    priv paused:bool,
+    priv muted:bool,
+    priv volume:str,
+    priv time:str,
+    priv duration:str,
+    priv ready:u64,
+    priv failed:bool,
+    priv reduced:bool,
+    priv full:bool,
+    priv wasFull:bool,
+    priv occupied:bool,
+    priv retryFocused:bool,
+    priv retryPending:bool,
+    priv rate:f64=1.0,
+    priv heldSeek:Option<RangePress> = .None,
+    priv heldVolume:bool=false,
+    priv pointer:Option<VideoPointer> = .None,
+    priv shared:Option<SoundBroadcast> = .None,
+}
+
+// Ordered effects, not a set of flags: focus before hiding retry, restore
+// rate before seeking back, and apply consent before spending activation.
+@derive(std.Json)
+priv enum VideoCommand {
+    Focus, Controls {changes:Vec<blood_web.Control<MediaNode>>},
+    Label {target:VideoNode,control:ControlLabel}, Animate {active:bool}, Reveal,
+    Note {message:str}, Timer {event:VideoEvent,delay:u64},
+    Clock {clock:Timeline}, Seek {position:f64}, Volume {level:f64,percent:str,feedback:str},
+    Level {level:f64}, Mute {muted:bool}, Share {shared:SoundBroadcast}, Consent {choice:AudioConsent},
+    Adjust {target:Option<RangeTarget>}, Track {events:Vec<blood_web.Subscription<VideoNode,VideoEvent>>},
+    Release {target:RangeTarget}, Rate {rate:f64}, Reset {value:str},
+    Load, Toggle, Cue {show:bool}, Dispatch {event:VideoEvent}, Fullscreen {enter:bool},
+}
+
+@derive(std.Json)
+priv struct VideoUpdate {
+    priv commands:Vec<VideoCommand> = [],
+    priv press:Option<RangePress> = .None,
+}
+
+priv fn VideoUpdate.playback(mut plan:VideoUpdate,sample:VideoSample) {
+    let control=control_label(if sample.failed {.retry} else {.play},!sample.paused)
+    plan.commands.push(.Label {target:.toggle,control})
+    plan.commands.push(.Animate {active:!sample.paused && !sample.reduced})
+}
+
+priv fn video_adjust(mut plan:VideoUpdate,target:Option<RangeTarget>,delay:u64) {
+    plan.commands.push(.Adjust {target})
+    plan.commands.push(.Timer {event:.dismiss,delay})
+}
+
+priv fn VideoUpdate.fullscreen(mut plan:VideoUpdate,sample:VideoSample) {
+    video_adjust(mut plan,.None,0)
+    // Rotation can move the transport below the new fold on exit.
+    if sample.wasFull && !sample.full {plan.commands.push(.Reveal)}
+    plan.commands.push(.Label {target:.screen,control:control_label(.screen,sample.full)})
+}
+
+priv fn VideoUpdate.status(mut plan:VideoUpdate,sample:VideoSample,retry:bool) {
+    if retry && sample.retryPending {return}
+    let result=video_feedback(if retry {.retry} else {.observe},sample.ready,sample.failed)
+    if result.message=="" && sample.retryFocused {plan.commands.push(.Focus)}
+    plan.commands.push(.Controls {changes:result.controls})
+    if retry {
+        plan.commands.push(.Load)
+        plan.commands.push(.Toggle)
+    }
+}
+
+priv fn VideoUpdate.note(mut plan:VideoUpdate,message:str,delay:u64) {
+    plan.commands.push(.Timer {event:.buffering,delay:0})
+    plan.commands.push(.Note {message:message.clone()})
+    plan.commands.push(.Timer {event:.clear,delay})
+}
+
+priv fn video_clock(mut plan:VideoUpdate,action:ClockUpdate,time:str,duration:str) {
+    let clock=timeline(action,time,duration)
+    let seek=clock.seek
+    let position=clock.position
+    plan.commands.push(.Clock {clock})
+    if seek {plan.commands.push(.Seek {position})}
+}
+
+priv fn video_audio(mut plan:VideoUpdate,audio:Sound,sample:VideoSample) {
+    plan.commands.push(.Label {target:.sound,control:ControlLabel {icon:audio.icon.clone(),label:audio.label.clone()}})
+    plan.commands.push(.Volume {level:audio.level,percent:audio.percent.clone(),feedback:audio.feedback.clone()})
+    if audio.apply {
+        if audio.level!=volume_level(sample.volume,-1.0) {plan.commands.push(.Level {level:audio.level})}
+        if audio.muted!=sample.muted {plan.commands.push(.Mute {muted:audio.muted})}
+    }
+    if audio.share is .Some(sound) {plan.commands.push(.Share {shared:sound})}
+    if audio.preference is .Some(choice) {plan.commands.push(.Consent {choice})}
+}
+
+priv fn video_step(sample:VideoSample,saved:str,session:str) -> VideoUpdate {
+    let event=sample.event
+    let plan=VideoUpdate {}
+    match event {
+        .mount=>{
+            plan.status(sample,false)
+            plan.playback(sample)
+            plan.fullscreen(sample)
+            video_clock(mut plan,.progress,sample.time,sample.duration)
+            video_audio(mut plan,sound_plan(.init,sample.volume,sample.muted,saved,session),sample)
+        },
+        .playback | .play=>plan.playback(sample),
+        .loadeddata | .error=>{
+            plan.status(sample,false)
+            plan.note("",0)
+            plan.playback(sample)
+        },
+        .waiting=>plan.commands.push(.Timer {event:.buffering,delay:220}),
+        .playing | .clear=>plan.note("",0),
+        .buffering | .denied=>{
+            // Recheck the live frame after the delay; a queued wait must not
+            // cover a player that has already recovered or failed.
+            let feedback=video_feedback(if event==.buffering {.waiting} else {.fullscreen},sample.ready,sample.failed)
+            plan.note(feedback.message,feedback.dismiss)
+        },
+        .pause | .emptied | .timeupdate | .durationchange | .seeked=>{
+            // A pause between timeupdate ticks must sync the range before the
+            // next keyboard seek. Don't wait for a frame that may never fire.
+            if event==.pause || event==.emptied {plan.note("",0)}
+            if event==.pause {plan.playback(sample)}
+            video_clock(mut plan,.progress,sample.time,sample.duration)
+        },
+        .retry=>plan.status(sample,true),
+        .picture | .toggle=>{
+            if sample.failed {plan.status(sample,true);return plan}
+            if sample.paused {video_audio(mut plan,sound_plan(.play,sample.volume,sample.muted,saved,session),sample)}
+            plan.commands.push(.Cue {show:event==.picture})
+            plan.commands.push(.Toggle)
+            plan.commands.push(.Dispatch {event:.timeupdate})
+        },
+        .sound=>{
+            video_audio(mut plan,sound_plan(.toggle,sample.volume,sample.muted,saved,session),sample)
+            video_adjust(mut plan,.Some(.volume),700)
+        },
+        .volumechange=>video_audio(mut plan,sound_plan(.sync,sample.volume,sample.muted,saved,session),sample),
+        .shared=>{
+            // An implicit level sync must not change this player's consent,
+            // and applying a broadcast must never broadcast again.
+            let .Some(shared)=sample.shared.clone() else {return plan}
+            let muted=shared.muted ?? sample.muted
+            let audio=sound_plan(.shared,std.json.encode(shared.level),muted,saved,session)
+            audio.muted=muted
+            video_audio(mut plan,audio,sample)
+        },
+        .screen=>{
+            plan.note("",0)
+            plan.commands.push(.Fullscreen {enter:!sample.occupied})
+        },
+        .fullscreenchange=>plan.fullscreen(sample),
+        .down | .moveRange | .input | .commit | .cancel=>video_range_input(mut plan,sample,saved,session),
+        .dismiss=>video_adjust(mut plan,.None,0),
+        .dispose=>{
+            plan.commands.push(.Animate {active:false})
+            video_adjust(mut plan,.None,0)
+            plan.commands.push(.Timer {event:.clear,delay:0})
+            plan.commands.push(.Timer {event:.buffering,delay:0})
+            if sample.heldSeek is .Some(contact) {video_release(mut plan,.seek,contact.rate,sample)}
+            if sample.heldVolume {plan.commands.push(.Release {target:.volume})}
+        },
+    }
+    plan
+}
+
+priv fn video_event(args:Vec<str>) -> str {
+    if args.len()!=4 {return "invalid"}
+    let sample:VideoSample=std.json.decode(args[1]) ?? return "invalid"
+    std.json.encode(video_step(sample,args[2],args[3]))
+}
+
+test "video gesture retry holds keyboard focus until a frame is available" {
+    let sample=VideoSample {event:.picture,paused:true,muted:true,volume:"0.5",time:"0",duration:"NaN",
+        ready:0,failed:true,reduced:false,full:false,wasFull:false,occupied:false,retryFocused:true,retryPending:false}
+    let retry=video_step(sample,"0.5","").commands
+    assert retry.len()==3 && retry[0] is .Controls {..} && retry[1] is .Load && retry[2] is .Toggle
+    sample.retryPending=true
+    assert video_step(sample,"0.5","").commands.is_empty()
+    sample.event=.loadeddata
+    sample.failed=false
+    sample.ready=2
+    let loaded=video_step(sample,"0.5","").commands
+    assert loaded[0] is .Focus && loaded[1] is .Controls {..}
+    sample.event=.picture
+    let play=video_step(sample,"0.5","").commands
+    assert play[2] is .Mute {muted:false} && play[4] is .Consent {choice:.on}
+    assert play[5] is .Cue {show:true} && play[6] is .Toggle && play[7] is .Dispatch {event:.timeupdate}
+    let .Share {shared}=play[3] else {assert false;return}
+    sample.event=.shared
+    sample.shared=.Some(shared)
+    let sync=video_step(sample,"","").commands
+    assert sync.len()==3 && sync[2] is .Mute {muted:false}
+}
+
+test "video pause synchronizes transport, buffering feedback and clock in one update" {
+    let sample=VideoSample {event:.pause,paused:true,muted:false,volume:"1",time:"1.23",duration:"3",
+        ready:4,failed:false,reduced:false,full:false,wasFull:true,occupied:false,retryFocused:false,retryPending:false}
+    let pause=video_step(sample,"","").commands
+    assert pause[0] is .Timer {event:.buffering,delay:0} && pause[1] is .Note {..}
+    assert pause[3] is .Label {target:.toggle,..} && pause[4] is .Animate {active:false}
+    let .Clock {clock}=pause[5] else {assert false;return}
+    assert clock.preview=="0:01.23"
+    sample.event=.fullscreenchange
+    assert video_step(sample,"","").commands[2] is .Reveal
+    sample.event=.play
+    sample.paused=false
+    assert video_step(sample,"","").commands[1] is .Animate {active:true}
+    sample.reduced=true
+    assert video_step(sample,"","").commands[1] is .Animate {active:false}
+}
+
+test "video wire accepts absent pointer coordinates and syncs a keyboard seek" {
+    let input=r#"{"event":"input","paused":true,"muted":true,"volume":"0.5","time":"1.23","duration":"3","ready":4,"failed":false,"reduced":true,"full":false,"wasFull":false,"occupied":false,"retryFocused":false,"retryPending":false,"pointer":{"press":null,"target":"seek","value":"1.28"}}"#
+    let plan:VideoUpdate=std.json.decode(video_event(["video-event",input,"0.5",""]))?
+    let .Clock {clock}=plan.commands[0] else {assert false;return}
+    assert clock.preview=="0:01.28" && plan.commands[1] is .Seek {..}
+    assert plan.commands[3] is .Timer {event:.dismiss,delay:700}
+}
+
+test "video press ignores foreign releases, restores rate before rollback and cleans up on detach" {
+    let sample=VideoSample {event:.down,paused:false,muted:false,volume:"1",time:"1",duration:"3",rate:1.5,
+        ready:4,failed:false,reduced:false,full:false,wasFull:false,occupied:false,retryFocused:false,retryPending:false}
+    let pointer=VideoPointer {target:.seek,id:.Some(7),value:"1"}
+    sample.pointer=.Some(pointer.clone())
+    assert video_step(sample,"","").commands.is_empty()
+    pointer.primary=true
+    sample.pointer=.Some(pointer.clone())
+    let down=video_step(sample,"","")
+    assert down.commands[0] is .Track {..}
+    pointer.press=down.press
+    pointer.value="2"
+    sample.pointer=.Some(pointer.clone())
+    sample.event=.input
+    let preview=video_step(sample,"","")
+    assert preview.commands[0] is .Rate {..}
+    pointer.press=preview.press
+    pointer.id=.Some(8)
+    sample.pointer=.Some(pointer.clone())
+    sample.rate=0.0
+    sample.event=.commit
+    let ignored=video_step(sample,"","")
+    assert ignored.commands.is_empty() && ignored.press.is_some()
+    pointer.id=.Some(7)
+    sample.pointer=.Some(pointer.clone())
+    let committed=video_step(sample,"","").commands
+    // Don't replay an applied seek on release, or freeze twice on input.
+    assert committed.len()==4 && committed[3] is .Timer {event:.dismiss,delay:180}
+    sample.event=.input
+    assert video_step(sample,"","").commands[0] is .Clock {..}
+    pointer.id=.None
+    sample.pointer=.Some(pointer.clone())
+    sample.event=.cancel
+    let end=video_step(sample,"","")
+    assert end.press.is_none() && end.commands[0] is .Release {target:.seek}
+    let .Rate {rate}=end.commands[1] else {assert false;return}
+    let .Seek {position}=end.commands[5] else {assert false;return}
+    assert rate==1.5 && position==1.0
+    sample.event=.dispose
+    sample.heldSeek=pointer.press
+    let cleanup=video_step(sample,"","").commands
+    assert cleanup[5] is .Release {target:.seek} && cleanup[6] is .Rate {..}
+}

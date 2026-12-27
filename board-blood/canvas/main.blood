@@ -1,6 +1,25 @@
 namespace board_canvas
 
-@export("board_dispatch")
-pub fn dispatch(input:[u8],mut output:[u8]) -> u32 {
-    board_blood.canvas(input,mut output)
+priv extern service Browser {
+    fn reply(text:[u8]) = "web_reply"
+    fn caption(index:u32) = "canvas_caption"
+    fn image(index:u32) = "canvas_image"
+    fn advance(text:[u8]) -> u32 = "canvas_advance"
+    fn font(size:f64,stroke:f64) = "canvas_font"
+    fn line(text:[u8],x:f64,y:f64,width:f64,panorama:u32) -> f64 = "canvas_line"
+}
+
+priv layer CanvasHost: board_blood.Canvas needs { Browser } {
+    fn caption(index:u64) { Browser.caption(index.to_u32()) }
+    fn image(index:u64) { Browser.image(index.to_u32()) }
+    fn advance(text:str) -> u64 { Browser.advance(text).to_u64() }
+    fn font(size:f64,stroke:f64) { Browser.font(size,stroke) }
+    fn line(text:str,x:f64,y:f64,width:f64,panorama:bool) -> f64 {
+        Browser.line(text,x,y,width,if panorama {1} else {0})
+    }
+}
+
+@export("web_dispatch")
+pub fn dispatch(input:[u8]) {
+    provide { Browser, CanvasHost } { Browser.reply(board_blood.canvas(input)) }
 }

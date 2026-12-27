@@ -1,4 +1,4 @@
-import { google, identity, logout } from "./auth.mjs";
+import { authenticate } from "./auth.mjs";
 import { handle } from "./http.mjs";
 import { maintain } from "./jobs.mjs";
 import module from "./server/worker.wasm";
@@ -14,39 +14,9 @@ export default {
     }
   },
   async fetch(request, env, context) {
-    const url = new URL(request.url);
     const board = bridge(module);
+    const user = await authenticate(request, env, board);
 
-    const operation = board(
-      "worker",
-      request.method,
-      url.pathname,
-      String(request.headers.get("Origin") === url.origin),
-    );
-
-    if (operation.startsWith("{")) {
-      const { status, message } = JSON.parse(operation);
-
-      return new Response(request.method === "HEAD" ? null : message, {
-        status,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-        },
-      });
-    }
-
-    if (operation === "google") return google(request, env, board);
-
-    if (operation === "logout") return logout(request, env.DB, board);
-
-    if (operation === "preview") return handle(request, env, board, null);
-
-    if (operation !== "board") return new Response(null, { status: Number(operation) });
-
-    const user = await identity(request, env.DB, board);
-
-    return handle(request, env, board, user, context);
+    return user instanceof Response ? user : handle(request, env, board, user, context);
   },
 };

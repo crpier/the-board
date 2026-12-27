@@ -1,0 +1,132 @@
+namespace board_blood
+
+@derive(Copy,std.Json)
+priv enum ChoiceNode { dialog, accept, cancel }
+
+@derive(Copy,std.Json)
+priv enum ChoiceAction { guard, submit, block }
+
+@derive(Copy,std.Json,std.Eq)
+priv enum ChoiceModifier { repeat, isComposing, altKey, metaKey, ctrlKey, shiftKey }
+
+@derive(std.Json)
+priv struct ChoicePhase {
+    priv bindings:Vec<blood_web.Subscription<ChoiceNode,ChoiceAction>>,
+    priv controls:Vec<blood_web.Control<ChoiceNode>> = [],
+    priv key:str="Enter",
+    priv modifiers:Vec<ChoiceModifier> = [],
+    priv block:bool=false,
+}
+
+@derive(std.Json)
+priv struct Confirmation {
+    priv html:str,
+    priv ready:ChoicePhase,
+    priv writing:Option<ChoicePhase>,
+    priv accept:str="yes",
+    priv cancel:str="no",
+    priv fallback:str="#undo-notice [value=restore]",
+}
+
+// A local choice uses method=dialog without intercepting submit. A write
+// replaces its submit listener *before* commit can synchronously re-enter.
+priv fn confirmation_plan(html:str,progress:str,write:bool) -> Confirmation {
+    let guard:blood_web.Subscription<ChoiceNode,ChoiceAction> = blood_web.Subscription {target:.dialog,event:.keydown,action:.guard}
+    let ready=ChoicePhase {bindings:[guard],modifiers:[.repeat,.isComposing,.altKey,.metaKey,.ctrlKey,.shiftKey]}
+    if !write {return Confirmation {html:html.clone(),ready,writing:.None}}
+    ready.bindings.push(blood_web.Subscription {target:.dialog,event:.submit,action:.submit})
+    let writing=ChoicePhase {
+        block:true,
+        bindings:[guard,
+            blood_web.Subscription {target:.dialog,event:.submit,action:.block,prevent:true},
+            blood_web.Subscription {target:.dialog,event:.cancel,action:.block,prevent:true},
+        ],
+        controls:[
+            blood_web.Control {target:.dialog,ariaBusy:.Some(true)},
+            blood_web.Control {target:.cancel,ariaDisabled:.Some(true)},
+            blood_web.Control {target:.accept,ariaDisabled:.Some(true),text:if progress=="" {.None} else {.Some(progress.clone())}},
+        ],
+    }
+    Confirmation {html:html.clone(),ready,writing:.Some(writing)}
+}
+
+test "local choices use native submission while writes lock Enter, submit and cancel" {
+    let local=confirmation_plan("","",false)
+    assert local.writing.is_none() && local.ready.bindings.len()==1
+    let plan:Confirmation=std.json.decode(confirmation(["confirmation","hide","Hide","","true"]))?
+    assert plan.ready.modifiers.contains(.isComposing) && plan.ready.modifiers.contains(.repeat)
+    assert plan.ready.bindings[1].action is .submit
+    let .Some(locked)=plan.writing else {assert false;return}
+    assert locked.block && locked.bindings[1].prevent && locked.bindings[2].prevent
+    assert locked.bindings[1].event is .submit && locked.bindings[2].event is .cancel
+    assert locked.controls[0].ariaBusy==.Some(true) && locked.controls[2].text==.Some("Hiding…")
+    assert confirmation(["confirmation","share","Share","","true"])=="null"
+}
+
+// Report and card commands share the same decisions and warnings.
+@derive(Copy,std.Eq)
+priv enum ConfirmationKind { Delete, Remove, Discard, Hide, Promote, Demote, Local, Draft }
+
+priv fn confirmation_kind(action:str) -> Option<ConfirmationKind> {
+    match action {
+        "delete"=>.Some(.Delete),
+        "remove" | "report-remove"=>.Some(.Remove),
+        "discard" | "report-discard"=>.Some(.Discard),
+        "hide" | "report-hide"=>.Some(.Hide),
+        "promote"=>.Some(.Promote),
+        "demote"=>.Some(.Demote),
+        "local"=>.Some(.Local),
+        "discard-local"=>.Some(.Draft),
+        _=>.None,
+    }
+}
+
+priv fn confirmation(args:Vec<str>) -> str {
+    if args.len()!=5 {return "invalid"}
+    let .Some(action)=confirmation_kind(args[1]) else {return "null"}
+    let label=args[2]
+    let progress=match action {
+        .Delete | .Remove | .Discard => "Deleting…",
+        .Hide => "Hiding…",
+        .Promote | .Demote => "Updating role…",
+        .Local | .Draft => "",
+    }
+    let text=if action==.Draft {"Discard local draft"} else {label.clone()}
+    let warning=match action {
+        .Delete=>"You can undo this from the confirmation message.",
+        .Remove=>"This permanently removes the post for everyone. It can’t be undone.",
+        .Hide=>"Only signed-in people will be able to see this post. This can’t be undone.",
+        .Draft=>"This clears your local draft. Any meme or template already accepted stays published.",
+        _=>"",
+    }
+    let title=match action {.Delete=>"Delete this post?", .Remove=>"Remove permanently?", .Hide=>"Hide from guests?", _=>"$text?"}
+    let accept=match action {.Promote=>"Make admin",.Demote=>"Remove admin",_=>text}
+    let tone=if action==.Promote || action==.Demote {"role"} else {"destructive"}
+    let v=web.View.new<u32>()
+    v.dialog { v =>
+        v.bool_attr("data-confirmation",true)
+        v.attr("aria-labelledby",if args[3]=="" {"confirm-title"} else {"confirm-title confirm-subject"})
+        v.attr("aria-describedby","confirm-warning")
+        v.form { v =>
+            v.attr("method","dialog")
+            v.class(tone)
+            v.h2 { v => v.id("confirm-title"); v.text(title) }
+            if args[3]!="" {
+                v.p { v => v.class("subject"); v.id("confirm-subject"); v.text(args[3]) }
+            }
+            v.p { v => v.id("confirm-warning"); v.text(warning) }
+            v.div { v =>
+                v.button { v => v.bool_attr("autofocus",true); v.attr("value","no"); v.text("Cancel") }
+                v.button { v => v.attr("value","yes"); v.text(accept) }
+            }
+        }
+    }
+    std.json.encode(confirmation_plan(v.render_html(.Static),progress,args[4]=="true"))
+}
+
+test "confirmation names an escaped subject only when provided" {
+    let plan:Confirmation=std.json.decode(confirmation(["confirmation","delete","Delete","<test>","true"]))?
+    let html=plan.html
+    assert html.contains("confirm-title confirm-subject") && html.contains("&lt;test&gt;")
+    assert !confirmation(["confirmation","local","Discard","","false"]).contains("confirm-subject")
+}

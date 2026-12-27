@@ -1,0 +1,113 @@
+namespace board_blood
+
+@derive(Copy,std.Json)
+priv enum AccountControl { button, field, output }
+
+@derive(Copy,std.Json)
+priv enum WriteOrigin {
+    append,
+    Settings {index:i64, editing:bool},
+    Action {index:i64},
+}
+
+// No field contents or URLs cross this boundary. In particular a click on
+// Save and an implicit submit from the input have different remount targets.
+@derive(std.Json)
+priv struct AccountWrite {
+    priv more:bool,
+    priv index:i64,
+    priv field:bool,
+    priv editing:bool,
+    priv output:bool,
+    priv label:str,
+    priv pending:str="",
+}
+
+@derive(std.Json)
+priv struct AccountLease {
+    priv origin:WriteOrigin,
+    priv start:Vec<blood_web.Control<AccountControl>> = [],
+    priv finish:Vec<blood_web.Control<AccountControl>> = [],
+    priv siblings:str="button:enabled",
+    priv dialog:str="dialog[data-confirmation][open]",
+    priv resume:blood_web.EventKind=.close,
+}
+
+priv fn account_lease(s:AccountWrite) -> AccountLease {
+    let origin:WriteOrigin=if s.more {.append} else if s.field {
+        .Settings {index:s.index,editing:s.editing}
+    } else {.Action {index:s.index}}
+    let lease=AccountLease {origin}
+    if s.output {
+        lease.start.push(blood_web.Control {target:.output,hidden:.Some(true),text:.Some("")})
+    }
+    if s.field {
+        lease.start.push(blood_web.Control {target:.field,readOnly:.Some(true)})
+        lease.finish.push(blood_web.Control {target:.field,readOnly:.Some(false)})
+    }
+    if !s.pending.is_empty() {
+        lease.start.push(blood_web.Control {target:.button,text:.Some(s.pending.clone())})
+        lease.finish.push(blood_web.Control {target:.button,text:.Some(s.label.clone())})
+    }
+    lease
+}
+
+@derive(Copy,std.Json)
+priv struct AccountRestore {
+    priv origin:WriteOrigin,
+    priv same_url:bool,
+    priv same_entry:bool,
+    priv idle:bool,
+    priv inside:bool,
+    priv connected:bool,
+    priv feedback:bool,
+    priv count:i64,
+}
+
+// A later navigation or deliberate focus change always wins, even if the
+// original form remains attached when a confirmation dialog closes.
+priv fn account_restore(s:AccountRestore) -> Vec<AccountCommand> {
+    if !s.same_url || !s.same_entry || (!s.idle && !s.inside) {return []}
+    if s.connected {
+        let control:AccountControl=if s.origin is .Settings {..} {.field} else {.button}
+        let commands:Vec<AccountCommand> = [.Focus {control}]
+        if s.feedback {commands.push(.Reveal {selector:".review-report .review-refresh"})}
+        return commands
+    }
+    let fallback:Vec<str> = [".review-empty",".review-head h1"]
+    let row=match s.origin {
+        .append=>return [.Appended {selector:"a,button",fallback}],
+        .Settings {index,editing:true}=>review_destination(.Field,index,s.count),
+        .Settings {index,..} | .Action {index}=>review_destination(.Write,index,s.count),
+    }
+    [.Land {index:row.index,selector:row.target,returned:false,fallback}]
+}
+
+test "account restoration respects navigation and intentional focus after a write" {
+    let s=AccountRestore {same_url:true,same_entry:true,idle:true,inside:false,connected:false,
+        feedback:false,count:2,origin:.append}
+    assert account_restore(s)[0] is .Appended {selector:"a,button",..}
+    s.origin=.Action {index:3}
+    assert account_restore(s)[0] is .Land {index:1,selector:"a,button",..}
+    s.origin=.Settings {index:3,editing:true}
+    assert account_restore(s)[0] is .Land {index:1,selector:"input",..}
+    s.connected=true
+    s.feedback=true
+    let form=account_restore(s)
+    assert form[0] is .Focus {control:.field} && form[1] is .Reveal {..}
+    s.idle=false
+    assert account_restore(s).is_empty()
+    s.inside=true
+    s.same_entry=false
+    assert account_restore(s).is_empty()
+}
+
+test "account lease unlocks settings but never reapplies a stale output" {
+    let input=AccountWrite {more:false,index:0,field:true,editing:false,output:true,label:"Save",pending:"Saving…"}
+    let lease:AccountLease=std.json.decode(account_flow(["account-flow","write",std.json.encode(input)]))?
+    assert lease.origin is .Settings {editing:false,..}
+    assert lease.start[0].target is .output && lease.start[0].hidden is .Some(true)
+    assert lease.start[1].readOnly is .Some(true) && lease.start[2].text is .Some("Saving…")
+    assert lease.finish.len()==2 && lease.finish[0].readOnly is .Some(false)
+    assert lease.finish[1].text is .Some("Save")
+}

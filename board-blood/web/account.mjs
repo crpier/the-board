@@ -1,304 +1,255 @@
-// DOM continuity only. The client owns requests, confirmation and remounts;
-// Blood supplies constraints, available actions and all feedback text.
+import { applyControls, bindField, focusTarget, subscribe } from "../platform/dom.mjs";
+import { bindCommands } from "../platform/effects.mjs";
+import { mountIsland } from "./islands.mjs";
+import { browser } from "./runtime.mjs";
+
+const flow = (...args) => browser.plan("account-flow", ...args);
+const rows = () => [...app.querySelectorAll(bindings.rows)];
+const snapshot = (name, data) => flow(name, JSON.stringify(data));
+let bindings;
+let state = {};
+
+function change(event) {
+  const next = flow("change", JSON.stringify(state), JSON.stringify(event));
+  state = next.state;
+
+  for (const command of next.commands) execute(command);
+
+  return next;
+}
+
 const app = document.querySelector("#app");
-const actions = "form[data-account-action]";
+const nav = globalThis.navigation;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-function nameHint(input, invalid) {
-  const hint = input.form.querySelector("#name-hint");
-  const changed = input.value !== input.defaultValue;
-  input.form.toggleAttribute("data-edited", changed);
-  hint.firstElementChild.hidden = invalid || changed;
-  hint.querySelector("[data-dirty]").hidden = invalid || !changed;
-  hint.querySelector("[role=alert]").hidden = !invalid;
-  hint.querySelector("small").textContent = `${input.value.length} / ${input.maxLength}`;
-  input.ariaInvalid = String(invalid);
+// Mount off-document: never replace an input someone has already started
+// editing. Only the compiled module is reusable, not an account's instance.
+let activeSettings;
 
-  // Show the complete draft only when the single-line field clips it.
-  const preview = input.form.querySelector(".name-preview");
-  preview.hidden = !changed || !input.validity.valid || input.scrollWidth <= input.clientWidth;
-  preview.querySelector("strong").textContent = preview.hidden ? "" : input.value;
+export function prepareSettings(name, signal) {
+  const root = document.createElement("div");
+
+  return mountIsland("settings", root, signal, {
+    initial: { name, units: name.length },
+    bind(island) {
+      bindField(root.querySelector("#display-name"), island, {
+        preview: root.querySelector(".name-preview"),
+        mirror: root.querySelector(".name-preview strong"),
+        output: root.querySelector("output"),
+      });
+    },
+  });
 }
 
-app.addEventListener(
-  "invalid",
-  (event) => {
-    if (event.target.id !== "display-name") return;
-    event.preventDefault();
-    nameHint(event.target, true);
-    event.target.focus();
-  },
-  true,
-);
-
-app.addEventListener("input", ({ target }) => {
-  if (target.id !== "display-name") return;
-  nameHint(target, target.ariaInvalid === "true" && !target.validity.valid);
-  target.form.querySelector("output").hidden = true;
-});
-
-function returnToLink(target) {
-  if (target?.dataset.accountReturn) target.dataset.returned = "";
-  land(target);
+export function showSettings(next) {
+  activeSettings?.close();
+  activeSettings = next;
+  app.querySelector(".account-panel").append(next.root);
 }
 
-function land(target) {
+function land(target, returned, fallback = []) {
+  for (const selector of fallback) target ??= app.querySelector(selector);
+
   if (!target) return;
-  target.focus({ preventScroll: true });
-  target.scrollIntoView({ block: "nearest" });
 
-  if (!reduced.matches)
-    target.animate([{ boxShadow: "0 0 0 3px #8ceac55c" }, { boxShadow: "0 0 0 5px #8ceac500" }], {
-      duration: 360,
-      easing: "ease-out",
-    });
+  if (returned && target.dataset.accountReturn) target.dataset.returned = "";
+  focusTarget(target, "nearest");
+
+  if (!reduced.matches) target.animate(bindings.pulse, bindings.options);
 }
 
-// Track the initiating button even when a server refresh detaches its form.
-// A canceled confirmation never disables it and needs no focus correction.
-app.addEventListener(
-  "submit",
-  ({ target: form, submitter }) => {
-    const more = submitter?.value === "next" && app.querySelector(".review-head");
+const execute = bindCommands({
+  Heading: ({ selector }) => focusTarget(app.querySelector(selector)),
+  Tab: ({ key }) => focusTarget(app.querySelector(`[data-account-tab="${CSS.escape(key)}"]`)),
+  Return: ({ key }) => land(app.querySelector(`[data-account-return="${CSS.escape(key)}"]`), true),
+  Focus: ({ control }, site) => focusTarget(site[control]),
+  Reveal: ({ selector }, { form, output }) =>
+    (form.querySelector(selector) ?? output).scrollIntoView({ block: "nearest" }),
+  Appended: ({ selector, fallback }, { previous }) =>
+    land(previous?.nextElementSibling?.querySelector(selector), false, fallback),
+  Land: ({ index, selector, returned, fallback }, { fresh }) =>
+    land(fresh[index]?.querySelector(selector), returned, fallback),
+  Align: ({ index }, { fresh, top }) => scrollBy(0, fresh[index].getBoundingClientRect().top - top),
+  Confirm({ index, selector, result }, { fresh }) {
+    const note = fresh[index].querySelector(selector);
 
-    if (!submitter || (!more && !form.matches(actions))) return;
-
-    if (submitter.ariaDisabled === "true") return;
-    const entry = globalThis.navigation?.currentEntry;
-    const url = location.href;
-
-    // The paging form is replaced inline by the next batch. On media queues
-    // start at the title, not a Retry button below the post or a prior item.
-    const previous = more && form.previousElementSibling;
-    const index = [...app.querySelectorAll(actions)].indexOf(form);
-
-    const field = form.querySelector("#display-name");
-    const fromField = document.activeElement === field;
-    const label = submitter.textContent;
-    const siblings = [...form.querySelectorAll("button:enabled")].filter((b) => b !== submitter);
-
-    function restore() {
-      if (location.href !== url || entry !== globalThis.navigation?.currentEntry) return;
-
-      if (document.activeElement !== document.body && !form.contains(document.activeElement))
-        return;
-
-      if (form.isConnected) {
-        (field ?? submitter).focus({ preventScroll: true });
-        // In report rows the recovery control follows the message. Keep both in view.
-        const feedback = form.querySelector("output:not([hidden])");
-
-        if (feedback)
-          (form.querySelector(".review-report .review-refresh") ?? feedback).scrollIntoView({
-            block: "nearest",
-          });
-
-        return;
-      }
-
-      const rows = app.querySelectorAll(actions);
-      const row = more ? previous?.nextElementSibling : rows[Math.min(index, rows.length - 1)];
-      const next = row?.querySelector(fromField ? "input" : "a,button");
-      land(next ?? app.querySelector(".review-empty") ?? app.querySelector(".review-head h1"));
-    }
-
-    const observer = new MutationObserver(() => {
-      const pending = submitter.disabled || submitter.ariaDisabled === "true";
-
-      for (const button of siblings) button.disabled = pending;
-
-      if (field) field.readOnly = pending;
-
-      if (submitter.dataset.pending)
-        submitter.textContent = pending ? submitter.dataset.pending : label;
-
-      if (pending) {
-        const output = form.querySelector("output");
-
-        if (output) {
-          output.hidden = true;
-          // Hidden text still contributes to an explicitly referenced description.
-          output.textContent = "";
-          delete output.dataset.confirmed;
-        }
-
-        return;
-      }
-
-      observer.disconnect();
-      const dialog = document.querySelector("dialog[data-confirmation][open]");
-
-      if (dialog) dialog.addEventListener("close", restore, { once: true });
-      else restore();
-    });
-
-    observer.observe(submitter, {
-      attributes: true,
-      attributeFilter: ["disabled", "aria-disabled"],
-    });
-    requestAnimationFrame(() => {
-      document
-        .querySelector("dialog[data-confirmation][open]")
-        ?.addEventListener("close", () => observer.disconnect(), { once: true });
-    });
+    if (!note) return;
+    note.hidden = false;
+    note.dataset.confirmed = result;
+    note.textContent = note.dataset[result];
   },
-  true,
-);
-
-// Only retain a presentation key, never a DOM node or a stale queue snapshot.
-const origins = new WeakMap();
-let followTab;
-
-// A fresh read may invalidate the old action. On return from a queue switch,
-// orient at the visible report link instead of refocusing a destructive button.
-const lastReport = new WeakMap();
-
-// A held Enter must not activate a new report or Retry when focus transfers.
-app.addEventListener("keydown", (event) => {
-  if (
-    event.key === "Enter" &&
-    event.repeat &&
-    event.target.closest(".review-report, .review-retry")
-  )
-    event.preventDefault();
 });
 
-app.addEventListener("focusin", ({ target }) => {
-  // During a delayed queue read Tab may already have moved to another
-  // destination. Restore that link on the fresh page, not the initial one.
-  if (followTab && app.hasAttribute("aria-busy"))
-    followTab = target.closest(".review-tabs a")?.getAttribute("href");
-  const report = target.closest(".review-report");
+export function beginAccountWrite(button) {
+  const form = button.form;
+
+  if (!form.matches(bindings.writes)) return;
+  const field = form.querySelector("#display-name");
+  const output = form.querySelector("output");
+  const entry = nav?.currentEntry;
+  const url = location.href;
+  const site = { form, button, field, output, previous: form.previousElementSibling };
+
+  const lease = snapshot("write", {
+    more: form.hasAttribute("data-account-more"),
+    index: rows().indexOf(form),
+    field: !!field,
+    editing: document.activeElement === field,
+    output: !!output,
+    label: button.textContent,
+    pending: button.dataset.pending,
+  });
+
+  const siblings = [...form.querySelectorAll(lease.siblings)].filter((b) => b !== button);
+
+  if (output) delete output.dataset.confirmed;
+  applyControls(site, lease.start);
+
+  for (const sibling of siblings) sibling.disabled = true;
+
+  function restore() {
+    site.fresh = form.isConnected ? [] : rows();
+
+    const commands = snapshot("restore", {
+      origin: lease.origin,
+      count: site.fresh.length,
+      same_url: location.href === url,
+      same_entry: entry === nav?.currentEntry,
+      idle: document.activeElement === document.body,
+      inside: form.contains(document.activeElement),
+      connected: form.isConnected,
+      feedback: output?.hidden === false,
+    });
+
+    for (const command of commands) execute(command, site);
+  }
+
+  return () => {
+    for (const sibling of siblings) sibling.disabled = false;
+    applyControls(site, lease.finish);
+    const dialog = document.querySelector(lease.dialog);
+
+    if (dialog) dialog.addEventListener(lease.resume, restore, { once: true });
+    else restore();
+  };
+}
+
+const origins = new WeakMap();
+const lastReport = new WeakMap();
+const tabOf = (node) => node.closest("[data-account-tab]")?.dataset.accountTab ?? "";
+
+function repeat(event) {
+  if (event.repeat && event.key === bindings.repeatKey && event.target.closest(bindings.repeated))
+    event.preventDefault();
+}
+
+function focus({ target }) {
+  if (state.follow) change({ Focus: { busy: app.hasAttribute("aria-busy"), tab: tabOf(target) } });
+  const report = target.closest(bindings.report);
 
   if (report) lastReport.set(report.parentElement, report.querySelector("[data-account-return]"));
-});
+}
 
-app.addEventListener("click", (event) => {
+function click(event) {
   const link = event.target.closest("a");
 
   if (!link || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const tab = tabOf(link);
+  const report = tab ? lastReport.get(link.closest("main")) : null;
+  const { top = 0, bottom = 0 } = report?.getBoundingClientRect() ?? {};
 
-  if (link.matches('.review-refresh[aria-busy="true"]')) {
-    event.preventDefault();
+  const { prevent, remember } = change({
+    Click: {
+      tab,
+      keyboard: event.detail === 0,
+      busy: link.matches(bindings.busy),
+      origin: link.dataset.accountReturn ?? "",
+      report: report?.dataset.accountReturn ?? "",
+      top,
+      bottom,
+      height: innerHeight,
+    },
+  });
 
-    return;
-  }
+  if (prevent) event.preventDefault();
 
-  followTab = link.closest(".review-tabs") && event.detail === 0 ? link.getAttribute("href") : null;
-  const entry = globalThis.navigation?.currentEntry;
+  if (remember && nav?.currentEntry) origins.set(nav.currentEntry, remember);
+}
 
-  if (entry && link.dataset.accountReturn) origins.set(entry, link.dataset.accountReturn);
+function refreshRow(row, event, signal) {
+  const index = rows().indexOf(row);
+  const key = row.dataset.queueKey;
+  const top = row.getBoundingClientRect().top;
+  nav.addEventListener(event, done, { once: true, signal });
 
-  if (entry && link.closest(".review-tabs")) {
-    const report = lastReport.get(link.closest("main"));
-    const rect = report?.getBoundingClientRect();
+  function done() {
+    const fresh = rows();
+    const match = fresh.findIndex((item) => item.dataset.queueKey === key);
 
-    if (rect && rect.top >= 0 && rect.bottom <= innerHeight)
-      origins.set(entry, report.dataset.accountReturn);
-  }
-});
-
-globalThis.navigation?.addEventListener("navigate", (event) => {
-  const link = event.sourceElement?.closest(".review-tabs a, .account-primary, .review-refresh");
-
-  if (!link || event.defaultPrevented) return;
-
-  if (link.matches(".review-refresh")) {
-    const row = link.closest(actions);
-    const index = [...app.querySelectorAll(actions)].indexOf(row);
-    const key = row.querySelector("button").dataset.id;
-    const top = row.getBoundingClientRect().top;
-    navigation.addEventListener(
-      "navigatesuccess",
-      () => {
-        const rows = [...app.querySelectorAll(actions)];
-
-        const same = rows.find((item) => item.querySelector("button").dataset.id === key);
-        const current = same ?? rows.at(Math.min(index, rows.length - 1));
-        const note = current?.querySelector("output[data-checked]");
-
-        if (note) {
-          note.hidden = false;
-          note.dataset.confirmed = same ? "same" : "replaced";
-          note.textContent = same ? note.dataset.checked : note.dataset.replaced;
-        }
-
-        if (current) scrollBy(0, current.getBoundingClientRect().top - top);
-        returnToLink(current?.querySelector("a,button") ?? app.querySelector(".review-empty"));
-      },
-      { once: true, signal: event.signal },
-    );
-  }
-
-  if (link.matches(".account-primary")) {
-    const timer = setTimeout(() => loginPending(link, true), 150);
-    event.signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        loginPending(link, false);
-      },
-      { once: true },
-    );
-  }
-
-  link.ariaBusy = "true";
-  event.signal.addEventListener("abort", () => link.removeAttribute("aria-busy"), { once: true });
-});
-
-function loginPending(link, busy) {
-  if (busy) {
-    link.dataset.label = link.firstChild.data;
-    link.firstChild.data = link.dataset.pending;
-  } else if (link.dataset.label) {
-    link.firstChild.data = link.dataset.label;
-    delete link.dataset.label;
+    for (const command of flow("refresh", index, fresh.length, match))
+      execute(command, { fresh, top });
   }
 }
 
-window.addEventListener("pageshow", () => {
-  const link = app.querySelector(".account-primary");
+function navigate({ sourceElement, defaultPrevented, signal }) {
+  const link = sourceElement?.closest("[data-account-nav]");
 
-  if (link) {
-    link.removeAttribute("aria-busy");
-    loginPending(link, false);
+  if (!link || defaultPrevented) return;
+  const { refresh, pending } = JSON.parse(link.dataset.accountNav);
+
+  if (refresh) refreshRow(link.closest(bindings.rows), refresh, signal);
+  link.ariaBusy = "true";
+  const label = link.firstChild;
+  const original = label.data;
+  let timer;
+
+  if (pending) {
+    timer = setTimeout(() => {
+      label.data = pending.label;
+    }, pending.delay);
+    window.addEventListener(pending.reset, restore, { once: true, signal });
   }
-});
 
-globalThis.navigation?.addEventListener("navigatesuccess", () => {
-  const origin = origins.get(navigation.currentEntry);
+  function restore() {
+    clearTimeout(timer);
 
-  if (!origin) return;
-  origins.delete(navigation.currentEntry);
-  const target = app.querySelector(`[data-account-return="${CSS.escape(origin)}"]`);
+    if (pending) label.data = original;
+    link.removeAttribute("aria-busy");
+  }
 
-  returnToLink(target);
-});
+  signal.addEventListener("abort", restore, { once: true });
+}
 
-let initial = true;
+function resume() {
+  const command = origins.get(nav.currentEntry);
+  origins.delete(nav.currentEntry);
+
+  if (command) execute(command);
+}
+
+const handlers = { repeat, focus, click, navigate, resume };
+
+// A server-rendered feed is already mounted and won't replace its children
+// when the dispatcher arrives. Bind once, then observe later replacements.
+export function attachAccount() {
+  bindings = flow("bindings", !!nav);
+  subscribe({ app, navigation: nav }, bindings.events, handlers);
+  new MutationObserver(mounted).observe(app, { childList: true });
+  mounted();
+}
 
 function mounted() {
-  const input = app.querySelector("#display-name");
-
-  if (input) {
-    nameHint(input, false);
-
-    if (!app.hasAttribute("aria-busy") && document.activeElement === document.body && initial) {
-      app.querySelector(".account-panel h1").focus({ preventScroll: true });
-    }
+  if (activeSettings && !activeSettings.root.isConnected) {
+    activeSettings.close();
+    activeSettings = undefined;
   }
 
-  if (app.querySelector("main:not([aria-busy])")) initial = false;
-
-  if (followTab && app.querySelector("main:not([aria-busy])")) {
-    const destination = followTab;
-    followTab = null;
-    app
-      .querySelector(`.review-tabs a[href="${CSS.escape(destination)}"]`)
-      ?.focus({ preventScroll: true });
-  }
+  change({
+    Mount: {
+      ready: !!app.querySelector(bindings.ready),
+      settings: !!activeSettings,
+      busy: app.hasAttribute("aria-busy"),
+      idle: document.activeElement === document.body,
+    },
+  });
 }
-
-new MutationObserver(mounted).observe(app, { childList: true });
-
-mounted();

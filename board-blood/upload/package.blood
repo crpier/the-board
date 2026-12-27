@@ -1,0 +1,10 @@
+Package {
+    name: "board_upload"
+    entry: "board_upload.dispatch"
+    deps: [Dep { name: "board_blood" }]
+    caps: []
+    ffi: Ffi {
+        symbols: ["web_dispatch","web_snapshot","web_reply"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

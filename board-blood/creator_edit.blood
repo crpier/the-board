@@ -1,0 +1,225 @@
+namespace board_blood
+
+// Structural commands, inspector samples and pointer deltas share a reducer.
+// Keep incomplete number fields as strings until the user commits them.
+@derive(std.Json)
+priv enum LayerEdit {
+    caption, pair, duplicate, remove, previous, next, center,
+    Select { index:u64 },
+    Insert { image:str, width:u64, height:u64 },
+    Geometry { field:Coordinate, x:str, y:str, width:str },
+    Style { caption:str, fill:str, stroke:str, align:CaptionAlign, uppercase:bool, scale:str, name:str },
+    Transform { action:LayerGesture, dx:f64, dy:f64 },
+    Move { dx:i64, dy:i64 },
+    Resize { delta:i64 },
+}
+
+@derive(Copy,std.Json)
+priv enum Coordinate { x, y, width }
+
+priv fn layer_button(action:str,index:str) -> Option<LayerEdit> {
+    match action {
+        "select" => .Some(.Select {index:std.num.parse_u64(index) ?? return .None}),
+        "pair" => .Some(.pair),
+        "caption" => .Some(.caption),
+        "previous" => .Some(.previous),
+        "next" => .Some(.next),
+        "center" => .Some(.center),
+        "duplicate" => .Some(.duplicate),
+        "remove" => .Some(.remove),
+        _ => .None,
+    }
+}
+
+priv fn compose(args:Vec<str>) -> str {
+    if args.len()!=3 {return "Invalid composition."}
+    let edit:LayerEdit=std.json.decode(args[2]) ?? return "Invalid edit."
+    apply_edit(args[1],edit)
+}
+
+priv fn apply_edit(raw:str,edit:LayerEdit) -> str {
+    match reduce_layer(raw,edit) {
+        .Ok(change) => std.json.encode(change),
+        .Err(message) => message.clone(),
+    }
+}
+
+priv fn reduce_layer(raw:str,edit:LayerEdit) -> Result<CompositionUpdate,str> {
+    let state:Composition=std.json.decode(raw) ?? return .Err("Unrecognized composition.")
+    let w=state.width
+    let h=state.height
+    if w>100000 || h>100000 || !valid_creator_size(w,h) {return .Err(creator_size_error)}
+    let n=state.layers.len()
+    let i=state.selected
+    match edit {
+        .pair | .caption | .Insert {..} => {
+            if n>=64 || n==63 && edit is .pair {return .Err("Too many layers.")}
+            state.selected=n
+            if edit is .pair {
+                state.layers.push(caption(w,h,.top))
+                state.layers.push(caption(w,h,.bottom))
+            } else {
+                let layer=caption(w,h,.center)
+                if edit is .Insert {image,width,height} {
+                    if width==0 || height==0 || width>100000 || height>100000 || image=="" {return .Err("Invalid image.")}
+                    layer.image=image.clone()
+                    layer.x=0
+                    layer.y=0
+                    layer.aspect_width=width
+                    layer.aspect_height=height
+                    insert_image(mut layer,state)
+                }
+                state.layers.push(move layer)
+            }
+        },
+        .Select {index} => if index<n {state.selected=index},
+        .previous => if i>0 {state.selected-=1},
+        .next => if i+1<n {state.selected+=1},
+        _ if i<n => {
+            let layer=state.layers[i]
+            if layer.aspect_width==0 || layer.aspect_height==0 || layer.aspect_width>100000 || layer.aspect_height>100000 {return .Err("Invalid aspect ratio.")}
+            if layer.width==0 || layer.height==0 || layer.width>w || layer.height>h || layer.x>w-layer.width || layer.y>h-layer.height {return .Err("Layer outside the image.")}
+            match edit {
+                .duplicate => {
+                    if n>=64 {return .Err("Too many layers.")}
+                    let copy=layer.clone()
+                    // Keep copies distinct without stepping into adjacent captions.
+                    let offset=if copy.image!="" && copy.width*5<=w*2 {positive(copy.width/2)} else {positive(w/20)}
+                    if copy.x+copy.width+offset<=w {copy.x+=offset}
+                    else if copy.x>=offset {copy.x-=offset}
+                    let down=if copy.image=="" {h/20} else {h/60}
+                    copy.y=bounded(copy.y+down,h-copy.height)
+                    state.selected=n
+                    state.layers.push(move copy)
+                },
+                .remove => {
+                    let removed=state.layers.remove(i) ?? return .Err("Invalid layer.")
+                    state.selected=if i>0 {i-1} else {0}
+                    return .Ok(layer_update(move state,edit,removed.image))
+                },
+                _ => edit_layer(mut state.layers[i],edit,w,h),
+            }
+        },
+        _ => (),
+    }
+    .Ok(layer_update(move state,edit,""))
+}
+
+priv fn edit_layer(mut layer:Layer,edit:LayerEdit,w:u64,h:u64) {
+    match edit {
+        .Transform {action,dx,dy} => {
+            let delta=drag_delta(dx,w)
+            match action {
+                .drag => translate_layer(mut layer,w,h,delta,drag_delta(dy,h)),
+                .stretch => grow_layer(mut layer,w,h,delta),
+            }
+        },
+        .Move {dx,dy} => translate_layer(mut layer,w,h,dx,dy),
+        .Resize {delta} => grow_layer(mut layer,w,h,delta),
+        .Geometry {field,x,y,width} => {
+            if field is .width {
+                let size=settled_pixel(width,layer.width,w)
+                if size!=layer.width {resize(mut layer,w,h,size)}
+            } else {
+                let left=settled_pixel(x,layer.x,w)
+                let top=settled_pixel(y,layer.y,h)
+                place(mut layer,w,h,left,top)
+            }
+        },
+        .center => {layer.x=(w-layer.width)/2},
+        .Style {caption,fill,stroke,align,uppercase,scale,..} => {
+            layer.text=caption.clone()
+            layer.color=fill.clone()
+            layer.stroke=stroke.clone()
+            layer.align=align
+            layer.uppercase=uppercase
+            layer.scale=std.num.clamp(std.num.parse_u64(scale) ?? 100,50,150)
+        },
+        _ => (),
+    }
+}
+
+priv fn translate_layer(mut layer:Layer,w:u64,h:u64,dx:i64,dy:i64) {
+    layer.x=shift_edge(layer.x,dx,0,w-layer.width)
+    layer.y=shift_edge(layer.y,dy,0,h-layer.height)
+}
+
+priv fn grow_layer(mut layer:Layer,w:u64,h:u64,delta:i64) {
+    let width=shift_edge(layer.width,delta,1,w-layer.x)
+    resize(mut layer,w,h,width)
+}
+
+// Only file MIME metadata crosses the boundary. Prefer clipboard items,
+// falling back to FileList when the browser can't materialize an item.
+@derive(std.Json)
+priv struct StudioPaste {
+    priv pick:bool,
+    priv modal:bool,
+    priv excluded:bool,
+    priv types:Vec<str>,
+}
+
+priv fn studio_paste(raw:str) -> str {
+    let data:StudioPaste=std.json.decode(raw) ?? return "[]"
+    let candidates:Vec<u64> = []
+    if data.pick && !data.modal && !data.excluded {
+        for i in 0..data.types.len() {
+            if data.types[i].starts_with("image/") {candidates.push(i)}
+        }
+    }
+    std.json.encode(candidates)
+}
+
+test "creator paste leaves text, dialogs and locked work alone" {
+    let data=StudioPaste {pick:true,modal:false,excluded:false,types:["text/plain","image/webp","image/png"]}
+    assert studio_paste(std.json.encode(data))=="[1,2]"
+    data.excluded=true
+    assert studio_paste(std.json.encode(data))=="[]"
+    data.excluded=false
+    data.modal=true
+    assert studio_paste(std.json.encode(data))=="[]"
+    data.modal=false
+    data.pick=false
+    assert studio_paste(std.json.encode(data))=="[]"
+}
+
+// A drag changes only the artwork. Structural edits rebuild the strip before
+// labelling its buttons; reveal the selection before moving focus to a field.
+priv fn layer_update(move state:Composition,edit:LayerEdit,move removed:str) -> CompositionUpdate {
+    let commands:Vec<InspectorCommand> = []
+    if edit is .Transform {..} {return CompositionUpdate {state,commands}}
+    if removed!="" {
+        let retained=for layer in state.layers {
+            if layer.image==removed {break true}
+        } else {false}
+        if !retained {commands.push(.Release {image:removed})}
+    }
+    match edit {
+        .pair | .caption | .Insert {..} | .remove | .duplicate => commands.push(.Rebuild {strip:layer_strip(state)}),
+        _ => (),
+    }
+    let index=state.selected
+    let n=state.layers.len()
+    if n==0 {commands.push(.Focus {target:.addCaption})}
+    if index>=n {return CompositionUpdate {state,commands}}
+    let active=state.layers[index]
+    commands.push(.Scale {text:"${active.scale}%"})
+    if edit is .Style {name,..} {
+        commands.push(.Label {label:layer_label(index,index,active,name.clone())})
+        return CompositionUpdate {state,commands}
+    }
+    let images=Set.new<str>()
+    for i in 0..n {
+        let layer=state.layers[i]
+        let kind=if layer.image!="" {if images.insert(layer.image.clone()) {"Image"} else {"Image copy"}}
+            else if layer.y < state.height/3 {"Top caption"}
+            else if layer.y + layer.height > 2*state.height/3 {"Bottom caption"}
+            else {"Center caption"}
+        commands.push(.Label {label:layer_label(i,index,layer,"${i+1}. $kind")})
+    }
+    let refocus=edit is .remove || edit is .duplicate || edit is .previous || edit is .next
+    commands.push(.Reveal {index,refocus})
+    commands.push(.Inspect {controls:layer_inspector(active,index,n)})
+    if edit is .caption || edit is .pair {commands.push(.Focus {target:.caption})}
+    CompositionUpdate {state,commands}
+}

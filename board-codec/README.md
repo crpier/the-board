@@ -1,6 +1,6 @@
 # Native Blood media processor
 
-`package.blood` pins Blood 0.0.23. If needed, run `blood toolchain install 0.0.23`.
+`package.blood` pins Blood 0.0.25. If needed, run `blood toolchain install 0.0.25`.
 From `board-codec/`, with Clang, ImageMagick 7, FFmpeg
 (including libx264) and ffprobe on PATH:
 
@@ -57,7 +57,11 @@ runs the codec on loopback. nginx accepts only the three processor paths
 and a readiness check on port 8080, buffers chunked uploads into sized
 requests, and streams responses. Never publish this port to the internet.
 
-The [staging adapter](../board-blood/codec.mjs) routes private service calls
+The [private Worker adapter](../board-blood/codec.mjs) imports the server
+Wasm built by `pnpm build` from the repository root. Build it before packaging
+the adapter; compiling the native binary alone is not sufficient. Blood
+selects the endpoint, instance settings and readiness deadlines. The adapter
+routes private service calls
 to one Durable Object, disables outbound internet from the container and
 sets a 30-second inactivity timeout. An idle container can take time to
 start. Readiness is retried; a streamed conversion is not. Use only synthetic

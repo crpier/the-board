@@ -1,0 +1,118 @@
+namespace board_blood
+
+// Bind behavior when rendering the link. Layout classes, tab URLs and the
+// order of moderation buttons are not part of the navigation protocol.
+priv enum AccountLink { Tab(str), Refresh, Login }
+
+@derive(std.Json)
+priv struct PendingLogin {
+    priv label:str="Signing in…",
+    priv delay:u64=150,
+    priv reset:blood_web.EventKind=.pageshow,
+}
+
+@derive(std.Json)
+priv struct AccountNavigation {
+    @std.Json(omit_empty) priv refresh:Option<blood_web.EventKind> = .None,
+    @std.Json(omit_empty) priv pending:Option<PendingLogin> = .None,
+}
+
+priv fn account_link(mut v:web.View<u32>,link:AccountLink) {
+    let navigation=AccountNavigation {}
+    match link {
+        .Tab(key) => v.data("account-tab",key),
+        .Refresh => {
+            v.bool_attr("data-refresh",true)
+            navigation.refresh=.Some(.navigatesuccess)
+        },
+        .Login => navigation.pending=.Some(PendingLogin {}),
+    }
+    v.data("account-nav",std.json.encode(navigation))
+}
+
+@derive(Copy,std.Json)
+priv enum AccountHost { app, navigation }
+
+@derive(Copy,std.Json)
+priv enum AccountSampler { repeat, focus, click, navigate, resume }
+
+@derive(std.Json)
+priv struct AccountPulse {
+    priv boxShadow:Vec<str> = ["0 0 0 3px #8ceac55c","0 0 0 5px #8ceac500"],
+}
+
+@derive(std.Json)
+priv struct AccountBindings {
+    priv events:Vec<blood_web.Subscription<AccountHost,AccountSampler>>,
+    priv pulse:AccountPulse=AccountPulse {},
+    priv options:MotionOptions=MotionOptions {duration:360,easing:"ease-out"},
+    priv rows:str="form[data-account-action]",
+    priv writes:str="[data-account-action], [data-account-more]",
+    priv repeated:str="[data-queue-key]",
+    priv repeatKey:str="Enter",
+    priv busy:str=r#"[data-refresh][aria-busy="true"]"#,
+    priv report:str=".review-report",
+    priv ready:str="main:not([aria-busy])",
+}
+
+priv fn account_bindings(navigation:bool) -> AccountBindings {
+    let bindings=AccountBindings {events:[
+        blood_web.Subscription {target:.app,event:.keydown,action:.repeat},
+        blood_web.Subscription {target:.app,event:.focusin,action:.focus},
+        blood_web.Subscription {target:.app,event:.click,action:.click},
+    ]}
+    if navigation {
+        bindings.events.push(blood_web.Subscription {target:.navigation,event:.navigate,action:.navigate})
+        bindings.events.push(blood_web.Subscription {target:.navigation,event:.navigatesuccess,action:.resume})
+    }
+    bindings
+}
+
+@derive(Copy,std.Json)
+priv enum ReviewResult { same, replaced }
+
+@derive(std.Json)
+priv struct ReviewLanding {
+    priv index:i64,
+    priv target:str,
+}
+
+// A fresh authorized queue is the only source of destinations. After
+// moderation, prefer the row occupying the old position, then its predecessor.
+// A refresh can instead follow the same report when the queue has shifted.
+@derive(Copy)
+priv enum ReviewMove { Field, Write, Comparison }
+
+priv fn review_destination(mode:ReviewMove,position:i64,count:i64) -> ReviewLanding {
+    let index=if count<=0 || position<0 {-1} else {std.num.min(position,count-1)}
+    let target=match mode {.Field=>"input",.Comparison=>"h3 a",.Write=>"a,button"}
+    ReviewLanding {index,target}
+}
+
+test "review focus follows a refreshed report but clamps after removal" {
+    let same=refreshed(5,4,1)
+    assert same[0] is .Confirm {index:1,result:.same,..}
+    assert same[1] is .Align {index:1}
+    assert same[2] is .Land {index:1,returned:true,..}
+    let replacement=refreshed(5,4,-1)
+    assert replacement[0] is .Confirm {index:3,result:.replaced,..}
+    let vacant=refreshed(5,0,-1)
+    assert vacant.len()==1 && vacant[0] is .Land {index:-1,..}
+    let empty=review_destination(.Comparison,5,0)
+    assert empty.index== -1 && empty.target=="h3 a"
+}
+
+test "queue bindings use a tab key and report identity independent of the post action" {
+    let v=web.View.new<u32>()
+    review_link(mut v,"reports","reports","Reports")
+    report_row(mut v,Report {id:"r&1",meme:"post",template:"",reason:"spam",details:"",title:"Example",
+        reporter:"Reader",kind:"image",revision:1,visibility:"public"})
+    next_page(mut v,"More reports","r&1",true)
+    let html=v.render_html(.Static)
+    assert html.contains(r#"data-account-tab="reports""#)
+    assert html.contains(r#"data-queue-key="r&amp;1""#)
+    assert html.contains("data-refresh") && html.contains("data-account-more")
+    let browse=web.View.new<u32>()
+    next_page(mut browse,"Next page","post",false)
+    assert !browse.render_html(.Static).contains("data-account-more")
+}

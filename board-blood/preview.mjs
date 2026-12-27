@@ -26,6 +26,18 @@ const objects = new Map([
   ],
 ]);
 
+// Exercise a full feed with large transfers without keeping large fixtures.
+if (process.env.BOARD_PREVIEW_FULL_FEED === "1") {
+  const sample = objects.get("sample");
+  sample.bytes = Buffer.concat([sample.bytes], 801 * 1024);
+
+  const insert =
+    db.prepare(`INSERT INTO memes(id,author,title,created,visibility,status,kind,media_key)
+    VALUES(?,'sample',?,?,'public','ready','image','sample')`);
+
+  for (let i = 3; i <= 20; i++) insert.run(`card${i}`, `Example ${i}`, 1767351600000 - i);
+}
+
 const env = {
   ASSETS: { fetch: () => new Response(readFileSync(new URL("dist/index.html", import.meta.url))) },
   DB: {
@@ -157,7 +169,10 @@ async function serve(req, res) {
       return;
     }
 
-    const filename = /^\/[\w-]+\.[\w]+$/.test(url.pathname) ? url.pathname.slice(1) : "index.html";
+    const filename = /^\/(?:platform\/)?[\w-]+\.[\w]+$/.test(url.pathname)
+      ? url.pathname.slice(1)
+      : "index.html";
+
     const ext = filename.split(".").at(-1);
 
     if (!Object.hasOwn(types, ext)) {

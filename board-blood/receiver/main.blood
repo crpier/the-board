@@ -1,0 +1,11 @@
+namespace board_receiver
+
+// An installed service worker instantiates /creator.wasm without imports
+// and provides the output buffer. Never partially write a receipt.
+@export("board_dispatch")
+pub fn dispatch(input:[u8],mut output:[u8]) -> u32 {
+    let result=board_blood.receive_share(input)
+    if result.len()>output.len() {return 0}
+    for i in 0..result.len() {output[i]=result.byte(i)}
+    result.len().to_u32()
+}

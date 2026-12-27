@@ -1,30 +1,78 @@
 namespace board_blood
 
-priv fn worker_route(args:Vec<str>) -> str {
-    if args.len()!=4 {return "404"}
-    let method=args[1]
-    let path=args[2]
-    // A share that reached the server missed the device's receiver.
-    // Never open the body, authenticate the sender or redirect to a form.
-    if path=="/share-target" {
-        return r#"{"status":503,"message":"Share not saved. Open The Board once in Chrome, then share again. No files were published."}"#
-    }
-    if method=="POST" && args[3]!="true" {return "403"}
-    if path=="/login" || path=="/callback" {return if method=="GET" {"google"} else {"405"}}
-    if path=="/api/logout" {return if method=="POST" {"logout"} else {"405"}}
-    if path.starts_with("/meme/") && (method=="GET" || method=="HEAD") {return "preview"}
-    "board"
+// Both entry points use the same gate. The fixture server substitutes its
+// own login, while the Worker receives executable cookie and D1 bindings.
+@derive(std.Json)
+priv enum EntryPlan {
+    reject { status:u64, message:Option<str>, headers:Vec<Vec<str>> },
+    google { state:str, destination:str },
+    logout { cookie:str, statement:blood_web.D1Template, response:AuthResponse },
+    identify { cookie:str, statement:blood_web.D1Template },
+    guest,
 }
 
-test "only the public post shell can skip viewer resolution" {
-    let args: Vec<str> = ["worker","GET","/meme/post","false"]
-    assert worker_route(args)=="preview"
+priv fn refused(status:u64) -> EntryPlan {
+    .reject {status,message:.None,headers:[]}
+}
+
+priv fn worker_entry(args:Vec<str>) -> EntryPlan {
+    if args.len()!=4 && args.len()!=5 {return refused(404)}
+    let method=args[1]
+    let path=args[2]
+    // Never open the body or authenticate a share that missed its receiver.
+    if path=="/share-target" {
+        let message:Option<str> = if method=="HEAD" {.None} else {
+            .Some("Share not saved. Open The Board once in Chrome, then share again. No files were published.")
+        }
+        return .reject {status:503,message,headers:[
+            ["Content-Type","text/plain; charset=utf-8"],["Cache-Control","no-store"],["X-Content-Type-Options","nosniff"],
+        ]}
+    }
+    if method=="POST" && args[3]!="true" {return refused(403)}
+    if path=="/login" || path=="/callback" {
+        if method!="GET" {return refused(405)}
+        return .google {state:state_cookie,destination:return_cookie}
+    }
+    if path=="/api/logout" {
+        if method!="POST" {return refused(405)}
+        return .logout {cookie:session_cookie,statement:auth_statement(.logout),response:logged_out()}
+    }
+    if path.starts_with("/meme/") && (method=="GET" || method=="HEAD") {return .guest}
+    if args.len()==5 && args[4]=="false" {return .guest}
+    return .identify {cookie:session_cookie,statement:auth_statement(.identity)}
+}
+
+priv fn preview_route(args:Vec<str>) -> str {
+    match worker_entry(args) {
+        .reject {status,message,..}=>{
+            if status!=503 {return "$status"}
+            std.json.encode(PreviewRefusal {status,message})
+        },
+        .google {..}=>"google",
+        .logout {..}=>"logout",
+        .guest=>"preview",
+        .identify {..}=>"board",
+    }
+}
+
+@derive(std.Json)
+priv struct PreviewRefusal { priv status:u64, priv message:Option<str> }
+
+test "only the public post shell can skip viewer resolution with cookies" {
+    let args: Vec<str> = ["entry","GET","/meme/post","false","true"]
+    assert worker_entry(args) is .guest
     args[1]="HEAD"
-    assert worker_route(args)=="preview"
+    assert worker_entry(args) is .guest
     for path in ["/api/meme","/media/post/post","/source/post","/base/post"] {
         args[2]=path.clone()
-        assert worker_route(args)=="board"
+        let .identify {statement,..} = worker_entry(args) else {
+            assert false
+            return
+        }
+        assert statement.slots[0]=="digest" && statement.slots[1]=="now"
     }
+    args[4]="false"
+    assert worker_entry(args) is .guest
 }
 
 priv fn write_error(args:Vec<str>) -> str {
@@ -55,19 +103,21 @@ priv fn write_error(args:Vec<str>) -> str {
 
 test "only same-origin POST can end a session and sign-in uses GET" {
     let args: Vec<str> = std.json.decode(r#"["worker","POST","/api/logout","false"]"#)?
-    assert worker_route(args)=="403"
+    assert preview_route(args)=="403"
     args[3]="true"
-    assert worker_route(args)=="logout"
+    assert preview_route(args)=="logout"
     args[2]="/callback"
-    assert worker_route(args)=="405"
+    assert preview_route(args)=="405"
     args[1]="GET"
-    assert worker_route(args)=="google"
+    assert preview_route(args)=="google"
     args[2]="/api/logout"
-    assert worker_route(args)=="405"
+    assert preview_route(args)=="405"
 }
 
 @derive(std.Json)
 priv struct WritePlan {
+    priv action:str,
+    priv resume:bool,
     priv sql: str,
     priv receipt: str,
     priv quota: str,
@@ -83,78 +133,66 @@ priv struct WritePlan {
 
 priv const max_form_fields: u64 = 64
 
-priv fn write_plan(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let action=match args[1] {"resume-meme"=>"publish","resume-template"=>"template",_=>args[1].clone()}
-    let policy=args[2]
-    let upload=policy=="publish" || policy=="template" || policy=="crop"
-    let staged=action=="publish" && args[3]=="true"
-    let sql=if staged {"stage"} else {action.clone()}
-    let receipt=match action { "publish"=>"receipt", "template"=>"template-receipt", _=>"" }
-    let quota=match policy { "template"=>"template", "crop" | "edit"=>"edit", _=>"" }
+@derive(Copy,std.Eq)
+priv enum WritePolicy { publish, template, crop, edit, resume, ordinary }
+
+priv fn write_plan(action:str,policy:WritePolicy,optimized:bool,length:str) -> Option<WritePlan> {
+    let operation=match action {"resume-meme"=>"publish","resume-template"=>"template",_=>action.clone()}
+    let upload=policy==.publish || policy==.template || policy==.crop
+    let staged=operation=="publish" && optimized
+    let sql=if staged {"stage"} else {operation.clone()}
+    let receipt=match operation { "publish"=>"receipt", "template"=>"template-receipt", _=>"" }
+    let quota=match policy { .template=>"template", .crop | .edit=>"edit", _=>"" }
     let limit:u64=if upload {105906176} else {65536}
-    let size=std.num.parse_u64(args[4]) ?? return "413"
-    if size==0 || size>limit {return "413"}
-    std.json.encode(WritePlan {sql,receipt,quota,upload,still:action=="template" || policy=="crop" || staged,
-        create:upload && policy!="crop",processing:staged || action=="retry-optimization",limit,operation:action,
-        fields:max_form_fields,characters:65536})
+    let size=std.num.parse_u64(length) ?? return .None
+    if size==0 || size>limit {return .None}
+    return .Some(WritePlan {action:action.clone(),resume:policy==.resume,sql,receipt,quota,upload,
+        still:operation=="template" || policy==.crop || staged,create:upload && policy!=.crop,
+        processing:staged || operation=="retry-optimization",limit,operation,fields:max_form_fields,characters:65536})
 }
 
-// Inspect the form shape before copying any untrusted text into Wasm.
-// The host measures UTF-16 code units and keeps the file stream opaque.
-priv fn form_shape(args:Vec<str>) -> str {
-    if args.len()!=7 {return "400"}
-    let plan:WritePlan=std.json.decode(args[1]) ?? return "400"
-    let fields=std.num.parse_u64(args[2]) ?? return "400"
-    let characters=std.num.parse_u64(args[3]) ?? return "400"
-    if fields>plan.fields || characters>plan.characters || args[6]=="true" {return "400"}
+priv fn file_parts(plan:WritePlan,files:str,named:bool) -> str {
     // Missing files defer to account and metadata errors, as in the
     // original inspect step. Malformed or excessive parts stop immediately.
     if plan.upload {
-        if args[4]=="0" {return "missing"}
-        return if args[4]=="1" && args[5]=="true" {"file"} else {"400"}
+        if files=="0" {return "missing"}
+        return if files=="1" && named {"file"} else {"400"}
     }
-    if args[4]=="0" {"text"} else {"400"}
+    if files=="0" {"text"} else {"400"}
 }
 
 test "multipart files must be unique, named file and allowed by the operation" {
-    let request: Vec<str> = std.json.decode(r#"["write-plan","publish","publish","true","100"]"#)?
-    let args: Vec<str> = std.json.decode(r#"["form-shape","","64","65536","1","true","false"]"#)?
-    args[1]=write_plan(request)
-    assert form_shape(args)=="file"
-    args[4]="2"
-    assert form_shape(args)=="400"
-    args[4]="1"
-    args[5]="false"
-    assert form_shape(args)=="400"
-    request[1]="edit"
-    request[2]="edit"
-    args[1]=write_plan(request)
-    args[5]="true"
-    assert form_shape(args)=="400"
-    args[4]="0"
-    assert form_shape(args)=="text"
-    args[6]="true"
-    assert form_shape(args)=="400"
-    args[6]="false"
-    args[3]="65537"
-    assert form_shape(args)=="400"
+    let publish=write_plan("publish",.publish,true,"100") ?? fail std.Malformed {at:0}
+    assert publish.fields==64 && publish.characters==65536
+    assert file_parts(publish,"1",true)=="file"
+    assert file_parts(publish,"2",true)=="400"
+    assert file_parts(publish,"1",false)=="400"
+    let edit=write_plan("edit",.edit,true,"100") ?? fail std.Malformed {at:0}
+    assert file_parts(edit,"1",true)=="400" && file_parts(edit,"0",false)=="text"
 }
 
 @derive(std.Json)
-priv struct ReadPlan { priv q: str, priv secondary: str }
+priv struct ReadPlan { priv q: str, priv secondary: str, priv id: str, priv cursor: str }
+
+@derive(std.Json)
+priv struct ReadParameters { priv q:str, priv format:str, priv cursor:str, priv id:str }
 
 priv fn read_plan(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let q=args[2].clone()
-    if args[1]=="search" && args[3]!="" {
+    if args.len()!=6 {return "invalid"}
+    let input=ReadParameters {q:args[2].clone(),format:args[3].clone(),cursor:args[4].clone(),id:args[5].clone()}
+    std.json.encode(read_parameters(args[1],input))
+}
+
+priv fn read_parameters(action:str,input:ReadParameters) -> ReadPlan {
+    let q=input.q.clone()
+    if action=="search" && input.format!="" {
         if q!="" {q.push(" ")}
-        q.push("type:${args[3]}")
+        q.push("type:${input.format}")
     }
     let secondary=""
-    if args[1]=="profile" && args[4]=="" {secondary="profile-header"}
-    if args[1]=="search" && args[4]=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
-    std.json.encode(ReadPlan {q,secondary})
+    if action=="profile" && input.cursor=="" {secondary="profile-header"}
+    if action=="search" && input.cursor=="" && q!="" && only_format(parse_search(q))=="" {secondary="people"}
+    ReadPlan {q,secondary,id:input.id.clone(),cursor:input.cursor.clone()}
 }
 
 priv fn display_tags(raw:str) -> str {
@@ -210,23 +248,22 @@ priv fn bounded_identifier(value:str,limit:u64) -> bool {
 
 // Only these form values may reach SQL. Identity, timestamps, storage keys
 // and digests are supplied independently by the host.
-priv fn write_fields(args:Vec<str>) -> str {
-    if args.len()<3 || args.len()%2==0 {return "400"}
+priv fn parse_fields(action:str,viewer:str,args:[str]) -> Result<WriteFields,str> {
     let data=WriteFields {submission:"",old_title:"",old_tags:"",revision:"",description:"",
         ocr:"",transcript:"",ai_tags:"",id:"",name:"",title:"",visibility:"",tags:"",details:"",reason:"",report:"",creator:false}
     // The form limit keeps a direct comparison of borrowed keys bounded.
-    if (args.len()-3)/2>max_form_fields {return "400"}
-    let i:u64=3
+    if args.len()/2>max_form_fields {return .Err("400")}
+    let i:u64=0
     while i<args.len() {
         let key=args[i]
-        let prior:u64=3
+        let prior:u64=0
         while prior<i {
-            if args[prior]==key {return "400"}
+            if args[prior]==key {return .Err("400")}
             prior+=2
         }
         let value=args[i+1].trim()
         match key {
-            "expectedAccount"=>{if value!="" && value!=args[2] {return "409"}},
+            "expectedAccount"=>{if value!="" && value!=viewer {return .Err("409")}},
             "creator"=>{data.creator=value=="1"},
             "submission"=>{data.submission=value},
             "old_title"=>{data.old_title=value},
@@ -248,102 +285,104 @@ priv fn write_fields(args:Vec<str>) -> str {
         }
         i+=2
     }
-    if data.creator && args[1]!="publish" && args[1]!="template" {return "400"}
-    if !valid_submission(data.submission) {return "400"}
-    if (args[1]=="crop" || data.creator || args[1]=="resume-meme" || args[1]=="resume-template") && data.submission=="" {return "400"}
+    if data.creator && action!="publish" && action!="template" {return .Err("400")}
+    if !valid_submission(data.submission) {return .Err("400")}
+    if (action=="crop" || data.creator || action=="resume-meme" || action=="resume-template") && data.submission=="" {return .Err("400")}
     let invalid="Close quoted tags before saving."
-    data.tags=std.json.decode(display_tags(data.tags)) ?? return invalid
-    data.ai_tags=std.json.decode(display_tags(data.ai_tags)) ?? return invalid
-    if args[1]=="correct" {
+    data.tags=std.json.decode(display_tags(data.tags)) ?? return .Err(invalid)
+    data.ai_tags=std.json.decode(display_tags(data.ai_tags)) ?? return .Err(invalid)
+    if action=="correct" {
         if data.description.len()>4096 || data.ocr.len()>12000 || data.transcript.len()>24000 || data.ai_tags.len()>1000 {
-            return "Index correction is too long."
+            return .Err("Index correction is too long.")
         }
     }
-    let error=validate_fields(args[1],data)
-    if error!="ok" {return error}
-    std.json.encode(data)
+    let error=validate_fields(action,data)
+    if error!="ok" {return .Err(error)}
+    .Ok(data)
 }
 
 test "write fields reject ambiguous audiences and ignore storage parameters" {
-    let args: Vec<str> = std.json.decode(r#"["write-fields","publish","owner","visibility","hidden","key","ignored","title","  title  "]"#)?
-    let data:WriteFields=std.json.decode(write_fields(args))?
-    assert data.title=="title" && data.visibility=="hidden" && !write_fields(args).contains("ignored")
-    args.push("visibility")
-    args.push("public")
-    assert write_fields(args)=="400"
+    let fields:Vec<str> = ["visibility","hidden","key","ignored","title","  title  "]
+    let data=match parse_fields("publish","owner",fields.view_of()) {
+        .Ok(value)=>value,
+        .Err(_)=>fail std.Malformed {at:0},
+    }
+    assert data.title=="title" && data.visibility=="hidden" && !std.json.encode(data).contains("ignored")
+    fields.push("visibility")
+    fields.push("public")
+    assert match parse_fields("publish","owner",fields.view_of()) { .Ok(_)=>false, .Err(reason)=>reason=="400" }
 }
 
-priv fn receipt_state(args:Vec<str>) -> str {
-    // A resume request only queries an existing receipt for the same
-    // account and submission. A retransmission must also match its bytes.
-    if args.len()==3 && args[1]=="resume" {
-        return match args[2] {"deleted"=>"conflict","ready"=>"ready",_=>"processing"}
-    }
-    if args.len()!=4 || args[1]=="" || args[1]!=args[2] || args[3]=="deleted" {return "conflict"}
-    if args[3]=="ready" {"ready"} else {"processing"}
+// A resume request only queries an existing receipt for the same
+// account and submission. A retransmission must also match its bytes.
+priv fn receipt_state(row:SubmissionReceipt,retransmit:Option<str>) -> CommitOutcome {
+    if row.status=="deleted" {return .conflict}
+    if retransmit is .Some(hash) && (hash=="" || hash!=(row.digest ?? "")) {return .conflict}
+    if row.status=="ready" {.ready} else {.processing}
 }
 
 test "submission retries require matching bytes and a retained post" {
     assert valid_submission("draft_42-file") && valid_submission("")
     assert !valid_submission("bad key") && !valid_submission("no/slash")
-    let args: Vec<str> = std.json.decode(r#"["receipt-state","abc","abc","processing"]"#)?
-    assert receipt_state(args)=="processing"
-    args[3]="ready"
-    assert receipt_state(args)=="ready"
-    args[2]="different"
-    assert receipt_state(args)=="conflict"
-    args[2]="abc"
-    args[3]="deleted"
-    assert receipt_state(args)=="conflict"
+    let row=SubmissionReceipt {id:"item",status:"processing",digest:.Some("abc")}
+    assert receipt_state(row,.Some("abc")) is .processing
+    row.status="ready"
+    assert receipt_state(row,.Some("abc")) is .ready
+    assert receipt_state(row,.Some("different")) is .conflict
+    assert receipt_state(row,.None) is .ready
+    row.status="deleted"
+    assert receipt_state(row,.Some("abc")) is .conflict
+    assert receipt_state(row,.None) is .conflict
 }
 
 test "write plans preserve crop identity and only stage ordinary posts" {
-    let args: Vec<str> = std.json.decode(r#"["write-plan","crop-upload","crop","true","1024"]"#)?
-    let crop:WritePlan=std.json.decode(write_plan(args))?
+    let crop=write_plan("crop-upload",.crop,true,"1024") ?? fail std.Malformed {at:0}
     assert crop.upload && !crop.create && crop.sql=="crop-upload" && crop.quota=="edit"
-    args[1]="crop"
-    args[2]="write"
-    let commit:WritePlan=std.json.decode(write_plan(args))?
+    let commit=write_plan("crop",.ordinary,true,"1024") ?? fail std.Malformed {at:0}
     assert !commit.upload && commit.quota=="" && commit.sql=="crop"
-    args[1]="publish"
-    args[2]="publish"
-    let post:WritePlan=std.json.decode(write_plan(args))?
+    let post=write_plan("publish",.publish,true,"1024") ?? fail std.Malformed {at:0}
     assert post.processing && post.sql=="stage" && post.receipt=="receipt"
-    args[4]="105906177"
-    assert write_plan(args)=="413"
+    assert write_plan("publish",.publish,true,"105906177").is_none()
     let tags:str=std.json.decode(display_tags("RED, \"New York, NY\",red"))?
     assert tags=="red, \"new york, ny\""
 }
 
 // Host callbacks only run after the operation is selected from this closed list.
-priv fn request_policy(args: Vec<str>) -> str {
-    if args.len() != 5 { return "404" }
-    let action = args[2]
-    let guest = args[3] == ""
-    let moderator = args[4] == "1"
-    if args[1] == "GET" || args[1] == "HEAD" {
+@derive(Copy)
+priv enum RequestPolicy { deny(u64), static, read, write(WritePolicy) }
+
+priv fn moderation_read(action:str) -> bool {
+    match action {
+        "reports" | "users" | "safety" | "failures" | "duplicates" => true,
+        _ => false,
+    }
+}
+
+priv fn request_policy(method:str,action:str,viewer:str,moderator:bool) -> RequestPolicy {
+    let guest=viewer==""
+    if method == "GET" || method == "HEAD" {
         return match action {
-            "about" | "viewer" => "static",
-            "upload" => if guest { "401" } else { "static" },
-            "settings" => if guest { "401" } else { "read" },
-            "reports" | "users" | "safety" | "failures" | "duplicates" => if moderator { "read" } else { "404" },
-            "create" | "progress" => if guest { "401" } else { "read" },
-            "next" | "feed" | "meme" | "profile" | "search" | "random" | "alternates" | "authors" | "tags" => "read",
-            _ => "404",
+            "about" | "viewer" => .static,
+            "upload" => if guest { .deny(401) } else { .static },
+            "settings" => if guest { .deny(401) } else { .read },
+            _ if moderation_read(action) => if moderator { .read } else { .deny(404) },
+            "create" | "progress" => if guest { .deny(401) } else { .read },
+            "next" | "feed" | "meme" | "profile" | "search" | "random" | "alternates" | "authors" | "tags" => .read,
+            _ => .deny(404),
         }
     }
-    if args[1] != "POST" { return "405" }
-    if guest { return "401" }
+    if method != "POST" { return .deny(405) }
+    if guest { return .deny(401) }
     match action {
-        "publish" => "publish",
-        "template" => "template",
-        "crop-upload" => "crop",
-        "crop" => "write",
-        "resume-meme" | "resume-template" => "resume",
-        "edit" | "correct" => "edit",
-        "promote" | "demote" | "remove" | "dismiss" | "report-hide" | "report-remove" | "report-discard" | "reindex" => if moderator { "write" } else { "403" },
-        "discard" | "restore" | "flag" | "hide" | "delete" | "undo" | "rename" | "report" | "retry-optimization" => "write",
-        _ => "405",
+        "publish" => .write(.publish),
+        "template" => .write(.template),
+        "crop-upload" => .write(.crop),
+        "crop" => .write(.ordinary),
+        "resume-meme" | "resume-template" => .write(.resume),
+        "edit" | "correct" => .write(.edit),
+        "promote" | "demote" | "remove" | "dismiss" | "report-hide" | "report-remove" | "report-discard" | "reindex" => if moderator { .write(.ordinary) } else { .deny(403) },
+        "discard" | "restore" | "flag" | "hide" | "delete" | "undo" | "rename" | "report" | "retry-optimization" => .write(.ordinary),
+        _ => .deny(405),
     }
 }
 
@@ -362,8 +401,6 @@ priv fn validate_fields(action:str,fields:WriteFields) -> str {
 
 test "internal SQL operations are never exposed over HTTP" {
     for action in ["source", "limit-edit", "people", "media", "base"] {
-        let payload = "[\"policy\",\"GET\",\"$action\",\"user\",\"1\"]"
-        let args: Vec<str> = std.json.decode(payload)?
-        assert request_policy(args) == "404"
+        assert request_policy("GET",action,"user",true) is .deny(404)
     }
 }

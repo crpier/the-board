@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { exportD1 } from "./d1.mjs";
 import { convert } from "./rehearse.mjs";
+import { assets } from "./stage-probe.mjs";
 
 const mode = process.argv[2] ?? "--local";
 
@@ -89,10 +90,40 @@ async function check(origin) {
     search.rows.map((row) => row.id),
     ["p0"],
   );
-  assert.deepEqual(
-    Buffer.from(await (await get("/board.wasm")).arrayBuffer()),
-    readFileSync(new URL("dist/board.wasm", import.meta.url)),
-  );
+
+  const opening = await fetch(origin + "/api/feed?id=&q=&cursor=", {
+    headers: { "X-Board-View": "feed-v1" },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  assert.match(opening.headers.get("cache-control"), /no-store/);
+  const feed = await opening.json();
+  assert.equal(feed.viewer, "");
+  assert.match(feed.view, /data-post="p0"/);
+  assert.doesNotMatch(feed.view, /data-post="p1"/);
+
+  for (const path of assets) {
+    const asset = await get(path);
+    assert.equal(asset.status, 200, path);
+    const type = asset.headers.get("content-type");
+
+    if (path.endsWith(".mjs")) assert.match(type, /javascript/);
+
+    if (path.endsWith(".wasm")) assert.match(type, /application\/wasm/);
+
+    if (path.endsWith(".css")) assert.match(type, /text\/css/);
+
+    if (path.endsWith(".txt")) assert.match(type, /text\/plain/);
+    const bytes = Buffer.from(await asset.arrayBuffer());
+    const file = path === "/" ? "/index.html" : path;
+    assert.ok(
+      bytes.equals(readFileSync(new URL(`dist${file}`, import.meta.url))),
+      `Asset mismatch: ${path}`,
+    );
+
+    if (path === "/islands.wasm" || path === "/creator.wasm")
+      assert.deepEqual(WebAssembly.Module.imports(new WebAssembly.Module(bytes)), []);
+  }
 
   if (mode === "--local") {
     const scheduled = await get("/__scheduled");

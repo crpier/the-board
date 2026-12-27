@@ -27,6 +27,39 @@ and R2, then prefer a compatible Blood fix or version. Do not route directly
 back to Convex: reconcile intervening writes first. The procedures below
 apply to a separately authorized migration or recovery rehearsal only.
 
+## Application updates and phone shares
+
+Release the private app Worker and its complete `dist/` together. Include
+nested `platform/` modules, the lazy island host and its license. Compare the
+asset manifest and bytes on private staging; verify both ordinary and opening
+feed reads and service-worker registration. Do not copy staging bindings into
+production. No D1 change is needed for the split browser modules.
+
+An installed share worker keeps its script graph, but fetches Wasm **at share
+time**. Test both directions before switching versions:
+
+1. Install the previous module worker in a disposable browser profile. With
+   it still controlling the page, serve the candidate assets. The old script
+   must still find the zero-import `/creator.wasm` and save both a single
+   file and a batch. Let the updated receiver activate and repeat; it uses
+   `/uploads.wasm`. Check the redirect and both IndexedDB stores each time.
+2. For a return to the combined editor build, prepare a separate copy of the
+   previous Worker and assets **plus `/uploads.wasm` from the outgoing release**.
+   Verify the exact file and `application/wasm` response before switching.
+   A plain version rollback that omits it breaks new incoming shares until the
+   older receiver takes over. Keep the compatibility asset for returning devices.
+   Test the still-installed new receiver and then the reactivated old receiver.
+   Never clear site storage to update a receiver; that also removes local work.
+3. The compatibility module supports sharing, not an earlier editor API.
+   A tab left open across a release can mix lazy editor modules. Finish or
+   save work first and reload before opening Upload or Create again. Creator
+   compositions are memory-only. If a share reports the receiver unavailable,
+   reopen the app, check the inbox and retry the original files if absent.
+
+This is an application rollback only. Preserve current storage, authorization,
+queue configuration and draft scope. If new receipts or saved drafts are not
+readable by the earlier version, roll forward instead.
+
 ## Offline rehearsal
 
 Use synthetic input by default. From the repository root run `pnpm test:blood`

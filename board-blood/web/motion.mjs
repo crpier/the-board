@@ -1,121 +1,97 @@
+import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
+import { bindCommands } from "../platform/effects.mjs";
+import { browser } from "./runtime.mjs";
+
 // Presentation only. Never reuse post data or imagery across reads. Retain
 // bounded geometry hints to reserve space for media already seen in this tab.
 const sizes = new Map();
+let bindings;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
-export function rememberSize(image) {
-  if (!image.naturalWidth || !image.naturalHeight) return;
+export function rememberSize({ naturalWidth: width, naturalHeight: height, src }) {
+  if (!width || !height) return;
 
-  if (sizes.size >= 80) sizes.delete(sizes.keys().next().value);
-  sizes.set(image.src, `${image.naturalWidth} / ${image.naturalHeight}`);
+  if (sizes.size >= bindings.capacity) sizes.delete(sizes.keys().next().value);
+  sizes.set(src, { width, height });
 }
 
-export function sizeCards(root, detailAspect) {
-  for (const image of root.querySelectorAll("article:is([data-kind=image],[data-kind=gif]) img")) {
-    const size = sizes.get(image.src);
-    image.style.aspectRatio = `auto ${size ?? detailAspect ?? "4 / 3"}`;
+export function sizeCards(root, detailAspect = "") {
+  const images = [...root.querySelectorAll(bindings.images)];
+
+  if (!images.length) return;
+
+  const hints = [];
+
+  for (const image of images) {
+    hints.push(sizes.get(image.src));
 
     if (image.complete) rememberSize(image);
     else image.addEventListener("load", () => rememberSize(image), { once: true });
   }
+
+  const ratios = browser.plan("card-sizes", JSON.stringify(hints), detailAspect);
+
+  for (const [index, image] of images.entries()) image.style.aspectRatio = ratios[index];
 }
 
-// Keep the outgoing screen still while fast reads run. A slow visit replaces
-// content with a cancellable shell, without removing the site header.
-export function pendingVisit(app, placeholder, signal, shared, direction) {
-  const outgoing = app.querySelector("main");
-
-  if (!outgoing) return () => {};
-
-  const nav = app.querySelector("nav");
+export function pendingVisit(app, placeholder, signal, transition) {
+  const { visit } = bindings;
+  const outgoing = app.querySelector(visit.outgoing);
+  const nav = app.querySelector(visit.nav);
   nav?.classList.remove("away");
 
-  for (const layer of app.querySelectorAll(":popover-open")) layer.hidePopover();
-  // Mirror the incoming direction, but never keep old pixels on top of a
-  // fresh authorized read (in particular, not across a viewer change).
-  const detail = outgoing.querySelector("article:has(>h1)");
+  for (const layer of app.querySelectorAll(visit.layers)) layer.hidePopover();
+  const tabs = outgoing.querySelector(visit.tabs);
+  const heading = tabs?.parentElement.querySelector(visit.heading);
 
-  if (detail && !shared && !reduced.matches) {
-    detail.animate(
-      [
-        { translate: "0 0", opacity: 1 },
-        { translate: `${-direction * 12}px 0`, opacity: 0.7 },
-      ],
-      { duration: 135, fill: "forwards", easing: "ease-out" },
-    );
-  }
+  const snapshot = {
+    queue: tabs?.querySelector(visit.queue)?.innerText,
+    tabs: Boolean(tabs),
+    heading: Boolean(heading),
+    focused: Boolean(nav && outgoing.contains(document.activeElement)),
+    transition,
+    reduced: reduced.matches,
+    detail: Boolean(placeholder),
+    back: globalThis.navigation?.canGoBack,
+  };
 
-  // Queue links are navigation, not stale actions. Keep the actual anchors
-  // mounted so Tab and a second navigation can interrupt even a slow read.
-  const tabs = outgoing.querySelector(".review-tabs:focus-within");
-
-  const queue = tabs?.querySelector('[aria-busy="true"]')?.innerText;
-  const pendingHeading = tabs?.parentElement.querySelector("[data-loading-queue]");
-  const queueLabel = queue ? `Loading ${queue}…` : "Loading…";
-
-  if (pendingHeading) pendingHeading.textContent = queueLabel;
-
-  const blocked = tabs
-    ? outgoing.querySelectorAll(
-        ":scope > :not(.review-head), .review-head > :not(.review-tabs, [data-loading-queue])",
-      )
-    : [outgoing];
-
-  if (!tabs && nav && outgoing.contains(document.activeElement)) {
-    nav.tabIndex = -1;
-    nav.focus({ preventScroll: true });
-  }
-
-  for (const node of blocked) node.inert = true;
-  app.setAttribute("aria-busy", "true");
-
+  const plan = browser.plan("visit-plan", JSON.stringify(snapshot));
+  const blocked = plan.blocked ? outgoing.querySelectorAll(plan.blocked) : [outgoing];
   let wait;
 
-  const timer = setTimeout(() => {
-    if (!outgoing.isConnected || signal.aborted) return;
-    const template = document.createElement("template");
-    template.innerHTML = placeholder || document.querySelector("#pending-page").innerHTML;
-    const shell = template.content.querySelector("main");
-    const back = document.createElement("button");
-    back.type = "button";
-    back.className = "cancel-visit";
-    back.textContent = "Back";
-    back.onclick = () => history.back();
+  const apply = bindCommands({
+    Depart: ({ selector, animations }) => play([outgoing.querySelector(selector)], animations),
+    Controls: ({ changes }) => applyControls({ heading, nav, outgoing }, changes),
+    Inert({ value }) {
+      for (const node of blocked) node.inert = value;
+    },
+    Busy: ({ value }) => (app.ariaBusy = value),
+    Overlay({ html }) {
+      nav.insertAdjacentHTML("afterend", html);
+      wait = nav.nextElementSibling;
+    },
+    Dismiss: () => wait?.remove(),
+    RemoveBlocked: () => blocked.forEach((node) => node.remove()),
+    Queue({ heading, html }) {
+      tabs.insertAdjacentHTML("afterend", heading);
+      outgoing.insertAdjacentHTML("beforeend", html);
+    },
+    Replace: ({ html }) => (outgoing.outerHTML = html),
+    Back: ({ selector }) => (app.querySelector(selector).onclick = () => history.back()),
+    Scroll: ({ top }) => scrollTo(0, top),
+  });
 
-    if (globalThis.navigation?.canGoBack) shell.prepend(back);
+  plan.begin.forEach(apply);
 
-    if (shared) {
-      shell.querySelector(".placeholder")?.remove();
-      wait = document.createElement("div");
-      wait.className = "opening";
-      wait.append(...shell.children);
-      nav.after(wait);
-
-      return;
-    }
-
-    if (tabs) {
-      for (const node of blocked) node.remove();
-      outgoing.setAttribute("aria-busy", "true");
-
-      if (!pendingHeading) {
-        const heading = document.createElement("h1");
-        heading.dataset.loadingQueue = "";
-        heading.textContent = queueLabel;
-        tabs.after(heading);
-      }
-
-      if (shell.contains(back)) outgoing.append(back);
-    } else outgoing.replaceWith(shell);
-    scrollTo(0, 0);
-  }, 160);
+  let timer = setTimeout(() => {
+    if (outgoing.isConnected && !signal.aborted) plan.slow.forEach(apply);
+  }, plan.delay);
 
   function release() {
+    if (!timer) return;
     clearTimeout(timer);
-    wait?.remove();
-
-    for (const node of blocked) node.inert = false;
-    app.removeAttribute("aria-busy");
+    timer = null;
+    plan.release.forEach(apply);
     signal.removeEventListener("abort", release);
   }
 
@@ -130,231 +106,171 @@ export function cardPlace(card) {
 }
 
 export function cardAt(app, place) {
-  return [...app.querySelectorAll("article[data-post]")].find((card) => cardPlace(card) === place);
+  return [...app.querySelectorAll(bindings.cards)].find((card) => cardPlace(card) === place);
 }
 
 export function focusDestination(app) {
-  const source = history.state?.opener;
+  if (document.activeElement !== document.body) return;
+  const opener = history.state?.opener;
+  const order = history.state?.returnToLink ? bindings.returning : bindings.focus;
 
-  const origin = source && cardAt(app, source)?.querySelector(":is(h2,h3) a");
+  for (const { card, selector, native, block } of order) {
+    const root = card ? cardAt(app, opener) : app;
+    const node = root?.querySelector(selector);
 
-  const heading =
-    origin ||
-    (history.state?.returnToLink && app.querySelector("[data-opener]")) ||
-    app.querySelector("[data-visit-focus]") ||
-    app.querySelector("main h1") ||
-    app.querySelector("main h2") ||
-    app.querySelector("main");
+    if (!node) continue;
 
-  if (!heading || document.activeElement !== document.body) return;
+    if (native && !node.matches(native)) node.tabIndex = -1;
 
-  if (!origin && !heading.matches("a,button,input")) heading.tabIndex = -1;
-  heading.focus({ preventScroll: true });
-
-  if (heading.hasAttribute("data-opener")) heading.scrollIntoView({ block: "nearest" });
+    return focusTarget(node, block);
+  }
 }
 
-// Keep the same picture visually connected across changes in chrome. Limit
-// travel for deep scroll positions; never animate an entire page of cards.
 export function sharedMedia(app, page) {
-  const source = page.route === "meme" ? page.id : history.state?.opener;
+  const source = page.shared ?? history.state?.opener;
+  const media = source && cardAt(app, source)?.querySelector(bindings.media);
 
-  if (!source) return;
-  const media = cardAt(app, source)?.querySelector("img");
-
-  if (!media) return;
-  const { top, bottom } = media.getBoundingClientRect();
-
-  if (top >= innerHeight || bottom <= 0) return;
-
-  return { source, top };
+  return {
+    source: media ? source : undefined,
+    viewport: innerHeight,
+    media: media ? bounds(media) : undefined,
+    before: app.querySelector(bindings.outgoing_detail)?.offsetHeight,
+  };
 }
 
-function shift(element, x, y, opacity = 0.9, reveal = 0) {
-  if (!element || reduced.matches) return;
-
-  for (const old of element.getAnimations()) if (old.id === "arrive") old.cancel();
-
-  const frames = [
-    { translate: `${x}px ${y}px`, opacity },
-    { translate: "0 0", opacity: 1 },
-  ];
-
-  if (reveal) {
-    frames[0].clipPath = `inset(0 0 ${reveal}px)`;
-    frames[1].clipPath = "inset(0)";
-  }
-
-  element.animate(frames, { id: "arrive", duration: 180, easing: "cubic-bezier(.17,.8,.25,1)" });
-}
-
-export function arrive(app, direction, shared, previousHeight) {
+function animate(elements, event, active) {
   if (reduced.matches) return;
-
-  if (shared) {
-    const card = app.querySelector(`article[data-post="${CSS.escape(shared.source)}"]`);
-    const media = card?.querySelector("img");
-
-    if (media) {
-      const dy = shared.top - media.getBoundingClientRect().top;
-      shift(card, 0, Math.min(48, Math.max(-48, dy)), 1);
-
-      return;
-    }
-  }
-
-  const card = app.querySelector("article[data-post]:has(>h1)");
-
-  if (card) {
-    shift(card, direction * 14, 0, 0.8);
-
-    // Interpolate the frame only, never stretch a picture or retain the old
-    // media. Limit the effect to neighboring details of comparable height.
-    if (previousHeight && Math.abs(previousHeight - card.offsetHeight) < innerHeight * 0.65) {
-      card.animate(
-        [
-          { height: `${previousHeight}px`, overflow: "clip" },
-          { height: `${card.offsetHeight}px`, overflow: "clip" },
-        ],
-        { duration: 185, easing: "cubic-bezier(.22,.68,.25,1)" },
-      );
-    }
-  } else shift(app.querySelector("main > h1"), 0, 4);
+  play(elements, browser.plan("motion-plan", innerHeight, JSON.stringify(event)), active);
 }
 
-// Scroll and focus are committed together, so a second key always acts on
-// the new card. Only the visible cards bridge the intervening distance.
+function cancelNamed(element, id) {
+  for (const old of element.getAnimations()) if (old.id === id) old.cancel();
+}
+
+function play(elements, plan, active) {
+  for (const { index, frames, options, replace } of plan) {
+    const element = elements[index];
+
+    if (!element) continue;
+
+    if (replace) cancelNamed(element, options.id);
+
+    const animation = element.animate(frames, options);
+
+    if (active) {
+      active.add(animation);
+      animation.onfinish = () => active.delete(animation);
+    }
+  }
+}
+
+export function arrive(app, transition) {
+  if (reduced.matches) return;
+  const { shared } = transition;
+  const card = shared && app.querySelector(`article[data-post="${CSS.escape(shared.source)}"]`);
+  const detail = app.querySelector(bindings.detail);
+  const heading = app.querySelector(bindings.heading);
+
+  const sample = {
+    transition,
+    detail: detail?.offsetHeight,
+    heading: Boolean(heading),
+    media_top: card?.querySelector(bindings.media)?.getBoundingClientRect().top,
+  };
+
+  animate([card, detail, heading], { Arrive: { sample } });
+}
+
+function bounds(card) {
+  const { top, bottom } = card.getBoundingClientRect();
+
+  return { top, bottom };
+}
+
 export function stepMotion(cards, signal) {
-  const animations = new Set();
+  const active = new Set();
 
   function cancel() {
-    for (const animation of animations) animation.cancel();
-    animations.clear();
+    for (const animation of active) animation.cancel();
+    active.clear();
   }
 
-  // Do not move a hit target between pointerdown and pointerup. Cancelling
-  // the travel here can put a different card under the same fingertip.
-  const held = new Set();
-  const capture = { signal, capture: true, passive: true };
-  window.addEventListener(
-    "pointerdown",
-    (event) => {
-      if (!animations.size) return;
-      held.add(event.pointerId);
-
-      for (const animation of animations) {
+  const apply = bindCommands({
+    Cancel: cancel,
+    Freeze() {
+      for (const animation of active) {
         const time = animation.currentTime;
         animation.pause();
         animation.currentTime = time;
       }
     },
-    capture,
-  );
+    Resume: () => active.forEach((animation) => animation.play()),
+    Capture(_, { card, sample }) {
+      sample.before = card.getBoundingClientRect().top;
+      sample.interrupted = active.size > 0;
+    },
+    Residual({ id }, { sample }) {
+      sample.dragged = cards.findIndex((node) => node.getAnimations().some((a) => a.id === id));
 
-  function resume(event) {
-    if (event.type === "blur") held.clear();
-    else if (!held.delete(event.pointerId)) return;
+      if (sample.dragged >= 0) sample.translate = getComputedStyle(cards[sample.dragged]).translate;
+    },
+    Scroll(_, { card, offset }) {
+      window.scrollBy({ top: card.getBoundingClientRect().top - offset, behavior: "instant" });
+    },
+    Bridge(_, { card, sample }) {
+      sample.after = card.getBoundingClientRect().top;
+      sample.cards = cards.map(bounds);
+      animate(cards, { Step: { sample } }, active);
+    },
+  });
 
-    if (!held.size) for (const animation of animations) animation.play();
+  let held = [];
+
+  function control(event, { pointerId: pointer }) {
+    if (!active.size && !held.length) return;
+    const plan = browser.plan("travel-event", JSON.stringify({ held, event, pointer }));
+    held = plan.held;
+    plan.commands.forEach(apply);
   }
 
-  for (const type of ["pointerup", "pointercancel", "blur"])
-    window.addEventListener(type, resume, { signal, passive: true, capture: type !== "blur" });
-
-  for (const type of ["wheel", "resize"])
-    window.addEventListener(type, cancel, { signal, passive: true });
+  listen({ window }, bindings.travel, control, signal);
   signal.addEventListener("abort", cancel, { once: true });
 
   return (card, offset, gesture) => {
-    const interrupted = animations.size > 0;
-    const before = card.getBoundingClientRect().top;
+    const step = { card, offset, sample: {} };
+    const { instant, drag, key } = bindings;
+    const commands = reduced.matches ? instant : gesture ? drag : key;
 
-    const dragged =
-      gesture &&
-      cards.find((node) =>
-        node.getAnimations().some((animation) => animation.id === "return-drag"),
-      );
-
-    const [dragX = 0, dragY = 0] = dragged
-      ? getComputedStyle(dragged)
-          .translate.split(" ")
-          .map((value) => parseFloat(value) || 0)
-      : [];
-
-    cancel();
-    window.scrollBy({ top: card.getBoundingClientRect().top - offset, behavior: "instant" });
-
-    if (reduced.matches) return;
-    const delta = before - card.getBoundingClientRect().top;
-
-    if (Math.abs(delta) < 2) return;
-    const travel = Math.sign(delta) * Math.min(Math.abs(delta), innerHeight);
-
-    for (const node of cards) {
-      const { top, bottom } = node.getBoundingClientRect();
-
-      if (Math.min(top, top + travel) >= innerHeight || Math.max(bottom, bottom + travel) <= 0)
-        continue;
-      const x = node === dragged ? dragX : 0;
-      const y = node === dragged ? travel + dragY : travel;
-
-      const animation = node.animate([{ translate: `${x}px ${y}px` }, { translate: "0 0" }], {
-        duration: 195,
-        easing: interrupted ? "cubic-bezier(.25,.3,.28,1)" : "cubic-bezier(.22,.68,.25,1)",
-      });
-
-      animations.add(animation);
-      animation.onfinish = () => animations.delete(animation);
-    }
+    for (const command of commands) apply(command, step);
   };
 }
 
+export function cardBounds(card) {
+  return { ...bounds(card), place: cardPlace(card) };
+}
+
 export function reflow(app) {
-  const visible = new Map();
-
-  for (const card of app.querySelectorAll("article[data-post]")) {
-    const { top, bottom } = card.getBoundingClientRect();
-
-    if (bottom > 0 && top < innerHeight) visible.set(cardPlace(card), top);
-  }
+  const articles = () => [...app.querySelectorAll(bindings.cards)];
+  const prior = { viewport: innerHeight, cards: articles().map(cardBounds) };
 
   return () => {
-    for (const card of app.querySelectorAll("article[data-post]")) {
-      const { top, bottom } = card.getBoundingClientRect();
-
-      if (top >= innerHeight || bottom <= 0) continue;
-      const prior = visible.get(cardPlace(card));
-
-      // Reveal a newly inserted card in place, never over the heading. Its
-      // lower edge opens at the same rate as the following card moves down.
-      const travel = 48;
-
-      if (prior == null) {
-        shift(card, 0, 0, 0.55, travel);
-        continue;
-      }
-
-      const delta = Math.max(-travel, Math.min(120, prior - top));
-
-      if (delta) shift(card, 0, delta, 0.88);
-    }
+    if (reduced.matches) return;
+    const cards = articles();
+    animate(cards, { Reflow: { prior, cards: cards.map(cardBounds) } });
   };
 }
 
 export function dragCard(card, offset, y, canStep) {
   if (reduced.matches || !card) return;
-  const committed = canStep && Math.abs(offset) >= 18;
-  const lift = committed ? Math.sign(offset) * (Math.abs(offset) - 18) * 2 : 0;
-  card.style.translate = `${offset}px ${lift}px`;
+  const { translate, commit } = browser.plan("drag-feedback", offset, canStep);
+  card.style.translate = translate;
 
-  if (!canStep || Math.abs(offset) < 18) card.removeAttribute("data-commit");
-  else {
-    card.dataset.commit = offset < 0 ? "next" : "previous";
-    card.style.setProperty(
-      "--drag-y",
-      `${Math.max(28, Math.min(card.offsetHeight - 28, Math.min(innerHeight - 36, Math.max(100, y)) - card.getBoundingClientRect().top))}px`,
-    );
-  }
+  if (!commit) return card.removeAttribute("data-commit");
+  card.dataset.commit = commit;
+  card.style.setProperty(
+    "--drag-y",
+    browser("drag-marker", y, innerHeight, card.offsetHeight, card.getBoundingClientRect().top),
+  );
 }
 
 export function releaseCard(card) {
@@ -364,57 +280,28 @@ export function releaseCard(card) {
   card.removeAttribute("data-commit");
   card.style.removeProperty("--drag-y");
 
-  if (!reduced.matches)
-    card.animate([{ translate }, { translate: "0 0" }], {
-      id: "return-drag",
-      duration: 145,
-      easing: "ease-out",
-    });
+  animate([card], { Release: { translate } });
 }
 
-// <details> changes height synchronously. Keep the viewport-facing edge of
-// its native popover anchored, including when it opens above the trigger.
-export function animateDisclosure(menu) {
-  const report = menu.querySelector("[data-report]");
-
-  if (!report) return;
-  report.querySelector("summary").onclick = (event) => {
-    if (reduced.matches || !menu.matches(":popover-open")) return;
-    event.preventDefault();
-    const start = menu.offsetHeight;
-
-    for (const animation of menu.getAnimations())
-      if (animation.id === "expand-report") animation.cancel();
-    report.open = !report.open;
-    const end = menu.offsetHeight;
-    menu.animate(
-      [
-        { height: `${start}px`, overflow: "clip" },
-        { height: `${end}px`, overflow: "clip" },
-      ],
-      { id: "expand-report", duration: 165, easing: "cubic-bezier(.2,.7,.25,1)" },
-    );
-  };
-}
-
-// Popovers keep their draft while closed. Let native focus restoration and
-// Escape work normally, but direct the next open to the last form control.
+// Delegate to the mount, including reports on newly appended cards. Native
+// summary clicks cover pointer and keyboard activation alike.
 export function templateActions(app) {
-  app.addEventListener(
-    "beforetoggle",
-    (event) => {
-      const menu = event.target;
-
-      if (event.newState !== "open" || !menu.matches(".template-menu")) return;
-      animateDisclosure(menu);
+  bindings = browser.plan("presentation", "");
+  subscribe({ app }, bindings.events, {
+    disclose(event) {
+      if (reduced.matches || !event.target.matches(bindings.summary)) return;
+      event.preventDefault();
+      const report = event.target.parentElement;
+      const menu = report.closest(":popover-open");
+      const before = menu.offsetHeight;
+      cancelNamed(menu, bindings.disclosure);
+      report.open = !report.open;
+      animate([menu], { Disclosure: { before, after: menu.offsetHeight } });
     },
-    true,
-  );
-  app.addEventListener("focusin", ({ target }) => {
-    const menu = target.closest(".template-menu");
-
-    if (!menu || !target.matches("input,select,summary")) return;
-    menu.querySelector("[autofocus]")?.removeAttribute("autofocus");
-    target.autofocus = true;
+    remember({ target }) {
+      if (!target.matches(bindings.remember)) return;
+      target.closest(bindings.menu).querySelector("[autofocus]")?.removeAttribute("autofocus");
+      target.autofocus = true;
+    },
   });
 }

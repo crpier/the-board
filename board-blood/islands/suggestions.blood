@@ -1,0 +1,250 @@
+namespace board_islands
+
+// Keep the full query accessible even when only the active token is shown.
+// The editor owns insertion, so selection never reads text back from the DOM.
+@derive(std.Json)
+priv struct Suggestion {
+    priv before:str,
+    priv after:str,
+    priv label:str,
+    priv hint:str,
+    priv more:bool=false,
+}
+
+priv fn draw_suggestions(rows:Vec<Suggestion>, mut v:web.View<Msg>) {
+    for i in 0..rows.len() {
+        let row=rows[i]
+        v.div { v =>
+            v.id("suggestion-$i")
+            v.on_click(.Choose(i))
+            v.role("option")
+            v.aria("selected","false")
+            v.aria_label("${row.before}${row.after}")
+            if row.hint=="" { v.title_attr(row.label) }
+            v.span { v => v.text(row.label) }
+            if row.hint!="" { v.small { v => v.text(row.hint) } }
+        }
+    }
+}
+
+test "option titles, hints and complete query labels are escaped independently" {
+    let rows:Vec<Suggestion> = [
+        Suggestion {before:"<tag",after:"&\"",label:"<tag",hint:""},
+        Suggestion {before:"type:",after:"",label:"type:",hint:"<format>"},
+    ]
+    let v=web.View.new<Msg>()
+    draw_suggestions(rows,mut v)
+    let html=v.render_html(.Static)
+    assert html.contains("aria-label=\"&lt;tag&amp;&quot;\" title=\"&lt;tag\"")
+    assert html.contains("<span>type:</span><small>&lt;format&gt;</small>")
+}
+
+@derive(Copy)
+priv enum Msg { Choose(u64) }
+
+@derive(std.Json)
+priv struct Lookup {
+    priv label:str,
+    priv request:blood_web.GetJson,
+    priv delay:u32,
+    priv pending:u32,
+}
+
+@derive(Copy,std.Json)
+priv enum Feedback { loading, failed }
+
+@derive(Copy,std.Json)
+priv enum ListNode { list, note, input }
+
+@derive(Copy,std.Json)
+priv enum Viewport { viewport }
+
+@derive(Copy,std.Json)
+priv enum Resize { fit }
+
+@derive(std.Json)
+priv enum Command {
+    Get {request:blood_web.GetJson}
+    Display {group:str, changes:Vec<blood_web.Control<ListNode>>}
+    Fit {events:Vec<blood_web.Subscription<Viewport,Resize>>}
+    Accept {before:str, after:str, inset:u64}
+    Dismiss
+    Refresh
+    Notice {message:Feedback}
+}
+
+// The pinned host forwards this application command after applying the DOM
+// batch. Keep native fetch cancellation, geometry and caret APIs in the host.
+priv fn emit(mut cmds:web.Cmds<Msg>,id:u32,move cmd:Command) {
+    cmds.push_host_str(128u8,id,std.json.encode(cmd))
+}
+
+// Only editor messages (ID zero) replace a generation. Nonzero replies
+// carry plain rows and can never initiate another request.
+@derive(std.Json)
+priv enum EditorPlan { Dismiss, Rows {rows:Vec<Suggestion>}, Remote {lookup:Lookup} }
+
+priv enum Phase { Idle, Delay(Lookup), Reading(str), Pending(str) }
+priv struct Search {
+    priv rows:Vec<Suggestion> = [],
+    priv generation:u32=0u32,
+    priv phase:Phase=.Idle,
+}
+
+priv fn choose(s:Search,msg:Msg,mut cmds:web.Cmds<Msg>) {
+    let .Choose(index)=msg else {return}
+    if index>=s.rows.len() {return}
+    let row=s.rows[index]
+    emit(mut cmds,s.generation,.Dismiss)
+    emit(mut cmds,s.generation,.Accept {before:row.before.clone(),after:row.after.clone(),inset:16})
+    if row.more {emit(mut cmds,s.generation,.Refresh)}
+}
+
+// Reveal the list before measuring it. Resizing is only observed for the
+// lifetime of an expanded generation, not while waiting for remote rows.
+priv fn display(s:Search,move group:str,mut cmds:web.Cmds<Msg>) {
+    let expanded= !s.rows.is_empty()
+    emit(mut cmds,s.generation,.Display {group,changes:[
+        blood_web.Control {target:.input,ariaExpanded:.Some(expanded)},
+        blood_web.Control {target:.note,text:.Some("")},
+        blood_web.Control {target:.list,hidden:.Some(!expanded),scrollTop:.Some(0)},
+    ]})
+    if expanded {
+        emit(mut cmds,s.generation,.Fit {events:[
+            blood_web.Subscription {target:.viewport,event:.resize,action:.fit,passive:true},
+        ]})
+    }
+}
+
+// Each edit or dismissal replaces the generation. Old timeouts may still
+// fire, but neither a stale timer nor a late response can advance this read.
+priv fn transition(mut s:Search,kind:u32,id:u32,raw:str,mut cmds:web.Cmds<Msg>) {
+    if kind==web.HOST_CUSTOM.to_u32() && id==0u32 {
+        s.generation+=1u32
+        s.rows=[]
+        s.phase=.Idle
+        let plan:EditorPlan=std.json.decode(raw) ?? .Dismiss
+        match plan {
+            .Remote {lookup} => {
+                cmds.timeout(s.generation,lookup.delay)
+                s.phase=.Delay(move lookup)
+            },
+            .Rows {rows} => s.rows=move rows,
+            .Dismiss => (),
+        }
+        display(s,"",mut cmds)
+        return
+    }
+    if id!=s.generation {return}
+    if kind==web.HOST_TIMEOUT.to_u32() {
+        let old=std.mem.replace(mut s.phase,Phase.Idle)
+        s.phase=match old {
+            .Delay(lookup) => {
+                cmds.timeout(id,lookup.pending)
+                emit(mut cmds,id,.Get {request:lookup.request})
+                Phase.Reading(lookup.label)
+            },
+            .Reading(label) => {
+                emit(mut cmds,id,.Notice {message:.loading})
+                Phase.Pending(move label)
+            },
+            other => move other,
+        }
+    } else if kind==web.HOST_CUSTOM.to_u32() {
+        let old=std.mem.replace(mut s.phase,Phase.Idle)
+        let group=match old {
+            .Reading(label) => move label,
+            .Pending(label) => move label,
+            other => {s.phase=move other; return},
+        }
+        if raw=="null" {emit(mut cmds,id,.Notice {message:.failed});return}
+        s.rows=std.json.decode(raw) ?? []
+        display(s,move group,mut cmds)
+    }
+}
+
+priv fn test_lookup() -> str {
+    r#"{"Remote":{"lookup":{"label":"Tags","request":{"endpoint":"tags","query":{"q":"sa"},"timeout":15000},"delay":120,"pending":300}}}"#
+}
+
+test "new edits retire debounce, feedback and late replies" {
+    let s=Search {}
+    let cmds=web.Cmds.new<Msg>()
+    let editor=web.HOST_CUSTOM.to_u32()
+    let timer=web.HOST_TIMEOUT.to_u32()
+    transition(mut s,editor,0u32,test_lookup(),mut cmds)
+    let first=s.generation
+    assert cmds.host[0].kind==web.CMD_TIMEOUT && cmds.host[0].req_id==first
+    transition(mut s,editor,0u32,test_lookup(),mut cmds)
+    let second=s.generation
+    cmds.clear()
+    transition(mut s,timer,first,"",mut cmds)
+    assert cmds.is_empty()
+    transition(mut s,timer,second,"",mut cmds)
+    assert s.phase is .Reading(_)
+    assert cmds.host[0].kind==web.CMD_TIMEOUT && cmds.host[1].req_id==second
+    let fetch=std.text.from_utf8_lossy(cmds.host[1].payload.view_of())
+    assert fetch.contains("\"Get\"") && fetch.contains("\"tags\"")
+    transition(mut s,editor,0u32,r#""Dismiss""#,mut cmds)
+    cmds.clear()
+    transition(mut s,timer,second,"",mut cmds)
+    transition(mut s,editor,second,"null",mut cmds)
+    assert cmds.is_empty() && s.rows.is_empty()
+}
+
+test "loading ends once and a click accepts only the current option" {
+    let s=Search {}
+    let cmds=web.Cmds.new<Msg>()
+    let editor=web.HOST_CUSTOM.to_u32()
+    let timer=web.HOST_TIMEOUT.to_u32()
+    transition(mut s,editor,0u32,test_lookup(),mut cmds)
+    let id=s.generation
+    transition(mut s,timer,id,"",mut cmds)
+    transition(mut s,timer,id,"",mut cmds)
+    assert s.phase is .Pending(_)
+    cmds.clear()
+    transition(mut s,editor,id,r#"[{"before":"tag:sand","after":" type:image","label":"sand","hint":""}]"#,mut cmds)
+    assert s.phase is .Idle && s.rows.len()==1
+    assert std.text.from_utf8_lossy(cmds.host[0].payload.view_of()).contains("Tags")
+    cmds.clear()
+    transition(mut s,timer,id,"",mut cmds)
+    transition(mut s,editor,id,"null",mut cmds)
+    choose(s,.Choose(1),mut cmds)
+    assert cmds.is_empty()
+    choose(s,.Choose(0),mut cmds)
+    assert cmds.host.len()==2
+    let accept=std.text.from_utf8_lossy(cmds.host[1].payload.view_of())
+    assert accept.contains("tag:sand") && accept.contains(" type:image")
+}
+
+test "local options replace a pending read and dismissal collapses the combobox" {
+    let s=Search {}
+    let cmds=web.Cmds.new<Msg>()
+    let editor=web.HOST_CUSTOM.to_u32()
+    transition(mut s,editor,0u32,test_lookup(),mut cmds)
+    let previous=s.generation
+    transition(mut s,web.HOST_TIMEOUT.to_u32(),previous,"",mut cmds)
+    cmds.clear()
+    let options=r#"{"Rows":{"rows":[{"before":"type:","after":"","more":true,"label":"type:","hint":"Media format"}]}}"#
+    transition(mut s,editor,0u32,options,mut cmds)
+    transition(mut s,editor,previous,"null",mut cmds)
+    assert cmds.host.len()==2 && s.rows.len()==1 && s.phase is .Idle
+    let shown:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[0].payload.view_of()))?
+    let .Display {changes,..}=shown else {assert false;return}
+    assert changes[0].ariaExpanded is .Some(true) && changes[2].hidden is .Some(false)
+    let fit:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[1].payload.view_of()))?
+    assert fit is .Fit {..}
+    cmds.clear()
+    choose(s,.Choose(0),mut cmds)
+    let dismiss:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[0].payload.view_of()))?
+    let insert:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[1].payload.view_of()))?
+    let next:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[2].payload.view_of()))?
+    assert dismiss is .Dismiss
+    assert insert is .Accept {before:"type:",..} && next is .Refresh
+    cmds.clear()
+    transition(mut s,editor,0u32,r#""Dismiss""#,mut cmds)
+    let hidden:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[0].payload.view_of()))?
+    let .Display {changes:closed,..}=hidden else {assert false;return}
+    assert closed[0].ariaExpanded is .Some(false) && closed[2].hidden is .Some(true)
+    assert cmds.host.len()==1 && s.rows.is_empty()
+}

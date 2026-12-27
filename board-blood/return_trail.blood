@@ -1,0 +1,319 @@
+namespace board_blood
+
+// The browser supplies the normalized path and ordered URLSearchParams of
+// each same-origin hop. Do not collapse duplicates into a map at the boundary.
+@derive(std.Json)
+priv struct VisitAddress {
+    priv path: str,
+    priv search: str="",
+    priv params: Vec<Vec<str>> = [],
+}
+
+// Aliases occupy the same slot. A duplicated return hop is ambiguous even
+// when the two strings happen to identify the same destination.
+@derive(Copy,std.Eq,std.Hash)
+priv enum VisitField { Parent, Query, Format, Sort, Mode, Focus, ReviewTab }
+
+priv fn visit_field(key:str) -> Option<VisitField> {
+    match key {
+        "from" | "returnTo"=>.Some(.Parent),
+        "q"=>.Some(.Query),
+        "type"=>.Some(.Format),
+        "sort"=>.Some(.Sort),
+        "mode" | "random"=>.Some(.Mode),
+        "focus"=>.Some(.Focus),
+        "tab"=>.Some(.ReviewTab),
+        _=>.None,
+    }
+}
+
+priv struct ParentReference {priv raw:str, priv transcript:bool}
+
+priv fn parent_reference(params:Vec<Vec<str>>) -> Option<ParentReference> {
+    let candidate:Option<str> = .None
+    let legacy=false
+    let focus:Option<bool> = .None
+    for field in params {
+        if field.len()!=2 {return .None}
+        match visit_field(field[0]) {
+            .Some(.Focus)=>focus=.Some(focus.is_none() && field[1]=="transcript"),
+            .Some(.Parent)=>{
+                if candidate.is_some() || !return_path(field[1]) {return .None}
+                candidate=.Some(field[1].clone())
+                legacy=field[0]=="from"
+            },
+            _=>(),
+        }
+    }
+    let .Some(raw)=candidate else {return .None}
+    .Some(ParentReference {raw,transcript:focus ?? legacy})
+}
+
+// Ask the native URL parser to resolve only checked, unambiguous hops.
+// A detail can return through profile → detail → discovery, no further.
+priv fn parent_address(args:Vec<str>) -> str {
+    if args.len()!=3 {return "null"}
+    let depth=std.num.parse_u64(args[2]) ?? return "null"
+    if depth>=4 {return "null"}
+    let params:Vec<Vec<str>> = std.json.decode(args[1]) ?? return "null"
+    let .Some(parent)=parent_reference(params) else {return "null"}
+    std.json.encode(parent.raw)
+}
+
+priv struct ReturnLink {
+    priv route: ReturnRoute,
+    priv href: str,
+    priv label: str,
+    priv q: str="",
+    priv kind: str="",
+}
+
+@derive(Copy)
+priv enum ReturnLevel { Root, Profile, Discovery }
+
+// A profile can point to a post which can point to discovery. Never let
+// validation of an inner hop restart at Root (cycles and nested profiles).
+priv fn return_link(chain:Vec<VisitAddress>, index:u64, level:ReturnLevel) -> Option<ReturnLink> {
+    let .Some(url)=chain.get_view(index) else {return .None}
+    let path=url.path
+    let .Some(route)=return_route(path) else {return .None}
+    if index==0 && !return_path("$path${url.search}") {return .None}
+    if route==.Profile && !(level is .Root) {return .None}
+    if route==.Post && level is .Discovery {return .None}
+    // Feed filters are transient. Never round-trip them through a detail.
+    let href=if route==.Feed {"/"} else {"$path${url.search}"}
+    let link=ReturnLink {route,label:return_label(route),href}
+    let seen:Set<VisitField> = Set.new()
+    for field in url.params {
+        if field.len()!=2 {return .None}
+        let .Some(key)=visit_field(field[0]) else {return .None}
+        if !seen.insert(key) {return .None}
+        let value=field[1]
+        let ok=match key {
+            .Parent=>{
+                let next:ReturnLevel=match route {
+                    .Profile=>.Profile, .Post=>.Discovery, _=>return .None,
+                }
+                return_path(value) && return_link(chain,index+1,next).is_some()
+            },
+            .Query=>{link.q=value.clone();route==.Search && value.len()<=1024},
+            .Format=>{
+                link.kind=value.clone()
+                (route==.Search || route==.Feed) && (value=="image" || value=="gif" || value=="video")
+            },
+            .Sort=>(route==.Profile || route==.Feed) && value=="top",
+            .Mode=>route==.Post && random_mode(field[0],value),
+            .Focus=>route==.Post && value=="transcript",
+            .ReviewTab=>{
+                link.label=match value {
+                    "safety"=>"Back to safety flags","duplicates"=>"Back to duplicate suggestions",
+                    "indexing" | "failures"=>"Back to indexing failures",_=>return .None,
+                }
+                route==.Review
+            },
+        }
+        if !ok {return .None}
+    }
+    if route==.Search && link.q.trim()=="" && link.kind=="" {return .None}
+    .Some(link)
+}
+
+priv struct VisitTrail {
+    priv source: Option<ReturnLink> = .None,
+    priv parent: Option<ReturnLink> = .None,
+    priv transcript: str="",
+}
+
+priv fn visit_trail(chain:Vec<VisitAddress>) -> VisitTrail {
+    let .Some(current)=chain.get_view(0) else {return VisitTrail {}}
+    let result=VisitTrail {source:return_link(chain,0,.Root)}
+    if result.source.is_none() {
+        // A report intent or other transient state must not leak into links.
+        result.source=return_link([VisitAddress {path:current.path.clone()}],0,.Root)
+    }
+    let .Some(reference)=parent_reference(current.params) else {return result}
+    let .Some(parent)=return_link(chain,1,.Root) else {return result}
+    if parent.route==.Search && reference.transcript {
+        result.transcript=parent.q.clone()
+    }
+    result.parent=.Some(parent)
+    result
+}
+
+priv fn with_query(path:str,key:str,value:str) -> str {
+    let href=""
+    std.url.push_with_query(mut href,path,key,value)
+    href
+}
+
+// Equivalent to URLSearchParams.set: replace the first occurrence in place,
+// remove duplicates and preserve every unrelated field in order.
+priv fn visit_query(url:VisitAddress,key:str,value:str,limit:u64) -> Option<str> {
+    let target=url.path.clone()
+    let replaced=false
+    for field in url.params {
+        if field.len()!=2 {return .None}
+        if field[0]==key && replaced {continue}
+        target.push(if target==url.path {"?"} else {"&"})
+        if field[0]==key {
+            std.url.push_query(mut target,key,value)
+            replaced=true
+        } else {std.url.push_query(mut target,field[0],field[1])}
+        if target.len()>=limit {return .None}
+    }
+    if !replaced {target=with_query(target,key,value)}
+    .Some(target)
+}
+
+priv fn report_login(current:VisitAddress,id:str) -> Option<str> {
+    let .Some(target)=visit_query(current,"report",id,1500) else {return .None}
+    if login_destination(target)!=target {return .None}
+    .Some(with_query("/login","return",target))
+}
+
+// Card hrefs are generated root-relative paths, including inside inert
+// templates where the DOM cannot resolve a link against the live document.
+priv fn card_destination(raw:str,source:Option<ReturnLink>) -> Option<str> {
+    let .Some(origin)=source else {return .None}
+    let end=raw.find("#") ?? raw.len()
+    let href=raw[0..end]
+    let split=href.find("?") ?? end
+    let path=href[0..split]
+    match return_route(path) {
+        .Some(.Post) | .Some(.Profile)=>(),
+        _=>return .None,
+    }
+    if split==end {return .Some(with_query(path,"returnTo",origin.href))}
+    let url=VisitAddress {path:path.clone()}
+    let at=split+1
+    while at<end {
+        let param=std.url.next_param(href,mut at) catch {
+            NotFound {}=>break, std.Malformed {}=>return .None,
+        }
+        url.params.push([param.key,param.value])
+    }
+    visit_query(url,"returnTo",origin.href,std.u64.MAX)
+}
+
+@derive(std.Json)
+priv struct VisitAnchor {
+    priv href:str,
+    priv report:Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct BackLink {priv href:str,priv textContent:str}
+
+@derive(std.Json,std.Eq)
+priv struct VisitPatch {priv index:u64,priv href:str}
+
+@derive(std.Json)
+priv struct VisitLinks {
+    priv back: Option<BackLink> = .None,
+    priv targets: Vec<VisitPatch> = [],
+}
+
+priv fn visit_links(args:Vec<str>) -> str {
+    if args.len()!=3 {return "null"}
+    let chain:Vec<VisitAddress> = std.json.decode(args[1]) ?? return "null"
+    let anchors:Vec<VisitAnchor> = std.json.decode(args[2]) ?? return "null"
+    let .Some(current)=chain.get_view(0) else {return "null"}
+    let trail=visit_trail(chain)
+    let links=VisitLinks {}
+    if trail.parent is .Some(parent) {
+        links.back=.Some(BackLink {href:parent.href,textContent:parent.label})
+    }
+    for index in 0..anchors.len() {
+        let anchor=anchors[index]
+        let target=match anchor.report {
+            .Some(id)=>report_login(current,id),
+            .None=>card_destination(anchor.href,trail.source),
+        }
+        if target is .Some(href) {links.targets.push(VisitPatch {index,href})}
+    }
+    std.json.encode(links)
+}
+
+priv fn transcript_origin(raw:str) -> str {
+    let chain:Vec<VisitAddress> = std.json.decode(raw) ?? []
+    std.json.encode(visit_trail(chain).transcript)
+}
+
+test "nested return links narrow, reject aliases and fall back to a clean source" {
+    let chain:Vec<VisitAddress> = [
+        VisitAddress {path:"/profile/u",search:"?returnTo=%2Fmeme%2Fa%3Ffrom%3D%252F",params:[["returnTo","/meme/a?from=%2F"]]},
+        VisitAddress {path:"/meme/a",search:"?from=%2F",params:[["from","/"]]},
+        VisitAddress {path:"/"},
+    ]
+    let trail=visit_trail(chain)
+    let .Some(source)=trail.source else {assert false;return}
+    let .Some(parent)=trail.parent else {assert false;return}
+    assert source.href.contains("returnTo=") && parent.label=="Back to post"
+    chain[2].path="/meme/b"
+    let .Some(clean)=visit_trail(chain).source else {assert false;return}
+    assert clean.href=="/profile/u"
+    chain[2].path="/"
+    chain[0].params.push(["from","/"])
+    assert visit_trail(chain).parent.is_none()
+    assert !return_path("//other/meme/a") && return_route("/profile/a/b").is_none()
+}
+
+test "transcript focus cannot leak to subsequent posts or repeated parameters" {
+    let chain:Vec<VisitAddress> = [VisitAddress {path:"/meme/a",params:[["returnTo","/search?q=meeting"]]},
+        VisitAddress {path:"/search",search:"?q=meeting",params:[["q","meeting"]]}]
+    assert visit_trail(chain).transcript==""
+    chain[0].params.push(["focus","transcript"])
+    assert visit_trail(chain).transcript=="meeting"
+    chain[0].params.push(["focus","transcript"])
+    assert visit_trail(chain).transcript==""
+    chain[0].params=[["from","/search?q=meeting"]]
+    assert visit_trail(chain).transcript=="meeting"
+}
+
+test "login report links replace duplicate intent and preserve form encoding" {
+    let page=VisitAddress {path:"/search",params:[["q","a + b"],["report","1"],["report","2"]]}
+    assert report_login(page,"p")==.Some("/login?return=%2Fsearch%3Fq%3Da%2B%252B%2Bb%26report%3Dp")
+    page.path="/admin"
+    assert report_login(page,"p").is_none()
+}
+
+test "return links reject unsafe raw parents even when the browser could normalize them" {
+    let chain:Vec<VisitAddress> = [VisitAddress {path:"/meme/a",params:[["returnTo","//other/search?q=x"]]},
+        VisitAddress {path:"/search",search:"?q=x",params:[["q","x"]]}]
+    assert visit_trail(chain).parent.is_none()
+    chain[0].params=[["returnTo","/search?q=x"]]
+    let .Some(parent)=visit_trail(chain).parent else {assert false;return}
+    assert parent.href=="/search?q=x"
+    chain[1].params.push(["q","second"])
+    assert visit_trail(chain).parent.is_none()
+}
+
+test "tag links work without hydration and quote search operators literally" {
+    let html=tag_links("quiet day")
+    assert html.contains("href=\"/search?q=tag%3A%22quiet+day%22\"")
+}
+
+test "visit binding patches only post and profile links, replacing stale repeated origins" {
+    let chain:Vec<VisitAddress> = [VisitAddress {path:"/search",search:"?q=quiet+day",params:[["q","quiet day"]]}]
+    let anchors:Vec<VisitAnchor> = [VisitAnchor {href:"/meme/a?returnTo=old&focus=transcript&returnTo=other"},
+        VisitAnchor {href:"/profile/u"}, VisitAnchor {href:"/admin"}, VisitAnchor {href:"//other/meme/a"},
+        VisitAnchor {href:"/login",report:.Some("a")}]
+    let links:VisitLinks=std.json.decode(visit_links(["visit-links",std.json.encode(chain),std.json.encode(anchors)]))?
+    assert links.back.is_none()
+    assert links.targets[0]==VisitPatch {index:0,href:"/meme/a?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday&focus=transcript"}
+    assert links.targets[1]==VisitPatch {index:1,href:"/profile/u?returnTo=%2Fsearch%3Fq%3Dquiet%2Bday"}
+    assert links.targets.len()==3
+    assert links.targets[2]==VisitPatch {index:4,href:"/login?return=%2Fsearch%3Fq%3Dquiet%2Bday%26report%3Da"}
+}
+
+test "return bindings request at most three unambiguous same-origin ancestors" {
+    let args:Vec<str> = ["parent-address",r#"[["from","/meme/p"]]"#,"3"]
+    assert parent_address(args)==std.json.encode("/meme/p")
+    args[2]="4"
+    assert parent_address(args)=="null"
+    args[2]="1"
+    for params in [r#"[["from","/"],["returnTo","/"]]"#,r#"[["returnTo","//other/path"]]"#] {
+        args[1]=params.clone()
+        assert parent_address(args)=="null"
+    }
+}

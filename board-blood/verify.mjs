@@ -5,9 +5,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { google, identity, logout } from "./auth.mjs";
+import { authenticate } from "./auth.mjs";
 import { handle, statement } from "./http.mjs";
 import { maintain } from "./jobs.mjs";
+import { applyControls, textField } from "./platform/dom.mjs";
 import { forwardModel } from "./provider-fetch.mjs";
 import { convert, verifyMedia, verifyBytes } from "./rehearse.mjs";
 import { bridge } from "./web/bridge.mjs";
@@ -18,39 +19,159 @@ const browser = bridge(
   new WebAssembly.Module(readFileSync(new URL("dist/board.wasm", import.meta.url))),
 );
 
-await test("Wasm initialization runs once and failed output allocation releases input", (t) => {
-  const calls = [];
-  t.mock.method(WebAssembly, "Instance", function () {
-    let allocations = 0;
+await test("text and plan calls share scalar conversion, never implicit object serialization", () => {
+  const handle = { toString: assert.fail, toJSON: assert.fail };
+  assert.throws(() => browser("view", handle), /scalar Blood argument/);
+  assert.throws(() => browser.plan("view", handle), /scalar Blood argument/);
+  assert.deepEqual(
+    browser.plan("control-label", "play", false),
+    JSON.parse(browser("control-label", "play", "false")),
+  );
+});
 
+await test("a field shares validity and UTF-16 counts, never either name or the native form", () => {
+  const field = textField(
+    {
+      value: "A🚲",
+      defaultValue: "Original",
+      validity: { valid: true },
+      ariaInvalid: "true",
+      scrollWidth: 65,
+      clientWidth: 60,
+      maxLength: 80,
+      get form() {
+        return assert.fail("unexpected form access");
+      },
+    },
+    "edit",
+  );
+
+  assert.deepEqual(field, {
+    event: "edit",
+    changed: true,
+    valid: true,
+    reported: true,
+    clipped: true,
+    units: 3,
+    limit: 80,
+  });
+});
+
+await test("control plans preserve native focusability and unchanged live text", () => {
+  const retry = { disabled: false };
+
+  const label = {
+    get textContent() {
+      return "Loading media…";
+    },
+    set textContent(value) {
+      assert.fail(value);
+    },
+  };
+
+  const status = { hidden: true };
+  const nodes = { retry, label, status };
+  applyControls(
+    nodes,
+    browser.plan(
+      "media-feedback",
+      JSON.stringify({ Video: { event: "retry", ready: 0, failed: true } }),
+    ).controls,
+  );
+  assert.deepEqual(retry, { disabled: false, hidden: false, ariaDisabled: "true" });
+  assert.equal(status.hidden, false);
+  assert.throws(
+    () => applyControls(nodes, [{ target: "constructor", text: "ignored" }]),
+    /Unbound/,
+  );
+});
+
+await test("only the creator imports canvas operations; each dispatcher imports one reply sink", () => {
+  for (const path of [
+    "dist/board.wasm",
+    "dist/canvas.wasm",
+    "dist/uploads.wasm",
+    "server/worker.wasm",
+    "offline/convert.wasm",
+  ]) {
+    const module = new WebAssembly.Module(readFileSync(new URL(path, import.meta.url)));
+    const expected = ["web_reply"];
+
+    if (path === "dist/canvas.wasm") {
+      expected.push("canvas_caption", "canvas_image");
+      expected.push("canvas_advance", "canvas_font", "canvas_line");
+    }
+
+    const imports = WebAssembly.Module.imports(module).map(
+      ({ module, kind, name }) => `${module}:${kind}:${name}`,
+    );
+
+    assert.deepEqual(
+      imports.sort(),
+      expected.sort().map((name) => `env:function:${name}`),
+      path,
+    );
+  }
+});
+
+await test("Wasm replies are borrowed synchronously, bounded and cleared on every exit", (t) => {
+  const calls = [];
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  let mode = "grow";
+  t.mock.method(WebAssembly, "Instance", function (_, { env }) {
     return {
       exports: {
+        memory,
         __wasm_call_ctors: () => calls.push("init"),
-        blood_alloc() {
-          allocations++;
-
-          return allocations % 2 ? -16 : 0;
-        },
+        blood_alloc: () => (mode === "oom" ? 0 : 16),
         blood_free: (ptr) => calls.push(ptr),
+        web_dispatch() {
+          if (mode === "nested") return dispatch("query", "feed");
+
+          if (mode === "oversize") return env.web_reply(0, 16 * 1024 * 1024 + 1);
+
+          if (mode === "empty") return;
+          memory.grow(1);
+          const bytes = new TextEncoder().encode("☀ café");
+          const view = new Uint8Array(memory.buffer, 65536, bytes.length);
+          view.set(bytes);
+          env.web_reply(65536, bytes.length);
+          view.fill(0);
+
+          if (mode === "trap") throw Error("trap");
+        },
       },
     };
   });
   const dispatch = bridge(wasm);
+  assert.equal(dispatch("query", "feed"), "☀ café");
+  mode = "nested";
+  assert.throws(() => dispatch("query", "feed"), /Reentrant/);
+  mode = "trap";
+  assert.throws(() => dispatch("query", "feed"), /trap/);
+  mode = "empty";
+  assert.throws(() => dispatch("query", "feed"), /Unknown operation/);
+  mode = "oversize";
+  assert.throws(() => dispatch("query", "feed"), /output too large/);
+  mode = "oom";
   assert.throws(() => dispatch("query", "feed"), /allocation failed/);
-  assert.throws(() => dispatch("query", "feed"), /allocation failed/);
-  assert.deepEqual(calls, ["init", 0xfffffff0, 0xfffffff0]);
+  assert.deepEqual(calls, ["init", 16, 16, 16, 16, 16]);
 });
 
 await test("browser and Worker exports only dispatch their own operations", () => {
   const creator = bridge(
-    new WebAssembly.Module(readFileSync(new URL("dist/creator.wasm", import.meta.url))),
+    new WebAssembly.Module(readFileSync(new URL("dist/canvas.wasm", import.meta.url))),
   );
 
-  assert.equal(JSON.parse(creator("caption-words", "a ".repeat(1000))).length, 1000);
-  assert.equal(JSON.parse(creator("caption-words", "a".repeat(2000)))[0].glyphs.length, 2000);
-
   assert.equal(creator("template-intent", "load", "base", "false", "1"), "/base/base");
-  assert.equal(creator("receive", "[]", "batch", "1", "[]"), "Choose at least one file.");
+
+  const upload = bridge(
+    new WebAssembly.Module(readFileSync(new URL("dist/uploads.wasm", import.meta.url))),
+  );
+
+  assert.throws(() => creator("receive", "[]", "batch", "1", "[]"), /Unknown operation/);
+  assert.throws(() => upload("template-intent", "load", "base", "false", "1"), /Unknown operation/);
+  assert.equal(upload("receive", "[]", "batch", "1", "[]"), "Choose at least one file.");
   assert.throws(() => browser("receive", "[]", "batch", "1", "[]"), /Unknown operation/);
   assert.throws(
     () => browser("template-intent", "load", "base", "false", "1"),
@@ -61,68 +182,52 @@ await test("browser and Worker exports only dispatch their own operations", () =
   assert.throws(() => bridge(wasm)("view", "feed", "", "0", "[]", ""), /Unknown operation/);
 });
 
-await test("only the current audible autoplay can fall back, and explicit Play is issued once", () => {
-  let state = "";
+await test("browser playback wire carries a single-use fallback and stable card indices", () => {
+  const layout = {
+    reason: "observe",
+    index: -1,
+    width: 800,
+    height: 600,
+    audio: "on",
+    players: [{ index: 3, left: 0, top: 210, right: 800, bottom: 410 }],
+  };
 
-  function send(event, index = -1, paused = true, ticket = "") {
-    const result = JSON.parse(
-      browser(
-        "playback",
-        event,
-        state,
-        String(index),
-        String(paused),
-        "false",
-        "on",
-        String(ticket),
-        "800",
-        "600",
-        "0",
-        "0",
-        "800",
-        "200",
-        "0",
-        "210",
-        "800",
-        "410",
-      ),
-    );
+  const player = (state, input) =>
+    browser.plan("card-event", JSON.stringify({ Player: { input } }), JSON.stringify(state), 0);
 
-    state = JSON.stringify(result.state);
+  const first = player(
+    { detail: false, blocked: false, count: 4, last_y: 0, header_y: 0 },
+    { Layout: layout },
+  );
 
-    return result;
-  }
+  const { index, muted, fallback } = first.effects[0].Play;
+  assert.equal(index, 3);
+  assert.equal(muted, false);
 
-  const first = send("observe");
-  assert.equal(first.state.owner, 1);
-  assert.equal(first.action, "audible");
-  assert.equal(send("rejected", 1, true, first.state.attempt).action, "muted");
-  assert.equal(send("rejected", 1, true, first.state.attempt).action, "keep");
-  const chosen = send("toggle", 0);
-  assert.equal(chosen.pause, 1);
-  assert.equal(chosen.action, "play");
-  assert.equal(chosen.select, true);
-  const echo = send("playing", 0, false);
-  assert.equal(echo.action, "keep");
-  assert.equal(echo.select, false);
-  assert.equal(send("playing", 1, true).select, false);
-  assert.equal(send("observe").state.owner, 0);
-  const next = send("scroll");
-  assert.equal(next.state.owner, 1);
-  send("paused", 1);
-  assert.equal(send("rejected", 1, true, next.state.attempt).action, "keep");
-  assert.equal(send("depart").pause, 1);
-  assert.equal(send("rejected", 1, true, next.state.attempt).action, "keep");
+  const failure = {
+    index,
+    attempt: fallback,
+    paused: true,
+    muted,
+    failed: false,
+    error: "NotAllowedError",
+  };
+
+  const reject = (state) => player(state, { Rejected: failure });
+
+  const retry = reject(first.state);
+  assert.deepEqual(retry.effects, [
+    { Play: { index, muted: true, fallback: null } },
+    { Refresh: { index } },
+  ]);
+  assert.deepEqual(reject(retry.state).effects, []);
 });
 
 await test("old visits cannot release a newer save, page or refresh", () => {
   let state;
 
-  function send(event, value = "", extra = "", visit = state?.visit ?? 0) {
-    const result = JSON.parse(
-      browser("app", event, JSON.stringify(state) ?? "", String(visit), value, extra),
-    );
-
+  function send(event) {
+    const result = JSON.parse(browser("app", JSON.stringify(event), JSON.stringify(state) ?? ""));
     state = result.state;
 
     return result.effect;
@@ -132,16 +237,16 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   send("write");
   send("navigate");
   send("read");
-  send("render", "viewer", "1");
-  send("mounted");
-  send("page-start");
+  send({ Render: { viewer: "viewer", admin: 1 } });
+  send({ Mounted: { visit: state.visit } });
+  send("pageStart");
   send("read");
-  send("page-start");
-  send("page-end", "1");
+  send("pageStart");
+  send({ PageEnd: { visit: state.visit, generation: 1 } });
   assert.equal(state.paging, true);
-  send("page-end", "2");
+  send({ PageEnd: { visit: state.visit, generation: 2 } });
   send("write");
-  assert.equal(send("written", "", "", 0), "ignore");
+  assert.equal(send({ Written: { visit: 0 } }), "ignore");
   assert.equal(state.busy, true);
 
   const activity = {
@@ -155,30 +260,79 @@ await test("old visits cannot release a newer save, page or refresh", () => {
     typing: false,
   };
 
-  const idle = JSON.stringify(activity);
-  const editing = JSON.stringify({ ...activity, interacting: true });
+  const idle = activity;
+  const editing = { ...activity, interacting: true };
 
-  assert.equal(send("background-response", "404", idle), "ignore");
+  function receive(status, activity, background = true) {
+    const { visit, generation, pages } = state;
+
+    const result = JSON.parse(
+      browser(
+        "page-result",
+        JSON.stringify(state),
+        JSON.stringify({ visit, generation, pages, route: "profile", background }),
+        JSON.stringify({ status, target: "/profile/viewer" }),
+        JSON.stringify(activity),
+        JSON.stringify({ route: "profile" }),
+      ),
+    );
+
+    state = result.state;
+
+    return result.action;
+  }
+
+  assert.equal(receive(404, idle), null);
   assert.equal(state.loaded, true);
-  send("written");
-  assert.equal(send("background-response", "404", editing), "ignore");
+  send({ Written: { visit: state.visit } });
+  assert.equal(receive(404, editing), null);
   assert.equal(state.loaded, true);
-  assert.equal(send("refresh", editing), "identity");
-  assert.equal(send("viewer-response", "1", editing), "ignore");
-  assert.equal(send("viewer-response", "2", editing), "secondary");
-  send("write");
-  assert.equal(send("viewer-response", "2", editing), "ignore");
-  send("written");
-  send("refreshed", "", "", 0);
-  assert.equal(send("refresh", idle), "wait");
-  send("refreshed");
-  assert.equal(send("response", "404", "profile"), "missing");
-  assert.equal(state.account, "viewer");
+  assert.equal(send({ Refresh: { activity: editing } }), "identity");
   assert.equal(
-    browser("session", state.account, String(state.role), "other", "0", "mount"),
-    "reset",
+    send({
+      Viewer: {
+        viewer: "viewer",
+        admin: state.role,
+        visit: state.visit,
+        generation: 1,
+        activity: editing,
+      },
+    }),
+    "ignore",
   );
-  assert.equal(send("background-response", "401", editing), "signin");
+  assert.equal(
+    send({
+      Viewer: {
+        viewer: "viewer",
+        admin: state.role,
+        visit: state.visit,
+        generation: 2,
+        activity: editing,
+      },
+    }),
+    "keep",
+  );
+  send("write");
+  assert.equal(
+    send({
+      Viewer: {
+        viewer: "viewer",
+        admin: state.role,
+        visit: state.visit,
+        generation: 2,
+        activity: editing,
+      },
+    }),
+    "ignore",
+  );
+  send({ Written: { visit: state.visit } });
+  send({ Refreshed: { visit: 0, generation: 2, failed: false } });
+  assert.equal(send({ Refresh: { activity: idle } }), "wait");
+  send({ Refreshed: { visit: state.visit, generation: 2, failed: false } });
+  assert.equal(receive(404, "", false).Recover.page.browse, false);
+  assert.equal(state.account, "viewer");
+  assert.equal(send({ Secondary: { viewer: "other", admin: 0 } }), "reset");
+  assert.equal(receive(401, editing).Recover.page.login, "/profile/viewer");
   assert.equal(state.account, "");
   assert.equal(state.loaded, false);
 });
@@ -199,23 +353,27 @@ await test("crop source rejects APNG control chunks, truncation, animation and e
     null,
   );
   assert.equal(board.still(Buffer.from("GIF89a............")), null);
-  const element = (name) => ["element", "http://www.w3.org/2000/svg", name, ""];
-  const artwork = (...records) => browser("artwork", ...element("svg"), ...records);
-  assert.equal(artwork(...element("path"), "attribute", "", "d", "M1 1"), "ok");
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>');
+  assert.equal(board.still(svg), null);
+  assert.equal(browser.cropSource(svg), "image/svg+xml");
+  assert.equal(browser.cropSource(Buffer.from("<!DOCTYPE svg><svg/>")), null);
+  const element = (name) => [1, "http://www.w3.org/2000/svg", name, ""];
+  const artwork = (...records) => browser.plan("artwork", ...element("svg"), ...records);
+  assert.equal(artwork(...element("path"), 2, "", "d", "M1 1"), true);
 
-  for (const name of ["animate", "image", "script"])
-    assert.equal(artwork(...element(name)), "reject");
+  for (const name of ["animate", "image", "script"]) assert.equal(artwork(...element(name)), false);
 
-  for (const name of ["style", "onclick"])
-    assert.equal(artwork("attribute", "", name, ""), "reject");
-  assert.equal(artwork("attribute", "", "href", "#part"), "ok");
-  assert.equal(artwork("attribute", "", "href", "other.svg#part"), "reject");
-  assert.equal(artwork("attribute", "other", "href", "#part"), "reject");
-  assert.equal(artwork("attribute", "", "fill", "url(#color)"), "ok");
-  assert.equal(browser("artwork-size", "20px", "5cm"), "ok");
-  assert.equal(browser("artwork-size", "", "", "-10", "0", "20", "20"), "ok");
-  assert.equal(browser("artwork-size", "", "", "0", "0", "0", "20"), "reject");
-  assert.equal(browser("artwork-size", "100%", "20"), "reject");
+  for (const name of ["style", "onclick"]) assert.equal(artwork(2, "", name, ""), false);
+  assert.equal(artwork(2, "", "href", "#part"), true);
+  assert.equal(artwork(2, "", "href", "other.svg#part"), false);
+  assert.equal(artwork(2, "other", "href", "#part"), false);
+  assert.equal(artwork(2, "", "fill", "url(#color)"), true);
+  assert.equal(artwork(7, "", "", ""), false);
+  const document = (...size) => browser.plan("artwork-document", "image/svg+xml", "svg", ...size);
+  assert.equal(document("20px", "5cm"), true);
+  assert.equal(document("", "", "-10 0 20 20"), true);
+  assert.equal(document("", "", "0 0 0 20"), false);
+  assert.equal(document("100%", "20"), false);
 });
 
 await test("malformed file parts and oversized metadata stop before storage", async () => {
@@ -339,7 +497,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
 
   const target = "/upload?shared=example";
 
-  const login = await google(
+  const login = await authenticate(
     new Request(`${origin}/login?${new URLSearchParams({ return: target })}`),
     env,
     board,
@@ -362,7 +520,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   for (const suffix of ["&code=duplicate", "&state=duplicate", "&error=access_denied"]) {
     const ambiguous = new Request(callback.url + suffix, { headers: callback.headers });
 
-    const refusal = await google(ambiguous, env, board, () =>
+    const refusal = await authenticate(ambiguous, env, board, () =>
       assert.fail("Unexpected token exchange"),
     );
 
@@ -377,7 +535,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   ]) {
     let calls = 0;
 
-    const failure = await google(callback, env, board, async () => {
+    const failure = await authenticate(callback, env, board, async () => {
       calls++;
 
       return reply;
@@ -391,7 +549,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   for (const redirectAt of [1, 2]) {
     let calls = 0;
 
-    const failure = await google(callback, env, board, async (endpoint, options) => {
+    const failure = await authenticate(callback, env, board, async (endpoint, options) => {
       const request = new Request(endpoint, options);
       assert.equal(request.redirect, "manual");
       calls++;
@@ -407,12 +565,22 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
   }
 
   const responses = [{ access_token: "fixture" }, { sub: "subject", name: "Provider name" }];
-  const result = await google(callback, env, board, async () => Response.json(responses.shift()));
+
+  const result = await authenticate(callback, env, board, async () =>
+    Response.json(responses.shift()),
+  );
+
   assert.equal(result.headers.get("location"), origin + target);
   const signedIn = new Request(origin, { headers: { cookie: cookies(result) } });
-  assert.equal((await identity(signedIn, env.DB, board)).viewer, "a");
+  assert.equal((await authenticate(signedIn, env, board)).viewer, "a");
   assert.equal(db.prepare("SELECT name FROM users WHERE id='a'").get().name, "Example");
-  const signedOut = await logout(signedIn, env.DB, board);
+
+  const revoke = new Request(`${origin}/api/logout`, {
+    method: "POST",
+    headers: { cookie: cookies(result), origin },
+  });
+
+  const signedOut = await authenticate(revoke, env, board);
 
   for (const [response, ages] of [
     [login, [600, 600]],
@@ -426,7 +594,7 @@ await test("synthetic OAuth preserves a migrated account and phone handoff throu
       assert.ok(headers[i].endsWith(`; Max-Age=${age}; Secure; HttpOnly; SameSite=Lax; Path=/`));
   }
 
-  assert.equal(await identity(signedIn, env.DB, board), null);
+  assert.equal(await authenticate(signedIn, env, board), null);
   db.close();
 });
 
@@ -523,6 +691,48 @@ await test("motion and timing filter near duplicates; differing captions and sta
   assert.equal(run("duplicates", "mod").length, 0);
 });
 
+await test("a stale checkpoint cannot consume a new revision with the same fingerprint", () => {
+  const { db, board } = setup();
+  const fingerprint = JSON.stringify({ algorithm: "phash-dct63-v1", hashes: ["0000000000000000"] });
+  const sample = db.prepare("UPDATE memes SET fingerprint=? WHERE id='p0'");
+  sample.run(fingerprint);
+  const snapshot = { id: "p0", revision: 0, kind: "image", cursor: "", fingerprint };
+  // A crop and subsequent backfill queue a replacement at the same cursor.
+  db.exec("UPDATE memes SET revision=1, fingerprint=NULL WHERE id='p0'");
+  sample.run(fingerprint);
+
+  for (const count of [64, 0]) {
+    const peers = JSON.stringify(
+      Array.from({ length: count }, (_, i) => ({
+        id: `peer${i}`,
+        revision: 0,
+        kind: "image",
+        fingerprint,
+      })),
+    );
+
+    for (const [revision, expectedChanges] of [
+      [0, 0],
+      [1, 1],
+    ]) {
+      const { statements, values } = board.plan(
+        "comparison-writes",
+        JSON.stringify({ ...snapshot, revision, peers }),
+      );
+
+      const { sql, slots } = statements.at(-1);
+      assert.equal(
+        db.prepare(sql).run(...slots.map((key) => values[key])).changes,
+        expectedChanges,
+      );
+    }
+
+    if (count) db.exec("UPDATE comparisons SET cursor='' WHERE post='p0'");
+  }
+
+  db.close();
+});
+
 await test("duplicate pages bound high fan-out without dropping comparisons", () => {
   const { db, run } = setup();
 
@@ -611,6 +821,7 @@ await test("concurrent maintenance cannot send the same bytes to two models", ()
 
 function localBinding(db) {
   return {
+    batch: (queries) => queries.map((query) => query.all()),
     prepare(sql) {
       const stmt = db.prepare(sql);
 
@@ -957,7 +1168,7 @@ await test("template search pages have stable boundaries for tied timestamps", (
 await test("template reports retain their target, deletion revokes access, undo is scoped", () => {
   const { run } = setup();
   const data = { id: "t", name: "Base", key: "template.png", kind: "image" };
-  assert.equal(run("template", "a", data), 1);
+  assert.equal(run("template", "a", { ...data, submission: null, digest: null }), 1);
   const rows = run("create", "b", { q: "base" });
   assert.match(
     browser("view", "create", "b", "0", JSON.stringify(rows), ""),
@@ -1019,7 +1230,7 @@ await test("creator previews cap at three per profile and honor audience and med
   );
   assert.equal(run("search", "", { q: "author:ample title:latest" }).length, 0);
   assert.equal(browser("suggest", "tag:", ""), "[]");
-  assert.equal(JSON.parse(browser("suggest", "author:@Ex", "")).q, "ex");
+  assert.equal(JSON.parse(browser("suggest", "author:@Ex", "")).request.query.q, "ex");
   assert.deepEqual(
     run("authors", "", { q: "@Exampel the" }).map((row) => row.value),
     ["The Example"],
@@ -1218,6 +1429,43 @@ function setup() {
 
   return { run, db, board };
 }
+
+await test("cold feed markup is opt-in and matches the viewer's authorized browser render", async () => {
+  const { db, board } = setup();
+  const env = { DB: localBinding(db) };
+
+  async function read(path, user, headers = { "X-Board-View": "feed-v1" }) {
+    const response = await handle(
+      new Request(`https://board.invalid/api/${path}`, { headers }),
+      env,
+      board,
+      user,
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+
+    return response.json();
+  }
+
+  for (const user of [
+    null,
+    { viewer: "b", admin: 0 },
+    { viewer: "a", admin: 0 },
+    { viewer: "mod", admin: 1 },
+  ]) {
+    const { view, viewer, admin, rows } = await read("feed?id=&q=&cursor=", user);
+    assert.equal(view, browser("view", "feed", viewer, admin, JSON.stringify(rows), "", "[]"));
+    assert.ok(view.includes("&lt;img"));
+    assert.ok(!view.includes('<img onerror="bad">'));
+
+    if (!user) assert.doesNotMatch(view, /data-post="p[12]"/);
+  }
+
+  assert.equal((await read("feed", null, {})).view, undefined);
+  assert.equal((await read("feed?cursor=p0", null)).view, undefined);
+  assert.equal((await read("search?q=sunset", null)).view, undefined);
+});
 
 await test("review and role pages reach every row past 100, including tied names", () => {
   const { db, run } = setup();
@@ -1699,7 +1947,7 @@ await test("relevance precedes chronology and a page boundary does not repeat re
 await test("format-only pages collapse matching copies before applying the cursor", () => {
   const { db, run, board } = setup();
   const q = "type:image type:image";
-  assert.equal(JSON.parse(board("read-plan", "search", q, "", "")).secondary, "");
+  assert.equal(JSON.parse(board("read-plan", "search", q, "", "", "")).secondary, "");
   assert.equal(
     JSON.parse(browser("continuation", "/search", "false", q, "", "p0")).endpoint,
     "search",
@@ -1878,6 +2126,7 @@ await test("verified duplicates use separate public and signed-in representative
   assert.equal(
     run("publish", "b", {
       id: "added",
+      submission: null,
       title: "New",
       tags: "",
       kind: "image",

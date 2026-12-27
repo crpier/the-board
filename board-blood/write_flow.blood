@@ -1,0 +1,283 @@
+namespace board_blood
+
+// A continuation lives only for one Worker invocation. Never accept one from
+// the network. The form and any existing creator ticket have separate keys:
+// detaching damaged bytes must not overwrite the incoming replacement key.
+@derive(std.Json)
+priv struct CreatorTicket {
+    priv key:Option<str>, priv digest:str, priv mime:str, priv kind:str,
+    priv title:str, priv tags:str, priv visibility:str, priv name:str,
+}
+
+@derive(std.Json)
+priv struct WriteFlow {
+    priv plan:WritePlan,
+    priv tx:Transaction,
+    priv data:WriteFields,
+    priv uuid:str,
+    priv index:u64=0,
+    priv ticket:Option<CreatorTicket> = .None,
+    priv key:str="",
+    priv kind:str="",
+    priv mime:str="",
+    priv digest:str="",
+    priv size:u64=0,
+}
+
+priv fn write_failure(reason:str) -> HttpPlan {
+    if reason=="400" || reason=="409" || reason=="410" {
+        return .reply {response:HttpReply {status:std.num.parse_u64(reason) ?? 400}}
+    }
+    let body="{\"error\":${std.json.encode(reason)}}"
+    let response=HttpReply {status:400,body:.Some(body)}
+    response.headers.insert("Content-Type","application/json")
+    return .reply {response}
+}
+
+priv fn json_reply(status:u64,body:str) -> HttpReply {
+    let response=HttpReply {status,body:.Some(body.clone())}
+    response.headers.insert("Cache-Control","private, no-store")
+    response.headers.insert("Content-Type","application/json")
+    response
+}
+
+priv fn finish_write(flow:WriteFlow,state:CommitOutcome,post:str,committed:bool) -> HttpPlan {
+    let id=std.json.encode(post)
+    let body=match state {
+        .submission=>"{\"submission\":${std.json.encode(flow.uuid)}}",
+        .staged=>"{\"staged\":true}",
+        .missing=>"{\"missing\":true}",
+        .accepted=>"{\"id\":$id}",
+        .ready=>"{\"id\":$id,\"processing\":false}",
+        .processing=>"{\"id\":$id,\"processing\":true}",
+        .expired=>return .reply {response:HttpReply {status:410}},
+        .conflict=>return .reply {response:HttpReply {status:409}},
+    }
+    let response=json_reply(200,body)
+    // D1 is the durable queue. Never wake on a receipt or a lost race.
+    if committed && state is .processing {response.wake="upload"}
+    return .reply {response}
+}
+
+// A creator detach targets the old ticket. It cannot change the identity
+// of the replacement file that will be retired, stored and committed next.
+priv fn write_query(f:WriteFlow,step:WriteStep,action:str) -> Option<HttpQuery> {
+    let tags=if action=="correct" {f.data.ai_tags.clone()} else {f.data.tags.clone()}
+    let plan=plan_statement(action,"",tags).ok() ?? return .None
+    let statement=blood_web.D1Template {sql:plan.sql,slots:plan.slots}
+    let sql=HttpQuery {statement}
+    for key in sql.statement.slots {
+        if sql.bindings.contains(key) {continue}
+        let value=match key {
+            "operation"=>if step is .retry {f.plan.quota.clone()} else {f.plan.operation.clone()},
+            "key" if step is .detach=>((f.ticket ?? return .None).key ?? return .None).clone(),
+            "digest" if step is .detach=>(f.ticket ?? return .None).digest.clone(),
+            "key"=>f.key.clone(),
+            "digest"=>f.digest.clone(),
+            "uuid"=>f.uuid.clone(),
+            "kind"=>f.kind.clone(),
+            "mime"=>f.mime.clone(),
+            "tag_values"=>plan.tag_values.clone(),
+            "submission"=>f.data.submission.clone(),
+            "id"=>f.data.id.clone(),
+            "title"=>f.data.title.clone(),
+            "tags"=>f.data.tags.clone(),
+            "old_title"=>f.data.old_title.clone(),
+            "old_tags"=>f.data.old_tags.clone(),
+            "name"=>f.data.name.clone(),
+            "visibility"=>f.data.visibility.clone(),
+            "revision"=>f.data.revision.clone(),
+            "description"=>f.data.description.clone(),
+            "ocr"=>f.data.ocr.clone(),
+            "transcript"=>f.data.transcript.clone(),
+            "ai_tags"=>f.data.ai_tags.clone(),
+            "details"=>f.data.details.clone(),
+            "reason"=>f.data.reason.clone(),
+            "report"=>f.data.report.clone(),
+            "viewer" | "now"=>continue,
+            _=>return .None,
+        }
+        let nullable=key=="submission" || key=="digest"
+        sql.bindings.insert(key.clone(),if nullable && value=="" {.None} else {.Some(value)})
+    }
+    .Some(sql)
+}
+
+priv fn write_command(move f:WriteFlow) -> HttpPlan {
+    if f.index>=f.tx.steps.len() {return .reply {response:HttpReply {status:409}}}
+    let step=f.tx.steps[f.index]
+    let action=match step {
+        .inspect=>return .inspect {next:.write(f)},
+        .classify=>return .classify {next:.write(f)},
+        .hash=>return .hash {next:.write(f)},
+        .accepted | .receipt=>f.plan.receipt.clone(),
+        .restore | .reuse=>"creator-file",
+        .verify=>{
+            let key=(f.ticket.clone() ?? return .reply {response:HttpReply {status:500}}).key ?? return .reply {response:HttpReply {status:500}}
+            return .verify {key,size:.None,failure:.None,next:.write(f)}
+        },
+        .detach=>"creator-missing",
+        .reserve=>"limit-${f.plan.quota}",
+        .retry=>"retry",
+        .retire=>"retire",
+        .store=>return .store {key:f.key.clone(),options:put_options(f),failure:uncommitted(),next:.write(f)},
+        .readback=>return .verify {key:f.key.clone(),size:.Some(f.size),failure:.Some(uncommitted()),next:.write(f)},
+        .commit=>f.tx.sql.clone(),
+        .delete=>return .delete {key:f.key.clone(),failure:.None,next:.write(f)},
+        .discard=>return .delete {key:f.key.clone(),failure:.Some(uncommitted()),next:.write(f)},
+        .crop_receipt=>"crop-receipt",
+    }
+    let query=write_query(f,step,action) ?? return .reply {response:HttpReply {status:500}}
+    match step {
+        .detach | .retire | .commit=>.run {query,next:.write(f)},
+        _=>.first {query,next:.write(f)},
+    }
+}
+
+// The host bounds the number and UTF-16 size of text fields before crossing
+// the bridge. Account and metadata errors outrank a missing file.
+priv fn prepare_write(move plan:WritePlan,viewer:str,args:Vec<str>) -> HttpPlan {
+    if args.len()<5 || args.len()%2!=1 {return write_failure("400")}
+    let shape=file_parts(plan,args[2],args[3]=="true")
+    if shape=="400" {return write_failure("400")}
+    let fields=args.view_of()[5..]
+    for i in 0..fields.len()/2 {
+        if fields[2*i]=="file" {return write_failure("400")}
+    }
+    let data=match parse_fields(plan.action,viewer,fields) {
+        .Err(reason)=>return write_failure(reason),
+        .Ok(value)=>value,
+    }
+    if shape=="missing" {return write_failure("400")}
+    let tx=plan_transaction(plan,data.creator,plan.resume,data.submission!="") ?? return write_failure("400")
+    write_command(WriteFlow {plan,tx,data,uuid:args[4].clone()})
+}
+
+@derive(std.Json)
+priv struct SubmissionReceipt { priv id:str, priv status:str, priv digest:Option<str> }
+@derive(Copy,std.Json)
+priv enum CropState { accepted, expired, stale }
+@derive(Copy,std.Json)
+priv struct CropReceipt { priv state:CropState }
+@derive(Copy,std.Json)
+priv struct RetryWindow { priv retry:u64 }
+
+priv fn quota_reply(row:str,now:str) -> HttpPlan {
+    let retry:RetryWindow=std.json.decode(row) ?? RetryWindow {retry:0}
+    let limit=throttle(retry.retry,std.num.parse_u64(now) ?? 0)
+    let body="{\"error\":${std.json.encode(limit.error)}}"
+    let response=json_reply(429,body)
+    response.headers.insert("Retry-After",limit.seconds)
+    return .reply {response}
+}
+
+// Replace the current step rather than advancing when an effect needs more
+// information. Only a confirmed zero-change commit enters the conflict path.
+priv fn write_event(move f:WriteFlow,args:Vec<str>) -> HttpPlan {
+    if f.index>=f.tx.steps.len() {return .reply {response:HttpReply {status:500}}}
+    let step=f.tx.steps[f.index]
+    let value=args[2]
+    match step {
+        .inspect=>{
+            if args.len()!=6 {return .reply {response:HttpReply {status:500}}}
+            let header=UploadHeader {mime:value.clone(),prefix:args[4].clone(),
+                name:f.data.name.clone(),visibility:f.data.visibility.clone()}
+            let target=match upload_target(f.plan,header,args[3],f.data.creator,args[5]) {
+                .Err(reason)=>return write_failure(reason),
+                .Ok(target)=>target,
+            }
+            // A request creates at most one row. Its UUID is independent of the R2 key.
+            if target.create {f.data.id=f.uuid.clone()}
+            f.size=std.num.parse_u64(args[3]) ?? return write_failure("400")
+            f.key=target.key
+            f.kind=target.kind
+            f.mime=value.clone()
+            if target.still {
+                f.tx.steps[f.index]=.classify
+                return write_command(move f)
+            }
+        },
+        .classify=>{
+            if value!=f.mime {return write_failure("400")}
+        },
+        .hash=>{
+            if !valid_hash(value) {return write_failure("400")}
+            f.digest=value.clone()
+        },
+        .accepted | .receipt=>{
+            let receipt:Option<SubmissionReceipt> = std.json.decode(value) ?? return .reply {response:HttpReply {status:500}}
+            if receipt is .Some(row) {
+                let state=receipt_state(row,if step is .accepted {.None} else {.Some(f.digest.clone())})
+                return finish_write(f,state,row.id,false)
+            }
+        },
+        .restore | .reuse | .verify=>{
+            let bytes:TicketBytes=.absent
+            if step is .verify {bytes=.checked(value.clone())}
+            else {
+                f.ticket=std.json.decode(value) ?? return .reply {response:HttpReply {status:500}}
+                if f.ticket is .Some(row) && (row.key ?? "")!="" {bytes=.unread}
+            }
+            let expected=if f.ticket is .Some(row) {row.digest.clone()} else {""}
+            let decision=staged_object(f.plan.resume,expected,f.digest,bytes)
+            match decision {
+                .verify | .detach=>{
+                    f.tx.steps[f.index]=if decision is .verify {.verify} else {.detach}
+                    return write_command(move f)
+                },
+                .restore=>{
+                    let .Some(row)=f.ticket else {return .reply {response:HttpReply {status:500}}}
+                    f.data.id=f.uuid.clone()
+                    f.data.title=row.title.clone()
+                    f.data.tags=row.tags.clone()
+                    f.data.visibility=row.visibility.clone()
+                    f.data.name=row.name.clone()
+                    f.digest=row.digest.clone()
+                    f.key=row.key.clone() ?? return .reply {response:HttpReply {status:500}}
+                    f.mime=row.mime.clone()
+                    f.kind=row.kind.clone()
+                },
+                .fresh=>(),
+                .finish(state)=>return finish_write(f,state,f.data.id,false),
+            }
+        },
+        .detach=>{
+            let changes=std.num.parse_u64(value) ?? return .reply {response:HttpReply {status:500}}
+            if changes==0 {
+                // Publication raced the detach. Only a receipt can now win.
+                f.tx.steps=[if f.plan.resume {.accepted} else {.receipt}]
+                f.index=0
+                return write_command(move f)
+            }
+            if f.plan.resume {return finish_write(f,.missing,f.data.id,false)}
+        },
+        .reserve=>{
+            if value=="null" {
+                f.tx.steps[f.index]=.retry
+                return write_command(move f)
+            }
+        },
+        .retry=>return quota_reply(value,args.get_cloned(3) ?? ""),
+        .readback=>{
+            if value!=f.digest {
+                f.tx.steps[f.index]=.discard
+                return write_command(move f)
+            }
+        },
+        .discard=>return .reply {response:uncommitted()},
+        .commit=>{
+            let changes=std.num.parse_u64(value) ?? return .reply {response:HttpReply {status:500}}
+            if changes>0 {return finish_write(f,f.tx.success,f.data.id,true)}
+            f.tx.steps=f.tx.conflict.clone()
+            f.index=0
+            return write_command(move f)
+        },
+        .crop_receipt=>{
+            let row:CropReceipt=std.json.decode(value) ?? return write_failure("409")
+            return finish_write(f,match row.state {.accepted=>.accepted,.expired=>.expired,.stale=>.conflict},f.data.id,false)
+        },
+        .delete | .retire | .store=>(),
+    }
+    f.index+=1
+    write_command(move f)
+}

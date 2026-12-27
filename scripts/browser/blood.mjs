@@ -62,6 +62,180 @@ try {
     assert.match(await inactive.text(), /No files were published/);
     page.setDefaultTimeout(5000);
     const errors = [];
+    // Cold feed visits need neither island asset. Hold compilation across a
+    // blur, then reuse the same download for a fresh editor and Settings.
+    const cold = await browser.newPage({ viewport });
+    cold.setDefaultTimeout(5000);
+    cold.on("pageerror", (error) => errors.push(error.message));
+    const assets = [];
+
+    // A cold read paints the real authorized card while Wasm is held. The
+    // same input, focus, scroll and decoded image must survive activation.
+    async function holdActivation() {
+      const gate = Promise.withResolvers();
+      await cold.route(
+        "**/board.wasm",
+        async (route) => {
+          await gate.promise;
+          await route.continue();
+        },
+        { times: 1 },
+      );
+
+      return gate;
+    }
+
+    const startup = await holdActivation();
+    let feedReads = 0;
+    cold.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/feed") feedReads++;
+    });
+    const release = Promise.withResolvers();
+    cold.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+
+      if (["/islands.wasm", "/blood-dom.mjs"].includes(path)) assets.push(path);
+    });
+    await cold.route("**/islands.wasm", async (route) => {
+      await release.promise;
+      await route.continue();
+    });
+    await cold.goto(`${root}/login?return=/`, { waitUntil: "commit" });
+    const lead = cold.locator('article[data-post="first"] img');
+    await lead.evaluate((image) => image.decode());
+    const originalImage = await lead.elementHandle();
+    const following = cold.locator('article[data-post="second"] img');
+    assert.equal(await following.getAttribute("src"), null);
+    assert.equal(await cold.locator("#app").getAttribute("aria-busy"), "true");
+    assert.ok(
+      await cold
+        .locator('[value="share"]')
+        .first()
+        .evaluate((button) => button.inert),
+    );
+    const editor = cold.getByRole("combobox");
+    await editor.waitFor();
+    assert.deepEqual(assets, []);
+    const fetching = cold.waitForRequest("**/islands.wasm");
+    await editor.fill("typ");
+
+    const scroll = await cold.evaluate(() => {
+      window.scrollTo(0, 100);
+
+      return scrollY;
+    });
+
+    await cold.locator('article[data-post="second"] img[src]').waitFor({ state: "attached" });
+    await following.evaluate((image) => image.decode());
+    startup.resolve();
+    await fetching;
+    assert.equal(feedReads, 1);
+    assert.ok(await originalImage.evaluate((image) => image.isConnected));
+    assert.equal(await editor.inputValue(), "typ");
+    assert.ok(await editor.evaluate((input) => input === document.activeElement));
+    assert.equal(await cold.evaluate(() => scrollY), scroll);
+    assert.ok(
+      !(await cold
+        .locator('[value="share"]')
+        .first()
+        .evaluate((button) => button.inert)),
+    );
+    await editor.blur();
+    const finished = cold.waitForResponse("**/islands.wasm");
+    release.resolve();
+    await finished;
+    await cold.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await editor.getAttribute("aria-expanded"), "false");
+    await cold.getByRole("button", { name: "Menu", exact: true }).click();
+    await cold.locator('#menu a[href="/settings"]').click();
+    await cold.locator("#display-name").fill("Independent draft");
+    assert.equal(await editor.getAttribute("aria-expanded"), "false");
+    await editor.fill("typ");
+    await cold.getByRole("option", { name: "type:image" }).waitFor();
+    await editor.fill("type:v");
+    await cold.getByRole("option", { name: "type:video" }).click();
+    assert.equal(await editor.inputValue(), "type:video");
+    // Exercise the island timer and a real aborted fetch, not just its reducer.
+    const heldAuthor = Promise.withResolvers();
+    const authors = "**/api/authors?*";
+    await cold.route(
+      authors,
+      async (route) => {
+        await heldAuthor.promise;
+        await route.fulfill({ json: { rows: [{ value: "Example" }] } });
+      },
+      { times: 1 },
+    );
+
+    const aborted = cold.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).pathname === "/api/authors",
+      timeout: 5000,
+    });
+
+    await editor.fill("author:ex");
+    await cold.getByText("Looking for suggestions…").waitFor();
+    await editor.fill("type:i");
+    heldAuthor.resolve();
+    await aborted;
+    await cold.getByRole("option", { name: "type:image" }).waitFor();
+    assert.equal(await cold.locator("#search-note").textContent(), "");
+    await cold.route(authors, (route) => route.fulfill({ status: 503 }), { times: 1 });
+    await editor.fill("author:ex");
+    await cold.getByText("Suggestions unavailable. You can still search.").waitFor();
+    await editor.press("Escape");
+    assert.equal(await cold.locator("#search-note").textContent(), "");
+    assert.ok(await editor.evaluate((input) => input === document.activeElement));
+    assert.equal(await cold.locator("#display-name").inputValue(), "Independent draft");
+    assert.deepEqual(
+      assets.sort((a, b) => a.localeCompare(b)),
+      ["/blood-dom.mjs", "/islands.wasm"],
+    );
+    // Focus alone, before the editor subscribes, must open the empty palette.
+    const palette = await holdActivation();
+    await cold.goto(root, { waitUntil: "commit" });
+    await cold.locator("#app[aria-busy] article").first().waitFor();
+    await editor.focus();
+    palette.resolve();
+    await cold.getByRole("option").first().waitFor();
+    assert.equal(await editor.inputValue(), "");
+    await editor.blur();
+
+    // A cross-document Back can read early but must not show the top of
+    // the stream before the saved position is available.
+    await cold.evaluate(() => scrollTo(0, 360));
+    await cold.goto(`${root}/about`);
+    const back = await holdActivation();
+    const response = cold.waitForResponse("**/api/feed?*");
+    await cold.goBack({ waitUntil: "commit" });
+    await (await response).finished();
+    await cold.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await cold.locator("article").count(), 0);
+    back.resolve();
+    await cold.waitForFunction(() => scrollY > 300);
+
+    // A focus or visibility change can hide a sign-out in another tab.
+    // Never enable the discarded controls, even briefly during replacement.
+    for (const event of ["focus", "visibilitychange"]) {
+      const gate = await holdActivation();
+      const before = feedReads;
+      await cold.goto(`${root}/login?return=/`, { waitUntil: "commit" });
+      const old = await cold.locator('#app[aria-busy] [value="share"]').first().elementHandle();
+      assert.equal(await cold.locator('a[href="/settings"]').count(), 1);
+      assert.ok(
+        (await cold.request.post(`${root}/api/logout`, { headers: { origin: root } })).ok(),
+      );
+      await cold.evaluate((type) => {
+        const target = type === "focus" ? window : document;
+        target.dispatchEvent(new Event(type));
+      }, event);
+      gate.resolve();
+      await cold.locator("#app:not([aria-busy]) article").first().waitFor();
+      assert.equal(feedReads - before, 2);
+      assert.equal(await cold.locator('a[href="/settings"]').count(), 0);
+      assert.ok(await old.evaluate((button) => !button.isConnected && button.inert));
+    }
+
+    await cold.close();
     page.on("pageerror", (error) => errors.push(error.message));
     const loading = Promise.withResolvers();
     await page.route(
@@ -134,8 +308,10 @@ try {
       await stalledImage.promise;
       await route.fulfill({ path: "public/pwa-512.png" });
     });
+    // Never mix the server-rendered view with different synthetic rows.
     await reading.route("**/api/feed?*", async (r) => {
       const payload = await (await r.fetch({ url: `${root}/api/feed` })).json();
+      delete payload.view;
       const [first, second] = payload.rows;
 
       const before = Array.from({ length: inserted ? 61 : 18 }, (_, i) => ({
@@ -214,6 +390,7 @@ try {
     await reading.emulateMedia({ reducedMotion: "reduce" });
     await reading.route("**/api/feed?*", async (route) => {
       const payload = await (await route.fetch({ url: `${root}/api/feed` })).json();
+      delete payload.view;
       const cursor = new URL(route.request().url()).searchParams.get("cursor");
 
       const rows = Array.from({ length: 21 }, (_, i) => ({
@@ -258,6 +435,7 @@ try {
         "**/api/feed?*",
         async (r) => {
           const payload = await (await r.fetch({ url: `${root}/api/feed` })).json();
+          delete payload.view;
 
           const rows = [
             { ...payload.rows[0], id: "mock0", title },
@@ -884,6 +1062,9 @@ try {
     await search.dispatchEvent("compositionend");
     await page.getByRole("option", { name: "type:image" }).waitFor();
     assert.equal(await search.getAttribute("aria-expanded"), "true");
+    await search.dispatchEvent("keydown", { key: "ArrowDown", isComposing: true });
+    await search.dispatchEvent("keydown", { key: "ArrowDown", ctrlKey: true });
+    assert.equal(await search.getAttribute("aria-activedescendant"), null);
     await search.press("ArrowDown");
     assert.equal(
       await search.getAttribute("aria-activedescendant"),
@@ -1163,7 +1344,7 @@ try {
     await page.keyboard.press("Escape");
     await page.setViewportSize(viewport);
     await page.route(
-      "**/creator.wasm",
+      "**/uploads.wasm",
       (route) => route.fulfill({ status: 503, body: "Unavailable" }),
       { times: 1 },
     );
@@ -1270,7 +1451,7 @@ try {
           status: { value: 200 },
           responseText: { value: JSON.stringify({ id: `receipt-${posts}`, processing: false }) },
         });
-        this.getResponseHeader = () => "application/json";
+        this.getAllResponseHeaders = () => "Content-Type: application/json\r\n";
         this.onload();
       };
 
@@ -1736,7 +1917,7 @@ try {
     assert.equal(await page.evaluate(() => history.length), depth);
     assert.deepEqual(stages, []);
     await page.route(
-      "**/creator.wasm",
+      "**/canvas.wasm",
       (route) => route.fulfill({ status: 503, body: "Unavailable" }),
       { times: 1 },
     );
@@ -1815,7 +1996,12 @@ try {
     });
     await form.getByText("Add top + bottom").click();
     await form.getByLabel("Caption", { exact: true }).fill("BEFORE");
-    await form.getByRole("button", { name: "2. Bottom caption" }).click();
+    const bottomLayer = form.getByRole("button", { name: "2. Bottom caption" });
+    await bottomLayer.click();
+    await bottomLayer.press("ArrowLeft");
+    assert.equal(await bottomLayer.getAttribute("aria-pressed"), "false");
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await bottomLayer.getAttribute("aria-pressed"), "true");
     const captionTop = form.locator('[name="y"]');
     const initialTop = Number(await captionTop.inputValue());
     await form.getByLabel("Caption", { exact: true }).fill("BEFOREANDMOREWITHOUTSPACES\nAFTER");
@@ -2312,6 +2498,7 @@ try {
       async (route) => {
         const response = await route.fetch();
         const payload = await response.json();
+        delete payload.view;
         const player = payload.rows.find((row) => row.id === movie);
         const still = payload.rows.find((row) => row.kind === "image");
         payload.rows = [
@@ -2323,7 +2510,10 @@ try {
       },
       { times: 1 },
     );
-    await page.goto(`${root}/`);
+    // A real in-tab link preserves Chromium's user activation. A fresh
+    // automation navigation may legitimately deny audible autoplay.
+    await page.getByRole("link", { name: "The Board", exact: true }).click();
+    await video.nth(1).waitFor({ state: "attached" });
     const levels = page.getByRole("slider", { name: "Volume" });
     await page.waitForFunction(() => document.querySelector("video")?.paused === false);
     assert.deepEqual(await playbackState(video.first()), [false, false]);
@@ -2781,6 +2971,45 @@ try {
     await reported.getByText("Report submitted").waitFor();
     await page.keyboard.press("r");
     assert.equal(await reported.locator(".overflow, [data-report]").count(), 0);
+    // The island must handle non-bubbling invalid events,
+    // then clear its error on the next valid edit without a server write.
+    await page.goto(`${root}/settings`);
+    const displayName = page.locator("#display-name");
+    await displayName.fill("   ");
+    await page.locator('.account-settings [value="rename"]').click();
+    await page.locator('#name-hint [role="alert"]').waitFor();
+    assert.equal(await displayName.getAttribute("aria-invalid"), "true");
+    assert.ok(await displayName.evaluate((field) => field === document.activeElement));
+    await displayName.fill(" ");
+    assert.equal(await displayName.getAttribute("aria-invalid"), "true");
+    await displayName.fill("Sample");
+    assert.equal(await displayName.getAttribute("aria-invalid"), "false");
+    assert.equal(await page.locator("#name-hint small").textContent(), "6 / 80");
+    await displayName.fill("W".repeat(80));
+    await page.locator(".name-preview:not([hidden]) strong").waitFor();
+    assert.equal(await page.locator(".name-preview strong").textContent(), "W".repeat(80));
+    await displayName.fill("Example 🚲");
+    assert.equal(await page.locator("#name-hint small").textContent(), "10 / 80");
+    await page.route("**/api/rename", (r) => r.fulfill({ status: 503 }), { times: 1 });
+    await displayName.press("Enter");
+    await page.locator("#name-hint output:not([hidden])").waitFor();
+    assert.equal(await displayName.inputValue(), "Example 🚲");
+    await page.locator("#display-name:focus").waitFor();
+    await displayName.fill("Example Updated");
+    assert.ok(await page.locator("#name-hint output").isHidden());
+    await displayName.press("Enter");
+    await page.locator(".account-id strong").filter({ hasText: "Example Updated" }).waitFor();
+    await page.locator("#display-name:focus").waitFor();
+    assert.equal(await displayName.evaluate((field) => field.defaultValue), "Example Updated");
+    assert.ok(await page.locator("#name-hint [data-dirty]").isHidden());
+    // Sign-out bypasses the normal Worker mutation router but still uses
+    // the same browser multipart binding. Check the real form, not a direct POST.
+    await page.getByRole("button", { name: "Menu", exact: true }).click();
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await page.locator('#menu a[href="/login"]').waitFor({ state: "attached" });
+    assert.equal(page.url(), `${root}/`);
+    await page.getByRole("button", { name: "Menu", exact: true }).click();
+    await page.getByRole("link", { name: "Sign in to post" }).waitFor();
     assert.deepEqual(errors, []);
     await context.close();
 

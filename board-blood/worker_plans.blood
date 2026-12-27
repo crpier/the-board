@@ -1,0 +1,166 @@
+namespace board_blood
+
+// A left join keeps profiles with no preview in the requested format. The
+// query orders rows by author, then preview position. Do not copy avatars
+// onto every post or coerce SQLite numbers through a narrower card schema.
+@derive(std.Json)
+priv struct SearchIdentity { priv author:str, priv name:str, priv avatar:str }
+
+priv fn search_people(raw:str) -> str fails {std.json.Bad} {
+    let rows=std.json.Cursor.new(raw)
+    let identities:Vec<SearchIdentity> = []
+    let previews:Vec<str> = []
+    while rows.next_elem()? is .Some(row) {
+        let identity:SearchIdentity=row.decode()?
+        if identities.is_empty() || identities[identities.len()-1].author!=identity.author {
+            identities.push(identity)
+        }
+        if row.field("id")?.kind()? is .Null {continue}
+        let fields:Vec<str> = []
+        let post=row
+        while post.next_field()? is .Some(field) {
+            let key=std.text.from_utf8_slice(field.key_raw) ?? return "invalid"
+            if key=="avatar" {continue}
+            let value=std.text.from_utf8_slice(field.value.raw()?) ?? return "invalid"
+            fields.push("\"$key\":$value")
+        }
+        previews.push("{${std.text.join(fields,",")}}")
+    }
+    "{\"identities\":${std.json.encode(identities)},\"previews\":[${std.text.join(previews,",")}]}"
+}
+
+test "one identity per creator, including those with no preview" {
+    let raw=r#"[{"author":"a","name":"A","avatar":"one","id":"1","created":12.5},{"author":"a","name":"A","avatar":"one","id":"2"},{"author":"b","name":"B","avatar":"two","id":null}]"#
+    assert search_people(raw)?==r#"{"identities":[{"author":"a","name":"A","avatar":"one"},{"author":"b","name":"B","avatar":"two"}],"previews":[{"author":"a","name":"A","id":"1","created":12.5},{"author":"a","name":"A","id":"2"}]}"#
+}
+
+@derive(std.Json)
+priv struct PeerSample { priv id:str, priv revision:u64, priv fingerprint:str, priv kind:str }
+@derive(std.Json)
+priv struct PeerMatch { priv peer:str, priv other:u64, priv sample:str }
+
+// A page is committed in order. Never advance the cursor if the guarded
+// insert failed. Empty comparison pages need only their checkpoint.
+@derive(std.Json)
+priv struct CursorWrites<Bindings> {
+    priv statements:Vec<blood_web.D1Template>,
+    priv values:Bindings,
+}
+
+@derive(std.Json)
+priv struct ComparisonSnapshot {
+    priv id:str, priv revision:u64, priv fingerprint:str, priv kind:str,
+    priv cursor:str, priv peers:str,
+}
+@derive(std.Json)
+priv struct ComparisonBindings {
+    priv id:str, priv revision:u64, priv fingerprint:str,
+    priv cursor:str, priv last:str, priv matches:str,
+}
+
+priv fn comparison_writes(raw:str) -> str {
+    let page:ComparisonSnapshot=std.json.decode(raw) ?? return "invalid"
+    let peers:Vec<PeerSample> = std.json.decode(page.peers) ?? return "invalid"
+    let left=normalize_sample(page.fingerprint,page.kind)
+    let matches:Vec<PeerMatch> = []
+    for row in peers {
+        if similar(left,normalize_sample(row.fingerprint,row.kind)) {
+            matches.push(PeerMatch {peer:row.id.clone(),other:row.revision,sample:row.fingerprint.clone()})
+        }
+    }
+    // Advance past the last examined row, not just the last match.
+    let last=if peers.is_empty() {""} else {peers[peers.len()-1].id.clone()}
+    let statements:Vec<blood_web.D1Template> = []
+    if !matches.is_empty() {statements.push(job_statement("similar"))}
+    statements.push(job_statement(comparison_next(peers.len())))
+    let values=ComparisonBindings {
+        id:page.id,revision:page.revision,fingerprint:page.fingerprint,
+        cursor:page.cursor,last,matches:std.json.encode(matches),
+    }
+    std.json.encode(CursorWrites {statements,values})
+}
+
+priv fn comparison_next(count:u64) -> str {
+    if count<64 {"compared"} else {"advance"}
+}
+
+@derive(std.Json)
+priv struct ScanPosition { priv cursor:str, priv due:u64 }
+@derive(std.Json)
+priv struct ScanBindings { priv cursor:str, priv due:u64, priv next:str }
+
+// R2 keys and upload times are bound directly by the host. A truncated
+// listing with no cursor cannot safely wrap around to the first page.
+priv fn scan_writes(args:Vec<str>) -> str {
+    if args.len()!=4 || (args[2]=="true" && args[3]=="") {return "invalid"}
+    let guard:ScanPosition=std.json.decode(args[1]) ?? return "invalid"
+    let next=if args[2]=="true" {args[3].clone()} else {""}
+    let values=ScanBindings {cursor:guard.cursor,due:guard.due,next}
+    let statements:Vec<blood_web.D1Template> = [job_statement("scan-page"),job_statement("scan-advance")]
+    std.json.encode(CursorWrites {statements,values})
+}
+
+test "scan cursor follows retirement and resets only on the final page" {
+    let args:Vec<str> = ["scan-writes",r#"{"cursor":"old","due":1}"#,"true","abc"]
+    let page:CursorWrites<ScanBindings> = std.json.decode(scan_writes(args))?
+    assert page.statements[0].slots.contains("objects") && page.statements[1].slots.contains("due")
+    assert page.values.cursor=="old" && page.values.next=="abc" && page.values.due==1
+    args[2]="false"
+    assert scan_writes(args).contains("\"next\":\"\"")
+    args[2]="true"
+    args[3]=""
+    assert scan_writes(args)=="invalid"
+}
+
+test "comparisons retain peer guards and advance across unmatched samples" {
+    let sample=r#"{"algorithm":"phash-dct63-v1","hashes":["0000000000000000"]}"#
+    let peers:Vec<PeerSample> = [PeerSample {id:"a",revision:2,fingerprint:sample.clone(),kind:"image"},PeerSample {id:"b",revision:3,fingerprint:"invalid",kind:"image"}]
+    let snapshot=ComparisonSnapshot {id:"post",revision:1,fingerprint:sample.clone(),kind:"image",cursor:"",peers:std.json.encode(peers)}
+    let page:CursorWrites<ComparisonBindings> = std.json.decode(comparison_writes(std.json.encode(snapshot)))?
+    let rows:Vec<PeerMatch> = std.json.decode(page.values.matches)?
+    assert rows.len()==1 && rows[0].other==2 && rows[0].sample==sample
+    assert page.values.id=="post" && page.values.last=="b" && page.statements[1].sql.starts_with("DELETE")
+    assert page.statements[0].slots.contains("matches") && comparison_next(64)=="advance"
+    snapshot.peers="[]"
+    let end:CursorWrites<ComparisonBindings> = std.json.decode(comparison_writes(std.json.encode(snapshot)))?
+    assert end.statements.len()==1 && end.statements[0].sql.starts_with("DELETE")
+}
+
+// Both the service binding and the container adapter use the same allowlist
+// as processor_request. Health is internal, never a service operation.
+@derive(std.Json)
+priv struct CodecStart {priv instance:str="standard-2", priv enableInternet:bool=false}
+@derive(std.Json)
+priv struct CodecUpload {priv method:str="POST", priv headers:Vec<Vec<str>>}
+@derive(std.Json)
+priv struct CodecPlan {
+    priv name:str="media",
+    priv target:str,
+    priv request:CodecUpload,
+    priv start:CodecStart,
+    priv port:u64=8080,
+    priv idle:u64=30000,
+    priv startup:u64=45000,
+    priv probe:str="http://codec/health",
+    priv timeout:u64=1000,
+    priv delay:u64=250,
+}
+
+priv fn codec_plan(args:Vec<str>) -> str {
+    if args.len()!=4 || args[1]!="POST" || !args[2].starts_with("/") {return "404"}
+    let path=args[2]
+    if processor_operation(path[1..]).is_none() {return "404"}
+    let request=CodecUpload {headers:[["Content-Type",args[3].clone()]]}
+    std.json.encode(CodecPlan {target:"http://codec$path",request,start:CodecStart {}})
+}
+
+test "codec allows only processor uploads, never external health checks" {
+    let args:Vec<str> = ["codec","POST","/health","image/gif"]
+    assert codec_plan(args)=="404"
+    args[2]="/gif-frames"
+    let plan:CodecPlan=std.json.decode(codec_plan(args))?
+    assert plan.target=="http://codec/gif-frames" && !plan.start.enableInternet
+    assert plan.request.headers.len()==1 && plan.request.headers[0][1]=="image/gif"
+    args[1]="GET"
+    assert codec_plan(args)=="404"
+}

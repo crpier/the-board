@@ -1,0 +1,41 @@
+namespace board_blood
+
+// A non-collapsed selection invalidates the remembered caret, but selecting
+// an invalid search must leave its correction message visible.
+@derive(Copy)
+priv enum CaretAction { Ignore, Forget, Dismiss, Refresh }
+
+priv fn caret_action(s:SuggestionEditor) -> CaretAction {
+    if !s.focused {return .Ignore}
+    if s.start!=s.end {return if s.valid {.Dismiss} else {.Forget}}
+    if s.state.cursor is .Some(pos) && pos==s.start {return .Ignore}
+    .Refresh
+}
+
+priv fn combobox_key(args:Vec<str>) -> blood_web.ListboxAction {
+    if args.len()!=3 && args.len()!=4 {return .Native}
+    let input:blood_web.ListboxKey=std.json.decode(args[1]) ?? return .Native
+    let action=blood_web.listbox_key(input)
+    if action is .Dismiss {
+        let hidden:bool=std.json.decode(args[2]) ?? return .Native
+        let feedback=args.len()==4 && args[3]!=""
+        return if hidden && !feedback {.Blur} else {.Dismiss}
+    }
+    if input.count>100 {.Native} else {action}
+}
+
+test "combobox dismisses feedback before blur and limits suggestion navigation" {
+    let args:Vec<str> = ["combobox-key",r#"{"key":"Escape","selected":null,"count":0,"composing":true,"modified":false}"#,"true"]
+    assert combobox_key(args) is .Native
+    args[1]=std.json.encode(blood_web.ListboxKey {key:"Escape",count:0})
+    assert combobox_key(args) is .Blur
+    args.push("Check your search")
+    assert combobox_key(args) is .Dismiss
+    args[3]=""
+    args[2]="false"
+    assert combobox_key(args) is .Dismiss
+    args[1]=std.json.encode(blood_web.ListboxKey {key:"ArrowDown",count:101})
+    assert combobox_key(args) is .Native
+    args[1]=r#"{"key":"ArrowDown","selected":null,"count":3,"composing":false,"modified":false}"#
+    assert combobox_key(args) is .Select {index:0}
+}

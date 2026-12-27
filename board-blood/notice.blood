@@ -1,0 +1,65 @@
+namespace board_blood
+
+// A report replaces only the form that submitted it. Keep unrelated
+// moderation actions and don't remount an article that may be playing.
+@derive(std.Json)
+priv struct ReceiptPatch {
+    priv selector:str,
+    priv before:str="",
+    priv remove:Vec<str> = [],
+    priv focus:str,
+}
+
+// First match after removal, so that the reporting form's own submitter
+// never counts as a surviving menu action. A repeated card can have a
+// different menu without requiring another round trip to the application.
+priv fn report_patches() -> Vec<ReceiptPatch> {
+    let remaining=r#":has(.commands :is(button,a),.template-menu [value="discard"])"#
+    [
+        ReceiptPatch {selector:"[data-post]$remaining",before:".overflow",focus:".overflow"},
+        ReceiptPatch {selector:"[data-post]",before:".overflow",remove:[".commands",".overflow"],focus:".report-receipt"},
+        ReceiptPatch {selector:remaining.clone(),focus:".template-trigger"},
+        ReceiptPatch {selector:"*",remove:[".template-trigger",".template-menu"],focus:":scope > a"},
+    ]
+}
+
+priv fn report_notice(message:str) -> str {
+    let v = web.View.new<u32>()
+    v.p { v =>
+        v.role("status")
+        v.class("report-receipt")
+        v.attr("tabindex","-1")
+        v.text(message)
+    }
+    v.render_html(.Static)
+}
+
+priv fn undo_notice(message:str) -> str {
+    let v = web.View.new<u32>()
+    v.div { v =>
+        v.id("undo-notice")
+        v.role("status")
+        v.span { v => v.text(message) }
+        v.button { v =>
+            v.attr("type","button")
+            v.attr("value","restore")
+            v.text("Undo")
+        }
+        v.button { v =>
+            v.attr("type","button")
+            v.aria_label("Dismiss")
+            v.text("×")
+        }
+        v.el("i") { v => v.aria_hidden() }
+    }
+    v.render_html(.Static)
+}
+
+test "report receipt leaves a useful focus target for every menu shape" {
+    let patches=report_patches()
+    assert patches[0].focus==".overflow" && patches[0].remove.is_empty()
+    assert patches[1].focus==".report-receipt" && patches[1].remove.contains(".overflow")
+    assert patches[2].focus==".template-trigger" && patches[2].remove.is_empty()
+    assert patches[3].focus==":scope > a" && patches[3].remove.contains(".template-menu")
+    assert patches[3].selector=="*"
+}

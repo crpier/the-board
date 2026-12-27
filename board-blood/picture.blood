@@ -1,0 +1,164 @@
+namespace board_blood
+
+// A GIF on its own page has two lifetimes: the page owns retry/status,
+// the retained toggle owns the user's playback choice across remounts.
+@derive(Copy,std.Json,std.Eq)
+priv enum PictureMode { Still, Animated, Playback }
+
+priv fn picture_status(detail:bool,kind:str) -> Option<PictureMode> {
+    if !detail {return .None}
+    match post_media_kind(kind) {
+        .Some(.image)=>.Some(.Still),
+        .Some(.gif)=>.Some(.Animated),
+        .Some(.video) | .None=>.None,
+    }
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum PictureEvent { Mount, Load, Error, Retry, Toggle, Motion }
+
+@derive(std.Json)
+priv struct PictureSample {
+    priv mode:PictureMode,
+    priv event:PictureEvent,
+    priv width:u64,
+    priv complete:bool,
+    priv reduced:bool,
+    priv initialized:bool=false,
+    priv stopped:bool=false,
+    priv alt:str="",
+    priv hidden:bool=false,
+    priv retryHidden:bool=false,
+}
+
+@derive(std.Json)
+priv enum PictureEffect {
+    Initialize {value:str},
+    Capture {source:MediaNode,target:MediaNode},
+    Controls {changes:Vec<blood_web.Control<MediaNode>>},
+    Reload {target:MediaNode},
+    Fade {frames:CardFrames,options:MotionOptions},
+}
+
+@derive(std.Json)
+priv struct PicturePlan {
+    priv bindings:Vec<blood_web.Subscription<MediaNode,PictureEvent>> = [],
+    priv effects:Vec<PictureEffect> = [],
+}
+
+// Native animations have no timeline. Capture the default frame before
+// exposing the canvas; never announce a frame-accurate pause.
+priv fn gif_playback(state:PictureSample) -> PicturePlan {
+    let plan=PicturePlan {}
+    if state.event==.Mount {
+        plan.bindings=[
+            blood_web.Subscription {target:MediaNode.toggle,event:.click,action:PictureEvent.Toggle},
+            blood_web.Subscription {target:MediaNode.motion,event:.change,action:PictureEvent.Motion},
+        ]
+        if state.initialized {return plan}
+        if !state.complete || state.width==0 {
+            plan.bindings.push(blood_web.Subscription {target:MediaNode.image,event:.load,action:PictureEvent.Load,once:true})
+            return plan
+        }
+    }
+    if state.event==.Mount || state.event==.Load {plan.effects.push(.Initialize {value:"true"})}
+    if state.event!=.Toggle && (!state.reduced || state.stopped) {return plan}
+    if !state.stopped {
+        if state.width==0 {return plan}
+        plan.effects.push(.Capture {source:.image,target:.canvas})
+    }
+    let title=if state.stopped {"Stop GIF"} else {"Play GIF"}
+    let label="$title: ${state.alt}"
+    plan.effects.push(.Controls {changes:[
+        blood_web.Control {target:MediaNode.canvas,hidden:.Some(state.stopped)},
+        blood_web.Control {target:MediaNode.image,ariaHidden:.Some(!state.stopped)},
+        blood_web.Control {target:MediaNode.toggle,title:.Some(title),ariaLabel:.Some(label)},
+    ]})
+    plan
+}
+
+priv fn picture_plan(state:PictureSample) -> PicturePlan {
+    if state.mode==.Playback {return gif_playback(state)}
+    let plan=PicturePlan {}
+    let event:MediaEvent=match state.event {
+        .Mount=>{
+            plan.bindings=[
+                blood_web.Subscription {target:MediaNode.image,event:.load,action:PictureEvent.Load},
+                blood_web.Subscription {target:MediaNode.image,event:.error,action:PictureEvent.Error},
+                blood_web.Subscription {target:MediaNode.retry,event:.click,action:PictureEvent.Retry},
+            ]
+            MediaEvent.observe
+        },
+        .Load=>.load,
+        .Error=>.error,
+        .Retry=>.retry,
+        .Toggle | .Motion=>return plan,
+    }
+    let status:FrameStatus=if !state.complete {.Pending} else if state.width==0 {.Failed} else {.Ready}
+    let kind:PostMedia=if state.mode==.Still {.image} else {.gif}
+    let feedback=media_status(event,kind,status)
+    plan.effects.push(.Controls {changes:feedback.controls})
+    if feedback.reload {plan.effects.push(.Reload {target:.image})}
+    if event==.load && kind==.image && !state.hidden && state.retryHidden && !state.reduced {
+        let frames=CardFrames {opacity:["0.42","1"]}
+        plan.effects.push(.Fade {frames,options:MotionOptions {duration:125,easing:"ease-out"}})
+    }
+    plan
+}
+
+priv fn picture_step(args:Vec<str>) -> str {
+    if args.len()!=2 {return "invalid"}
+    let sample:PictureSample=std.json.decode(args[1]) ?? return "invalid"
+    std.json.encode(picture_plan(sample))
+}
+
+test "GIF captures before exposing the first frame and keeps explicit play on remount" {
+    let sample=PictureSample {mode:.Playback,event:.Mount,width:0,complete:false,reduced:true,alt:"test"}
+    let mount=picture_plan(sample)
+    assert mount.effects.is_empty() && mount.bindings.len()==3 && mount.bindings[2].once
+    sample.event=.Toggle
+    assert picture_plan(sample).effects.is_empty()
+    sample.width=120
+    sample.complete=true
+    sample.event=.Load
+    let init:PicturePlan=std.json.decode(picture_step(["picture-step",std.json.encode(sample)]))?
+    assert std.json.encode(init.effects[1]).starts_with(r#"{"Capture":"#)
+    assert init.effects[0] is .Initialize {..} && init.effects[1] is .Capture {..}
+    let .Controls {changes}=init.effects[2] else {assert false;return}
+    assert changes[0].hidden==.Some(false) && changes[1].ariaHidden==.Some(true)
+    assert changes[2].ariaLabel==.Some("Play GIF: test")
+    sample.initialized=true
+    sample.stopped=true
+    sample.event=.Motion
+    assert picture_plan(sample).effects.is_empty()
+    sample.event=.Toggle
+    let .Controls {changes:play}=picture_plan(sample).effects[0] else {assert false;return}
+    assert play[0].hidden==.Some(true) && play[2].title==.Some("Stop GIF")
+    sample.stopped=false
+    sample.event=.Mount
+    let remount=picture_plan(sample)
+    assert remount.effects.is_empty() && remount.bindings.len()==2
+    sample.event=.Motion
+    assert picture_plan(sample).effects[0] is .Capture {..}
+    sample.reduced=false
+    assert picture_plan(sample).effects.is_empty()
+}
+
+test "picture retry hides feedback controls before reload and only pending stills fade" {
+    let sample=PictureSample {mode:.Still,event:.Mount,width:0,complete:true,reduced:false}
+    let mount=picture_plan(sample)
+    assert mount.bindings.len()==3 && mount.bindings[2].action==.Retry
+    sample.event=.Retry
+    let retry=picture_plan(sample)
+    assert retry.effects[0] is .Controls {..} && retry.effects[1] is .Reload {..}
+    sample.event=.Load
+    sample.width=500
+    sample.retryHidden=true
+    assert picture_plan(sample).effects[1] is .Fade {..}
+    sample.reduced=true
+    assert picture_plan(sample).effects.len()==1
+    sample.reduced=false
+    sample.mode=.Animated
+    assert picture_plan(sample).effects.len()==1
+    assert picture_status(true,"video").is_none() && picture_status(false,"image").is_none()
+}

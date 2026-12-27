@@ -3,5 +3,8 @@ Package {
     entry: "board_canvas.dispatch"
     deps: [Dep { name: "board_blood" }]
     caps: []
-    ffi: Ffi { symbols: ["board_dispatch"] }
+    ffi: Ffi {
+        symbols: ["web_dispatch", "web_reply", "canvas_caption", "canvas_image", "canvas_advance", "canvas_font", "canvas_line"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
 }

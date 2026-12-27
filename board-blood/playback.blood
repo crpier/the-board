@@ -1,7 +1,68 @@
 namespace board_blood
 
+@derive(Copy,std.Json)
+priv enum MediaNode { status, label, retry, image, canvas, toggle, motion }
+
 priv fn post_media(id:str,revision:u64) -> str {
     "/media/post/$id?v=$revision"
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum PostMedia { image, gif, video }
+
+priv fn post_media_kind(raw:str) -> Option<PostMedia> {
+    match raw {"video"=>.Some(.video),"gif"=>.Some(.gif),"image"=>.Some(.image),_=>.None}
+}
+
+// A page and an append both carry only the new cards. Allocate their
+// indices in stream order, before any player can report a native event.
+@derive(std.Json)
+priv struct CardSample {
+    priv kind:PostMedia,
+    priv created:str,
+    priv menu:bool,
+}
+
+@derive(std.Json)
+priv struct CardBatch {
+    priv now:u64,
+    priv cards:Vec<CardSample>,
+    priv more:bool,
+}
+
+priv fn attach_cards(mut plan:CardUpdate,batch:CardBatch) {
+    for card in batch.cards {
+        let index=plan.state.count
+        plan.state.count+=1
+        let created=std.num.parse_u64(card.created) ?? batch.now
+        let age=post_age(if created<batch.now {batch.now-created} else {0})
+        plan.effects.push(.Stamp {index,age})
+        match card.kind {
+            .video=>plan.effects.push(.Video {index,selector:"video"}),
+            .gif=>plan.effects.push(.Gif {index,selector:".gif"}),
+            .image=>(),
+        }
+        if card.menu {plan.effects.push(.Menu {index})}
+    }
+    let count=plan.state.count
+    plan.effects.push(.Count {text:if batch.more {"$count+"} else {"$count"}})
+    update_arrows(mut plan)
+}
+
+test "batch attachment labels future posts now and reserves player slots across appends" {
+    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0}
+    let batch=CardBatch {now:120000,more:true,cards:[
+        CardSample {kind:.gif,created:"120001",menu:true},
+        CardSample {kind:.video,created:"60000",menu:false},
+    ]}
+    let plan=card_update(state,.Append {batch},0.0)
+    assert plan.effects[0] is .Stamp {index:2,age:"now"}
+    assert plan.effects[1] is .Gif {index:2,..}
+    assert plan.effects[2] is .Menu {index:2}
+    assert plan.effects[3] is .Stamp {index:3,age:"1m ago"}
+    assert plan.effects[4] is .Video {index:3,..}
+    assert plan.effects[5] is .Count {text:"4+"}
+    assert plan.state.count==4
 }
 
 @derive(std.Json)
@@ -9,64 +70,90 @@ priv struct Preload { priv video:bool, priv source:str }
 
 // A speculative read must never construct a URL for a missing revision,
 // a repeated post, or a candidate the renderer does not understand.
-priv fn preload(args:Vec<str>) -> str {
-    if args.len()!=5 || args[2]=="" || args[2]==args[1] || !valid_submission(args[2]) {return "skip"}
-    let video=args[3]=="video"
-    if !video && args[3]!="gif" && args[3]!="image" {return "skip"}
-    let revision=std.num.parse_u64(args[4]) ?? return "skip"
-    std.json.encode(Preload {video,source:post_media(args[2],revision)})
+priv fn preload_candidate(current:str,id:str,kind:PostMedia,revision:u64) -> Option<Preload> {
+    if id==current || id=="" || !valid_submission(id) {return .None}
+    .Some(Preload {video:kind==.video,source:post_media(id,revision)})
 }
 
-@derive(std.Json)
-priv struct MediaFeedback { priv message:str, priv retry:bool, priv reload:str }
-
-priv fn media_feedback(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let video=args[2]=="video"
-    let plan=MediaFeedback {message:"Loading media…",retry:false,reload:""}
-    if args[1]=="fullscreen" {plan.message="Fullscreen unavailable"}
-    else if args[1]=="waiting" {
-        // Waiting can arrive after buffered playback has already recovered.
-        plan.message=if args[3]=="2" && args[4]!="true" {"Buffering…"} else {""}
-    }
-    else if args[1]=="retry" {
-        plan.reload=if video {"video"} else {"image"}
-    } else {
-        // A decoded frame can remain available after a video error.
-        let failed=if video {args[4]=="true"} else {args[3]=="true" && args[4]=="0"}
-        let ready=if video {(std.num.parse_u64(args[3]) ?? 0)>=2} else {args[3]=="true"}
-        if failed {plan.retry=true;plan.message="Media unavailable."}
-        else if ready {plan.message=""}
-    }
+priv fn preload(args:Vec<str>) -> str {
+    if args.len()!=5 {return "skip"}
+    let .Some(kind)=post_media_kind(args[3]) else {return "skip"}
+    let revision=std.num.parse_u64(args[4]) ?? return "skip"
+    let .Some(plan)=preload_candidate(args[1],args[2],kind,revision) else {return "skip"}
     std.json.encode(plan)
 }
 
+@derive(Copy,std.Json,std.Eq)
+priv enum MediaEvent { observe, load, error, retry, waiting, fullscreen }
+
+@derive(Copy,std.Json)
+priv enum MediaSample {
+    Video {event:MediaEvent,ready:u64,failed:bool},
+}
+
+@derive(Copy,std.Eq)
+priv enum FrameStatus { Pending, Ready, Failed, Buffering }
+
+@derive(std.Json)
+priv struct MediaFeedback {
+    priv message:str="Loading media…",
+    priv reload:bool=false,
+    priv dismiss:u64=0,
+    priv controls:Vec<blood_web.Control<MediaNode>> = [],
+}
+
+priv fn media_feedback(args:Vec<str>) -> str {
+    if args.len()!=2 {return "invalid"}
+    let sample:MediaSample=std.json.decode(args[1]) ?? return "invalid"
+    let .Video {event,ready,failed}=sample
+    std.json.encode(video_feedback(event,ready,failed))
+}
+
+priv fn video_feedback(event:MediaEvent,ready:u64,failed:bool) -> MediaFeedback {
+    // A decoded frame can remain available after a video error.
+    let status:FrameStatus=if failed {.Failed} else if ready<2 {.Pending} else if ready==2 {.Buffering} else {.Ready}
+    media_status(event,.video,status)
+}
+
+priv fn media_status(event:MediaEvent,kind:PostMedia,status:FrameStatus) -> MediaFeedback {
+    let plan=MediaFeedback {}
+    match event {
+        .fullscreen=>return MediaFeedback {message:"Fullscreen unavailable",dismiss:2500},
+        // Waiting can arrive after buffered playback has already recovered.
+        .waiting=>return MediaFeedback {message:if status==.Buffering {"Buffering…"} else {""}},
+        .retry=>{plan.reload=true},
+        .observe | .load | .error=>match status {
+            .Failed=>{plan.message="Media unavailable."},
+            .Ready | .Buffering=>{plan.message=""},
+            .Pending=>(),
+        },
+    }
+    // Unlike an image reload, a video retry stays in the tab order.
+    let pending=plan.reload && kind==.video
+    let retry=status==.Failed && !plan.reload
+    plan.controls=[
+        blood_web.Control {target:.status,hidden:.Some(plan.message=="")},
+        blood_web.Control {target:.label,text:.Some(plan.message.clone())},
+        blood_web.Control {target:.retry,hidden:.Some(!retry && !pending),ariaDisabled:if kind==.video {.Some(pending)} else {.None}},
+    ]
+    plan
+}
+
 test "media retry distinguishes broken images from pending frames and late video errors" {
-    let args:Vec<str> = ["media-feedback","observe","gif","true","0"]
-    let broken:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert broken.retry && broken.reload==""
-    args[1]="retry"
-    let retry:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert !retry.retry && retry.reload=="image"
-    args[1]="observe"
-    args[2]="video"
-    args[3]="1"
-    args[4]="false"
-    let pending:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert pending.message!="" && !pending.retry
-    args[3]="2"
-    let ready:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert ready.message==""
-    args[4]="true"
-    let failed:MediaFeedback=std.json.decode(media_feedback(args))?
-    assert failed.retry
+    let broken=media_status(.error,.gif,.Failed)
+    assert broken.controls[2].hidden==.Some(false) && !broken.reload
+    let retry=media_status(.retry,.gif,.Failed)
+    assert retry.reload && retry.controls[2].hidden==.Some(true)
+    let restart=video_feedback(.retry,0,true)
+    assert restart.controls[2].hidden==.Some(false) && restart.controls[2].ariaDisabled==.Some(true)
+    let pending=video_feedback(.observe,1,false)
+    assert pending.message!="" && pending.controls[2].hidden==.Some(true)
+    assert video_feedback(.observe,2,false).message==""
+    assert video_feedback(.observe,2,true).controls[2].hidden==.Some(false)
 }
 
 test "a queued wait cannot cover a recovered player or duplicate startup feedback" {
-    for state in ["0","1","2","3","4"] {
-        let plan:MediaFeedback=std.json.decode(media_feedback(["media-feedback","waiting","video",state.clone(),"false"]))?
-        assert (plan.message!="")== (state=="2")
-    }
+    for ready in 0..=4 {assert (video_feedback(.waiting,ready,false).message!="")== (ready==2)}
 }
 
 test "preloading requires a distinct post and known media revision" {
@@ -82,284 +169,297 @@ test "preloading requires a distinct post and known media revision" {
     assert preload(args)=="skip"
 }
 
-// Recheck ownership before every clipboard write and after each asynchronous
-// completion. A changed media revision suppresses both fallback and feedback.
-priv fn copy_step(args:Vec<str>) -> str {
-    if args.len()!=5 || args[2]!="true" {return "stop"}
-    match args[1] {
-        "start"=>if args[3]=="image" && args[4]=="true" {"fetch"} else {"link"},
-        "loaded"=>if args[3]=="image/png" {"pixels"} else {"convert"},
-        "converted"=>"pixels",
-        "unavailable"=>"link",
-        "pixels"=>"Image copied",
-        "fallback-label"=>"Link copied instead",
-        "link"=>if args[3]=="image" {"Link copied instead of image"} else {"Link copied"},
-        "denied"=>"manual",
-        "manual" | "manual-image"=>{
-            let hint=match args[3] {
-                "touch"=>"Touch and hold the selected link, then choose Copy.",
-                "mac"=>"Press <kbd>⌘</kbd> + <kbd>C</kbd> to copy the selected link.",
-                _=>"Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to copy the selected link.",
-            }
-            let html=r#"<form method="dialog">
-              <h2 id="manual-link-title">Copy the media link</h2>
-              <p id="manual-link-help">"#
-            if args[1]=="manual-image" {html.push("Couldn’t copy the image. Copy its link instead.<br><br>")}
-            html.push(hint)
-            html.push(r#"</p>
-              <textarea rows="3" readonly autofocus aria-label="Media link" aria-describedby="manual-link-help"></textarea>
-              <button>Done</button>
-            </form>"#)
-            html
-        },
-        _=>"Couldn’t copy",
-    }
-}
+@derive(Copy,std.Json,std.Eq)
+priv enum CardDirection { previous, next }
 
-test "manual copy explains the changed payload and device-specific action" {
-    let touch=copy_step(["copy-step","manual-image","true","touch","true"])
-    assert touch.contains("Copy its link instead") && touch.contains("Touch and hold")
-    let mac=copy_step(["copy-step","manual","true","mac","true"])
-    assert mac.contains("⌘") && !mac.contains("image")
-    assert copy_step(["copy-step","manual","true","keyboard","true"]).contains("Ctrl")
-}
-
-test "clipboard fallback and completion stop when the media changes" {
-    let args: Vec<str> = std.json.decode(r#"["copy-step","start","true","image","true"]"#)?
-    assert copy_step(args)=="fetch"
-    args[3]="gif"
-    assert copy_step(args)=="link"
-    args[1]="unavailable"
-    assert copy_step(args)=="link"
-    args[1]="link"
-    assert copy_step(args)=="Link copied"
-    args[3]="image"
-    assert copy_step(args)=="Link copied instead of image"
-    args[1]="denied"
-    assert copy_step(args)=="manual"
-    args[2]="false"
-    assert copy_step(args)=="stop"
-    args[1]="pixels"
-    assert copy_step(args)=="stop"
-}
-
-// Native animated images don't expose a timeline. Canvas captures the
-// default frame, so describe this as Stop rather than a frame-accurate pause.
-priv fn gif_step(args:Vec<str>) -> str {
-    if args.len()!=5 {return "keep"}
-    if args[1]=="init" && (args[2]!="true" || args[3]=="true") {return "keep"}
-    if args[3]=="true" {return "Stop"}
-    if args[4]=="true" {"Play"} else {"keep"}
-}
-
-test "reduced motion stops an animated GIF but does not restart a stopped GIF" {
-    assert gif_step(["gif-step","init","true","false","true"])=="Play"
-    assert gif_step(["gif-step","init","true","true","true"])=="keep"
-    assert gif_step(["gif-step","click","true","true","true"])=="Stop"
-    assert gif_step(["gif-step","click","false","false","true"])=="Play"
-}
+@derive(Copy,std.Eq)
+priv enum HeaderMotion { Keep, Hide, Show }
 
 // Keep the movement threshold for the mobile header independent of card
 // selection. Even a one-pixel scroll invalidates a destructive shortcut.
-priv fn header_motion(args:Vec<str>) -> str {
-    if args.len()!=5 || args[3]!="true" || args[4]=="true" {return "show"}
-    let before=std.num.parse_f64(args[1]) ?? return "show"
-    let now=std.num.parse_f64(args[2]) ?? return "show"
-    if now<=100.0 || before-now>=3.0 {return "show"}
-    if now-before>=3.0 {return "hide"}
-    "keep"
+priv fn header_motion(before:f64,now:f64,mobile:bool,engaged:bool) -> HeaderMotion {
+    if !mobile || engaged || now<=100.0 || before-now>=3.0 {return .Show}
+    if now-before>=3.0 {return .Hide}
+    .Keep
 }
 
 test "mobile header ignores jitter and stays visible near the top and during interaction" {
-    let args: Vec<str> = std.json.decode(r#"["header","110","111","true","false"]"#)?
-    assert header_motion(args)=="keep"
-    args[2]="113"
-    assert header_motion(args)=="hide"
-    args[4]="true"
-    assert header_motion(args)=="show"
-    args[4]="false"
-    args[2]="100"
-    assert header_motion(args)=="show"
+    assert header_motion(110.0,111.0,true,false)==.Keep
+    assert header_motion(110.0,113.0,true,false)==.Hide
+    assert header_motion(110.0,113.0,true,true)==.Show
+    assert header_motion(110.0,100.0,true,false)==.Show
 }
 
-// Focus supplies a starting point for movement only. After scrolling it
-// must never select a target for destructive commands.
 // Unselected arrow navigation starts from the first card. Keyboard stepping
 // still focuses it on the first keystroke, even in a one-card collection.
-priv fn arrow_state(args:Vec<str>) -> str {
-    if args.len()!=5 {return "none"}
-    let count=std.num.parse_u64(args[2]) ?? 0
-    if count==0 {return "none"}
-    if args[1]=="meme" {return if args[4]=="true" {"next"} else {"both"}}
-    if count==1 {return "none"}
-    let selected=std.num.parse_u64(args[3]) ?? 0
-    if selected==0 {return "next"}
-    if selected>=count-1 {return "previous"}
-    "both"
+@derive(Copy,std.Eq,std.Json)
+priv struct Arrows { priv previous:bool=false, priv next:bool=false }
+
+priv fn arrow_state(detail:bool,count:i64,selected:i64,blocked:bool) -> Arrows {
+    if count<=0 {return Arrows {}}
+    if detail {return Arrows {previous:!blocked,next:true}}
+    Arrows {previous:count>1 && selected>0,next:count>1 && selected<count-1}
 }
 
 test "arrows reflect collection boundaries without limiting detail discovery" {
-    assert arrow_state(["arrows","search","1","-1","false"])=="none"
-    assert arrow_state(["arrows","meme","1","-1","true"])=="next"
-    assert arrow_state(["arrows","feed","3","0","false"])=="next"
-    assert arrow_state(["arrows","feed","3","1","false"])=="both"
-    assert arrow_state(["arrows","feed","3","2","false"])=="previous"
+    assert arrow_state(false,1,-1,false)==Arrows {}
+    assert arrow_state(true,1,-1,true)==Arrows {next:true}
+    assert arrow_state(false,3,0,false)==Arrows {next:true}
+    assert arrow_state(false,3,1,false)==Arrows {previous:true,next:true}
+    assert arrow_state(false,3,2,false)==Arrows {previous:true}
 }
 
-priv fn card_step(args:Vec<str>) -> str {
-    if args.len()!=5 {return "none"}
-    let count=std.num.parse_u64(args[4]) ?? 0
-    if count==0 {return "none"}
-    let start=std.num.parse_u64(args[2]) ?? std.num.parse_u64(args[3]) ?? count
-    if start>=count {return "0"}
-    if args[1]=="next" && start+1<count {return "${start+1}"}
-    if args[1]=="previous" && start>0 {return "${start-1}"}
-    "$start"
+priv fn card_step(direction:CardDirection,selected:i64,origin:i64,count:i64) -> i64 {
+    if count<=0 {return -1}
+    let start=if selected>=0 {selected} else {origin}
+    if start<0 || start>=count {return 0}
+    if direction==.next && start+1<count {return start+1}
+    if direction==.previous && start>0 {return start-1}
+    start
 }
 
 @derive(std.Json)
 priv struct ControlLabel { priv label: str, priv icon: str }
 
-priv fn control_label(control:str,active:bool) -> str {
-    if control=="retry" {return std.json.encode(ControlLabel {label:"Retry video",icon:"retry"})}
-    if control=="screen" {
-        return std.json.encode(if active {ControlLabel {label:"Exit fullscreen",icon:"exit"}}
-            else {ControlLabel {label:"Enter fullscreen",icon:"expand"}})
+@derive(Copy)
+priv enum VideoControl { retry, screen, play }
+
+priv fn control_label(control:VideoControl,active:bool) -> ControlLabel {
+    match control {
+        .retry=>ControlLabel {label:"Retry video",icon:"retry"},
+        .screen if active=>ControlLabel {label:"Exit fullscreen",icon:"exit"},
+        .screen=>ControlLabel {label:"Enter fullscreen",icon:"expand"},
+        .play if active=>ControlLabel {label:"Pause",icon:"pause"},
+        .play=>ControlLabel {label:"Play",icon:"play"},
     }
-    std.json.encode(if active {ControlLabel {label:"Pause",icon:"pause"}}
-        else {ControlLabel {label:"Play",icon:"play"}})
 }
 
 test "movement respects focused controls and clamps the last card" {
-    let args: Vec<str> = std.json.decode(r#"["card-step","next","-1","1","3"]"#)?
-    assert card_step(args)=="2"
-    args[2]="2"
-    assert card_step(args)=="2"
-    args[1]="previous"
-    assert card_step(args)=="1"
+    assert card_step(.next,-1,1,3)==2
+    assert card_step(.next,-1,0,3)==1
+    assert card_step(.next,2,0,3)==2
+    assert card_step(.previous,2,0,3)==1
 }
+
+@derive(Copy,std.Json,std.Eq)
+priv enum AudioConsent { on, off }
+
+priv fn audio_consent(session:str) -> Option<AudioConsent> {
+    match session {"on"=>.Some(.on),"off"=>.Some(.off),_=>.None}
+}
+
+@derive(Copy,std.Eq)
+priv enum SoundAction { init, play, toggle, preview, volume, sync, shared }
+
+// A native level change is not consent. Omit mute entirely so every other
+// player keeps its own muted state, including muted autoplay fallbacks.
+@derive(Copy,std.Json)
+priv struct SoundBroadcast { priv level:f64, priv muted:Option<bool> }
 
 @derive(std.Json)
 priv struct Sound {
-    priv level: f64,
-    priv muted: bool,
-    priv apply: bool,
-    priv share: bool,
-    priv preference: str,
-    priv feedback: str,
-    priv label: str,
-    priv icon: str,
+    priv level:f64,
+    priv percent:str,
+    priv muted:bool,
+    priv apply:bool,
+    priv share:Option<SoundBroadcast>,
+    priv preference:Option<AudioConsent>,
+    priv feedback:str,
+    priv label:str,
+    priv icon:str,
 }
 
-priv fn sound_plan(action:str, raw:str, muted:bool, saved:str, session:str) -> Sound {
-    let remembered=std.num.parse_f64(saved) ?? 0.75
-    if !(remembered>=0.0 && remembered<=1.0) {remembered=0.75}
-    let level=if action=="init" {remembered} else {std.num.parse_f64(raw) ?? remembered}
-    if !(level>=0.0 && level<=1.0) {level=remembered}
-    let silent=level==0.0 || (if action=="init" {session!="on"} else {muted})
-    // Muted autoplay is not a request for silence. Explicit mute and zero volume are.
-    let activate=action=="play" && muted && level>0.0 && session!="off"
-    if activate {silent=false}
-    if action=="toggle" {
-        if level==0.0 {level=0.75}
-        silent= !silent
-    } else if action=="volume" {silent=level==0.0}
-    // The browser also emits volumechange after programmatic mute changes.
-    // Only explicit input changes session consent; propagate a new level once.
-    let explicit=activate || action=="toggle" || action=="volume"
+priv fn volume_level(raw:str,fallback:f64) -> f64 {
+    let value=std.num.parse_f64(raw) ?? return fallback
+    if value>=0.0 && value<=1.0 {value} else {fallback}
+}
+
+priv fn sound_plan(action:SoundAction,raw:str,muted:bool,saved:str,session:str) -> Sound {
+    let remembered=volume_level(saved,0.75)
+    let level=if action==.init {remembered} else {volume_level(raw,remembered)}
+    let consent=audio_consent(session)
+    let silent=level==0.0 || muted
+    let explicit=false
+    match action {
+        .init=>{silent=level==0.0 || consent!=.Some(.on)},
+        .play=>{
+            // Muted autoplay is not a request for silence. Explicit mute and zero volume are.
+            if muted && level>0.0 && consent!=.Some(.off) {silent=false;explicit=true}
+        },
+        .toggle=>{
+            if level==0.0 {level=0.75}
+            silent= !silent
+            explicit=true
+        },
+        .volume=>{silent=level==0.0;explicit=true},
+        .preview | .shared | .sync=>(),
+    }
+    let preference:Option<AudioConsent> = if !explicit {.None} else if silent {.Some(.off)} else {.Some(.on)}
+    let share:Option<SoundBroadcast> = if explicit {.Some(SoundBroadcast {level,muted:.Some(silent)})}
+        else if (action==.sync || action==.play) && level!=remembered {.Some(SoundBroadcast {level,muted:.None})}
+        else {.None}
     let percent=(level*100.0+0.5).to_u64()
-    Sound {level,muted:silent,apply:explicit || action=="init",share:action!="preview" && level!=remembered,
-        preference:if !explicit {""} else if silent {"off"} else {"on"},
-        feedback:if action=="preview" && muted && level>0.0 {"Release to unmute · $percent%"}
-            else if silent && level>0.0 {"Muted · saved $percent%"} else if silent {"Muted"} else if action=="preview" {"Release for $percent%"} else {"Unmuted · $percent%"},
-        label:if silent {"Unmute"} else {"Mute"},icon:if silent {"muted"} else if level<=0.5 {"quiet"} else {"loud"}}
+    let feedback=if action==.preview && muted && level>0.0 {"Release to unmute · $percent%"}
+        else if silent && level>0.0 {"Muted · saved $percent%"}
+        else if silent {"Muted"}
+        else if action==.preview {"Release for $percent%"}
+        else {"Unmuted · $percent%"}
+    Sound {level,percent:"$percent%",muted:silent,apply:explicit || action==.init || action==.shared,
+        share,preference,feedback,label:if silent {"Unmute"} else {"Mute"},
+        icon:if silent {"muted"} else if level<=0.5 {"quiet"} else {"loud"}}
 }
 
 test "Play enables sound after muted autoplay but respects a deliberate mute or zero volume" {
-    let start=sound_plan("init","1",true,"0.4","")
-    assert start.muted && start.preference==""
-    let play=sound_plan("play","0.4",true,"0.4","")
-    assert play.apply && !play.muted && play.preference=="on" && play.level==0.4
-    assert !sound_plan("init","1",true,"0.4",play.preference).muted
-    assert !sound_plan("play","0.4",true,"0.4","off").apply
-    assert !sound_plan("play","0",true,"0","").apply
-    assert sound_plan("play","0.4",true,"0.4","on").apply
+    let start=sound_plan(.init,"1",true,"0.4","")
+    assert start.muted && start.preference.is_none()
+    let play=sound_plan(.play,"0.4",true,"0.4","")
+    assert play.percent=="40%" && play.share is .Some(SoundBroadcast {muted:.Some(false),..})
+    assert play.apply && !play.muted && play.preference==.Some(.on) && play.level==0.4
+    assert !sound_plan(.init,"1",true,"0.4","on").muted
+    assert !sound_plan(.play,"0.4",true,"0.4","off").apply
+    assert !sound_plan(.play,"0",true,"0","").apply
+    assert sound_plan(.play,"0.4",true,"0.4","on").apply
 }
 
 test "zero volume restores the session default; a positive slider enables audio" {
-    let preview=sound_plan("preview","0.5",true,"0.75","")
-    assert !preview.apply && !preview.share && preview.preference=="" && preview.feedback=="Release to unmute · 50%"
-    let restored=sound_plan("toggle","0",true,"0","")
-    assert restored.level==0.75 && !restored.muted && restored.preference=="on" && restored.share
-    assert sound_plan("volume","0.1",true,"","").label=="Mute"
-    assert sound_plan("toggle","0.1",false,"","").muted
-    let init=sound_plan("init","1",true,"0.4","")
-    assert init.apply && !init.share && init.level==0.4 && init.preference==""
-    let echo=sound_plan("sync","0.4",true,"0.4","")
-    assert !echo.apply && !echo.share && echo.preference==""
-    let external=sound_plan("sync","0.2",false,"0.4","")
-    assert !external.apply && external.share && external.preference==""
+    let preview=sound_plan(.preview,"0.5",true,"0.75","")
+    assert !preview.apply && preview.share.is_none() && preview.preference.is_none() && preview.feedback=="Release to unmute · 50%"
+    let restored=sound_plan(.toggle,"0",true,"0","")
+    assert restored.level==0.75 && !restored.muted && restored.preference==.Some(.on) && restored.share.is_some()
+    assert sound_plan(.volume,"0.1",true,"","").label=="Mute"
+    assert sound_plan(.toggle,"0.1",false,"","").muted
+    let init=sound_plan(.init,"1",true,"0.4","")
+    assert init.apply && init.share.is_none() && init.level==0.4 && init.preference.is_none()
+    let echo=sound_plan(.sync,"0.4",true,"0.4","")
+    assert !echo.apply && echo.share.is_none() && echo.preference.is_none()
+    let external=sound_plan(.sync,"0.2",false,"0.4","")
+    assert !external.apply && external.preference.is_none()
+    let .Some(change)=external.share else {assert false;return}
+    assert change.level==0.2 && change.muted.is_none()
 }
 
 // Only M may target the playing card in the absence of an explicit selection.
-priv fn action_target(args:Vec<str>) -> str {
-    if args.len()!=6 || args[5]=="true" {return "none"}
-    if args[2]=="true" {return "0"}
-    if args[3]!="-1" {return args[3].clone()}
-    if args[1]=="mute" && args[4]!="-1" {return args[4].clone()}
-    "none"
+priv fn action_index(command:CardCommand,detail:bool,selected:i64,playing:Option<i64>) -> Option<i64> {
+    if detail {return .Some(0)}
+    if selected>=0 {return .Some(selected)}
+    if command is .Mute {return playing}
+    .None
 }
 
 test "a selected image takes precedence over a playing video" {
-    let args: Vec<str> = std.json.decode(r#"["target","mute","false","2","3","false"]"#)?
-    assert action_target(args)=="2"
-    args[3]="-1"
-    assert action_target(args)=="3"
-    args[1]="delete"
-    assert action_target(args)=="none"
-    args[2]="true"
-    assert action_target(args)=="0"
-    args[5]="true"
-    assert action_target(args)=="none"
+    assert action_index(.Mute,false,2,.Some(3))==.Some(2)
+    assert action_index(.Mute,false,-1,.Some(3))==.Some(3)
+    assert action_index(.Delete,false,-1,.Some(3)).is_none()
+    assert action_index(.Delete,true,-1,.Some(3))==.Some(0)
 }
 
-priv fn player(url:str,alt:str) -> str {
-    let html="<div class=\"player\"><video src=\"$url\" aria-label=\"$alt\" muted loop playsinline preload=\"metadata\"></video>"
-    html.push(r#"<div class="transport">
-      <button type="button" value="play" aria-label="Play">
-        <svg viewBox="0 0 24 24" aria-hidden="true" class="solid">
-          <path data-icon="retry" d="M4 10A8.2 8.2 0 1 1 5 17M4 4V10H10"/>
-          <path data-icon="play" d="M6 4Q6 2 8 3L21 11Q22.5 12 21 13L8 21Q6 22 6 20Z"/>
-          <path data-icon="pause" d="M5 5Q5 4 6 4H9Q10 4 10 5V19Q10 20 9 20H6Q5 20 5 19Z M14 5Q14 4 15 4H18Q19 4 19 5V19Q19 20 18 20H15Q14 20 14 19Z"/>
-        </svg>
-      </button>
-      <div class="scrub">
-        <input type="range" min="0" max="0" step="0.05" value="0" aria-label="Seek">
-        <span aria-hidden="true"></span>
-      </div>
-      <output aria-live="off">0:00 / —</output>
-      <button type="button" value="sound" aria-label="Unmute" aria-keyshortcuts="M">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M3 9H6L12 4V20L6 15H3Z"/>
-          <path data-icon="muted" d="M16 10L21 15M21 10L16 15"/>
-          <path data-icon="quiet" d="M16 9Q18.5 12 16 15"/>
-          <path data-icon="loud" d="M16 9Q18.5 12 16 15M19 6Q24 12 19 18"/>
-        </svg>
-      </button>
-      <div class="gain">
-        <input type="range" min="0" max="1" step="0.01" value="0.75" aria-label="Volume">
-        <span aria-hidden="true"></span>
-      </div>
-      <button type="button" value="screen" aria-label="Enter fullscreen">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path data-icon="expand" d="M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15"/>
-          <path data-icon="exit" d="M4 9H9V4M15 4V9H20M20 15H15V20M9 20V15H4"/>
-        </svg>
-      </button>
-    </div>
-    <div class="media-status" role="status" hidden><span></span><button hidden type="button" aria-label="Retry media">Retry</button></div>
-    <div class="player-note" role="status"></div></div>"#)
-    html
+priv fn player_view(mut v:web.View<u32>,url:str,alt:str) {
+    v.div { v =>
+        v.class("player")
+        v.video { v =>
+            v.src(url)
+            v.aria_label(alt)
+            v.bool_attr("muted",true)
+            v.bool_attr("loop",true)
+            v.bool_attr("playsinline",true)
+            v.attr("preload","metadata")
+        }
+        v.div { v =>
+            v.class("transport")
+            transport_button(mut v,"play","Play")
+            transport_range(mut v,PlayerRange {style:"scrub",label:"Seek",max:"0",step:"0.05",value:"0"})
+            v.text("\n      ")
+            v.el("output") { v => v.aria("live","off"); v.text("0:00 / —") }
+            transport_button(mut v,"sound","Unmute")
+            transport_range(mut v,PlayerRange {style:"gain",label:"Volume",max:"1",step:"0.01",value:"0.75"})
+            transport_button(mut v,"screen","Enter fullscreen")
+            v.text("\n    ")
+        }
+        v.text("\n    ")
+        v.div { v =>
+            v.class("media-status")
+            v.role("status")
+            v.hidden(true)
+            v.span { _ => () }
+            v.button { v =>
+                v.hidden(true)
+                v.type_attr("button")
+                v.aria_label("Retry media")
+                v.text("Retry")
+            }
+        }
+        v.text("\n    ")
+        v.div { v => v.class("player-note"); v.role("status") }
+    }
+}
+
+priv struct PlayerRange { priv style:str, priv label:str, priv max:str, priv step:str, priv value:str }
+
+priv fn transport_range(mut v:web.View<u32>,slider:PlayerRange) {
+    v.text("\n      ")
+    v.div { v =>
+        v.class(slider.style)
+        v.text("\n        ")
+        v.input { v =>
+            v.type_attr("range")
+            v.attr("min","0")
+            v.attr("max",slider.max)
+            v.attr("step",slider.step)
+            v.attr("value",slider.value)
+            v.aria_label(slider.label)
+        }
+        v.text("\n        ")
+        v.span { v => v.aria_hidden() }
+        v.text("\n      ")
+    }
+}
+
+priv fn transport_button(mut v:web.View<u32>,action:str,label:str) {
+    v.text("\n      ")
+    v.button { v =>
+        v.type_attr("button")
+        v.attr("value",action)
+        v.aria_label(label)
+        if action=="sound" {v.aria("keyshortcuts","M")}
+        v.text("\n        ")
+        v.svg("0 0 24 24") { v =>
+            v.aria_hidden()
+            if action=="play" {
+                v.class("solid")
+                transport_icon(mut v,"retry","M4 10A8.2 8.2 0 1 1 5 17M4 4V10H10")
+                transport_icon(mut v,"play","M6 4Q6 2 8 3L21 11Q22.5 12 21 13L8 21Q6 22 6 20Z")
+                transport_icon(mut v,"pause","M5 5Q5 4 6 4H9Q10 4 10 5V19Q10 20 9 20H6Q5 20 5 19Z M14 5Q14 4 15 4H18Q19 4 19 5V19Q19 20 18 20H15Q14 20 14 19Z")
+            } else if action=="sound" {
+                v.text("\n          ")
+                v.svg_path("M3 9H6L12 4V20L6 15H3Z")
+                transport_icon(mut v,"muted","M16 10L21 15M21 10L16 15")
+                transport_icon(mut v,"quiet","M16 9Q18.5 12 16 15")
+                transport_icon(mut v,"loud","M16 9Q18.5 12 16 15M19 6Q24 12 19 18")
+            } else {
+                transport_icon(mut v,"expand","M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15")
+                transport_icon(mut v,"exit","M4 9H9V4M15 4V9H20M20 15H15V20M9 20V15H4")
+            }
+            v.text("\n        ")
+        }
+        v.text("\n      ")
+    }
+}
+
+priv fn transport_icon(mut v:web.View<u32>,state:str,path:str) {
+    v.text("\n          ")
+    v.svg_el("path") { v => v.data("icon",state); v.attr("d",path) }
+}
+
+test "static player escapes raw attributes once and keeps native controls" {
+    let v=web.View.new<u32>()
+    player_view(mut v,"/media/post/a&b?v=1","A \"<clip>\" &amp; B")
+    let html=v.render_html(.Static)
+    assert html.contains(r#"<video src="/media/post/a&amp;b?v=1" aria-label="A &quot;&lt;clip&gt;&quot; &amp;amp; B" muted loop playsinline preload="metadata"></video>"#)
+    assert html.contains(r#"<button type="button" value="sound" aria-label="Unmute" aria-keyshortcuts="M">"#)
+    assert html.contains(r#"<input type="range" min="0" max="0" step="0.05" value="0" aria-label="Seek">"#)
+    assert html.contains(r#"<input type="range" min="0" max="1" step="0.01" value="0.75" aria-label="Volume">"#)
+    assert html.contains(r#"<button hidden type="button" aria-label="Retry media">Retry</button>"#)
+    assert !html.contains("data-b=")
 }
 
 priv fn clock_label(time:f64) -> str {
@@ -372,7 +472,10 @@ priv fn clock_label(time:f64) -> str {
 @derive(std.Json)
 priv struct Timeline { priv duration:f64, priv position:f64, priv label:str, priv preview:str, priv seek:bool }
 
-priv fn timeline(event:str,raw:str,total:str) -> Timeline {
+@derive(Copy,std.Eq)
+priv enum ClockUpdate { seek, progress }
+
+priv fn timeline(event:ClockUpdate,raw:str,total:str) -> Timeline {
     let duration=std.num.parse_f64(total) ?? -1.0
     let time=std.num.parse_f64(raw) ?? -1.0
     let known=duration>=0.0 && duration<=9007199254740991.0
@@ -383,145 +486,17 @@ priv fn timeline(event:str,raw:str,total:str) -> Timeline {
     let preview=if hundredths==100 {"${clock_label(position+1.0)}.00"} else {"${clock_label(position)}.$digits"}
     Timeline {preview,duration:if known {duration} else {0.0},position,
         label:"${clock_label(position)} / ${clock_label(duration)}",
-        seek:event=="seek" && valid && known && duration>0.0}
+        seek:event==.seek && valid && known && duration>0.0}
 }
 
 test "media metadata gates seeks and the time display rounds down" {
-    assert timeline("seek","0.05","8").preview=="0:00.05"
-    assert timeline("seek","7.95","8").preview=="0:07.95"
-    let pending=timeline("seek","2","NaN")
+    assert timeline(.seek,"0.05","8").preview=="0:00.05"
+    assert timeline(.seek,"7.95","8").preview=="0:07.95"
+    let pending=timeline(.seek,"2","NaN")
     assert !pending.seek && pending.duration==0.0 && pending.label=="0:02 / —"
-    assert !timeline("seek","2","Infinity").seek
-    assert !timeline("seek","NaN","10").seek
-    let end=timeline("seek","62","61.9")
+    assert !timeline(.seek,"2","Infinity").seek
+    assert !timeline(.seek,"NaN","10").seek
+    let end=timeline(.seek,"62","61.9")
     assert end.seek && end.position==61.9 && end.label=="1:01 / 1:01"
-    assert timeline("progress","59.99","120.2").label=="0:59 / 2:00"
-}
-
-// Player indices are scoped to one mounted list. No selection (-2) allows
-// normal autoplay. A selected still (-1) excludes every player. Only an
-// explicit playback gesture may override the visibility threshold.
-@derive(Copy,std.Json)
-priv struct Playback { priv owner: i64, priv attempt: u64, priv selected: i64, priv manual: bool }
-@derive(std.Json)
-priv struct PlaybackPlan { priv state: Playback, priv pause: i64, priv action: str, priv select: bool }
-
-priv fn playback(args:Vec<str>) -> str {
-    if args.len()<8 {return "invalid"}
-    let state:Playback=if args[2]=="" {Playback {owner:-1,attempt:0,selected:-2,manual:false}}
-        else {std.json.decode(args[2]) ?? return "invalid"}
-    let event=args[1]
-    let target=std.num.parse_i64(args[3]) ?? -1
-    let paused=args[4]=="true"
-    let muted=args[5]=="true"
-    let previous=state.owner
-    let action="keep"
-    let pause:i64= -1
-    let select=false
-    if event=="rejected" {
-        if target>=0 && target==previous && args[7]=="${state.attempt}" && !muted && paused {
-            state.attempt+=1
-            action="muted"
-        }
-    } else if event=="depart" {
-        pause=previous
-        state.owner= -1
-        state.attempt+=1
-        state.selected= -2
-        state.manual=false
-    } else if event=="paused" {
-        if target>=0 && target==previous && paused {state.attempt+=1}
-    } else if event=="toggle" || event=="playing" {
-        if target>=0 && (event=="toggle" || (!paused && target!=previous)) {
-            select=event=="playing" || paused
-            state.attempt+=1
-            state.manual=true
-            state.selected=target
-            state.owner=target
-            if previous!=target {pause=previous}
-            if event=="toggle" {
-                if paused {action="play"} else if previous==target {pause=target}
-            }
-        }
-    } else if event=="step" || event=="scroll" || event=="observe" {
-        if event=="scroll" {
-            state.selected= -2
-            state.manual=false
-        } else if event=="step" {
-            if target!=previous {state.manual=false}
-            state.selected=target
-        }
-        let next=autoplay_owner(args,8,state)
-        if next<0 {state.manual=false}
-        if previous!=next {
-            pause=previous
-            state.owner=next
-            state.attempt+=1
-            if next>=0 {action=if args[6]=="on" {"audible"} else {"muted"}}
-        }
-    }
-    std.json.encode(PlaybackPlan {state,pause,action,select})
-}
-
-test "a selected image holds the playback lock until scroll and stale rejections cannot restart playback" {
-    let args: Vec<str> = std.json.decode(r#"["playback","step","","-1","true","false","on","","800","600","0","0","500","500"]"#)?
-    for event in ["step","observe","scroll","toggle","rejected"] {
-        args[1]=event.clone()
-        if event=="toggle" {args[3]="0";args[4]="false"}
-        if event=="rejected" {args[4]="true";args[7]="1"}
-        let plan:PlaybackPlan=std.json.decode(playback(args))?
-        if event=="observe" {assert plan.state.selected== -1 && plan.state.owner== -1}
-        if event=="scroll" {assert plan.action=="audible" && plan.state.owner==0}
-        if event=="toggle" {assert plan.pause==0}
-        if event=="rejected" {assert plan.action=="keep"}
-        args[2]=std.json.encode(plan.state)
-    }
-}
-
-// Measure coverage and centre from the same layout snapshot. An observer
-// callback may still describe the previous viewport during fast scrolling.
-priv fn autoplay_owner(args:Vec<str>,offset:u64,state:Playback) -> i64 {
-    if args.len()<offset+2 {return -1}
-    let width=std.num.parse_f64(args[offset]) ?? return -1
-    let height=std.num.parse_f64(args[offset+1]) ?? return -1
-    let winner:i64= -1
-    let distance=height*2.0
-    let i=offset+2
-    while i+3<args.len() {
-        let left=std.num.parse_f64(args[i]) ?? width
-        let top=std.num.parse_f64(args[i+1]) ?? height
-        let right=std.num.parse_f64(args[i+2]) ?? 0.0
-        let bottom=std.num.parse_f64(args[i+3]) ?? 0.0
-        let w=std.num.min(width,right)-std.num.max(0.0,left)
-        let h=std.num.min(height,bottom)-std.num.max(0.0,top)
-        let index=((i-offset-2)/4).to_i64()
-        let eligible=w*h*5.0>=(right-left)*(bottom-top)*3.0
-        if (state.selected== -2 || state.selected==index) && w>0.0 && h>0.0 && (state.manual || eligible) {
-            let delta=top+bottom-height
-            if delta<0.0 {delta= -delta}
-            if winner<0 || delta<distance || (delta==distance && index==state.owner) {
-                distance=delta
-                winner=index
-            }
-        }
-        i+=4
-    }
-    winner
-}
-
-test "only the nearest eligible player autoplays" {
-    let args: Vec<str> = std.json.decode(r#"["autoplay","1000","800","-41","350","59","450","0","-40","100","60","0","340","100","440"]"#)?
-    let state=Playback {owner:-1,attempt:0,selected:-2,manual:false}
-    assert autoplay_owner(args,1,state)==2
-    state.selected=0
-    assert autoplay_owner(args,1,state)== -1
-    state.manual=true
-    assert autoplay_owner(args,1,state)==0
-    state.manual=false
-    state.selected= -2
-    args[14]="340"
-    assert autoplay_owner(args,1,state)==1
-    args[8]="-40.01"
-    args[10]="59.99"
-    assert autoplay_owner(args,1,state)== -1
+    assert timeline(.progress,"59.99","120.2").label=="0:59 / 2:00"
 }

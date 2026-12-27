@@ -1,177 +1,139 @@
 namespace board_blood
 
-// Forms with a destination (such as search) use browser navigation. Only
-// commands emitted by the page renderer may fall through to a server write.
-priv fn form_action(args:Vec<str>) -> str {
-    if args.len()!=6 {return "ignore"}
-    if args[1]=="true" {return "native"}
-    let action=args[2]
-    if args[3]=="creator" {
-        return if args[4]=="create" && (action=="publish" || action=="skip") {"creator"} else {"ignore"}
+@derive(Copy,std.Json,std.Eq)
+priv enum PageRoute {
+    feed, search, about, upload, create, random, settings, meme, profile,
+    alternates, progress, users, duplicates, safety, failures, reports, missing,
+}
+
+priv fn page_route(segments:Vec<str>,tab:str) -> PageRoute {
+    if segments.len()==2 {
+        return match segments[1] {
+            ""=>.feed, "search"=>.search, "about"=>.about, "upload"=>.upload,
+            "create"=>.create, "random"=>.random, "settings"=>.settings,
+            "admin"=>match tab {
+                "duplicates"=>.duplicates, "safety"=>.safety,
+                "indexing" | "failures"=>.failures, _=>.reports,
+            },
+            _=>.missing,
+        }
     }
-    match action {
-        "back" | "continue" | "focus-search" | "share"=>action.clone(),
-        "edit"=>"details",
-        "crop-start"=>"crop",
-        "next"=>if args[5]=="true" {"append"} else if args[4]=="create" {"cursor"} else {"ignore"},
-        "logout" | "rename" | "report" | "flag" | "correct" | "retry-optimization" |
-        "delete" | "remove" | "hide" | "discard" | "promote" | "demote" | "dismiss" |
-        "report-hide" | "report-remove" | "report-discard" | "reindex"=>"write",
-        _=>"ignore",
+    if segments.len()!=3 || segments[2]=="" {return .missing}
+    match segments[1] {
+        "admin" if segments[2]=="users"=>.users,
+        "meme"=>.meme, "profile"=>.profile, "alternates"=>.alternates,
+        "progress"=>.progress, _=>.missing,
     }
 }
 
-test "form routing separates browser navigation, pagination, editor commands and writes" {
-    let args:Vec<str> = ["form","true","","","feed","true"]
-    assert form_action(args)=="native"
-    args[1]="false"
-    assert form_action(args)=="ignore"
-    args[2]="next"
-    assert form_action(args)=="append"
-    args[4]="create"
-    args[5]="false"
-    assert form_action(args)=="cursor"
-    args[2]="flag"
-    assert form_action(args)=="write"
-    args[3]="creator"
-    assert form_action(args)=="ignore"
-    args[2]="publish"
-    assert form_action(args)=="creator"
-    args[3]=""
-    assert form_action(args)=="ignore"
-    args[2]="edit"
-    assert form_action(args)=="details"
-    args[2]="crop-start"
-    assert form_action(args)=="crop"
-}
-
-priv fn confirmation_event(args:Vec<str>) -> str {
-    if args.len()!=5 {return "block"}
-    if args[1]=="key" && args[3]!="Enter" {return "native"}
-    if args[2]=="true" {return "block"}
-    match args[1] {
-        "key"=>if args[4]=="true" {"block"} else {"native"},
-        "cancel"=>"native",
-        "submit"=>if args[3]=="yes" && args[4]=="true" {"commit"} else {"native"},
-        _=>"block",
+priv fn stream_route(route:PageRoute) -> bool {
+    match route {
+        .feed | .profile | .search | .alternates | .failures | .duplicates |
+        .safety | .reports | .users=>true,
+        .about | .upload | .create | .random | .settings | .meme | .progress | .missing=>false,
     }
-}
-
-test "modified Enter cannot confirm and in-flight actions cannot be dismissed or repeated" {
-    let args: Vec<str> = std.json.decode(r#"["confirm-event","key","false","Enter","true"]"#)?
-    assert confirmation_event(args)=="block"
-    args[1]="submit"
-    args[3]="no"
-    assert confirmation_event(args)=="native"
-    args[3]="yes"
-    assert confirmation_event(args)=="commit"
-    args[2]="true"
-    assert confirmation_event(args)=="block"
-    args[1]="cancel"
-    assert confirmation_event(args)=="block"
-}
-
-priv fn confirmation(action:str,label:str) -> str {
-    let progress=match action {
-        "delete" | "remove" | "discard" | "report-remove" | "report-discard" => "Deleting…",
-        "hide" | "report-hide" => "Hiding…",
-        "promote" | "demote" => "Updating role…",
-        "local" | "discard-local" => "",
-        _ => return "skip"
-    }
-    let text=if action=="discard-local" {"Discard local draft"} else {escape(label)}
-    let warning=match action {
-        "delete"=>"You can undo this from the confirmation message.",
-        "remove" | "report-remove"=>"This permanently removes the post for everyone. It can’t be undone.",
-        "hide" | "report-hide"=>"Only signed-in people will be able to see this post. This can’t be undone.",
-        "discard-local"=>"This clears your local draft. Any meme or template already accepted stays published.",
-        _=>"",
-    }
-    let title=match action {"delete"=>"Delete this post?", "remove" | "report-remove"=>"Remove permanently?", "hide" | "report-hide"=>"Hide from guests?", _=>"$text?"}
-    let accept=match action {"promote"=>"Make admin","demote"=>"Remove admin",_=>text}
-    let tone=if action=="promote" || action=="demote" {"role"} else {"destructive"}
-    "<form method=\"dialog\" class=\"$tone\"><h2 id=\"confirm-title\">$title</h2><p id=\"confirm-warning\">$warning</p><div><button autofocus value=\"no\">Cancel</button><button value=\"yes\">$accept</button></div><p hidden role=\"status\">$progress</p></form>"
 }
 
 @derive(std.Json)
 priv struct Page {
-    priv route: str,
+    priv route: PageRoute,
     priv id: str,
     priv q: str,
     priv stream: bool,
     priv random: bool,
     priv refresh: bool,
-    priv drop: bool,
     priv read_ms: u64,
-    priv restore_ms: u64,
-    priv correction_ms: u64,
+    priv restoration: Restoration,
     priv refresh_ms: u64,
-    priv adapter: str,
     priv loading: str,
+    priv shared: Option<str>,
     priv clear: Vec<str>,
+    priv cursor:str,
+    priv selection:Option<UploadSelection>,
+    priv reports:Vec<str>,
 }
 
-priv fn page(args: Vec<str>) -> str {
-    if args.len()<6 { return "invalid" }
-    let segments = args[1].split("/")
-    let route = "missing"
-    let id = ""
-    if segments.len()==2 {
-        route = match segments[1] {
-            "" => "feed",
-            "admin" => match args[2] {
-                "duplicates" => "duplicates", "safety" => "safety", "indexing" | "failures" => "failures", _ => "reports"
+// Keep repeated keys until the consumer decides whether ambiguity is safe.
+// A URLSearchParams snapshot is already decoded and retains source order.
+priv struct PageQuery {
+    priv tab:Option<str> = .None,
+    priv search:Option<str> = .None,
+    priv format:Option<str> = .None,
+    priv exclude:Option<str> = .None,
+    priv cursor:Option<str> = .None,
+    priv modes:u64 = 0,
+    priv random:bool = false,
+    priv single:Vec<str> = [],
+    priv group:Vec<str> = [],
+    priv reports:Vec<str> = [],
+    priv obsolete:Vec<str> = [],
+}
+
+priv fn page_query(pairs:Vec<Vec<str>>) -> PageQuery {
+    let query = PageQuery {}
+    for pair in pairs {
+        if pair.len()!=2 {continue}
+        let key = pair[0]
+        let value = pair[1]
+        match key {
+            "tab" if query.tab is .None => {query.tab = .Some(value.clone())},
+            "q" if query.search is .None => {query.search = .Some(value.clone())},
+            "type" if query.format is .None => {query.format = .Some(value.clone())},
+            "exclude" if query.exclude is .None => {query.exclude = .Some(value.clone())},
+            "cursor" if query.cursor is .None => {query.cursor = .Some(value.clone())},
+            "mode" | "random" => {
+                query.modes += 1
+                query.random = query.modes == 1 && random_mode(key,value)
             },
-            "search" | "about" | "upload" | "create" | "random" | "settings" => segments[1].clone(),
-            _ => "missing",
+            "share" => query.single.push(value.clone()),
+            "shared" => query.group.push(value.clone()),
+            "report" => query.reports.push(value.clone()),
+            _ => (),
         }
-    } else if segments.len()==3 && segments[2]!="" {
-        if segments[1]=="admin" && segments[2]=="users" { route="users" }
-        else if segments[1]=="meme" || segments[1]=="profile" || segments[1]=="alternates" || segments[1]=="progress" {
-            route=segments[1].clone()
-            id=segments[2].clone()
+        if (key == "type" || key == "sort") && !query.obsolete.contains(key) {
+            query.obsolete.push(key.clone())
         }
     }
-    if route=="random" { id=args[5].clone() }
+    query
+}
+
+priv fn page(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let pairs:Vec<Vec<str>> = std.json.decode(args[2]) ?? return "invalid"
+    let query = page_query(pairs)
+    let tab = query.tab ?? ""
+    let format = query.format ?? ""
+    let segments = args[1].split("/")
+    let route=page_route(segments,tab)
+    let id=match route {
+        .meme | .profile | .alternates | .progress=>segments[2].clone(),
+        .random=>query.exclude ?? "",
+        _=>"",
+    }
     // Older preview links used random=1. Never guess between repeated modes.
-    let random=route=="meme" && args.len()==8 && random_mode(args[6],args[7])
-    let q=args[3].clone()
-    if route=="search" && (args[4]=="image" || args[4]=="gif" || args[4]=="video") {
+    let random=route==.meme && query.random
+    let q=query.search ?? ""
+    if route==.search && (format=="image" || format=="gif" || format=="video") {
         if q!="" { q.push(" ") }
-        q.push("type:${args[4]}")
+        q.push("type:$format")
     }
-    let stream=route=="feed" || route=="profile" || route=="search" || route=="alternates" ||
-        route=="failures" || route=="duplicates" || route=="safety" || route=="reports" || route=="users"
-    let refresh=stream || route=="meme"
-    let drop=route=="feed" || route=="search" || route=="meme" || route=="upload"
-    let adapter=match route {"create"=>"creator","upload"=>"uploads",_=>""}
-    let loading=if route=="meme" {
-        r#"<main aria-busy="true"><p role="status">Loading meme…</p><div class="placeholder" aria-hidden="true"></div></main>"#
-    } else {""}
-    let clear:Vec<str> = if route=="feed" {["type","sort"]} else {[]}
-    std.json.encode(Page { route,id,q,stream,random,refresh,drop,read_ms:15000,restore_ms:10000,correction_ms:3000,refresh_ms:15000,adapter,loading,clear })
+    let stream=stream_route(route)
+    let refresh=stream || route==.meme
+    let shared:Option<str> = if route==.meme {.Some(id.clone())} else {.None}
+    let loading=if route==.meme {visit_shell(true,false,false)} else {""}
+    let clear:Vec<str> = if route==.feed {query.obsolete.clone()} else {[]}
+    let selection:Option<UploadSelection> = if route==.upload {
+        .Some(upload_selection(query.single,query.group))
+    } else {.None}
+    std.json.encode(Page {
+        route,id,q,shared,stream,random,refresh,loading,clear,
+        cursor:query.cursor ?? "", selection, reports:query.reports.clone(),
+        read_ms:15000,restoration:restoration(),refresh_ms:15000,
+    })
 }
 
 priv fn random_mode(key:str,value:str) -> bool {
     (key=="mode" && value=="random") || (key=="random" && value=="1")
-}
-
-// Only the selected search result carries transcript focus into playback.
-// The original preview's `from` links predate this parameter.
-priv fn transcript_origin(args:Vec<str>) -> str {
-    let focused=args.len()==5 && args[4]=="transcript"
-    let legacy=args.len()==4 && args[3]=="true"
-    if (focused || legacy) && args[1]=="/search" {return std.json.encode(args[2])}
-    std.json.encode("")
-}
-
-test "transcript focus cannot leak to subsequent posts or repeated parameters" {
-    let args:Vec<str> = ["transcript-origin","/search","meeting","false"]
-    assert transcript_origin(args)==std.json.encode("")
-    args.push("transcript")
-    assert transcript_origin(args)==std.json.encode("meeting")
-    args.push("transcript")
-    assert transcript_origin(args)==std.json.encode("")
 }
 
 priv fn random_destination(id:str) -> str {
@@ -179,358 +141,91 @@ priv fn random_destination(id:str) -> str {
     "/meme/$id?mode=random"
 }
 
-priv fn previous_post(args:Vec<str>) -> str {
-    if args.len()!=5 || args[1]=="" || args[1]!=args[2] || !args[3].starts_with("/meme/") {return "disabled"}
-    let prior=args[3][6..]
-    if prior=="" || prior==args[4] || !valid_submission(prior) {return "disabled"}
-    "back"
+@derive(std.Json)
+priv struct CardHistory {
+    priv expected:str,
+    priv key:str,
+    priv path:str,
+    priv current:str,
+}
+
+priv fn previous_post(history:CardHistory) -> bool {
+    if history.expected=="" || history.expected!=history.key || !history.path.starts_with("/meme/") {return false}
+    let prior=history.path[6..]
+    prior!="" && prior!=history.current && valid_submission(prior)
 }
 
 test "random aliases require a single mode and previous follows only a recorded detail step" {
-    let args:Vec<str> = ["page","/meme/first","","","","","mode","random"]
+    let args:Vec<str> = ["page","/meme/first",r#"[["mode","random"]]"#]
     let current:Page=std.json.decode(page(args))?
     assert current.random
-    args[6]="random"
-    args[7]="1"
+    args[2]=r#"[["random","1"]]"#
     let alias:Page=std.json.decode(page(args))?
     assert alias.random
-    args.push("mode")
-    args.push("random")
+    args[2]=r#"[["mode","random"],["random","1"]]"#
     let ambiguous:Page=std.json.decode(page(args))?
     assert !ambiguous.random
-    let history:Vec<str> = ["previous-post","entry","entry","/meme/first","second"]
-    assert previous_post(history)=="back"
-    history[1]=""
-    assert previous_post(history)=="disabled"
-    history[1]="entry"
-    history[3]="/meme/second"
-    assert previous_post(history)=="disabled"
-    history[3]="/profile/first"
-    assert previous_post(history)=="disabled"
+    let history=CardHistory {expected:"entry",key:"entry",path:"/meme/first",current:"second"}
+    assert previous_post(history)
+    history.expected=""
+    assert !previous_post(history)
+    history.expected="entry"
+    history.path="/meme/second"
+    assert !previous_post(history)
+    history.path="/profile/first"
+    assert !previous_post(history)
 }
 
-// A sign-in return can outlive the card that opened it. Only a single,
-// valid intent can open a report or offer a link to a later page.
-priv fn report_intent(args:Vec<str>) -> str {
-    if args.len()!=6 || args[3]=="" {return "ignore"}
-    let intents: Vec<str> = std.json.decode(args[4]) ?? return "ignore"
-    if intents.len()!=1 {return "ignore"}
-    let target=if args[1]=="meme" && intents[0]=="1" {args[2].clone()} else {intents[0].clone()}
-    if target=="" || !valid_submission(target) {return "ignore"}
-    let fallback=if args[5]=="true" {"/meme/$target?report=1"} else {""}
-    "{\"target\":\"$target\",\"fallback\":\"$fallback\"}"
-}
+priv enum Continuation { Latest, Random, Search {q:str,kind:str} }
 
-test "report return ignores ambiguous requests and preserves an off-page target" {
-    let args: Vec<str> = std.json.decode(r#"["report-intent","meme","post","user","[\"1\"]","false"]"#)?
-    assert report_intent(args)==r#"{"target":"post","fallback":""}"#
-    args[1]="feed"
-    args[4]=r#"["other"]"#
-    args[5]="true"
-    assert report_intent(args).contains("/meme/other?report=1")
-    args[4]=r#"["other","second"]"#
-    assert report_intent(args)=="ignore"
-}
-
-priv fn continuation(origin: str, random: bool, q:str, kind:str) -> str {
-    if random { return "random" }
-    if origin=="/search" {
-        if only_format(parse_search(q))!="" {return "search"}
-        if q.trim()=="" && (kind=="image" || kind=="gif" || kind=="video") {return "search"}
+priv fn continuation(origin:Option<ReturnRoute>, random:bool, q:str, kind:str) -> Continuation {
+    if random {return .Random}
+    if origin is .Some(.Search) {
+        let legacy=q.trim()=="" && (kind=="image" || kind=="gif" || kind=="video")
+        if legacy || only_format(parse_search(q))!="" {return .Search {q:q.clone(),kind:kind.clone()}}
     }
-    "next"
-}
-
-@derive(std.Json)
-priv struct DiscoveryRequest {
-    priv endpoint: str,
-    priv params: Vec<Vec<str>>,
-    priv timeout: u64,
-}
-
-priv fn discovery_request(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let endpoint=continuation(args[1],args[2]=="true",args[3],args[4])
-    let params: Vec<Vec<str>> = []
-    params.push(["id",args[5].clone()])
-    if endpoint=="search" {
-        params.push(["q",args[3].clone()])
-        if args[4]!="" {params.push(["type",args[4].clone()])}
-        params.push(["cursor",args[5].clone()])
-    }
-    std.json.encode(DiscoveryRequest {endpoint,params,timeout:10000})
-}
-
-@derive(std.Json)
-priv struct Destination { priv path: str, priv origin: str, priv error: str, priv step:bool }
-
-// A Random click on an ordinary detail must not consume the Latest candidate.
-priv fn discovery_start(args:Vec<str>) -> str {
-    if args.len()!=6 || args[1]=="true" {return "ignore"}
-    if args[2]!="" && args[2]==args[4] && args[3]==args[5] {"reuse"} else {"read"}
-}
-
-test "discovery reuses only the current post and mode while unlocked" {
-    let args:Vec<str> = ["discovery-start","false","first","true","first","false"]
-    assert discovery_start(args)=="read"
-    args[5]="true"
-    assert discovery_start(args)=="reuse"
-    args[1]="true"
-    assert discovery_start(args)=="ignore"
-    args[1]="false"
-    args[2]="second"
-    assert discovery_start(args)=="read"
-}
-
-priv fn follow_post(args:Vec<str>) -> str {
-    if args.len()!=9 {return "invalid"}
-    let result=Destination {path:"",origin:"",error:"",step:false}
-    let candidate=args[2]
-    if args[7]!="true" || args[8]=="true" {return std.json.encode(result)}
-    if args[6]!="ok" || !valid_submission(candidate) {
-        result.error="Couldn’t load the next meme."
-    } else if candidate=="" || candidate==args[1] {
-        result.error="No next meme."
-    } else {
-        let random=args[3]=="true"
-        result.step=args[1]!="" && valid_submission(args[1])
-        result.path=if random {random_destination(candidate)} else {"/meme/$candidate"}
-        // Starting Random from a profile should return to that profile,
-        // even if the profile itself was opened from a different post.
-        if random && args[4]!="" && !args[4].starts_with("/meme/") {result.origin=args[4].clone()}
-        else {result.origin=args[5].clone()}
-    }
-    std.json.encode(result)
-}
-
-test "discovery preserves format, distinguishes failures and ignores stale responses" {
-    let args: Vec<str> = std.json.decode(r#"["continuation","/search","false","","gif","first"]"#)?
-    let request:DiscoveryRequest=std.json.decode(discovery_request(args))?
-    assert request.endpoint=="search" && request.params[3][1]=="first"
-    let move_args: Vec<str> = std.json.decode(r#"["follow","first","second","true","/profile/u?returnTo=/meme/a","/meme/a","ok","true","false"]"#)?
-    let selected:Destination=std.json.decode(follow_post(move_args))?
-    assert selected.path=="/meme/second?mode=random" && selected.origin==move_args[4]
-    move_args[2]="first"
-    let repeated:Destination=std.json.decode(follow_post(move_args))?
-    assert repeated.path=="" && repeated.error=="No next meme."
-    move_args[6]="failed"
-    let failed:Destination=std.json.decode(follow_post(move_args))?
-    assert failed.error=="Couldn’t load the next meme."
-    move_args[7]="false"
-    let stale:Destination=std.json.decode(follow_post(move_args))?
-    assert stale.path=="" && stale.error==""
-    move_args[7]="true"
-    move_args[8]="true"
-    let editing:Destination=std.json.decode(follow_post(move_args))?
-    assert editing.path=="" && editing.error==""
+    .Latest
 }
 
 test "page routes are closed and legacy filters survive navigation" {
-    let args: Vec<str> = std.json.decode("[\"page\",\"/search\",\"\",\"summer\",\"gif\",\"\"]")?
+    let args:Vec<str> = ["page","/search",r#"[["q","summer"],["q","ignore"],["type","gif"]]"#]
     let state: Page = std.json.decode(page(args))?
-    assert state.q=="summer type:gif" && state.stream && state.drop
-    assert continuation("/profile/example",false,"","")=="next"
-    assert continuation("/search",true,"","")=="random"
-    assert continuation("/search",false,"type:video","")=="search"
-    assert continuation("/search",false,"type:video hello","")=="next"
-    assert continuation("/search",false,"","gif")=="search"
+    assert state.q=="summer type:gif" && state.stream && state.route==.search && drop_route("search")
+    assert continuation(.Some(.Profile),false,"","") is .Latest
+    assert continuation(.Some(.Search),true,"","") is .Random
+    assert continuation(.Some(.Search),false,"type:video","") is .Search {..}
+    assert continuation(.Some(.Search),false,"type:video hello","") is .Latest
+    assert continuation(.Some(.Search),false,"","gif") is .Search {..}
 }
 
-@derive(std.Json)
-priv struct Completion {
-    priv effect: str,
-    priv message: str,
-    priv undo: str,
-    priv notice: str,
-    priv duration: u64,
-}
+@derive(Copy,std.Eq)
+priv enum ReturnRoute { Feed, Search, Review, Profile, Post, Alternates }
 
-// A retained creator can be reattached on a new visit while the original
-// upload is in flight. Only the initiating visit may navigate automatically.
-priv fn creator_destination(args:Vec<str>) -> str {
-    if args.len()!=6 || args[1]!="true" || args[4]=="" || !valid_submission(args[4]) {return "ignore"}
-    if args[2]!="true" {return "dispose"}
-    if args[3]!="true" {return "receipt"}
-    let path=if args[5]=="true" {"progress"} else {"meme"}
-    "/$path/${args[4]}"
-}
-
-test "late creator acceptance respects the current editor and visit" {
-    let args: Vec<str> = std.json.decode(r#"["creator-destination","true","true","true","post","true"]"#)?
-    assert creator_destination(args)=="/progress/post"
-    args[3]="false"
-    assert creator_destination(args)=="receipt"
-    args[2]="false"
-    assert creator_destination(args)=="dispose"
-    args[1]="false"
-    assert creator_destination(args)=="ignore"
-}
-
-@derive(std.Json)
-priv struct WriteReceipt { priv id: str, priv processing: bool }
-
-priv fn completion(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let action=args[1]
-    let id=args[3]
-    let reply=args[4]
-    let uncertain="Change not confirmed. Check the page before trying again."
-    let retry=action=="retry-optimization"
-    if action=="logout" {
-        if reply!="{}" {return uncertain}
-    } else if action!="crop" || reply!="{\"id\":${std.json.encode(id)}}" {
-        let receipt:WriteReceipt=std.json.decode(reply) ?? return uncertain
-        if receipt.id!=id || receipt.processing!=retry {return uncertain}
-    }
-    let effect=if action=="logout" {"logout"}
-        else if action=="report" || action=="flag" {"reported"}
-        else if action=="undo" && (args[2]=="create" || args[2]=="upload" || args[2]=="settings") {"notify"}
-        else if action=="restore" && args[2]!="create" && args[2]!="reports" {"notify"}
-        else if retry && args[2]!="progress" && id!="" && valid_submission(id) {"/progress/$id"}
-        else if args[2]=="meme" && (action=="delete" || action=="remove") {"leave"}
-        else {"refresh"}
-    let message=match action {
-        "report" | "flag"=>"Report submitted","delete"=>"Post deleted.","remove"=>"Post removed.",
-        "promote"=>"Admin access granted.","demote"=>"Admin access removed.",
-        "report-hide"=>"Post hidden. Report resolved.","report-remove"=>"Post removed. Report resolved.",
-        "dismiss"=>"Report dismissed.",
-        "undo"=>"Post restored.","discard" | "report-discard"=>"Template deleted.",
-        "crop"=>"Crop saved","edit"=>"Details saved","restore"=>"Template restored.","reindex"=>"Queued for indexing",_=>"Saved",
-    }
-    let undo=match action { "delete"=>"undo", "discard" | "report-discard"=>"restore", _=>"" }
-    let notice=if undo=="" {""} else {
-        "<span>$message</span><button type=\"button\" value=\"restore\">Undo</button><button type=\"button\" aria-label=\"Dismiss\">×</button>"
-    }
-    std.json.encode(Completion {effect,message,undo,notice,duration:8000})
-}
-
-// Keep a Random session only when the replacement is a different post.
-// The browser already checked the complete parent chain before passing it.
-priv fn replacement(args:Vec<str>) -> str {
-    if args.len()!=5 {return "origin"}
-    if args[1]!="true" {return "origin"}
-    if args[2]=="start" {return "random"}
-    if args[4]=="" || args[3]==args[4] || !valid_submission(args[4]) {return "origin"}
-    random_destination(args[4])
-}
-
-test "random deletion falls back on missing or repeated candidates" {
-    let args: Vec<str> = std.json.decode(r#"["replacement","true","finish","first","first"]"#)?
-    assert replacement(args)=="origin"
-    args[4]="second"
-    assert replacement(args)=="/meme/second?mode=random"
-    args[4]=""
-    assert replacement(args)=="origin"
-}
-
-test "owner deletion offers undo and moderator removal is final" {
-    let args: Vec<str> = std.json.decode(r#"["complete","delete","meme","post",""]"#)?
-    args[4]=r#"{"id":"post","processing":false}"#
-    let owner:Completion=std.json.decode(completion(args))?
-    assert owner.effect=="leave" && owner.undo=="undo"
-    assert owner.duration==8000 && owner.notice.contains("Undo")
-    args[1]="remove"
-    let moderator:Completion=std.json.decode(completion(args))?
-    assert moderator.effect=="leave" && moderator.undo==""
-    assert moderator.notice==""
-    args[1]="undo"
-    args[2]="upload"
-    let restored:Completion=std.json.decode(completion(args))?
-    assert restored.effect=="notify" && restored.notice==""
-    args[2]="meme"
-    args[3]="other"
-    assert completion(args).starts_with("Change not confirmed")
-    args[4]="{}"
-    assert completion(args).starts_with("Change not confirmed")
-    args[4]=r#"{"id":"other","processing":true}"#
-    assert completion(args).starts_with("Change not confirmed")
-    args[1]="retry-optimization"
-    let retry:Completion=std.json.decode(completion(args))?
-    assert retry.effect=="/progress/other"
-    args[1]="crop"
-    args[4]=r#"{"id":"other"}"#
-    let replay:Completion=std.json.decode(completion(args))?
-    assert replay.effect=="refresh"
-}
-
-priv fn return_label(path: str) -> str {
-    if path == "/" { return "Back to latest memes" }
-    if path == "/search" { return "Back to results" }
-    if path == "/admin" { return "Back to review" }
+priv fn return_route(path:str) -> Option<ReturnRoute> {
+    if path=="/" {return .Some(.Feed)}
+    if path=="/search" {return .Some(.Search)}
+    if path=="/admin" {return .Some(.Review)}
     let segments=path.split("/")
-    if segments.len()!=3 || segments[0]!="" || segments[2]=="" || !valid_submission(segments[2]) {return "invalid"}
-    if segments[1]=="profile" { return "Back to profile" }
-    if segments[1]=="meme" { return "Back to post" }
-    if segments[1]=="alternates" { return "Back to other posts" }
-    "invalid"
+    if segments.len()!=3 || segments[0]!="" || segments[2]=="" || !valid_submission(segments[2]) {return .None}
+    match segments[1] {
+        "profile"=>.Some(.Profile), "meme"=>.Some(.Post), "alternates"=>.Some(.Alternates), _=>.None,
+    }
 }
 
-priv fn return_path(raw:str) -> str {
+priv fn return_label(route:ReturnRoute) -> str {
+    match route {
+        .Feed=>"Back to latest memes", .Search=>"Back to results", .Review=>"Back to review",
+        .Profile=>"Back to profile", .Post=>"Back to post", .Alternates=>"Back to other posts",
+    }
+}
+
+priv fn return_path(raw:str) -> bool {
     if raw.len()>3500 || !raw.starts_with("/") || raw.starts_with("//") ||
-        raw.contains("\\") || raw.contains("#") || raw.trim()!=raw {return "invalid"}
+        raw.contains("\\") || raw.contains("#") || raw.trim()!=raw {return false}
     for i in 0..raw.len() {
-        if raw.byte(i)<32 || raw.byte(i)==127 {return "invalid"}
+        if raw.byte(i)<32 || raw.byte(i)==127 {return false}
     }
-    "local"
-}
-
-// URL decoding belongs to the browser. Each hop narrows the allowed
-// parent routes: profile -> post -> discovery, never a cycle.
-@derive(std.Json)
-priv struct ReturnHop { priv label: str, priv parent: str, priv level: str, priv clear: bool }
-
-priv fn return_hop(args:Vec<str>) -> str {
-    if args.len()<3 || args.len()%2==0 {return "invalid"}
-    let path=args[1]
-    let label=return_label(path)
-    if label=="invalid" {return "invalid"}
-    let profile=path.starts_with("/profile/")
-    let post=path.starts_with("/meme/")
-    if (profile && args[2]!="root") || (post && args[2]=="discovery") {return "invalid"}
-    let keys: Vec<str> = []
-    let result=label.clone()
-    let parent=""
-    let search=false
-    let i:u64=3
-    while i<args.len() {
-        let key=match args[i] {"from"=>"returnTo","random"=>"mode",_=>args[i].clone()}
-        for seen in keys {if seen==key {return "invalid"}}
-        keys.push(key.clone())
-        let value=args[i+1]
-        let ok=match key {
-            "returnTo"=>{parent=value.clone();(profile || post) && return_path(value)=="local"},
-            "q"=>{search=value.trim()!="" || search;path=="/search" && value.len()<=1024},
-            "type"=>{search=true;(path=="/search" || path=="/") && (value=="image" || value=="gif" || value=="video")},
-            "sort"=>(profile || path=="/") && value=="top",
-            "mode"=>post && random_mode(args[i],value),
-            "focus"=>post && value=="transcript",
-            "tab"=>{
-                result=match value {
-                    "safety"=>"Back to safety flags","duplicates"=>"Back to duplicate suggestions",
-                    "indexing" | "failures"=>"Back to indexing failures",_=>return "invalid",
-                }
-                path=="/admin"
-            },
-            _=>false,
-        }
-        if !ok {return "invalid"}
-        i+=2
-    }
-    if path=="/search" && !search {return "invalid"}
-    std.json.encode(ReturnHop {label:result,parent,level:if profile {"profile"} else {"discovery"},clear:path=="/"})
-}
-
-test "return hops reject cycles, duplicate aliases and unrelated state" {
-    let args: Vec<str> = std.json.decode(r#"["return-hop","/meme/a","profile","returnTo","/"]"#)?
-    let hop:ReturnHop=std.json.decode(return_hop(args))?
-    assert hop.label=="Back to post" && hop.parent=="/" && hop.level=="discovery"
-    args[2]="discovery"
-    assert return_hop(args)=="invalid"
-    args[2]="root"
-    args.push("from")
-    args.push("/")
-    assert return_hop(args)=="invalid"
-    assert return_label("/profile/a/b")=="invalid"
+    true
 }
 
 priv fn tag_links(text: str) -> str {
@@ -538,68 +233,197 @@ priv fn tag_links(text: str) -> str {
     let html = "<p class=\"tags\">"
     for tag in values {
         let value = escape(tag)
-        html.push("<a data-tag=\"$value\" href=\"/search\">$value</a> ")
+        let href=with_query("/search","q","tag:${search_literal(tag)}")
+        html.push("<a data-tag=\"$value\" href=\"${escape(href)}\">$value</a> ")
     }
     html.push("</p>")
     html
 }
 
-priv fn navbar(viewer: str, admin_view: bool, q: str) -> str {
-    let html = r#"<nav aria-label="Site header"><a href="/" aria-label="The Board"><span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>The Board</span></a>"#
-    html.push(r#"<form role="search" method="get" action="/search" novalidate><input enterkeyhint="search" spellcheck="false" autocapitalize="none" aria-description="Use arrow keys to highlight a suggestion. Enter or Tab accepts it. Escape dismisses suggestions." aria-describedby="search-note" name="q" role="combobox" aria-expanded="false" aria-label="Search memes and creators" aria-autocomplete="list" aria-controls="suggestions" autocomplete="off" type="search" placeholder="Search…" value=""#)
-    html.push(escape(q))
-    html.push(r#""><button type="button" class="search-done" aria-label="Close search"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button><div role="listbox" aria-label="Search suggestions" id="suggestions" hidden></div><div id="search-note" role="status" data-failed="Suggestions unavailable. You can still search." data-loading="Looking for suggestions…"></div></form>"#)
-    html.push(r#"<div class="nav-actions"><button type="button" id="shortcuts" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></svg></button>"#)
-    if viewer != "" {
-        html.push(r#"<a href="/create" class="desktop">Create</a><a href="/upload" aria-label="Upload"><span class="desktop">Upload</span><svg class="mobile" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 17A7 7 0 1 1 17 9a4 4 0 0 1 1 8M12 21V11m-4 4 4-4 4 4"/></svg></a>"#)
+priv struct HeaderAccount { priv id:str, priv admin:bool }
+
+priv fn navbar(mut v:web.View<u32>,viewer:str,admin_view:bool,q:str) {
+    let account:Option<HeaderAccount> = if viewer=="" {.None} else {
+        .Some(HeaderAccount {id:viewer.clone(),admin:admin_view})
     }
-    html.push(r#"<button popovertarget="menu" aria-label="Menu"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button></div><div id="menu" popover>"#)
-    if viewer == "" { html.push(r#"<a href="/login">Sign in to post</a>"#) }
-    else {html.push(r#"<a class="mobile" href="/upload">Upload meme</a><a class="mobile" href="/create">Create meme</a>"#)}
-    html.push(r#"<a href="/random">Random</a>"#)
-    if viewer!="" {
-        html.push("<a class=\"divider\" href=\"/profile/${escape(viewer)}\">My posts</a><a href=\"/settings\">Settings</a>")
-        if admin_view {html.push(r#"<a class="divider" href="/admin/users">Users</a><a href="/admin">Reports</a>"#)}
+    v.nav { v =>
+        v.aria_label("Site header")
+        v.a("/") { v =>
+            v.aria_label("The Board")
+            v.span { v =>
+                v.class("board-mark"); v.aria_hidden()
+                for _ in 0..4 {v.el("i") { _ => () }}
+            }
+            v.span { v => v.text("The Board") }
+        }
+        site_search(mut v,q)
+        nav_actions(mut v,account.is_some())
+        account_menu(mut v,account)
     }
-    html.push(r#"<a class="divider" href="/about">House rules</a>"#)
-    if viewer!="" {html.push("<form>${button("logout","Sign out","")}</form>")}
-    html.push("</div></nav>")
-    html
+}
+
+priv fn site_search(mut v:web.View<u32>,q:str) {
+    v.form { v =>
+        v.role("search")
+        v.attr("method","get")
+        v.attr("action","/search")
+        v.bool_attr("novalidate",true)
+        v.data("search","form")
+        v.input { v =>
+            v.data("search","input")
+            v.attr("enterkeyhint","search")
+            v.attr("spellcheck","false")
+            v.attr("autocapitalize","none")
+            v.aria("description","Use arrow keys to highlight a suggestion. Enter or Tab accepts it. Escape dismisses suggestions.")
+            v.aria("describedby","search-note")
+            v.name_attr("q")
+            v.role("combobox")
+            v.aria("expanded","false")
+            v.aria_label("Search memes and creators")
+            v.aria("autocomplete","list")
+            v.aria("controls","suggestions")
+            v.attr("autocomplete","off")
+            v.type_attr("search")
+            v.placeholder("Search…")
+            v.attr("value",q)
+        }
+        v.button { v =>
+            v.data("search","done")
+            v.type_attr("button"); v.class("search-done"); v.aria_label("Close search")
+            v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path("M20 12H4m7-7-7 7 7 7") }
+        }
+        v.div { v =>
+            v.role("listbox"); v.aria_label("Search suggestions")
+            v.id("suggestions"); v.hidden(true); v.data("search","list")
+        }
+        v.div { v =>
+            v.id("search-note"); v.role("status"); v.data("search","note")
+            v.data("failed","Suggestions unavailable. You can still search.")
+            v.data("loading","Looking for suggestions…")
+        }
+    }
+}
+
+priv fn nav_actions(mut v:web.View<u32>,signed_in:bool) {
+    v.div { v =>
+        v.class("nav-actions")
+        v.button { v =>
+            v.type_attr("button"); v.id("shortcuts")
+            v.attr("title","Keyboard shortcuts (?)"); v.aria_label("Keyboard shortcuts")
+            v.svg("0 0 24 24") { v =>
+                v.aria_hidden()
+                v.svg_rect { v =>
+                    v.attr("x","2"); v.attr("y","5")
+                    v.width_attr("20"); v.height_attr("14"); v.attr("rx","2")
+                }
+                v.svg_path("M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8")
+            }
+        }
+        if signed_in {
+            v.a("/create") { v => v.class("desktop"); v.text("Create") }
+            v.a("/upload") { v =>
+                v.aria_label("Upload")
+                v.span { v => v.class("desktop"); v.text("Upload") }
+                v.svg("0 0 24 24") { v =>
+                    v.class("mobile"); v.aria_hidden()
+                    v.svg_path("M6 17A7 7 0 1 1 17 9a4 4 0 0 1 1 8M12 21V11m-4 4 4-4 4 4")
+                }
+            }
+        }
+        v.button { v =>
+            v.popover_target("menu"); v.aria_label("Menu"); v.data("search","menu")
+            v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path("M3 6h18M3 12h18M3 18h18") }
+        }
+    }
+}
+
+// A native popover needs neither hydration nor a second request on the feed.
+priv fn account_menu(mut v:web.View<u32>,account:Option<HeaderAccount>) {
+    v.div { v =>
+        v.id("menu")
+        v.bool_attr("popover",true)
+        if account.is_none() {
+            v.a("/login") { v => v.text("Sign in to post") }
+        } else {
+            v.a("/upload") { v => v.class("mobile"); v.text("Upload meme") }
+            v.a("/create") { v => v.class("mobile"); v.text("Create meme") }
+        }
+        v.a("/random") { v => v.text("Random") }
+        if account is .Some(member) {
+            v.a("/profile/${member.id}") { v => v.class("divider"); v.text("My posts") }
+            v.a("/settings") { v => v.text("Settings") }
+            if member.admin {
+                v.a("/admin/users") { v => v.class("divider"); v.text("Users") }
+                v.a("/admin") { v => v.text("Reports") }
+            }
+        }
+        v.a("/about") { v => v.class("divider"); v.text("House rules") }
+        if account.is_some() {
+            v.form { v => button(mut v,"logout","Sign out","") }
+        }
+    }
+}
+
+test "native menu reflects permissions without requiring hydration" {
+    let guest=render(["view","about","","1","",""])
+    assert guest.contains("/login") && !guest.contains("logout") && !guest.contains("/admin")
+    assert !guest.contains("/settings") && !guest.contains("/create")
+    let member=render(["view","about","a&b","0","",""])
+    assert member.contains("/profile/a&amp;b") && member.contains("logout") && !member.contains("/admin")
+    assert member.contains("/settings") && member.contains("/upload") && member.contains("/create")
+    let admin=render(["view","about","sample","1","",""])
+    assert admin.contains("/admin/users") && admin.contains("popover") && !admin.contains("data-bw-")
+}
+
+test "header preserves native search, keyboard controls and route-specific query isolation" {
+    let html=render(["view","about","","0","",r#"cats & "dogs""#])
+    assert html.contains(r#"role="search" method="get" action="/search" novalidate"#)
+    assert html.contains(r#"value="cats &amp; &quot;dogs&quot;""#)
+    assert html.contains(r#"aria-controls="suggestions""#) && html.contains(r#"id="suggestions" hidden"#)
+    assert html.contains(r#"aria-describedby="search-note""#) && html.contains(r#"id="search-note" role="status""#)
+    assert html.contains(r#"id="shortcuts" title="Keyboard shortcuts (?)""#)
+    assert html.contains(r#"popovertarget="menu""#) && html.contains("</nav><main>")
+    for route in ["signin","create"] {
+        let page_html=render(["view",route.clone(),"","0","","example"])
+        assert page_html.contains(r#"placeholder="Search…" value="""#)
+    }
 }
 
 @derive(std.Json)
 priv struct Suggestion { priv value: str }
 
 @derive(std.Json)
-priv struct Lookup { priv label:str, priv endpoint: str, priv q: str, priv timeout: u64, priv delay: u64 }
+priv struct Lookup { priv label:str, priv request:blood_web.GetJson, priv delay: u64, priv pending:u64=300 }
 
 @derive(std.Json)
 priv struct CompletionText { priv before: str, priv after: str, priv more: bool, priv label:str, priv hint:str }
 
-priv fn search_submission(raw:str) -> str {
+priv enum Submission { Empty, Submit, Invalid(str) }
+
+priv fn submission(raw:str) -> Submission {
     let query=raw.trim()
-    if query=="" {return "empty"}
+    if query=="" {return .Empty}
     let terms=parse_search(query)
-    if terms.starts_with("[") {"submit"} else {terms}
+    if terms.starts_with("[") {.Submit} else {.Invalid(move terms)}
 }
 
-priv fn suggestion_key(args:Vec<str>) -> str {
-    if args.len()!=4 {return "ignore"}
-    let count=std.num.parse_u64(args[3]) ?? 0
-    let current=std.num.parse_u64(args[2]) ?? count
-    if args[1]=="Escape" {return "close"}
-    if count==0 || count>100 {return "ignore"}
-    match args[1] {
-        "Tab" | "Enter"=>if current<count {"accept"} else {"ignore"},
-        "ArrowUp"=>if current==0 || current>=count {"${count-1}"} else {"${current-1}"},
-        "ArrowDown"=>if current>=count-1 {"0"} else {"${current+1}"},
-        _=>"ignore",
+priv fn search_submission(raw:str) -> str {
+    match submission(raw) {
+        .Empty => "empty",
+        .Submit => "submit",
+        .Invalid(message) => move message,
     }
 }
 
-@derive(std.Json)
+@derive(Copy,std.Json,std.Eq)
+priv enum TouchPhase { pointerdown, pointerup, pointercancel }
+
+@derive(Copy,std.Eq)
+priv enum Swipe { Start, Cancel, Step(CardDirection) }
+
+@derive(Copy,std.Json)
 priv struct TouchEvent {
-    priv phase: str,
+    priv phase: TouchPhase,
     priv pointer: i64,
     priv primary: bool,
     priv card: bool,
@@ -608,52 +432,51 @@ priv struct TouchEvent {
     priv busy: bool,
     priv x: i64,
     priv y: i64,
-    priv active: i64,
-    priv start_x: i64,
-    priv start_y: i64,
 }
 
-priv fn touch_event(raw:str) -> str {
-    let e:TouchEvent=std.json.decode(raw) ?? return "cancel"
-    if e.busy || e.dialog || !e.primary || e.phase=="pointercancel" {return "cancel"}
-    if e.phase=="pointerdown" {return if e.card && !e.control {"start"} else {"cancel"}}
-    if e.phase!="pointerup" || e.pointer!=e.active || !e.card || e.control {return "cancel"}
-    for n in [e.x,e.y,e.start_x,e.start_y] {
-        if n< -100000 || n>100000 {return "cancel"}
+@derive(Copy,std.Json)
+priv struct CardPress {
+    priv pointer:i64 = -1,
+    priv index:i64 = -1,
+    priv x:i64 = 0,
+    priv y:i64 = 0,
+}
+
+priv fn touch_event(e:TouchEvent,press:CardPress) -> Swipe {
+    if e.busy || e.dialog || !e.primary || e.phase==.pointercancel {return .Cancel}
+    if e.phase==.pointerdown {return if e.card && !e.control {.Start} else {.Cancel}}
+    if e.phase!=.pointerup || e.pointer!=press.pointer || !e.card || e.control {return .Cancel}
+    for n in [e.x,e.y,press.x,press.y] {
+        if n< -100000 || n>100000 {return .Cancel}
     }
-    swipe_direction(e.x-e.start_x,e.y-e.start_y)
+    swipe_direction(e.x-press.x,e.y-press.y)
 }
 
-priv fn swipe_direction(x:i64,y:i64) -> str {
-    if x< -100000 || x>100000 || y< -100000 || y>100000 {return "ignore"}
+priv fn swipe_direction(x:i64,y:i64) -> Swipe {
+    if x< -100000 || x>100000 || y< -100000 || y>100000 {return .Cancel}
     let horizontal=if x<0 {-x} else {x}
     let vertical=if y<0 {-y} else {y}
-    if horizontal<=55 || horizontal*5<=vertical*8 {return "ignore"}
-    if x<0 {"next"} else {"previous"}
+    if horizontal<=55 || horizontal*5<=vertical*8 {return .Cancel}
+    if x<0 {.Step(.next)} else {.Step(.previous)}
 }
 
-test "unselected Tab remains native and diagonal gestures do not navigate" {
-    let args: Vec<str> = std.json.decode(r#"["suggestion-key","Tab","-1","3"]"#)?
-    assert suggestion_key(args)=="ignore"
-    args[1]="ArrowUp"
-    assert suggestion_key(args)=="2"
-    args[1]="ArrowDown"
-    assert suggestion_key(args)=="0"
-    assert swipe_direction(-90,65)=="ignore"
-    assert swipe_direction(-90,5)=="next"
+test "diagonal gestures do not navigate" {
+    assert swipe_direction(-90,65)==.Cancel
+    assert swipe_direction(-90,5)==.Step(.next)
 }
 
 test "a second touch or a control cancels card navigation" {
-    let e=TouchEvent {phase:"pointerdown",pointer:1,primary:true,card:true,control:false,
-        dialog:false,busy:false,x:10,y:15,active:1,start_x:100,start_y:10}
-    assert touch_event(std.json.encode(e))=="start"
+    let e=TouchEvent {phase:.pointerdown,pointer:1,primary:true,card:true,control:false,
+        dialog:false,busy:false,x:10,y:15}
+    let press=CardPress {pointer:1,index:0,x:100,y:10}
+    assert touch_event(e,press)==.Start
     e.primary=false
-    assert touch_event(std.json.encode(e))=="cancel"
+    assert touch_event(e,press)==.Cancel
     e.primary=true
-    e.phase="pointerup"
-    assert touch_event(std.json.encode(e))=="next"
+    e.phase=.pointerup
+    assert touch_event(e,press)==.Step(.next)
     e.control=true
-    assert touch_event(std.json.encode(e))=="cancel"
+    assert touch_event(e,press)==.Cancel
 }
 
 priv fn search_literal(value:str) -> str {
@@ -661,11 +484,22 @@ priv fn search_literal(value:str) -> str {
     "\"$literal\""
 }
 
+// The editor sends the tagged plan directly to the island. The standalone
+// suggestions route also serves remote responses and returns bare rows.
+@derive(std.Json)
+priv enum SuggestionPlan { Dismiss, Rows {rows:Vec<CompletionText>}, Remote {lookup:Lookup} }
+
 priv fn suggestions(args: Vec<str>) -> str {
     if args.len()!=3 && args.len()!=4 {return "[]"}
-    let query = args[1]
-    let suffix=args[2]
-    if query.len()+suffix.len()>1024 {return "[]"}
+    match completion_plan(args[1],args[2],args.get_cloned(3)) {
+        .Dismiss => "[]",
+        .Rows {rows} => std.json.encode(rows),
+        .Remote {lookup} => std.json.encode(lookup),
+    }
+}
+
+priv fn completion_plan(query:str,suffix:str,reply:Option<str>) -> SuggestionPlan {
+    if query.len()+suffix.len()>1024 {return .Dismiss}
     let start: u64 = 0
     let quoted = false
     let escaped=false
@@ -678,7 +512,7 @@ priv fn suggestions(args: Vec<str>) -> str {
     let prefix = query[0..start].clone()
     let token = search_text(query[start..query.len()].clone(),false)
     let result: Vec<CompletionText> = []
-    if token == "" && suffix!="" { return "[]" }
+    if token == "" && suffix!="" { return .Dismiss }
     // JS splits at the DOM's UTF-16 caret. Complete the entire token,
     // including the remainder of an escaped or quoted value to its right.
     let end:u64=0
@@ -704,15 +538,19 @@ priv fn suggestions(args: Vec<str>) -> str {
     }
     if token.starts_with("author:") || token.starts_with("tag:") {
         let field = if token.starts_with("author:") { "author:" } else { "tag:" }
-        if args.len()==3 {
+        let .Some(raw)=reply else {
             let endpoint=if field=="author:" {"authors"} else {"tags"}
             let at=if token.len()>field.len() && token.byte(field.len())==34 {field.len()+1} else {field.len()}
             let q=token[at..token.len()].clone().replace("\\\"","\"").replace("\\\\","\\")
             if endpoint=="authors" && q.starts_with("@") {q=q[1..q.len()].clone()}
-            if q.trim()=="" {return "[]"}
-            return std.json.encode(Lookup {label:if field=="author:" {"Creators matching “$q”"} else {"Tags matching “$q”"},endpoint,q:q.trim(),timeout:15000,delay:120})
+            if q.trim()=="" {return .Dismiss}
+            let params: Map<str, str> = Map.new()
+            params.insert("q",q.trim())
+            let request=blood_web.GetJson {endpoint,query:params,timeout:15000}
+            let label=if field=="author:" {"Creators matching “$q”"} else {"Tags matching “$q”"}
+            return .Remote {lookup:Lookup {label,request,delay:120}}
         }
-        let rows: Vec<Suggestion> = std.json.decode(args[3]) ?? []
+        let rows: Vec<Suggestion> = std.json.decode(raw) ?? []
         for row in rows {
             let value=if row.value.contains(" ") || row.value.contains("\"") || row.value.contains("\\") {
                 search_literal(row.value)
@@ -720,7 +558,15 @@ priv fn suggestions(args: Vec<str>) -> str {
             result.push(CompletionText {before:"$prefix$field$value",after:after.clone(),more:false,label:row.value.clone(),hint:""})
         }
     }
-    std.json.encode(result)
+    if result.is_empty() {.Dismiss} else {.Rows {rows:move result}}
+}
+
+test "remote suggestions plan the normalized query and deadline" {
+    let author:Lookup = std.json.decode(suggestions(["suggest","author:@Ex",""]))?
+    assert author.request.endpoint=="authors" && author.request.query.get("q")? == "ex"
+    assert author.request.timeout==15000 && author.delay==120 && author.pending==300
+    let tag:Lookup = std.json.decode(suggestions(["suggest","tag:Sa",""]))?
+    assert tag.request.endpoint=="tags" && tag.request.query.get("q")? == "sa"
 }
 
 test "field palette preserves earlier clauses and only offers formats after type" {
@@ -752,21 +598,18 @@ priv fn suggest_sql(action: str) -> str {
 
 // Drag only after directional intent, with resistance beyond the commit point.
 // A released swipe always goes through touch_event, even after visual feedback.
-priv fn drag_hint(args:Vec<str>) -> str {
-    if args.len()!=3 {return "0"}
-    let x=std.num.parse_i64(args[1]) ?? 0
-    let y=std.num.parse_i64(args[2]) ?? 0
-    if x< -100000 || x>100000 || y< -100000 || y>100000 {return "0"}
+priv fn drag_hint(x:i64,y:i64) -> i64 {
+    if x< -100000 || x>100000 || y< -100000 || y>100000 {return 0}
     let dx=if x<0 {-x} else {x}
     let dy=if y<0 {-y} else {y}
-    if dx<6 || dx*5<=dy*8 {return "0"}
+    if dx<6 || dx*5<=dy*8 {return 0}
     let offset=if dx<=55 {dx/3} else {18+(dx-55)*20/(100+dx-55)}
-    if x<0 {"-${offset}"} else {"$offset"}
+    if x<0 {-offset} else {offset}
 }
 
 test "drag feedback is bounded, symmetric and yields to diagonal scroll" {
-    assert drag_hint(["drag-hint","-60","50"])=="0"
-    assert drag_hint(["drag-hint","5","0"])=="0"
-    assert drag_hint(["drag-hint","-54","0"])=="-18"
-    assert drag_hint(["drag-hint","155","0"])=="28"
+    assert drag_hint(-60,50)==0
+    assert drag_hint(5,0)==0
+    assert drag_hint(-54,0)==-18
+    assert drag_hint(155,0)==28
 }

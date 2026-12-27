@@ -1,3 +1,6 @@
+import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
+import { bindCommands, delay, postForm, readScope } from "../platform/effects.mjs";
+import { attachAccount, beginAccountWrite, prepareSettings, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
 import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
@@ -14,7 +17,8 @@ import {
   rememberSize,
 } from "./motion.mjs";
 import {
-  afterDeletion,
+  addresses,
+  discover,
   cancelStep,
   discovering,
   attachNavigation,
@@ -25,28 +29,15 @@ import {
   restorePosition,
   searchOrigin,
 } from "./navigation.mjs";
+import { loading, takeOpening } from "./opening.mjs";
+import { initializeRuntime } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
 const app = document.querySelector("#app");
 const status = document.querySelector("#status");
 
-function loading(placeholder) {
-  if (placeholder) {
-    status.replaceChildren();
-    app.innerHTML = placeholder;
-
-    return;
-  }
-
-  app.replaceChildren();
-  status.textContent = "Loading The Board…";
-
-  if (location.pathname !== "/") return;
-  app.append(document.querySelector("#feed-loading").content.cloneNode(true));
-  status.textContent = "Loading latest memes…";
-}
-
 function retryPage(retryLoad = () => location.reload()) {
+  app.removeAttribute("aria-busy");
   app.replaceChildren();
   const retry = document.createElement("button");
   retry.textContent = "Retry loading page";
@@ -65,56 +56,43 @@ function retryPage(retryLoad = () => location.reload()) {
   retry.focus({ preventScroll: true });
 }
 
-loading();
+if (!app.hasChildNodes()) loading();
 
 const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
   .then(bridge)
   .catch((error) => {
+    void takeOpening();
     retryPage();
     throw error;
   });
 
-function describe(url) {
-  return JSON.parse(
-    board(
-      "page",
-      url.pathname,
-      ...["tab", "q", "type", "exclude"].map((key) => url.searchParams.get(key) || ""),
-      ...["mode", "random"].flatMap((key) =>
-        url.searchParams.getAll(key).flatMap((value) => [key, value]),
-      ),
-    ),
-  );
-}
+initializeRuntime(board);
+
+attachAccount();
+
+let url, page, route, id, q, discovery;
 
 function currentPage() {
-  const current = new URL(location.href);
-  const page = describe(current);
+  url = new URL(location.href);
+  page = board.plan("page", url.pathname, JSON.stringify([...url.searchParams]));
+  ({ route, id, q, stream: discovery } = page);
 
-  if (page.clear.some((key) => current.searchParams.has(key))) {
-    for (const key of page.clear) current.searchParams.delete(key);
-    history.replaceState(history.state, "", current);
+  if (page.clear.length) {
+    for (const key of page.clear) url.searchParams.delete(key);
+    history.replaceState(history.state, "", url);
   }
-
-  return { url: current, page };
 }
 
-let { url, page } = currentPage();
+currentPage();
 
 if (page.loading) loading(page.loading);
-
-let route = page.route;
-let { id, q, stream: discovery } = page;
 
 // Only Blood constructs application snapshots. Browser resources stay here
 // so that events never serialize DOM nodes, files, or response bodies.
 let state;
 
-function dispatch(event, value = "", extra = "", visit = state?.visit ?? 0) {
-  const next = JSON.parse(
-    board("app", event, JSON.stringify(state) ?? "", String(visit), String(value), String(extra)),
-  );
-
+function dispatch(event) {
+  const next = board.plan("app", JSON.stringify(event), JSON.stringify(state) ?? "");
   state = next.state;
 
   return next.effect;
@@ -124,69 +102,104 @@ dispatch("init");
 
 templateActions(app);
 
-function reconcile(viewer, admin, source = "secondary") {
-  const effect = board("session", state.account, String(state.role), viewer, String(admin), source);
+function reconcile(viewer, admin, check) {
+  const effect = dispatch(
+    check ? { Viewer: { ...check, viewer, admin } } : { Secondary: { viewer, admin } },
+  );
 
-  if (effect === "reset") clearEditors();
-
-  if (effect === "keep" || effect === "ignore" || source === "mount") return effect;
-  document.querySelector("#crop")?.close();
-  void navigate().catch(showError);
+  entry({ Session: { effect } });
 
   return effect;
 }
 
 let creator;
-let creatorModule;
+const editorModules = new Map();
 let uploadEngine;
 
-let cursor = url.searchParams.get("cursor") || "";
 const queues = new Map();
 let activeQueue;
 let composition;
 let browsing;
 let closeSuggestions;
-let reading;
+const reading = readScope();
 let clipboard = new AbortController();
 let tails = [];
 
-let position =
-  discovery && performance.getEntriesByType("navigation")[0]?.type === "back_forward"
-    ? savedPosition(board)
-    : null;
-
+let position;
 let restore = new AbortController();
 let snapshot;
 let journey = new AbortController();
 const routeBusy = () => state.busy;
 
-{
-  history.scrollRestoration = "manual";
-  window.addEventListener("pagehide", () => {
-    dismissUndo();
+function releaseView() {
+  browsing?.release();
+  closeSuggestions?.();
+  browsing = null;
+  restore.abort();
+}
+
+const entryEffects = {
+  dismissUndo,
+  clearEditors,
+  closeCrop: () => document.querySelector("#crop")?.close(),
+  remount: () => navigate().catch(showError),
+  suspend() {
     closeConfirmations();
     creator?.suspend();
     journey.abort();
-    restore.abort();
-    browsing?.release();
-    browsing = null;
-    cancelStep();
+  },
+  abortReads() {
     clipboard.abort();
-    closeSuggestions?.();
-    reading?.abort();
-
-    if (discovery && state.loaded && !position) rememberPosition(board, app, state.pages);
-  });
-  window.addEventListener("pageshow", (event) => {
-    if (!event.persisted) return;
-    journey = new AbortController();
-
-    if (!discovery) return location.reload();
+    reading.abort();
+  },
+  releaseView,
+  cancelStep,
+  navigate(scope) {
+    dispatch("navigate");
+    scope.visit = state.visit;
+  },
+  currentPage,
+  detach() {
+    delete app.dataset.restoring;
+    snapshot = activeQueue = null;
+  },
+  lookup() {
     position = savedPosition(board);
 
     if (position) beginRestore();
-    load().catch(showError);
-  });
+  },
+  restore: beginRestore,
+  resetScroll: () => scrollTo(0, 0),
+  loading: () => loading(page.loading),
+  pending(scope, { transition }) {
+    status.replaceChildren();
+    scope.finish = pendingVisit(app, page.loading, journey.signal, transition);
+  },
+  returnLink: () => history.replaceState({ ...history.state, returnToLink: true }, ""),
+  save: () => rememberPosition(board, app, state.pages),
+  bookmark(link) {
+    const card = link.closest("article[data-post]");
+    rememberPosition(board, app, state.pages, card);
+    history.replaceState({ ...history.state, opener: cardPlace(card) }, "");
+  },
+  renew: () => (journey = new AbortController()),
+  reload: () => location.reload(),
+  reread: () => load().catch(showError),
+  focus: () => focusDestination(app),
+  animate: (transition) => arrive(app, transition),
+};
+
+function historyPlan(kind, snapshot) {
+  return board.plan(kind, JSON.stringify(snapshot));
+}
+
+function entry(event, resource, restoring = Boolean(position)) {
+  const facts = { event, stream: discovery, loaded: state.loaded, restoring };
+  const plan = historyPlan("history-entry", facts);
+
+  for (const effect of plan.effects) entryEffects[effect](resource, plan);
+
+  return plan;
 }
 
 function clearEditors() {
@@ -202,184 +215,117 @@ function clearEditors() {
 }
 
 async function navigate(initial = [], direction = 0, published) {
-  closeConfirmations();
-  creator?.suspend();
-  journey.abort();
-  journey = new AbortController();
-  clipboard.abort();
-  dispatch("navigate");
-  const { visit } = state;
-  let finish;
+  const scope = {};
 
   try {
-    browsing?.release();
-    closeSuggestions?.();
-    browsing = null;
-    restore.abort();
-    delete app.dataset.restoring;
-    snapshot = null;
-    activeQueue = null;
-    ({ url, page } = currentPage());
-
-    const previousHeight = app.querySelector("article:has(>h1)")?.offsetHeight;
-    const shared = sharedMedia(app, page);
-
-    if (app.querySelector("main") && direction) {
-      status.replaceChildren();
-      finish = pendingVisit(app, page.loading, journey.signal, shared, page.random ? 0 : direction);
-    } else if (!status.querySelector("button[aria-busy=true]")) loading(page.loading);
-    route = page.route;
-    ({ id, q, stream: discovery } = page);
-    cursor = url.searchParams.get("cursor") || "";
+    entry("Depart", scope);
     position = discovery ? savedPosition(board) : null;
-
     const returning = Boolean(position);
 
-    if (returning) beginRestore();
-    else if (!finish) scrollTo(0, 0);
-    await load(initial, false, published);
+    const destination = {
+      departure: sharedMedia(app, page),
+      main: Boolean(app.querySelector("main")),
+      retrying: Boolean(status.querySelector("button[aria-busy=true]")),
+      direction,
+      random: page.random,
+    };
 
-    if (visit === state.visit && state.loaded) {
-      focusDestination(app);
-
-      if (!returning) arrive(app, page.random ? 0 : direction, shared, previousHeight);
-    }
+    const { transition } = entry({ Open: { destination } }, scope);
+    await load({ initial, published });
+    entry({ Loaded: { visit: scope.visit, current: state.visit } }, transition, returning);
   } finally {
-    finish?.();
-    dispatch("mounted", "", "", visit);
+    scope.finish?.();
+
+    if (scope.visit != null) dispatch({ Mounted: { visit: scope.visit } });
   }
 }
 
-// Keep File and ImageBitmap references inside this document only. Each
-// destination gets a fresh authorized read before reattaching an editor.
-globalThis.navigation?.addEventListener("navigate", (event) => {
+function intercept(event) {
   if (event.defaultPrevented || event.downloadRequest != null) return;
   const target = new URL(event.destination.url);
-  const local = target.origin === location.origin;
 
-  const mode = board(
-    "navigation",
-    JSON.stringify({
-      same_document: event.destination.sameDocument,
-      kind: event.navigationType,
-      interceptable: event.canIntercept,
-      hash: event.hashChange,
-      download: event.downloadRequest != null,
-      local,
-      known: local && describe(target).route !== "missing",
-      busy: Boolean(state.writes || activeQueue?.busy()),
-      cancelable: event.cancelable,
-    }),
-  );
+  const mode = historyPlan("navigation", {
+    kind: event.navigationType,
+    path: target.origin === location.origin ? target.pathname : null,
+    same_document: event.destination.sameDocument,
+    interceptable: event.canIntercept,
+    hash: event.hashChange,
+    writes: state.writes,
+    transferring: Boolean(activeQueue?.busy()),
+    cancelable: event.cancelable,
+    destination: event.destination.index,
+    current: navigation.currentEntry?.index ?? -1,
+  });
 
-  if (mode === "cancel") event.preventDefault();
+  if (mode === "Cancel") return event.preventDefault();
 
-  if (mode === "intercept") {
-    const back =
-      event.destination.index >= 0 && event.destination.index < navigation.currentEntry.index;
-
+  if (mode.Intercept)
     event.intercept({
       scroll: "manual",
       focusReset: "manual",
-      handler: () => navigate([], back ? -1 : 1).catch(showError),
+      handler: () => navigate([], mode.Intercept.direction).catch(showError),
     });
-  }
-});
+}
 
-app.addEventListener(
-  "click",
-  (event) => {
-    const link = event.target.closest("a[href]");
+{
+  history.scrollRestoration = "manual";
+  const navigation = globalThis.navigation;
+  const kind = performance.getEntriesByType("navigation")[0]?.type ?? "";
+  const { bindings } = entry({ Initial: { kind, navigation: Boolean(navigation) } });
 
-    if (link?.hasAttribute("data-opener"))
-      history.replaceState({ ...history.state, returnToLink: true }, "");
+  subscribe({ window, app, navigation }, bindings, {
+    intercept,
+    hide: () => entry("Hide"),
+    show: ({ persisted }) => entry({ Show: { persisted } }),
+    link({ target }) {
+      const link = target.closest("a[href]");
 
-    if (discovery && link && !position && state.loaded) {
-      const card = link.closest("article[data-post]");
-      rememberPosition(board, app, state.pages, card);
-      const opener = cardPlace(card);
-      history.replaceState({ ...history.state, opener }, "");
-    }
-  },
-  { capture: true },
-);
+      if (link) entry({ Link: { opener: link.hasAttribute("data-opener") } }, link);
+    },
+  });
+}
 
 function beginRestore() {
   restore.abort();
-  restore = new AbortController();
-  const control = restore;
+  const control = (restore = new AbortController());
+  const { interrupt, message, delay: wait, deadline } = page.restoration;
+  const abort = () => control.abort();
+  const { signal } = control;
 
-  const delayed = setTimeout(() => {
-    if (position && !control.signal.aborted && !status.querySelector("button"))
-      status.textContent = "Restoring your place…";
-  }, 180);
-
-  control.signal.addEventListener("abort", () => clearTimeout(delayed), { once: true });
-
-  for (const type of ["wheel", "touchstart", "keydown", "pointerdown"])
-    window.addEventListener(type, () => control.abort(), { signal: control.signal, passive: true });
-  setTimeout(() => control.abort(), page.restore_ms);
+  for (const type of interrupt) window.addEventListener(type, abort, { signal, passive: true });
+  void delay(deadline, signal).then(abort);
+  void delay(wait, signal).then(() => {
+    if (position && !signal.aborted && !status.querySelector("button"))
+      status.textContent = message;
+  });
 }
-
-if (position) beginRestore();
 
 function readSignal(signal) {
   return AbortSignal.any([signal, AbortSignal.timeout(page.read_ms)]);
 }
 
-async function fetchPage(after, signal) {
-  const params = new URLSearchParams({ q, id, cursor: after });
-  const response = await fetch(`/api/${route}?${params}`, { signal: readSignal(signal) });
-
-  if (!response.ok) throw Error("Couldn’t load more posts.");
-  const { viewer, admin, rows } = await response.json();
-  signal.throwIfAborted();
-
-  if (reconcile(viewer, admin) !== "keep") throw Error("Viewer changed.");
-
-  return rows;
-}
-
 function appendRows(rows, mounted) {
   const container = document.createElement("template");
-  container.innerHTML = board(
-    "view",
-    route,
-    state.account,
-    String(state.role),
-    JSON.stringify(rows),
-    q,
-    "[]",
+  container.innerHTML = board.page(
+    JSON.stringify({
+      page: { route, viewer: state.account, admin: state.role, q, append: true },
+      rows,
+    }),
   );
   const more = app.querySelector('[value="next"]').form;
-  const cards = container.content.querySelectorAll("main article");
-
-  const entries = container.content.querySelectorAll(
-    "main > :is(article,.comparison,[data-page-action])",
-  );
-
-  const next = container.content.querySelector('[value="next"]')?.form;
+  const entries = container.content.querySelector("main");
+  const cards = entries.querySelectorAll("article");
 
   if (mounted) attachNavigation(container.content, board);
   sizeCards(container.content);
-  more.replaceWith(...entries, ...(next ? [next] : []));
+  more.replaceWith(...entries.children);
   mounted?.append(cards);
   dispatch("append");
   tails.push(rows);
 }
 
-async function appendPage(after, signal, mounted) {
-  const version = state.generation;
-  const rows = await fetchPage(after, signal);
-
-  if (version !== state.generation) return false;
-  appendRows(rows, mounted);
-
-  return true;
-}
-
 function activity() {
-  return JSON.stringify({
+  return {
     visible: !document.hidden,
     refresh: page.refresh || Boolean(app.querySelector("[data-poll-ms]")),
     retained: Boolean(creator || queues.size),
@@ -392,21 +338,114 @@ function activity() {
     ),
     playing: [...app.querySelectorAll("video")].some((video) => !video.paused),
     typing: app.querySelector("nav input")?.value !== q,
-  });
+  };
 }
 
-async function load(initial = [], background = false, published) {
-  reading?.abort();
-  reading = new AbortController();
-  const { signal } = reading;
-  dispatch("read");
-  const { visit, generation } = state;
+async function load({ initial = [], background = false, published, append, opening } = {}) {
+  const signal = append?.signal ?? reading.start();
+
+  const address = JSON.stringify({ route, id, q, cursor: append?.after ?? page.cursor });
+
+  const start = board.plan(
+    "start-page",
+    JSON.stringify(state),
+    address,
+    background,
+    Boolean(composition),
+    Boolean(append),
+  );
+
+  state = start.state;
+  const { visit, generation } = start.ticket;
+  const ticket = JSON.stringify(start.ticket);
+  const assets = start.asset && editorAssets(start.asset, signal);
+  // An early challenge, cancellation or error can skip the asset await.
+  assets?.catch(() => {});
+  const refreshed = [];
+  let payload;
+  let activate;
+
+  const execute = bindCommands({
+    Append() {
+      appendRows(payload.rows, append.mounted);
+
+      return true;
+    },
+    Mount: () =>
+      mountPage({
+        initial,
+        background,
+        signal,
+        version: generation,
+        published,
+        payload,
+        refreshed,
+        activate,
+        assets,
+      }),
+    Recover: ({ page }) => recoveryPage(page),
+    Remount() {
+      document.querySelector("#crop")?.close();
+      void navigate().catch(showError);
+    },
+    Fail({ message }) {
+      throw Error(message);
+    },
+    Fetch: ({ request }) => read(request),
+  });
+
+  async function read({ path, decode, window, cursor }) {
+    const early = opening && (await opening(path, signal));
+    opening = undefined;
+    const response = early ?? (await fetch(path, { signal: readSignal(signal) }));
+    const { status } = response;
+    const body = early ? response.body : decode.includes(status) ? await response.json() : null;
+    activate = early?.activate;
+
+    signal.throwIfAborted();
+    const { viewer, admin, rows, error } = body ?? {};
+    const depth = payload ? refreshed.length + 2 : 1;
+
+    const sample = {
+      status,
+      viewer,
+      admin,
+      error,
+      depth,
+      cursor,
+      target: location.pathname + location.search,
+      ids: rows?.slice(0, window).map((row) => row.id ?? ""),
+    };
+
+    const next = board.plan(
+      "page-result",
+      JSON.stringify(state),
+      ticket,
+      JSON.stringify(sample),
+      background ? JSON.stringify(activity()) : "",
+      address,
+    );
+
+    state = next.state;
+
+    if (next.reset) {
+      clearEditors();
+      initial = [];
+    }
+
+    if (payload) refreshed.push(rows);
+    else payload = body;
+
+    if (next.action) return execute(next.action);
+  }
 
   try {
-    await renderPage(initial, background, signal, generation, published);
+    return await read(start.request);
   } catch (error) {
+    if (append) throw error;
+
     if (signal.aborted) return;
-    const effect = dispatch("read-error", generation, background, visit);
+    const effect = dispatch({ ReadError: { generation, background, visit } });
 
     if (effect === "retry") return retryPage(() => void navigate(initial).catch(showError));
 
@@ -419,308 +458,223 @@ async function load(initial = [], background = false, published) {
 async function editorAssets(adapter, signal) {
   const [host, module] = await Promise.all([
     adapter === "uploads" ? import("./uploads.mjs") : import("./creator.mjs"),
-    creatorModule ??
-      WebAssembly.compileStreaming(fetch("/creator.wasm", { signal: readSignal(signal) })),
+    editorModules.get(adapter) ??
+      WebAssembly.compileStreaming(fetch(`/${adapter}.wasm`, { signal: readSignal(signal) })),
   ]);
 
   return { host, module };
 }
 
-async function renderPage(initial, background, signal, version, published) {
-  const search = new URLSearchParams({
-    id,
-    q,
-    cursor,
-  });
+function recoveryPage(recovery) {
+  releaseView();
+  clipboard.abort();
+  delete app.dataset.restoring;
+  snapshot = null;
 
-  const assets =
-    page.adapter && !(page.adapter === "creator" && composition)
-      ? editorAssets(page.adapter, signal)
-      : null;
+  if (!recovery.browse) document.querySelector("#crop")?.close();
+  app.innerHTML = recovery.html;
 
-  // An early return (redirect, error or cancellation) may skip the await below.
-  assets?.catch(() => {});
-  const response = await fetch(`/api/${route}?${search}`, { signal: readSignal(signal) });
-
-  if (version !== state.generation || signal.aborted) return;
-
-  const effect = background
-    ? dispatch("background-response", response.status, activity())
-    : dispatch("response", response.status, route);
-
-  if (effect === "ignore") return;
-
-  if (effect === "invalid-search") {
-    const { viewer, admin, error } = await response.json();
-
-    if (signal.aborted) return;
-
-    reconcile(viewer, admin, "mount");
-    dispatch("viewer", viewer, admin);
-    browsing?.release();
-    closeSuggestions?.();
-    app.innerHTML = board("view", "invalid", viewer, String(admin), "[]", q, error);
-    browsing = browse(app, board, route, routeBusy);
-    closeSuggestions = attachSuggestions(app, board);
-    status.replaceChildren();
-    app.querySelector("input[type=search]").focus();
-
-    return;
-  }
-
-  if (effect === "missing") {
-    browsing?.release();
-    closeSuggestions?.();
-    clipboard.abort();
-    restore.abort();
-    delete app.dataset.restoring;
-    document.querySelector("#crop")?.close();
-    app.replaceChildren();
-    snapshot = null;
-    app.append(document.querySelector("#unavailable").content.cloneNode(true));
-    status.replaceChildren();
-    app.querySelector("h1").focus({ preventScroll: true });
-    document.title = "The Board";
-
-    return;
-  }
-
-  if (effect === "signin") {
-    browsing?.release();
-    closeSuggestions?.();
-    clipboard.abort();
-    restore.abort();
-    delete app.dataset.restoring;
-    snapshot = null;
-    clearEditors();
-    app.innerHTML = board("view", "signin", "", "0", "[]", route);
-    const destination = board("login-destination", location.pathname + location.search);
-
+  if (recovery.login) {
     for (const login of app.querySelectorAll('a[href="/login"]'))
-      login.href = `/login?${new URLSearchParams({ return: destination })}`;
-    browsing = browse(app, board, route, routeBusy);
-    closeSuggestions = attachSuggestions(app, board);
-    document.title = app.querySelector("h1").textContent;
-    status.replaceChildren();
-
-    return;
+      login.search = new URLSearchParams({ return: recovery.login });
   }
 
-  if (effect !== "render") throw Error("Page unavailable.");
-  const payload = await response.json();
+  if (recovery.browse) {
+    browsing = browse(app, board, route, routeBusy);
+    closeSuggestions = attachSuggestions(app, board);
+  }
+
+  status.replaceChildren();
+
+  if (recovery.focus)
+    app.querySelector(recovery.focus).focus({ preventScroll: recovery.prevent_scroll });
+  document.title = recovery.title || app.querySelector("h1").textContent;
+}
+
+async function mountPage({
+  initial,
+  background,
+  signal,
+  version,
+  published,
+  payload,
+  refreshed,
+  activate,
+  assets,
+}) {
   const { viewer, admin, rows, people = [] } = payload;
   const value = JSON.stringify(payload);
 
-  if (signal.aborted || version !== state.generation) return;
+  if (background && snapshot === value && JSON.stringify(tails) === JSON.stringify(refreshed))
+    return;
+  const stale = () => signal.aborted || version !== state.generation;
+  const { selection, random, reports } = page;
+  const queue = queues.get(selection?.key);
 
-  const session = reconcile(viewer, admin, background ? "secondary" : "mount");
+  const mount = historyPlan("page-mount", {
+    route,
+    id,
+    viewer,
+    background,
+    first: rows[0]?.id ?? null,
+    published: published ?? null,
+    composing: Boolean(composition),
+    queued: Boolean(queue),
+    stream: discovery,
+    random,
+    reports,
+  });
 
-  if (background && session !== "keep") return;
+  let refocus, host;
 
-  if (session === "reset") initial = [];
-
-  const refreshed = [];
-  let refocus;
-
-  if (background) {
-    if (dispatch("activity", activity()) !== "content") return;
-    // Read every currently mounted page before replacing any DOM. A changed
-    // first page can shift all following cursor boundaries.
-    const depth = state.pages;
-    let batch = rows;
-
-    while (depth > 1) {
-      const step = board(
-        "refresh-cursor",
-        String(depth),
-        String(refreshed.length + 1),
-        ...batch.map((row) => row.id),
-      );
-
-      if (step === "done") break;
-      batch = await fetchPage(step.slice(6), signal);
-      refreshed.push(batch);
-    }
-
-    if (dispatch("refresh-ready", `${version}:${depth}`, activity()) !== "replace") return;
-
-    if (snapshot === value && JSON.stringify(tails) === JSON.stringify(refreshed)) return;
+  if (mount.remember) {
     refocus = browsing?.rememberFocus();
-    position = rememberPosition(
-      board,
-      app,
-      state.pages,
-      document.activeElement.closest("article[data-post]"),
-    );
+    const card = document.activeElement.closest(mount.remember);
+    position = rememberPosition(board, app, state.pages, card);
     beginRestore();
   }
 
-  // Resolve both assets before marking this visit loaded. A failed
-  // download then uses the same retry path as a failed page read.
-  let host;
+  if (mount.asset) {
+    const editor = await (assets ?? editorAssets(mount.asset, signal));
 
-  if (assets) {
-    const { host: adapter, module } = await assets;
-
-    if (signal.aborted || version !== state.generation) return;
-    creatorModule = module;
-    await adapter.prepareFont?.(readSignal(signal));
-
-    if (signal.aborted || version !== state.generation) return;
-    host = adapter;
+    if (stale()) return;
+    host = editor.host;
+    editorModules.set(mount.asset, editor.module);
+    await host.prepareFont?.(readSignal(signal));
   }
 
+  const settings = mount.settings
+    ? await prepareSettings(rows[0]?.name ?? "", readSignal(signal))
+    : null;
+
+  const paint = historyPlan("mount-ready", {
+    state,
+    version,
+    viewer,
+    admin,
+    aborted: signal.aborted,
+    retrying: Boolean(status.querySelector("button[aria-busy=true]")),
+    receipt: Boolean(document.activeElement?.closest(".upload-stage")),
+    busy: !activate && app.hasAttribute("aria-busy"),
+    restoring: Boolean(position),
+  });
+
+  if (!paint) return settings?.close();
   snapshot = value;
   clipboard.abort();
   clipboard = new AbortController();
   tails = [];
-  dispatch("render", viewer, admin);
+  state = paint.state;
 
-  if (route === "random" && rows.length) {
-    location.replace(board("random-destination", rows[0].id));
-
-    return;
-  }
-
+  if (mount.redirect) return location.replace(mount.redirect);
   browsing?.release();
   closeSuggestions?.();
-  const retrying = status.querySelector("button[aria-busy=true]");
-  const followingReceipt = document.activeElement?.closest(".upload-stage");
 
-  const markup = board(
-    "view",
-    route,
-    viewer,
-    String(admin),
-    JSON.stringify(rows),
-    q,
-    route === "meme" ? searchOrigin(board) : JSON.stringify(people),
-  );
+  const markup = activate
+    ? null
+    : board.page(
+        JSON.stringify({
+          page: { route, viewer, admin, q, origin: mount.transcript ? searchOrigin(board) : "" },
+          people,
+          rows,
+        }),
+      );
 
-  if (retrying) {
+  if (paint.decode) {
     const template = document.createElement("template");
     template.innerHTML = markup;
-    const first = template.content.querySelector("article[data-kind=image] img");
+    const first = template.content.querySelector(paint.decode.target);
 
     if (first) {
       const image = new Image();
       image.src = first.src;
-      await Promise.race([
-        image.decode().catch(() => {}),
-        new Promise((resolve) => setTimeout(resolve, 85)),
-      ]);
+      await confirmed(image.decode(), paint.decode.deadline).catch(() => {});
 
-      if (signal.aborted || version !== state.generation) return;
+      if (stale()) return;
       rememberSize(image);
     }
   }
 
-  app.innerHTML = markup;
+  if (activate) activate();
+  else app.innerHTML = markup;
 
-  if (followingReceipt)
-    app.querySelector(".upload-stage :is(a,button)")?.focus({ preventScroll: true });
+  if (settings) showSettings(settings);
 
-  // Only the initiating creator visit can supply this hint. The authorized
-  // response still supplies the media; no preview pixels cross the handoff.
-  const aspect =
-    published && published.owner === viewer && published.id === id && route === "meme"
-      ? published.aspect
-      : undefined;
+  if (paint.focus) focusTarget(app.querySelector(paint.focus));
+  sizeCards(app, mount.aspect ?? undefined);
 
-  sizeCards(app, aspect);
-
-  if (app.hasAttribute("aria-busy") && !position) scrollTo(0, 0);
+  if (paint.reset) scrollTo(0, 0);
   const restoring = restore;
-  let restoreError;
-  let placeReader;
+  const place = position;
+  let placement, failure;
 
   for (const rows of refreshed) appendRows(rows);
 
-  if (position) {
+  if (place) {
     app.dataset.restoring = "";
+    const { anchor, pages: saved } = place;
+    const replay = AbortSignal.any([signal, restoring.signal]);
 
     try {
-      while (!restoring.signal.aborted) {
+      for (;;) {
         const more = app.querySelector('[value="next"]');
 
-        if (!more) break;
+        const step = historyPlan("mount-replay", {
+          saved,
+          loaded: state.pages,
+          anchor,
+          found: Boolean(cardAt(app, anchor)),
+          cursor: more?.dataset.id ?? null,
+          failed: Boolean(failure),
+          obsolete: stale(),
+          interrupted: restoring.signal.aborted,
+        });
 
-        const found = Boolean(cardAt(app, position.anchor));
+        if (!step) return;
 
-        if (
-          board(
-            "restore-step",
-            String(position.pages),
-            String(state.pages),
-            position.anchor,
-            String(found),
-          ) !== "append"
-        )
-          break;
+        placement = step.Place;
+
+        if (!step.Append) break;
 
         try {
-          if (!(await appendPage(more.dataset.id, AbortSignal.any([signal, restoring.signal]))))
-            return;
+          if (!(await load({ append: { after: step.Append.cursor, signal: replay } }))) return;
         } catch (error) {
-          if (signal.aborted) return;
-
-          if (!restoring.signal.aborted) {
-            more.textContent = "Retry loading posts";
-            restoreError = error;
-          }
-
-          break;
+          failure = { error, button: more };
         }
       }
-
-      placeReader = position;
-
-      if (signal.aborted) return;
     } finally {
       if (restoring === restore) {
         delete app.dataset.restoring;
         position = null;
 
-        if (!placeReader) restoring.abort();
+        if (!placement) restoring.abort();
       }
     }
   }
 
-  if (restoreError) showError(restoreError);
-  else status.replaceChildren();
-  const intents = url.searchParams.getAll("report");
-  let intent = "ignore";
+  if (placement?.retry) {
+    failure.button.textContent = placement.retry;
+    showError(failure.error);
+  } else status.replaceChildren();
 
-  if (intents.length) {
-    intent = board(
-      "report-intent",
-      route,
-      id,
-      viewer,
-      JSON.stringify(intents),
-      String(discovery && Boolean(app.querySelector('[value="next"]'))),
-    );
-    url.searchParams.delete("report");
+  if (mount.consume) {
+    page.reports = [];
+    url.searchParams.delete(mount.consume);
     history.replaceState(history.state, "", url);
   }
 
   attachNavigation(app, board);
   browsing = browse(app, board, route, routeBusy);
 
-  if (placeReader) {
-    restorePosition(app, placeReader, restoring.signal);
+  if (placement) {
+    restorePosition(app, place, restoring.signal);
 
     if (!restoring.signal.aborted) refocus?.();
-    setTimeout(() => restoring.abort(), page.correction_ms);
+    setTimeout(() => restoring.abort(), placement.correction);
   }
 
-  if (intent !== "ignore") {
-    const { target, fallback } = JSON.parse(intent);
-
-    const card = [...app.querySelectorAll("article[data-post]")].find(
-      (node) => node.dataset.post === target,
-    );
-
+  if (mount.report) {
+    const card = app.querySelector(mount.report.card);
     const report = card?.querySelector("[data-report]");
 
     if (report) {
@@ -730,119 +684,81 @@ async function renderPage(initial, background, signal, version, published) {
       if (commands?.popover) commands.showPopover();
       report.open = true;
       report.querySelector("select").focus();
-    } else if (!card && fallback) {
-      const link = document.createElement("a");
-      link.href = fallback;
-      link.textContent = "Open post to report";
-      status.replaceChildren(link);
-    }
+    } else if (!card && mount.report.fallback && app.querySelector('[value="next"]'))
+      status.innerHTML = mount.report.fallback;
   }
 
   closeSuggestions = attachSuggestions(app, board);
 
-  if (route === "meme" && rows.length) {
-    if (page.random) app.querySelector("#return").after(" · Random");
-    warmNext(board, id, page.random);
-  }
+  const execute = bindCommands({
+    Random: ({ target, suffix }) => app.querySelector(target).after(suffix),
+    Warm: ({ id, random }) => void warmNext(board, id, random),
+    Poll({ target }) {
+      const poll = app.querySelector(target);
 
-  const poll = app.querySelector("[data-poll-ms]");
+      if (!poll) return;
 
-  if (poll) {
-    const timer = setInterval(() => {
-      if (poll.isConnected) void refresh();
-      else clearInterval(timer);
-    }, Number(poll.dataset.pollMs));
+      const timer = setInterval(() => {
+        if (poll.isConnected) void refresh();
+        else clearInterval(timer);
+      }, Number(poll.dataset.pollMs));
 
-    journey.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
-  }
-
-  document.title = app.querySelector("h1")?.textContent || "The Board";
-
-  if (route === "create") {
-    if (composition) {
-      app.querySelector("#creator").replaceWith(composition);
+      journey.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+    },
+    Title({ target, fallback }) {
+      document.title = app.querySelector(target)?.textContent || fallback;
+    },
+    Resume({ target }) {
+      app.querySelector(target).replaceWith(composition);
       void creator.loadTemplate();
-
-      return;
-    }
-
-    if (version !== state.generation) return;
-    creator = host.setupCanvas(bridge(creatorModule), board, showError);
-    composition = app.querySelector("#creator");
-  }
-
-  if (route === "upload") {
-    if (version !== state.generation) return;
-
-    const selection = uploadSelection();
-    const { key } = selection;
-
-    activeQueue = queues.get(key);
-
-    if (activeQueue) {
-      app.querySelector("main").replaceWith(activeQueue.main);
-      void activeQueue.resume(initial);
-
-      return;
-    }
-
-    uploadEngine ??= bridge(creatorModule);
-
-    activeQueue = host.uploads(
-      uploadEngine,
-      viewer,
-      selection,
-      (fields, progress) => write("publish", "", fields, { progress, owner: viewer }),
-      initial,
-      payload.draftScope,
-    );
-
-    queues.set(key, activeQueue);
-  }
-}
-
-function transfer(fields, progress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/publish");
-    xhr.timeout = Number(board("editor-deadline", "publish"));
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) progress(Math.round((100 * event.loaded) / event.total));
-    };
-
-    xhr.onerror =
-      xhr.ontimeout =
-      xhr.onabort =
-        () => reject(Error("Transfer interrupted. Retry this file."));
-    xhr.onload = () =>
-      resolve(
-        new Response(xhr.responseText || null, {
-          status: xhr.status,
-          headers: { "Content-Type": xhr.getResponseHeader("Content-Type") || "" },
-        }),
+    },
+    Create({ target }) {
+      creator = host.setupCanvas(editorModules.get(mount.asset), board);
+      composition = app.querySelector(target);
+    },
+    Reattach({ target }) {
+      activeQueue = queue;
+      app.querySelector(target).replaceWith(queue.main);
+      void queue.resume(initial);
+    },
+    Upload({ action }) {
+      uploadEngine ??= bridge(editorModules.get(mount.asset));
+      activeQueue = host.uploads(
+        uploadEngine,
+        viewer,
+        selection,
+        (fields, progress) => write(action, "", fields, { progress, owner: viewer }),
+        initial,
+        payload.draftScope,
       );
-    xhr.send(fields);
+      queues.set(selection.key, activeQueue);
+    },
   });
+
+  for (const command of mount.decorations) execute(command);
+
+  if (version === state.generation && mount.editor) execute(mount.editor);
 }
 
-async function write(action, id, fields, { progress, signal, owner = state.account, raw } = {}) {
-  fields.set("id", id);
-  fields.set("expectedAccount", owner);
+// Only these application operations can receive a multipart body.
+const mutations = board.plan("mutation-endpoints", "");
 
-  const response = progress
-    ? await transfer(fields, progress)
-    : await fetch(`/api/${action}`, {
-        method: "POST",
-        body: fields,
-        signal,
-      });
+async function write(action, id, fields, { progress, signal, owner = state.account } = {}) {
+  const plan = board.plan("mutation", action, id, owner, Boolean(progress));
+
+  const { response, value } = await postForm(mutations, plan, fields, { signal, progress }).catch(
+    (error) => {
+      if (!progress || signal?.aborted) throw error;
+      throw Error(board("transfer-error", ""), { cause: error });
+    },
+  );
 
   if (!response.ok) {
     const error = board(
       "write-error",
       action,
-      String(response.status),
-      String(Boolean(response.headers.get("content-type")?.includes("json"))),
+      response.status,
+      Boolean(response.headers.get("content-type")?.includes("json")),
     );
 
     throw Object.assign(Error(error === "message" ? (await response.json()).error : error), {
@@ -851,311 +767,235 @@ async function write(action, id, fields, { progress, signal, owner = state.accou
     });
   }
 
-  return progress || raw ? response.text() : response.json();
+  return value;
 }
 
 // One account-scoped slot survives internal navigation and status updates.
-let undoTimer;
+let removeUndo;
 
 function dismissUndo() {
-  clearTimeout(undoTimer);
-  document.querySelector("#undo-notice")?.remove();
+  removeUndo?.();
 }
 
 function offerUndo({ notice, duration, undo }, id) {
   dismissUndo();
   const owner = state.account;
-  const toast = document.createElement("div");
-  toast.id = "undo-notice";
-  toast.role = "status";
-  toast.innerHTML = notice;
-  const [restoreButton, dismiss] = toast.querySelectorAll("button");
+  const template = document.createElement("template");
+  template.innerHTML = notice;
+  const toast = template.content.firstElementChild;
+  const [action, dismiss] = toast.querySelectorAll("button");
+  const nodes = { action, message: toast.querySelector("span") };
+  const line = toast.querySelector("i");
+  const scope = new AbortController();
+  const { signal } = scope;
+  const motion = matchMedia("(prefers-reduced-motion: reduce)");
+  let slot, timer, progress, fade;
 
-  function closeNotice() {
-    const owned = toast.contains(document.activeElement);
-    clearTimeout(undoTimer);
-    countdown.remove();
+  removeUndo = function dispose() {
+    if (removeUndo === dispose) removeUndo = undefined;
+    scope.abort();
+    clearTimeout(timer);
+    progress?.cancel();
+    fade?.cancel();
+    toast.remove();
+  };
 
-    if (owned) {
-      document.activeElement.blur();
-      focusDestination(app);
-    }
+  const bindings = board.plan("notice-mount", "");
 
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return toast.remove();
-    toast.inert = true;
-    toast.animate([{ opacity: 1 }, { opacity: 0 }], {
-      duration: 110,
-      easing: "ease-out",
-    }).onfinish = () => toast.remove();
-  }
+  function send(event, intent, native) {
+    if (signal.aborted) return;
 
-  const countdown = document.createElement("i");
-  countdown.ariaHidden = "true";
-
-  // Initial autofocus makes Undo immediately available. Only deliberate
-  // interaction should extend the notice, not its own focus handoff.
-  let pressing = false,
-    hovering = false,
-    interacting = false,
-    remaining,
-    started,
-    progress;
-
-  function updateDeadline() {
-    if (!countdown.isConnected) return;
-
-    if (pressing || hovering || interacting) {
-      if (started === undefined) return;
-      clearTimeout(undoTimer);
-      remaining = Math.max(0, remaining - (performance.now() - started));
-      progress?.pause();
-      started = undefined;
-    } else if (started === undefined) {
-      started = performance.now();
-      progress?.play();
-      undoTimer = setTimeout(closeNotice, remaining);
-    }
-  }
-
-  // Touch has no hover. A press begun before expiry must survive until
-  // the button receives its click, even when Undo already has focus.
-  toast.onpointerdown = (event) => {
-    if (!event.isPrimary || event.button !== 0) return;
-    pressing = true;
-    updateDeadline();
-    const controller = new AbortController();
-
-    const release = (end) => {
-      if (end.type !== "blur" && end.pointerId !== event.pointerId) return;
-      controller.abort();
-      pressing = false;
-      updateDeadline();
+    const site = {
+      now: Math.floor(performance.now()),
+      owned: toast.contains(document.activeElement),
+      body: document.activeElement === document.body,
+      reduced: motion.matches,
     };
 
-    for (const type of ["pointerup", "pointercancel", "blur"])
-      window.addEventListener(type, release, { signal: controller.signal });
-  };
+    const input = {
+      event,
+      slot,
+      site,
+      state,
+      owner,
+      transferring: Boolean(activeQueue?.busy()),
+      intent,
+      sample: JSON.stringify(native, bindings.keys),
+      action: native?.target === action,
+      inside: toast.contains(native?.relatedTarget ?? null),
+    };
 
-  toast.onpointerenter = (event) => {
-    if (event.pointerType === "mouse") {
-      hovering = true;
-      updateDeadline();
-    }
-  };
+    const { view: plan, lease } = board.plan("notice", JSON.stringify(input));
 
-  toast.onpointerleave = () => {
-    hovering = false;
-    updateDeadline();
-  };
+    if (plan.prevent) native.preventDefault();
 
-  toast.addEventListener("focusout", (event) => {
-    interacting = toast.contains(event.relatedTarget);
-    updateDeadline();
-  });
+    if (lease) state = lease.state;
+    slot = plan.slot;
+    applyControls(nodes, plan.controls);
 
-  function startDeadline() {
-    remaining = duration;
-    started = undefined;
-    toast.append(countdown);
-
-    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      progress = countdown.animate([{ scale: "1 1" }, { scale: "0 1" }], {
-        duration,
-        fill: "forwards",
-      });
-      progress.pause();
+    if (plan.countdown) {
+      toast.append(line);
+      progress = line.animate(plan.countdown.frames, plan.countdown.options);
     }
 
-    updateDeadline();
+    if (plan.timer !== "unchanged") {
+      clearTimeout(timer);
+
+      if (plan.timer === "remove") {
+        progress?.cancel();
+        progress = undefined;
+        line.remove();
+      } else if (plan.timer === "pause") progress?.pause();
+      else {
+        progress?.play();
+        timer = setTimeout(() => send("Expire"), slot.remaining);
+      }
+    }
+
+    if (slot.phase === "closed") {
+      scope.abort();
+
+      if (plan.fade) {
+        toast.inert = true;
+        fade = toast.animate(plan.fade.frames, plan.fade.options);
+        fade.onfinish = removeUndo;
+      } else dismissUndo();
+    }
+
+    if (plan.focus === "action") focusTarget(action);
+    else if (plan.focus === "page") {
+      document.activeElement.blur();
+      focusDestination(app);
+    } else if (plan.targets.length) {
+      focusTarget(plan.targets.map((selector) => app.querySelector(selector)).find(Boolean));
+    }
+
+    if (lease) void restorePost(lease);
   }
 
-  dismiss.onclick = closeNotice;
-  restoreButton.onkeydown = (event) => {
-    if (event.key === "Enter" && (event.repeat || event.isComposing)) event.preventDefault();
-  };
-
-  restoreButton.onclick = async () => {
-    if (dispatch("restore-start", owner, Boolean(activeQueue?.busy())) === "ignore") return;
-    clearTimeout(undoTimer);
-    progress?.cancel();
-    countdown.remove();
-    restoreButton.ariaDisabled = "true";
-    toast.querySelector("span").textContent = "Restoring…";
-    const { visit } = state;
-
+  async function restorePost(lease) {
     try {
       await mutate(undo, id, new FormData());
-
-      if (toast.isConnected) {
-        const owned =
-          toast.contains(document.activeElement) || document.activeElement === document.body;
-
-        dismissUndo();
-
-        if (owned) {
-          const destination =
-            app.querySelector(`article[data-post="${CSS.escape(id)}"] :is(h2,h3) a`) ||
-            app.querySelector(".review-report a,.review-empty");
-
-          if (destination) {
-            if (!destination.matches("a")) destination.tabIndex = -1;
-            destination.focus({ preventScroll: true });
-          }
-        }
-      }
+      send({ Restored: { id } });
     } catch (error) {
-      if (!toast.isConnected) return;
-      restoreButton.ariaDisabled = "false";
-      toast.querySelector("span").textContent = error.message;
-      startDeadline();
+      send({ Failed: { message: error.message } });
     } finally {
-      dispatch("written", "", "", visit);
+      dispatch(lease.release);
     }
-  };
+  }
 
+  listen(
+    { toast, window, action, dismiss },
+    bindings.events,
+    (intent, native) => send(undefined, intent, native),
+    signal,
+  );
   document.body.append(toast);
+  const confirmation = Boolean(document.querySelector(bindings.confirmation));
+  send({ Offer: { duration, confirmation } });
+}
 
-  if (document.activeElement === document.body) restoreButton.focus({ preventScroll: true });
-  // A modal deletion hands focus to Undo in its close handler, after the
-  // toast mounts. Treat that first handoff exactly like direct autofocus.
-  let handoff = Boolean(document.querySelector("dialog[data-confirmation][open]"));
-  toast.addEventListener("focusin", (event) => {
-    const automatic = handoff && event.target === restoreButton;
-    handoff = false;
-
-    if (automatic) return;
-    interacting = true;
-    updateDeadline();
-  });
-
-  startDeadline();
+// Every continuation observes the live tab, never the state before an await.
+function submitPlan(operation, snapshot) {
+  return board.plan(operation, JSON.stringify({ state, ...snapshot }));
 }
 
 async function mutate(action, id, fields) {
   const source = location.href;
-  const owner = state.account;
-  const { signal } = journey;
-  const request = write(action, id, fields);
-  const deadline = Number(board("editor-deadline", "write"));
+  const ticket = board.plan("begin-write", action, id, state.account);
+  let { signal } = journey;
+  let settle;
 
-  const result = await confirmed(request, deadline).catch((error) => {
-    if (error.name !== "TimeoutError" && error.name !== "SyntaxError") throw error;
+  const execute = bindCommands({
+    Announce: ({ message, duration }) => announce(message, duration),
+    Undo: (offer) => offerUndo(offer, id),
+    Reject({ message }, error) {
+      throw message ? Error(message) : error;
+    },
+    Settle: () => settle?.(),
+    Remember({ pages }) {
+      position = rememberPosition(board, app, pages);
+      beginRestore();
+    },
+    Measure() {
+      settle = reflow(app);
+    },
+    Reported({ cards, form, patches, notice }) {
+      for (const card of app.querySelectorAll(cards)) {
+        const report = card.querySelector(form);
+        const focused = report?.contains(document.activeElement);
+        report?.closest(":popover-open")?.hidePopover();
+        report?.remove();
+        const patch = patches.find(({ selector }) => card.matches(selector));
+        const before = patch.before && card.querySelector(patch.before);
 
-    return null;
+        if (before) before.insertAdjacentHTML("beforebegin", notice);
+        else card.insertAdjacentHTML("beforeend", notice);
+
+        for (const selector of patch.remove) card.querySelector(selector)?.remove();
+
+        if (focused) focusTarget(card.querySelector(patch.focus));
+      }
+    },
+    Open({ path }) {
+      history.pushState({}, "", path);
+
+      return navigate();
+    },
+    Logout({ path }) {
+      clearEditors();
+      // A local navigation would be canceled by the outstanding form lock.
+      history.replaceState(null, "", path);
+      loading();
+      location.reload();
+    },
+    async Discover({ ticket, request }) {
+      const row = await discover(request, signal).catch(() => null);
+
+      return send({ Candidate: { ticket, candidate: row?.id ?? "" } });
+    },
+    async Replace({ path }) {
+      history.replaceState(null, "", path);
+      const mounted = navigate();
+      signal = journey.signal;
+      await mounted;
+
+      return send("Mounted");
+    },
+    Refresh: () => load().then(() => send("Mounted")),
   });
 
-  const plan = board("complete", action, route, id, JSON.stringify(result));
+  function send(event, error) {
+    const sameUrl = location.href === source;
+    const { aborted } = signal;
+    const commands = submitPlan("complete", { ticket, event, aborted, sameUrl });
+    let result;
 
-  if (!plan.startsWith("{")) throw Error(plan);
+    for (const command of commands) result = execute(command, error);
 
-  const completion = JSON.parse(plan);
-  const { effect, message } = completion;
-
-  if (signal.aborted || location.href !== source) return;
-
-  if (effect === "notify") {
-    announce(message);
-
-    return;
+    return result;
   }
 
-  if (effect === "reported") {
-    for (const card of app.querySelectorAll("article[data-post],article[data-template]")) {
-      if ((card.dataset.post ?? card.dataset.template) !== id) continue;
-      const note = document.createElement("p");
-      note.role = "status";
-      note.textContent = message;
-      const form = card.querySelector("[data-report]");
-      const menu = form?.closest(":popover-open");
-      const focused = form?.contains(document.activeElement);
-      menu?.hidePopover();
-      form?.remove();
-      note.className = "report-receipt";
-      const actions = card.querySelector(".post-actions");
-      const trigger = actions?.querySelector(".overflow");
+  return confirmed(write(action, id, fields), ticket.deadline).then(
+    (result) => {
+      const reply = JSON.stringify(result);
+      const { route, random, stream } = page;
 
-      if (trigger) {
-        note.tabIndex = -1;
-        trigger.before(note);
-        const commands = actions.querySelector(".commands");
-
-        if (!commands.querySelector("button, a")) {
-          commands.remove();
-          trigger.remove();
-
-          if (focused) note.focus({ preventScroll: true });
-          continue;
-        }
-      } else card.append(note);
-
-      const template = card.querySelector(".template-trigger");
-
-      if (template && !card.querySelector('[value="discard"]')) {
-        template.remove();
-        card.querySelector(".template-menu").remove();
-      }
-
-      if (focused)
-        (
-          card.querySelector(".overflow, .template-trigger") ?? card.querySelector(":scope > a")
-        )?.focus({ preventScroll: true });
-    }
-
-    return;
-  }
-
-  if (effect.startsWith("/")) {
-    history.pushState({}, "", effect);
-
-    return navigate();
-  }
-
-  if (effect === "logout") {
-    clearEditors();
-
-    return location.assign("/");
-  }
-
-  let destinationSignal = signal;
-
-  if (effect === "leave") {
-    const destination = await afterDeletion(board, id, page.random, signal);
-
-    if (signal.aborted || location.href !== source) return;
-    history.replaceState(null, "", destination);
-    const mounted = navigate();
-    destinationSignal = journey.signal;
-    await mounted;
-  } else {
-    if (discovery && state.pages > 1) {
-      position = rememberPosition(board, app, state.pages);
-      beginRestore();
-    }
-
-    const settle = (action === "delete" || action === "undo" || action === "remove") && reflow(app);
-    await load();
-
-    if (!destinationSignal.aborted && settle) settle();
-  }
-
-  if (destinationSignal.aborted) return;
-  const feedback = dispatch("feedback", owner, action);
-
-  if (feedback === "ignore") return;
-
-  if (completion.undo) offerUndo(completion, id);
-  else if (action !== "retry-optimization") announce(message);
+      return send({ Receipt: { reply, route, random, stream, addresses: addresses() } });
+    },
+    (error) => send({ Failed: { name: error.name } }, error),
+  );
 }
 
 // Brief feedback belongs to the action that produced it. Never clear a newer
 // message, even if a subsequent operation produced the same string.
 let transient;
 
-function announce(message) {
+function announce(message, duration = Number(board("announcement-ms", ""))) {
   const text = document.createTextNode(message);
   transient = text;
   status.replaceChildren(text);
-  setTimeout(() => text.remove(), 4200);
+  setTimeout(() => text.remove(), duration);
 }
 
 function showError(error) {
@@ -1170,292 +1010,244 @@ app.addEventListener("submit", (event) => {
 });
 
 async function submit(event) {
-  const button = event.submitter;
-  const action = button?.value ?? "";
+  const { target: form, submitter: button } = event;
 
-  const effect = board(
-    "form",
-    String(event.target.hasAttribute("action")),
-    action,
-    event.target.id,
+  const intent = {
+    native: form.hasAttribute("action"),
+    action: button?.value ?? "",
+    form: form.id,
+    id: button?.dataset.id ?? "",
+    visit: state.visit,
     route,
-    String(discovery),
-  );
+    discovery,
+    busy: button?.ariaBusy === "true",
+  };
 
-  if (effect === "native") return;
+  const command = board.plan("form", JSON.stringify(intent));
+
+  if (command === "native") return;
   event.preventDefault();
 
-  if (effect === "ignore") return;
+  return runSubmit(command, event);
+}
 
-  if (effect === "details" || effect === "crop") {
+const runSubmit = bindCommands({
+  ignore() {},
+  back: () => history.back(),
+  focusSearch: ({ target }) => app.querySelector(target).focus(),
+  continuePost: ({ id }) =>
+    nextPost(board, id, page.random).catch((error) => {
+      if (error.name !== "AbortError") showError(error);
+    }),
+  async edit({ editor, article: selector, blocker }, { submitter: button }) {
     cancelStep();
     transient?.remove();
     app.dispatchEvent(new Event("editing"));
-  }
+    const module = await (editor === "crop" ? import("./crop.mjs") : import("./details.mjs"));
+    const article = button.closest(selector);
 
-  if (effect === "back") return history.back();
+    if (!article?.isConnected || document.querySelector(blocker)) return;
 
-  if (effect === "details") {
-    const { details } = await import("./details.mjs");
-    const article = button.closest("article");
-
-    if (article?.isConnected && !document.querySelector("dialog[open]"))
-      return details(board, article, mutate, journey.signal, (viewer, admin) => {
+    const services = {
+      crop: (id, fields, signal) => write("crop-upload", id, fields, { signal }),
+      details(viewer, admin) {
         if (reconcile(viewer, admin) !== "keep") return false;
-
-        // The authorized read may be newer than the page snapshot, even
-        // if a subsequent edit restores the previous values.
+        // The authorized read may be newer than the page snapshot.
         snapshot = null;
 
         return true;
-      });
+      },
+    };
 
-    return;
-  }
+    return module[editor](board, article, mutate, journey.signal, services[editor]);
+  },
+  cursor({ parameter, value }) {
+    url.searchParams.set(parameter, value);
+    location.assign(url);
+  },
+  commit: ({ job }, event) => commitForm(job, event),
+  async confirm({ job, visit, group, report, post, heading }, event) {
+    const { target: form, submitter: button } = event;
+    const commit = () => commitForm(job, event);
+    const label = form.dataset.confirm ?? button.textContent;
 
-  if (effect === "crop") {
-    const { crop } = await import("./crop.mjs");
+    const title =
+      form.querySelector(report)?.textContent ??
+      button.closest(post)?.querySelector(heading)?.textContent;
 
-    if (!button.isConnected || document.querySelector("dialog[open]")) return;
+    const comparison = button.closest(group);
+    const index = comparison ? [...app.querySelectorAll(group)].indexOf(comparison) : -1;
+    const confirmed = await confirmAction(board, label, job.Write.action, commit, title);
 
-    return crop(board, button.closest("article"), mutate, journey.signal, (id, fields, signal) =>
-      write("crop-upload", id, fields, { signal, raw: true }),
-    );
-  }
+    if (index < 0) return;
+    const vacant = document.activeElement === document.body;
+    const rows = app.querySelectorAll(group);
 
-  if (effect === "focus-search") {
-    app.querySelector("nav input[type=search]").focus();
+    const count = rows.length;
+    const focus = submitPlan("submit-focus", { visit, confirmed, vacant, index, count });
 
-    return;
-  }
+    if (!focus) return;
+    const target = rows[focus.index]?.querySelector(focus.target);
+    (target ?? app.querySelector(focus.fallback))?.focus();
+  },
+});
 
-  if (effect === "share") {
-    if (button.ariaBusy === "true") return;
-    status.replaceChildren();
-    button.ariaBusy = "true";
-    const { signal } = clipboard;
+async function commitForm(job, { target: form, submitter: button }) {
+  const output = form.querySelector("[data-write-error]");
 
-    try {
-      const result = await copyMedia(board, button.closest("article"), signal);
+  const trigger = {
+    connected: button.isConnected,
+    disabled: button.disabled,
+    unavailable: button.ariaDisabled === "true",
+    busy: button.ariaBusy === "true",
+    account: form.hasAttribute("data-account-action"),
+    output: Boolean(output),
+    label: button.textContent,
+    sending: button.dataset.sending ?? "",
+    retry: button.dataset.retry ?? "",
+  };
 
-      if (result && !signal.aborted && button.isConnected) announce(result);
-    } catch {
-      if (!signal.aborted && button.isConnected) announce("Couldn’t copy");
-    } finally {
-      button.removeAttribute("aria-busy");
-    }
+  const lease = submitPlan("submit-lease", { job, trigger });
 
-    return;
-  }
+  if (!lease) return;
+  state = lease.state;
+  const finish = lease.account ? beginAccountWrite(button) : undefined;
+  const nodes = { button, output, status };
+  const { signal } = clipboard;
 
-  if (effect === "continue") {
-    try {
-      await nextPost(board, button.dataset.id, page.random);
-    } catch (error) {
-      if (error.name !== "AbortError") showError(error);
-    }
+  const commit = bindCommands({
+    Copy: async ({ article }) => ({
+      copied: await copyMedia(board, button.closest(article), signal),
+    }),
+    Append: async ({ after }) => ({
+      appended: Boolean(
+        await load({ append: { after, signal: reading.signal, mounted: browsing } }),
+      ),
+    }),
+    Create: ({ action }) => publish(form, action, lease.publication),
+    Write: ({ action }) => mutate(action, button.dataset.id || "", new FormData(form)),
+  });
 
-    return;
-  }
-
-  if (effect === "append") {
-    if (dispatch("page-start") === "ignore") return;
-    const { generation, visit } = state;
-    button.disabled = true;
-
-    try {
-      if (!(await appendPage(button.dataset.id, reading.signal, browsing))) return;
-      status.replaceChildren();
-    } catch (error) {
-      if (button.isConnected) {
-        button.textContent = "Retry loading posts";
-        showError(error);
-      }
-    } finally {
-      dispatch("page-end", generation, "", visit);
-      button.disabled = false;
-    }
-
-    return;
-  }
-
-  if (effect === "cursor") {
-    url.searchParams.set("cursor", button.dataset.id);
-
-    return location.assign(url);
-  }
-
-  const label = event.target.dataset.confirm ?? button.textContent;
-
-  const title =
-    event.target.querySelector(".review-report strong")?.textContent ??
-    button.closest("article[data-post]")?.querySelector("h1,h2,h3")?.textContent;
-
-  const comparison = button.closest(".comparison");
-  const index = comparison ? [...app.querySelectorAll(".comparison")].indexOf(comparison) : -1;
-  const visit = state.visit;
-
-  const confirmedAction = await confirmAction(
-    board,
-    label,
-    action,
-    () => commitForm(event.target, button, action, effect),
-    title,
-  );
-
-  // The dialog's trigger may have disappeared along with several pairs.
-  if (
-    index >= 0 &&
-    confirmedAction &&
-    visit === state.visit &&
-    document.activeElement === document.body
-  ) {
-    const pairs = app.querySelectorAll(".comparison");
-
-    const target =
-      pairs[Math.min(index, pairs.length - 1)]?.querySelector("h3 a") ??
-      app.querySelector(".review-head h1");
-
-    target?.focus();
-  }
-
-  return confirmedAction;
-}
-
-async function commitForm(form, button, action, effect) {
-  if (
-    !button.isConnected ||
-    button.disabled ||
-    button.ariaDisabled === "true" ||
-    button.ariaBusy === "true"
-  )
-    return;
-  const label = button.textContent;
-  const report = form.closest("[data-report]");
-  const retry = action === "retry-optimization" || report;
-
-  if (retry) {
-    button.ariaBusy = "true";
-    button.textContent = report ? "Submitting…" : "Retrying…";
-    const previous = form.querySelector("[data-write-error]");
-
-    if (previous) previous.hidden = true;
-  } else if (form.hasAttribute("data-account-action")) button.ariaDisabled = "true";
-  else button.disabled = true;
-  const { visit } = state;
-  dispatch("write");
+  button.setAttribute(lease.attribute, "true");
+  applyControls(nodes, lease.controls);
+  let result, failure;
 
   try {
-    if (effect === "creator") {
-      const editor = creator;
-      const version = state.generation;
-      const owner = state.account;
-
-      const result = await editor.submit(action, (step, fields, signal) =>
-        write(step, "", fields, { owner, signal }),
-      );
-
-      if (!result) return;
-
-      const destination = board(
-        "creator-destination",
-        String(editor === creator),
-        String(form.isConnected),
-        String(version === state.generation && visit === state.visit),
-        result.id,
-        String(result.processing),
-      );
-
-      if (destination === "ignore") return;
-
-      if (destination === "receipt") {
-        // A late receipt can remain useful after starting a new composition.
-        // Keep its link in flow, never above the next draft's actions.
-        const receipt = document.createElement("aside");
-        receipt.className = "creator-receipt";
-        receipt.role = "status";
-        receipt.innerHTML = editor.accepted(result);
-        app.querySelector(".creator-receipt")?.remove();
-        form.before(receipt);
-
-        return;
-      }
-
-      const { width, height } = form.querySelector(".workspace > canvas");
-      composition = creator = null;
-
-      if (destination === "dispose") return editor.dispose();
-
-      // Detach the accepted draft from the reusable editor immediately, but
-      // leave its inert review intact until the destination replaces it.
-      try {
-        editor.suspend();
-        history.pushState({}, "", destination);
-        await navigate([], 1, { owner, id: result.id, aspect: `${width} / ${height}` });
-      } finally {
-        editor.dispose();
-      }
-    } else await mutate(action, button.dataset.id || "", new FormData(form));
+    result = await commit(job);
   } catch (error) {
-    const output = form.querySelector("[data-write-error]");
-
-    if (!output || !form.isConnected) throw error;
-    output.hidden = false;
-    output.textContent = error.message;
+    failure = error;
   } finally {
-    dispatch("written", "", "", visit);
+    button.removeAttribute(lease.attribute);
+  }
 
-    if (retry) {
-      button.removeAttribute("aria-busy");
-      button.textContent =
-        report && form.querySelector("[data-write-error]:not([hidden])") ? "Retry report" : label;
-    } else if (form.hasAttribute("data-account-action")) button.removeAttribute("aria-disabled");
-    else button.disabled = false;
+  const observation = {
+    ...result,
+    recovery: lease.recovery,
+    connected: button.isConnected,
+    inline: Boolean(output && form.isConnected),
+    visible: output?.hidden === false,
+    failed: Boolean(failure),
+    aborted: signal.aborted,
+  };
+
+  const plan = submitPlan("submit-result", { result: observation });
+  state = plan.state;
+  applyControls(nodes, plan.controls);
+
+  if (plan.announcement) announce(plan.announcement);
+
+  if (plan.error) nodes[plan.error].textContent = failure.message;
+  finish?.();
+
+  if (plan.propagate) throw failure;
+}
+
+async function publish(form, action, publication) {
+  const editor = creator;
+
+  const post = await editor.submit(action, (step, fields, signal) =>
+    write(step, "", fields, { owner: publication.owner, signal }),
+  );
+
+  if (!post) return;
+  const retained = editor === creator;
+  const connected = form.isConnected;
+  const destination = submitPlan("creator-destination", { retained, connected, publication, post });
+
+  if (destination === "ignore") return;
+
+  if (destination.receipt) {
+    // Keep a late receipt in flow, never above the next draft’s actions.
+    const receipt = Object.assign(document.createElement("aside"), destination.receipt);
+    receipt.innerHTML = editor.accepted(post);
+    app.querySelector(`.${receipt.className}`)?.remove();
+
+    return form.before(receipt);
+  }
+
+  composition = creator = null;
+
+  try {
+    if (destination.navigate) {
+      const { path, id, owner, canvas } = destination.navigate;
+      const { width, height } = form.querySelector(canvas);
+      // Leave the inert review intact until navigation replaces it.
+      editor.suspend();
+      history.pushState({}, "", path);
+      await navigate([], 1, { owner, id, aspect: `${width} / ${height}` });
+    }
+  } finally {
+    editor.dispose();
   }
 }
 
-const cue = document.createElement("div");
-
-cue.id = "drop-cue";
-
-cue.hidden = true;
+const cue = Object.assign(document.createElement("div"), { id: "drop-cue", hidden: true });
 
 document.body.append(cue);
 
-function uploadSelection() {
-  return JSON.parse(
-    board(
-      "selection",
-      JSON.stringify(url.searchParams.getAll("share")),
-      JSON.stringify(url.searchParams.getAll("shared")),
-    ),
-  );
-}
+function fileDrag(event) {
+  if (event.type === "drop") cue.hidden = true;
+  const data = event.dataTransfer;
 
-function dropAction() {
-  return JSON.parse(
-    board(
-      "drop",
-      String(page.drop),
-      state.account,
-      String(Boolean(state.busy || activeQueue?.busy())),
-      String(activeQueue?.handoff ?? false),
-      String(Boolean(document.querySelector("dialog[open]"))),
-      route,
-      location.pathname + location.search,
-      String(Boolean(activeQueue)),
-    ),
-  );
-}
-
-document.addEventListener("dragover", (event) => {
-  if (!event.dataTransfer.types.includes("Files")) return;
+  if (!data.types.includes("Files")) return;
   event.preventDefault();
-  const { action, prompt } = dropAction();
-  event.dataTransfer.dropEffect = ["open", "append", "login"].includes(action) ? "copy" : "none";
-  cue.hidden = action === "ignore";
-  cue.textContent = prompt;
-});
+
+  const plan = board.plan(
+    "drop",
+    JSON.stringify({
+      event: event.type,
+      route,
+      path: location.pathname + location.search,
+      signed: Boolean(state.account),
+      busy: Boolean(state.busy || activeQueue?.busy()),
+      handoff: activeQueue?.handoff ?? false,
+      dialog: Boolean(document.querySelector("dialog[open]")),
+      mounted: Boolean(activeQueue),
+    }),
+  );
+
+  cue.hidden = !plan.prompt;
+  cue.textContent = plan.prompt;
+
+  if (event.type === "dragover") data.dropEffect = plan.effect;
+
+  if (plan.message) status.innerHTML = plan.message;
+
+  if (!plan.files) return;
+
+  const { destination, remember, empty } = plan.files;
+  const { files } = data;
+
+  if (!files.length) return status.replaceChildren(empty);
+
+  if (!destination) return activeQueue.addFiles(files);
+
+  if (remember) rememberPosition(board, app, state.pages);
+  history.pushState({}, "", destination);
+  navigate([...files]).catch(showError);
+}
+
+for (const type of ["dragover", "drop"]) document.addEventListener(type, fileDrag);
 
 document.addEventListener("dragleave", (event) => {
   if (!event.relatedTarget) cue.hidden = true;
@@ -1465,81 +1257,53 @@ window.addEventListener("dragend", () => {
   cue.hidden = true;
 });
 
-document.addEventListener("drop", (event) => {
-  cue.hidden = true;
-
-  if (!event.dataTransfer.types.includes("Files")) return;
-  event.preventDefault();
-
-  const { action, prompt, destination } = dropAction();
-
-  if (action === "ignore") return;
-
-  if (action === "login") {
-    const login = document.createElement("a");
-    login.href = `/login?return=${encodeURIComponent(destination)}`;
-    login.textContent = "Sign in to upload";
-    status.replaceChildren(login, " and choose or drop your files again.");
-
-    return;
-  }
-
-  if ((action === "append" || action === "open") && !event.dataTransfer.files.length) {
-    status.textContent = "Open the folder and drop the files themselves.";
-
-    return;
-  }
-
-  if (action === "append") {
-    activeQueue.addFiles(event.dataTransfer.files);
-
-    return;
-  }
-
-  if (action !== "open") {
-    status.textContent = prompt;
-
-    return;
-  }
-
-  if (discovery) rememberPosition(board, app, state.pages);
-  history.pushState({}, "", destination);
-  navigate([...event.dataTransfer.files]).catch(showError);
-});
-
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/share-worker.mjs", { type: "module" }).catch(() => {
     if (route === "upload") status.textContent = "Could not register the phone share receiver.";
   });
 }
 
+const refreshNotice = document.createTextNode("");
+
 async function refresh() {
   const { visit } = state;
-  const mode = dispatch("refresh", activity());
+  const mode = dispatch({ Refresh: { activity: activity() } });
 
   if (mode === "wait") return;
+  const { signal } = journey;
+
+  let version = state.generation;
+  let outcome = "ok";
 
   try {
-    if (mode === "content") await load([], true);
-    else {
-      const version = state.generation;
-      const response = await fetch("/api/viewer", { signal: readSignal(journey.signal) });
+    if (mode === "content") {
+      // Starting a content read allocates its generation synchronously.
+      const loading = load({ background: true });
+      version = state.generation;
+      await loading;
+    } else {
+      const response = await fetch("/api/viewer", { signal: readSignal(signal) });
 
       if (!response.ok) throw Error("Viewer unavailable");
       const { viewer, admin } = await response.json();
 
-      const source = dispatch("viewer-response", version, activity(), visit);
-
-      if (source === "ignore") return;
-      reconcile(viewer, admin, source);
+      if (!signal.aborted)
+        reconcile(viewer, admin, { visit, generation: version, activity: activity() });
     }
-
-    if (status.textContent === "Couldn’t refresh. Retrying…") status.replaceChildren();
   } catch {
-    if (state.visit === visit && !status.textContent)
-      status.textContent = "Couldn’t refresh. Retrying…";
+    outcome = "error";
   } finally {
-    dispatch("refreshed", "", "", visit);
+    const result = dispatch({
+      Refreshed: { visit, generation: version, failed: outcome === "error" },
+    });
+
+    if (!signal.aborted && result !== "ignore") {
+      if (result === "clear") refreshNotice.remove();
+      else if (!status.textContent) {
+        refreshNotice.data = result;
+        status.append(refreshNotice);
+      }
+    }
   }
 }
 
@@ -1547,4 +1311,4 @@ window.addEventListener("focus", () => void refresh());
 
 setInterval(() => void refresh(), page.refresh_ms);
 
-load().catch(showError);
+load({ opening: takeOpening }).catch(showError);

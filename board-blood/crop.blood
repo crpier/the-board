@@ -1,113 +1,143 @@
 namespace board_blood
 
+// Only the pending write and its unconfirmed outcome own a retry ticket.
+// An encoder result cannot be mistaken for an upload receipt.
+@derive(std.Json)
+priv enum CropPhase {
+    edit, checking, review, encoding, uploading, timeout, canceled, stale
+    saving {ticket:CropTicket, retry:bool}
+    uncertain {ticket:CropTicket}
+}
+
 @derive(std.Json)
 priv struct CropTicket { priv submission:str }
 
+priv const missing_crop_ticket:str="Crop upload not confirmed. Try again."
+
 priv fn crop_ticket(raw:str) -> str {
-    let error="Crop upload not confirmed. Try again."
-    let ticket:CropTicket=std.json.decode(raw) ?? return error
-    if ticket.submission=="" || !valid_submission(ticket.submission) {return error}
+    let .Some(ticket)=confirmed_ticket(raw) else {return missing_crop_ticket}
     std.json.encode(ticket)
+}
+
+priv fn confirmed_ticket(raw:str) -> Option<CropTicket> {
+    let ticket:CropTicket=std.json.decode(raw) ?? return .None
+    if ticket.submission=="" || !valid_submission(ticket.submission) {return .None}
+    .Some(ticket)
+}
+
+@derive(Copy,std.Json)
+priv enum CropButton { reset, apply, pan, zoom, out, fit, review, adjust, save, cancel }
+
+@derive(Copy)
+priv enum CropAction {
+    Ignore, Interrupt, Abort, Close, Reset, Apply, Pan, Review, Adjust, Upload, Retry
+    Scale {step:WorkspaceStep}
 }
 
 // Only an uncertain replacement may reuse a ticket. Adjusting the preview
 // after a definitive rejection must always stage fresh bytes.
-priv fn crop_command(args:Vec<str>) -> str {
-    if args.len()!=7 {return "ignore"}
-    let phase=args[1]
-    let action=args[2]
-    if phase=="saving" {return "ignore"}
+priv fn crop_action(state:CropSession,button:CropButton,repeated:bool) -> CropAction {
+    if state.phase is .saving {..} {return .Ignore}
     // The second click of a double-click must not save a new preview
     // or dismiss it after cancelling an in-flight upload.
-    if args[6]=="true" && (action=="save" || action=="cancel" || action=="adjust") {return "ignore"}
-    if action=="cancel" && args[3]=="true" {return "interrupt"}
-    if action=="cancel" {return if phase=="uploading" {"abort"} else {"close"}}
-    if args[3]=="true" {return "ignore"}
-    match phase {
-        "edit"=>match action {
-            "reset" | "apply" | "pan" | "zoom" | "out" | "fit"=>action.clone(),
-            "review" if args[4]=="true"=>"review",
-            _=>"ignore",
+    if repeated && (button is .save || button is .cancel || button is .adjust) {return .Ignore}
+    if button is .cancel {
+        if state.drag.is_some() {return .Interrupt}
+        return if state.phase is .encoding || state.phase is .uploading {.Abort} else {.Close}
+    }
+    if state.drag.is_some() {return .Ignore}
+    match state.phase {
+        .edit=>match button {
+            .reset=>.Reset,
+            .apply if state.workspace.dirty && !state.invalid=>.Apply,
+            .pan=>.Pan,
+            .zoom=>.Scale {step:.Zoom},
+            .out=>.Scale {step:.Out},
+            .fit=>.Scale {step:.Fit},
+            .review if crop_ready(state.workspace,state.selection.rect)=>.Review,
+            _=>.Ignore,
         },
-        "review" | "timeout" | "canceled"=>match action {
-            "adjust"=>"adjust","save"=>"upload",_=>"ignore",
+        .review | .timeout | .canceled=>match button {
+            .adjust=>.Adjust, .save=>.Upload, _=>.Ignore,
         },
-        "uncertain" if action=="save" && args[5]!="" && valid_submission(args[5])=>"retry",
-        _=>"ignore",
+        .uncertain {ticket} if button is .save && ticket.submission!="" && valid_submission(ticket.submission)=>.Retry,
+        _=>.Ignore,
     }
 }
 
 test "only a confirmed crop ticket permits retry without staging" {
-    let args:Vec<str> = ["crop-command","uncertain","save","false","true","","false"]
+    let state=start_crop(Rect {left:0,top:0,width:20,height:30}).state
+    state.phase=.uncertain {ticket:CropTicket {submission:""}}
     for raw in ["null","{}",r#"{"submission":3}"#,r#"{"submission":"a/b"}"#] {
         assert crop_ticket(raw).starts_with("Crop upload not confirmed")
     }
-    assert crop_command(args)=="ignore"
+    assert crop_action(state,.save,false) is .Ignore
     let ticket:CropTicket=std.json.decode(crop_ticket(r#"{"submission":"ticket-1"}"#))?
-    args[5]=ticket.submission
-    assert crop_command(args)=="retry"
-    args[2]="adjust"
-    assert crop_command(args)=="ignore"
-    args[1]="review"
-    args[2]="save"
-    assert crop_command(args)=="upload"
-    args[6]="true"
-    assert crop_command(args)=="ignore"
-    args[1]="canceled"
-    args[2]="adjust"
-    assert crop_command(args)=="ignore"
-    args[6]="false"
-    assert crop_command(args)=="adjust"
-    args[2]="cancel"
-    args[1]="uploading"
-    assert crop_command(args)=="abort"
-    args[1]="saving"
-    assert crop_command(args)=="ignore"
-    args[1]="stale"
-    assert crop_command(args)=="close"
+    state.phase=.uncertain {ticket:ticket.clone()}
+    assert crop_action(state,.save,false) is .Retry
+    assert crop_action(state,.adjust,false) is .Ignore
+    state.phase=.review
+    assert crop_action(state,.save,false) is .Upload
+    assert crop_action(state,.save,true) is .Ignore
+    state.phase=.canceled
+    assert crop_action(state,.adjust,true) is .Ignore
+    assert crop_action(state,.adjust,false) is .Adjust
+    state.phase=.uploading
+    assert crop_action(state,.cancel,false) is .Abort
+    state.phase=.saving {ticket,retry:false}
+    assert crop_action(state,.cancel,false) is .Ignore
+    state.phase=.stale
+    assert crop_action(state,.cancel,false) is .Close
 }
 
-@derive(std.Json)
-priv struct CropSave {
-    priv phase: str,
-    priv heading: str,
-    priv recovery: bool,
-    priv save: str,
-    priv cancel: str,
-    priv lock: bool,
-    priv adjust: bool,
-    priv message: str,
-}
+priv const crop_progress:str="Uploading crop…"
 
-priv fn crop_save(phase:str) -> str {
-    let upload=phase=="uploading"
-    let uncertain=phase=="uncertain"
-    let retrying=phase=="retrying"
-    let saving=phase=="saving" || retrying
-    let stale=phase=="stale"
-    let message=match phase {
-        "uploading"=>"Uploading crop…",
-        "saving"=>"Upload complete. Replacing image…",
-        "retrying"=>"Confirming replacement…",
-        "canceled"=>"Upload canceled. Your post is unchanged.",
-        "timeout"=>"Upload timed out. Try again.",
-        "uncertain"=>"View the post. If it looks right, close here.",
-        "stale"=>"Post changed or is no longer available. Close and reload before editing.",
-        _=>"",
+// A retry locks the same controls as the first write, but keeps recovery
+// visible. Derive both presentation and departure guard from the same phase.
+priv fn crop_phase(mut plan:CropUpdate,phase:CropPhase,reason:str) {
+    let upload=phase is .encoding || phase is .uploading
+    let uncertain=phase is .uncertain {..}
+    let retrying=phase is .saving {retry:true,..}
+    let saving=phase is .saving {..}
+    let stale=phase is .stale
+    let (status,message)=match phase {
+        .encoding | .uploading=>("uploading",""),
+        .saving {retry,..}=>("saving",if retry {"Confirming replacement…"} else {"Upload complete. Replacing image…"}),
+        .canceled=>("canceled","Upload canceled. Your post is unchanged."),
+        .timeout=>("timeout","Upload timed out. Try again."),
+        .uncertain {..}=>("uncertain","View the post. If it looks right, close here."),
+        .stale=>("stale","Post changed or is no longer available. Close and reload before editing."),
+        .edit=>("edit",""),
+        .checking=>("loading","Checking source image…"),
+        .review=>(if reason!="" {"error"} else {"review"},reason.clone()),
     }
-    // Lock retries like any other write, without flashing first-save labels.
-    std.json.encode(CropSave {phase:if saving {"saving"} else {phase.clone()},
-        recovery:uncertain || retrying,
-        heading:match phase {
-            "uncertain"=>"Save not confirmed",
-            "retrying"=>"Confirming save…",
-            "stale"=>"Can’t save this crop",
-            "edit"=>"Edit image",
-            _=>"Review crop",
-        },
-        save:if uncertain {"Retry save"} else if retrying {"Retrying…"} else if upload || saving {"Saving…"} else {"Save crop"},
-        cancel:if upload {"Cancel upload"} else if uncertain || retrying || stale {"Close"} else {"Cancel"},
-        lock:upload || saving || stale,adjust:!upload && !saving && !uncertain && !stale,message})
+    let heading=match phase {
+        .uncertain {..}=>"Save not confirmed",
+        .saving {retry:true,..}=>"Confirming save…",
+        .stale=>"Can’t save this crop",
+        .edit | .checking=>"Edit image",
+        _=>"Review crop",
+    }
+    let lock=upload || saving || stale
+    let save=if uncertain {"Retry save"} else if retrying {"Retrying…"} else if upload || saving {"Saving…"} else {"Save crop"}
+    let cancel=if upload {"Cancel upload"} else if uncertain || retrying || stale {"Close"} else {"Cancel"}
+    let focus:Option<CropHandle> = if upload || saving {.Some(.heading)} else if stale {.Some(.cancel)}
+        else if uncertain {.Some(.post)} else if message!="" {.Some(.save)} else {.None}
+    let changes:Vec<blood_web.Control<CropHandle>> = [
+        blood_web.Control {target:.save,disabled:.Some(lock),text:.Some(save)},
+        blood_web.Control {target:.adjust,disabled:.Some(lock || uncertain)},
+        blood_web.Control {target:.cancel,disabled:.Some(saving),text:.Some(cancel)},
+        blood_web.Control {target:.message,text:.Some(message)},
+        blood_web.Control {target:.caption,text:.Some(heading)},
+        blood_web.Control {target:.post,inert:.Some(lock)},
+    ]
+    if stale {changes.push(blood_web.Control {target:.trigger,disabled:.Some(true)})}
+    let delay=if upload {editor_timeout("progress")} else {0}
+    let prefix=if stale {"Preview · "} else {""}
+    plan.state.phase=phase.clone()
+    plan.effects.push(.Controls {changes})
+    plan.effects.push(.Phase {status,recovery:uncertain || retrying,prefix,delay})
+    if focus is .Some(target) {plan.effects.push(.Focus {target,preventScroll:target is .heading})}
 }
 
 @derive(Copy,std.Json)
@@ -119,6 +149,10 @@ priv struct CropControls {
     priv label: str,
     priv message: str,
     priv inert: bool,
+    priv guidance: str,
+    priv status: str,
+    priv announce: bool,
+    priv limit: bool,
     priv zoomDisabled: bool,
     priv outDisabled: bool,
     priv reviewDisabled: bool,
@@ -126,78 +160,67 @@ priv struct CropControls {
     priv ratioDisabled: bool,
 }
 
-priv fn crop_step(previous:Workspace, action:str, dragging:bool, rect:Rect) -> CropControls {
+@derive(Copy)
+priv enum WorkspaceStep { Reset, Pan, Zoom, Out, Fit, Input, Applied, Sync }
+
+priv fn crop_ready(state:Workspace,rect:Rect) -> bool {
+    !state.dirty && rect.width*rect.height<=16000000
+}
+
+priv fn crop_step(previous:Workspace, action:WorkspaceStep, dragging:bool, rect:Rect) -> CropControls {
     let state=previous
     if !dragging {
         match action {
-            "reset"=>{ state.pan=false; state.dirty=false; state.zoom=1 },
-            "pan"=>{ state.pan= !state.pan },
-            "zoom"=>{ state.zoom=bounded(state.zoom*2,8) },
-            "out"=>{ state.zoom=positive(state.zoom/2) },
-            "fit"=>{ state.zoom=1; state.pan=false },
-            "input"=>{ state.dirty=true },
-            "applied"=>{ state.dirty=false },
-            _=>(),
+            .Reset=>{ state.pan=false; state.dirty=false; state.zoom=1 },
+            .Pan=>{ state.pan= !state.pan },
+            .Zoom=>{ state.zoom=bounded(state.zoom*2,8) },
+            .Out=>{ state.zoom=positive(state.zoom/2) },
+            .Fit=>{ state.zoom=1; state.pan=false },
+            .Input=>{ state.dirty=true },
+            .Applied=>{ state.dirty=false },
+            .Sync=>(),
         }
     }
-    let large=rect.width*rect.height>16000000
+    let ready=crop_ready(state,rect)
     let label=if state.zoom==8 {"8× · Zoom limit"} else {"${state.zoom}×"}
     let message="${rect.width} × ${rect.height} px · ${rect.left}, ${rect.top}"
     if state.dirty {
         message="Not applied · Applies as Freeform."
-    } else if large { message.push(" · Reduce to 16 megapixels to review.") }
+    } else if !ready { message.push(" · Reduce to 16 megapixels to review.") }
     else if state.pan {message="Pan view on · Turn off to adjust the crop."}
     CropControls {
         state,label,message,inert:state.pan || state.dirty,
+        guidance:if state.dirty {"Apply coordinates to resume dragging."}
+            else if state.pan {"Drag the image or use arrow keys to pan."} else {""},
+        status:if state.dirty {"dirty"} else {"edit"},announce:!(action is .Sync),limit:state.zoom==8,
         zoomDisabled:dragging || state.zoom==8,
         outDisabled:dragging || state.zoom==1,
-        reviewDisabled:dragging || state.dirty || large,
+        reviewDisabled:dragging || !ready,
         applyDisabled:dragging || !state.dirty,
         ratioDisabled:dragging || state.dirty
     }
 }
 
-priv fn crop_controls(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let state:Workspace=std.json.decode(args[1]) ?? Workspace {zoom:1,pan:false,dirty:false}
-    let rect:Rect=std.json.decode(args[4]) ?? return "invalid"
-    if state.zoom>8 || rect.width>100000 || rect.height>100000 {return "invalid"}
-    std.json.encode(crop_step(state,args[2],args[3]=="true",rect))
-}
-
 test "drag locks workspace; dirty values survive zoom and block review" {
     let rect=Rect {left:0,top:0,width:4000,height:4000}
     let state=Workspace {zoom:4,pan:false,dirty:false}
-    let drag=crop_step(state,"pan",true,rect)
+    let drag=crop_step(state,.Pan,true,rect)
     assert !drag.state.pan && drag.reviewDisabled && drag.zoomDisabled
-    let dirty=crop_step(state,"input",false,rect)
-    let zoom=crop_step(dirty.state,"zoom",false,rect)
+    let dirty=crop_step(state,.Input,false,rect)
+    let zoom=crop_step(dirty.state,.Zoom,false,rect)
     assert zoom.state.zoom==8 && zoom.zoomDisabled && zoom.inert && !zoom.applyDisabled
-    let clean=crop_step(zoom.state,"applied",false,rect)
+    let clean=crop_step(zoom.state,.Applied,false,rect)
     assert !clean.reviewDisabled && !clean.inert
     rect.width=4001
-    let large=crop_step(clean.state,"fit",false,rect)
+    let large=crop_step(clean.state,.Fit,false,rect)
     assert large.reviewDisabled && !large.inert && large.state.zoom==1
 }
 
-test "escape interrupts an active drag and reset leaves pan and zoom" {
-    let args:Vec<str> = ["crop-command","edit","cancel","true","false","","false"]
-    assert crop_command(args)=="interrupt"
-    let step=crop_step(Workspace {zoom:4,pan:true,dirty:true},"reset",false,Rect {left:0,top:0,width:16,height:9})
+test "reset leaves pan and zoom" {
+    let step=crop_step(Workspace {zoom:4,pan:true,dirty:true},.Reset,false,Rect {left:0,top:0,width:16,height:9})
     assert step.state.zoom==1 && !step.inert && !step.reviewDisabled && step.outDisabled
     let r=Rect {left:0,top:0,width:16,height:9}
-    let zoom=crop_step(step.state,"zoom",false,r)
-    let overview=crop_step(zoom.state,"out",false,r)
+    let zoom=crop_step(step.state,.Zoom,false,r)
+    let overview=crop_step(zoom.state,.Out,false,r)
     assert !zoom.outDisabled && overview.state.zoom==1
-}
-
-test "pending crop retries keep their labels while protecting a submitted write" {
-    let uncertain:CropSave=std.json.decode(crop_save("uncertain"))?
-    let retry:CropSave=std.json.decode(crop_save("retrying"))?
-    let rejected:CropSave=std.json.decode(crop_save("review"))?
-    assert rejected.heading=="Review crop" && rejected.adjust
-    assert retry.phase=="saving" && retry.lock && !retry.adjust
-    assert uncertain.heading=="Save not confirmed" && uncertain.save=="Retry save"
-    assert uncertain.recovery && retry.recovery && !rejected.recovery
-    assert retry.save=="Retrying…" && retry.cancel==uncertain.cancel
 }

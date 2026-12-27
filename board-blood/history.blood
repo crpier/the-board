@@ -1,0 +1,274 @@
+namespace board_blood
+
+// Push/replace can update the current entry without loading a document.
+// Traversal to one of these entries, on the other hand, needs a fresh read.
+@derive(Copy,std.Json,std.Eq)
+priv enum NavigationKind { push, replace, traverse, reload }
+
+@derive(std.Json)
+priv struct NavigationEvent {
+    priv kind:NavigationKind,
+    priv path:Option<str>, // Absent for another origin.
+    priv same_document:bool,
+    priv interceptable:bool,
+    priv hash:bool,
+    priv writes:u64,
+    priv transferring:bool,
+    priv cancelable:bool,
+    priv destination:i64,
+    priv current:i64,
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum NavigationMode { Native, Cancel, Intercept {direction:i64} }
+
+priv fn choose_navigation(e:NavigationEvent) -> NavigationMode {
+    let .Some(path)=e.path else {return .Native}
+    if !e.interceptable || e.hash || e.kind==.reload || page_route(path.split("/"),"")==.missing {return .Native}
+    if e.same_document && e.kind!=.traverse {return .Native}
+    if e.writes>0 || e.transferring {
+        if e.cancelable {return .Cancel}
+        // A non-cancelable same-document traversal must still render the
+        // destination even if a successful publish disposed its editor.
+        if !e.same_document {return .Native}
+    }
+    let back=e.destination>=0 && e.destination<e.current
+    .Intercept {direction:if back {-1} else {1}}
+}
+
+priv fn navigation_mode(raw:str) -> str {
+    let e:NavigationEvent=std.json.decode(raw) ?? return r#""Native""#
+    std.json.encode(choose_navigation(e))
+}
+
+// Viewer and Secondary checks return one of these Tab effects. A role-only
+// change replaces the view but must preserve account-scoped editor resources.
+@derive(Copy,std.Json)
+priv enum ViewerEffect { keep, ignore, reset, remount }
+
+// History stores only focus/geometry hints. Never reuse the contents of a
+// frozen page without a new authorized read, including when no hint exists.
+@derive(std.Json)
+priv enum EntryEvent {
+    Initial {kind:str, navigation:bool},
+    Open {destination:VisitDestination},
+    Session {effect:ViewerEffect},
+    Link {opener:bool},
+    Depart,
+    Hide,
+    Show {persisted:bool},
+    Loaded {visit:u64, current:u64},
+}
+
+@derive(Copy,std.Json,std.Eq)
+priv enum EntryEffect {
+    dismissUndo, suspend, renew, abortReads, releaseView, cancelStep,
+    lookup, returnLink, bookmark, save, reload, reread, focus, animate,
+    navigate, detach, currentPage, pending, loading, restore, resetScroll,
+    clearEditors, closeCrop, remount,
+}
+
+@derive(Copy,std.Json)
+priv enum HistoryNode { window, navigation, app }
+
+@derive(Copy,std.Json)
+priv enum HistoryAction { hide, show, intercept, link }
+
+@derive(std.Json)
+priv struct HistoryPlan {
+    priv effects:Vec<EntryEffect> = [],
+    @std.Json(omit_empty) priv bindings:Vec<blood_web.Subscription<HistoryNode,HistoryAction>> = [],
+    @std.Json(omit_empty) priv transition:Option<ScreenTransition> = .None,
+}
+
+priv fn history_bindings(navigation:bool) -> Vec<blood_web.Subscription<HistoryNode,HistoryAction>> {
+    let bindings:Vec<blood_web.Subscription<HistoryNode,HistoryAction>> = [
+        blood_web.Subscription {target:.window,event:.pagehide,action:.hide},
+        blood_web.Subscription {target:.window,event:.pageshow,action:.show},
+        blood_web.Subscription {target:.app,event:.click,action:.link,capture:true},
+    ]
+    if navigation {
+        bindings.push(blood_web.Subscription {target:.navigation,event:.navigate,action:.intercept})
+    }
+    bindings
+}
+
+@derive(std.Json)
+priv struct EntrySnapshot {
+    priv event:EntryEvent,
+    priv stream:bool,
+    priv loaded:bool,
+    priv restoring:bool,
+}
+
+priv fn entry_plan(s:EntrySnapshot) -> HistoryPlan {
+    // Saving a partial stream mid-restore would overwrite the target itself.
+    let can_save=s.stream && s.loaded && !s.restoring
+    let plan=HistoryPlan {}
+    match s.event {
+        .Initial {kind,navigation}=>{
+            plan.bindings=history_bindings(navigation)
+            if s.stream && kind=="back_forward" {plan.effects.push(.lookup)}
+        },
+        .Open {destination}=>return opening(destination,s.restoring),
+        .Session {effect}=>plan.effects=match effect {
+            .keep | .ignore=>[],
+            .reset=>[.clearEditors,.closeCrop,.remount],
+            .remount=>[.closeCrop,.remount],
+        },
+        .Link {opener}=>{
+            if opener {plan.effects.push(.returnLink)}
+            if can_save {plan.effects.push(.bookmark)}
+        },
+        .Depart=>plan.effects=[.suspend,.renew,.abortReads,.navigate,.releaseView,.detach,.currentPage],
+        .Hide=>{
+            plan.effects=[.dismissUndo,.suspend,.releaseView,.cancelStep,.abortReads]
+            if can_save {plan.effects.push(.save)}
+        },
+        .Show {persisted}=>if persisted {
+            plan.effects.push(.renew)
+            if s.stream {
+                plan.effects.push(.lookup)
+                plan.effects.push(.reread)
+            } else {plan.effects.push(.reload)}
+        },
+        .Loaded {visit,current}=>if visit==current && s.loaded {
+            plan.effects.push(.focus)
+            if !s.restoring {plan.effects.push(.animate)}
+        },
+    }
+    plan
+}
+
+priv fn history_entry(raw:str) -> str {
+    let s:EntrySnapshot=std.json.decode(raw) ?? return "null"
+    std.json.encode(entry_plan(s))
+}
+
+@derive(std.Json)
+priv struct VisitDestination {
+    priv departure:DepartureSample,
+    priv main:bool,
+    priv retrying:bool,
+    priv direction:i64,
+    priv random:bool,
+}
+
+priv fn opening(d:VisitDestination,returning:bool) -> HistoryPlan {
+    // Pending visits own scroll timing until the read settles. A retry
+    // button must remain mounted until it is replaced by the response.
+    let effects:Vec<EntryEffect> = []
+    let pending=d.main && d.direction!=0
+    if pending {effects.push(.pending)}
+    else if !d.retrying {effects.push(.loading)}
+    if returning {effects.push(.restore)}
+    else if !pending {effects.push(.resetScroll)}
+    let direction=if d.random {0.0} else {d.direction.to_f64()}
+    HistoryPlan {effects,transition:.Some(screen_transition(d.departure,direction))}
+}
+
+test "history traversal respects writes, uploads and noncancelable entries" {
+    let e=NavigationEvent {kind:.traverse,path:.Some("/"),same_document:true,
+        interceptable:true,hash:false,writes:0,transferring:false,cancelable:true,
+        destination:0,current:2}
+    assert navigation_mode(std.json.encode(e))==r#"{"Intercept":{"direction":-1}}"#
+    e.writes=1
+    assert choose_navigation(e)==.Cancel
+    e.writes=0
+    e.transferring=true
+    assert choose_navigation(e)==.Cancel
+    e.cancelable=false
+    assert choose_navigation(e)==.Intercept {direction:-1}
+    e.same_document=false
+    assert choose_navigation(e)==.Native
+    e.transferring=false
+    e.destination=-1
+    assert choose_navigation(e)==.Intercept {direction:1}
+    e.path=.None
+    assert choose_navigation(e)==.Native
+    e.path=.Some("/missing")
+    assert choose_navigation(e)==.Native
+    e.path=.Some("/meme/post")
+    e.kind=.reload
+    assert choose_navigation(e)==.Native
+    e.kind=.push
+    e.same_document=true
+    assert choose_navigation(e)==.Native
+    e.kind=.replace
+    assert choose_navigation(e)==.Native
+    e.same_document=false
+    assert choose_navigation(e)==.Intercept {direction:1}
+    e.hash=true
+    assert choose_navigation(e)==.Native
+}
+
+test "history entries bookmark only fully mounted uninterrupted streams" {
+    let s=EntrySnapshot {event:.Link {opener:true},stream:true,loaded:true,restoring:false}
+    assert entry_plan(s).effects==[.returnLink,.bookmark]
+    s.restoring=true
+    assert entry_plan(s).effects==[.returnLink]
+    s.event=.Hide
+    assert !entry_plan(s).effects.contains(.save)
+    s.restoring=false
+    assert entry_plan(s).effects.contains(.save)
+    s.loaded=false
+    assert !entry_plan(s).effects.contains(.save)
+}
+
+test "history restoration distinguishes first show, traversal and bfcache" {
+    let s=EntrySnapshot {event:.Initial {kind:"back_forward",navigation:false},stream:true,loaded:false,restoring:false}
+    let mount=entry_plan(s)
+    assert mount.effects==[.lookup] && mount.bindings.len()==3 && mount.bindings[2].capture
+    s.event=.Initial {kind:"reload",navigation:true}
+    assert entry_plan(s).effects.is_empty() && entry_plan(s).bindings.len()==4
+    s.event=.Show {persisted:false}
+    assert entry_plan(s).effects.is_empty()
+    s.event=.Show {persisted:true}
+    assert entry_plan(s).effects==[.renew,.lookup,.reread]
+    s.stream=false
+    assert entry_plan(s).effects==[.renew,.reload]
+}
+
+test "history transitions keep random visits pending and preserve retry affordances" {
+    let input=r#"{"event":{"Open":{"destination":{"departure":{"viewport":720},"main":true,"retrying":false,"direction":1,"random":true}}},"stream":false,"loaded":false,"restoring":false}"#
+    let random:HistoryPlan=std.json.decode(history_entry(input))?
+    let .Some(transition)=random.transition else {assert false; return}
+    assert random.effects==[.pending] && transition.direction==0.0
+    let d=VisitDestination {departure:DepartureSample {viewport:720.0},main:true,retrying:false,direction:-1,random:false}
+    let .Some(back)=opening(d,true).transition else {assert false; return}
+    assert back.direction== -1.0 && opening(d,true).effects==[.pending,.restore]
+    d.main=false
+    assert opening(d,true).effects==[.loading,.restore]
+    assert opening(d,false).effects==[.loading,.resetScroll]
+    d.retrying=true
+    assert opening(d,false).effects==[.resetScroll]
+    d.main=true
+    d.direction=0
+    assert opening(d,false).effects==[.resetScroll]
+}
+
+test "history arrival never refocuses a superseded visit or animates a return" {
+    let s=EntrySnapshot {event:.Loaded {visit:1,current:2},stream:true,loaded:true,restoring:false}
+    assert entry_plan(s).effects.is_empty()
+    s.event=.Loaded {visit:2,current:2}
+    s.loaded=false
+    assert entry_plan(s).effects.is_empty()
+    s.loaded=true
+    s.restoring=true
+    assert entry_plan(s).effects==[.focus]
+    s.restoring=false
+    assert entry_plan(s).effects==[.focus,.animate]
+}
+
+test "history remounts retain editors only for the same viewer" {
+    let s=EntrySnapshot {event:.Session {effect:.keep},stream:true,loaded:true,restoring:false}
+    assert entry_plan(s).effects.is_empty()
+    s.event=.Session {effect:.ignore}
+    assert entry_plan(s).effects.is_empty()
+    s.event=.Session {effect:.remount}
+    assert entry_plan(s).effects==[.closeCrop,.remount]
+    s.event=.Session {effect:.reset}
+    assert entry_plan(s).effects==[.clearEditors,.closeCrop,.remount]
+    s.event=.Depart
+    assert entry_plan(s).effects==[.suspend,.renew,.abortReads,.navigate,.releaseView,.detach,.currentPage]
+}

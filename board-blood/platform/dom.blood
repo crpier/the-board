@@ -1,0 +1,99 @@
+namespace blood_web
+
+// A named, already-mounted control. None leaves the property untouched;
+// false and empty text explicitly clear it. A native disabled control loses
+// focus, so keep ariaDisabled distinct for temporarily unavailable actions.
+@derive(std.Json)
+pub struct Control<T> {
+    pub target:T,
+    @std.Json(omit_empty) pub hidden:Option<bool> = .None,
+    @std.Json(omit_empty) pub disabled:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaDisabled:Option<bool> = .None,
+    @std.Json(omit_empty) pub text:Option<str> = .None,
+    @std.Json(omit_empty) pub value:Option<str> = .None,
+    @std.Json(omit_empty) pub inert:Option<bool> = .None,
+    @std.Json(omit_empty) pub readOnly:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaInvalid:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaPressed:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaHidden:Option<bool> = .None,
+    @std.Json(omit_empty) pub ariaBusy:Option<bool> = .None,
+    @std.Json(omit_empty) pub checked:Option<bool> = .None,
+    @std.Json(omit_empty) pub required:Option<bool> = .None,
+    @std.Json(omit_empty) pub title:Option<str> = .None,
+    @std.Json(omit_empty) pub ariaLabel:Option<str> = .None,
+    @std.Json(omit_empty) pub tabIndex:Option<i64> = .None,
+    @std.Json(omit_empty) pub scrollTop:Option<i64> = .None,
+    @std.Json(omit_empty) pub customValidity:Option<str> = .None,
+    @std.Json(omit_empty) pub ariaExpanded:Option<bool> = .None,
+    @std.Json(omit_empty) pub blur:Option<bool> = .None,
+    @std.Json(omit_empty) pub focus:Option<bool> = .None,
+    @std.Json(omit_empty) pub preventScroll:Option<bool> = .None,
+}
+
+// The application supplies closed sets of mounted handles and available actions.
+@derive(Copy,std.Json)
+pub enum EventKind {
+    click, input, change, invalid, submit, cancel, close, focus, blur, focusin, focusout,
+    keydown, keyup, paste, beforeunload, pointerdown, pointerup, pointermove, pointercancel,
+    pointerenter, pointerleave, lostpointercapture, dragover, dragend, dragleave, drop,
+    editing, reset, mousedown, wheel, navigate, navigatesuccess, play, pause, playing, emptied,
+    loadeddata, waiting, timeupdate, durationchange, seeked, volumechange,
+    scroll, resize, load, error, toggle, beforetoggle, visibilitychange, fullscreenchange,
+    compositionstart, compositionend, selectionchange, select, search, pagehide, pageshow,
+}
+
+@derive(Copy,std.Json)
+pub struct Subscription<Node,Action> {
+    pub target:Node,
+    pub event:EventKind,
+    pub action:Action,
+    pub capture:bool = false,
+    pub prevent:bool = false,
+    pub stop:bool = false,
+    pub passive:bool = false,
+    pub once:bool = false,
+}
+
+// Snapshot the native constraints, not the contents of the field. Length and
+// maxLength use the same UTF-16 units as the browser; -1 means no limit.
+@derive(Copy,std.Json)
+pub enum FieldEvent { mount, edit, reject }
+
+@derive(Copy,std.Json)
+pub struct TextField {
+    pub event:FieldEvent,
+    pub changed:bool,
+    pub valid:bool,
+    pub reported:bool,
+    pub clipped:bool,
+    pub units:u64,
+    pub limit:i64,
+}
+
+// Opt-in validation policy: don't complain before submission. After a
+// rejected submit, keep the error visible until the next valid edit.
+pub fn TextField.show_error(field:TextField) -> bool {
+    if field.valid {return false}
+    match field.event { .mount=>false, .edit=>field.reported, .reject=>true }
+}
+
+test "field errors wait for native rejection and retire on correction" {
+    let field=TextField {event:.mount,changed:false,valid:false,reported:false,clipped:false,units:0,limit:-1}
+    assert !field.show_error()
+    field.event=.edit
+    assert !field.show_error()
+    field.event=.reject
+    assert field.show_error()
+    field.event=.edit
+    field.reported=true
+    assert field.show_error()
+    field.valid=true
+    assert !field.show_error()
+}
+
+test "sparse control patches preserve explicit clears" {
+    let patch:Control<str> = Control {target:"field",value:.Some(""),hidden:.Some(false),scrollTop:.Some(0)}
+    let json=std.json.encode(patch)
+    assert json.contains(r#""hidden":false"#) && json.contains(r#""value":"""#)
+    assert json.contains(r#""scrollTop":0"#) && !json.contains("inert")
+}

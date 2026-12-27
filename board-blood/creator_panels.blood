@@ -1,0 +1,287 @@
+namespace board_blood
+
+@derive(Copy,std.Json)
+priv enum InspectorNode {
+    previous, next, typography, selected, outline, picker, count, dimensions,
+    loupe, chooser, scaleLabel, layerSelect, addCaption, workspace, handle,
+    caption, fill, stroke, align, scale, uppercase, x, y, width, geometry, base, insert, detailsButton, copy, download,
+}
+
+@derive(std.Json)
+priv enum InspectorCommand {
+    Release { image:str },
+    Rebuild { strip:LayerStrip },
+    Scale { text:str },
+    Label { label:LayerLabel },
+    Reveal { index:u64, refocus:bool },
+    Inspect { controls:Vec<blood_web.Control<InspectorNode>> },
+    Focus { target:InspectorNode },
+}
+
+// Only selection changes and committed edits populate the typography fields.
+// A live Style edit must never rewrite its own text selection or IME buffer.
+priv fn layer_inspector(layer:Layer,index:u64,n:u64) -> Vec<blood_web.Control<InspectorNode>> {
+    [
+        blood_web.Control {target:.previous,disabled:.Some(index==0)},
+        blood_web.Control {target:.next,disabled:.Some(index+1==n)},
+        blood_web.Control {target:.typography,hidden:.Some(layer.image!="")},
+        blood_web.Control {target:.layerSelect,value:.Some("$index"),ariaLabel:.Some("Choose layer, ${index+1} of $n")},
+        blood_web.Control {target:.caption,value:.Some(layer.text.clone())},
+        blood_web.Control {target:.fill,value:.Some(layer.color.clone())},
+        blood_web.Control {target:.stroke,value:.Some(layer.stroke.clone())},
+        blood_web.Control {target:.align,value:.Some(alignment_label(layer.align))},
+        blood_web.Control {target:.scale,value:.Some("${layer.scale}")},
+        blood_web.Control {target:.uppercase,checked:.Some(layer.uppercase)},
+    ]
+}
+
+priv fn canvas_controls(view:CanvasView,state:Composition) -> Vec<blood_web.Control<InspectorNode>> {
+    let hidden=view.outline.is_none()
+    let changes:Vec<blood_web.Control<InspectorNode>> = [
+        blood_web.Control {target:.outline,hidden:.Some(hidden)},
+        blood_web.Control {target:.selected,hidden:.Some(hidden)},
+        blood_web.Control {target:.loupe,hidden:.Some(view.detail.is_none())},
+        blood_web.Control {target:.picker,hidden:.Some(!view.picker)},
+        blood_web.Control {target:.dimensions,text:.Some(view.dimensions.clone())},
+    ]
+    if view.picker {changes.push(blood_web.Control {target:.count,text:.Some(view.count.clone())})}
+    changes.push(blood_web.Control {target:.workspace,ariaLabel:.Some("Meme canvas, ${view.dimensions}")})
+    changes.push(blood_web.Control {target:.handle,hidden:.Some(!view.handle)})
+    if state.selected<state.layers.len() {
+        let layer=state.layers[state.selected]
+        changes.push(blood_web.Control {target:.x,value:.Some("${layer.x}")})
+        changes.push(blood_web.Control {target:.y,value:.Some("${layer.y}")})
+        changes.push(blood_web.Control {target:.width,value:.Some("${layer.width}")})
+    }
+    changes
+}
+
+// Mirror only browser geometry. These three scroll corrections intentionally
+// use different anchors: sticky stage, readout edge and inspector scrollport.
+@derive(Copy,std.Json)
+priv enum CreatorLayout {
+    Focus { box:StudioRect, viewport:f64, stage:Option<f64>, readout:f64 },
+    Tab { top:f64, edge:f64 },
+    Rotate { box:StudioRect, bounds:StudioRect, height:f64 },
+    Strip { offsetLeft:f64, offsetWidth:f64, scrollLeft:f64, clientWidth:f64 },
+}
+
+priv fn creator_layout(raw:str) -> str {
+    let event:CreatorLayout=std.json.decode(raw) ?? return "invalid"
+    match event {
+        .Focus {box,viewport,stage,readout} => {
+            let edge=if stage is .Some(bottom) {bottom+readout+8.0} else {80.0}
+            if box.top<edge {"start"} else if box.top+box.height>viewport-12.0 {"end"} else {"none"}
+        },
+        .Tab {top,edge} => "${std.num.min(0.0,top-edge-16.0)}",
+        .Rotate {box,bounds,height} => {
+            if box.top<bounds.top || box.top+box.height>bounds.top+bounds.height {
+                "${box.top-bounds.top-height/3.0}"
+            } else {"0"}
+        },
+        .Strip {offsetLeft,offsetWidth,scrollLeft,clientWidth} => {
+            if offsetLeft<scrollLeft || offsetLeft+offsetWidth>scrollLeft+clientWidth {
+                "$offsetLeft"
+            } else {"$scrollLeft"}
+        },
+    }
+}
+
+// A single mount declares its input surface. Read values only from these
+// named controls; in particular, never take FormData of the whole editor.
+@derive(Copy,std.Json)
+priv enum EditorField { caption, fill, stroke, align, uppercase, scale, x, y, width, title, tags, visibility, contribute, templateName }
+
+// Keep the control targets and the mount that resolves them in one place.
+// Selectors are static; no composition or clipboard data enters them.
+@derive(std.Json)
+priv struct InspectorBinding {
+    priv target:InspectorNode,
+    priv selector:str,
+}
+
+priv fn inspector_bindings() -> Vec<InspectorBinding> {
+    [
+        InspectorBinding {target:.selected,selector:"#selected"},
+        InspectorBinding {target:.geometry,selector:"#selected .coordinates"},
+        InspectorBinding {target:.detailsButton,selector:"#composition button[value=details]"},
+        InspectorBinding {target:.copy,selector:"#composition button[value=copy]"},
+        InspectorBinding {target:.download,selector:"#composition button[value=download]"},
+        InspectorBinding {target:.base,selector:"input[name=base]"},
+        InspectorBinding {target:.insert,selector:"input[name=insert]"},
+        InspectorBinding {target:.x,selector:"#selected [name=x]"},
+        InspectorBinding {target:.y,selector:"#selected [name=y]"},
+        InspectorBinding {target:.width,selector:"#selected [name=width]"},
+        InspectorBinding {target:.caption,selector:"#selected [name=caption]"},
+        InspectorBinding {target:.fill,selector:"#selected [name=fill]"},
+        InspectorBinding {target:.stroke,selector:"#selected [name=stroke]"},
+        InspectorBinding {target:.align,selector:"#selected [name=align]"},
+        InspectorBinding {target:.scale,selector:"#selected [name=scale]"},
+        InspectorBinding {target:.uppercase,selector:"#selected [name=uppercase]"},
+        InspectorBinding {target:.previous,selector:"#selected [value=previous]"},
+        InspectorBinding {target:.next,selector:"#selected [value=next]"},
+        InspectorBinding {target:.typography,selector:"#selected .typography"},
+        InspectorBinding {target:.scaleLabel,selector:"#selected .scale span"},
+        InspectorBinding {target:.chooser,selector:"#selected .layers"},
+        InspectorBinding {target:.outline,selector:".outline"},
+        InspectorBinding {target:.handle,selector:".outline span"},
+        InspectorBinding {target:.workspace,selector:".workspace"},
+        InspectorBinding {target:.loupe,selector:".loupe"},
+        InspectorBinding {target:.picker,selector:".layer-picker"},
+        InspectorBinding {target:.count,selector:".layer-picker strong"},
+        InspectorBinding {target:.layerSelect,selector:".layer-picker select"},
+        InspectorBinding {target:.dimensions,selector:".readout span"},
+        InspectorBinding {target:.addCaption,selector:"#composition button[value=caption]"},
+    ]
+}
+
+@derive(std.Json)
+priv struct CreatorBindings {
+    priv inspector:Vec<InspectorBinding>,
+    priv pointer: Vec<str>,
+    priv keyboard: Vec<str>,
+    priv events:Vec<blood_web.Subscription<StudioNode,StudioListener>>,
+    priv typography: Vec<EditorField>,
+    priv geometry: Vec<EditorField>,
+    priv review: Vec<EditorField>,
+    priv pasteExclusions: str,
+    priv templateTimeout: u64,
+    priv unavailable: str,
+    priv notice: u64,
+    priv error: u64,
+}
+
+priv fn creator_bindings() -> str {
+    std.json.encode(CreatorBindings {
+        inspector:inspector_bindings(),
+        pointer:["type","pointerId","clientX","clientY","isPrimary","button"],
+        keyboard:["key","shiftKey","ctrlKey","altKey","metaKey","isComposing"],
+        events:studio_events(),
+        typography:[.caption,.fill,.stroke,.align,.uppercase,.scale],
+        geometry:[.x,.y,.width],review:[.title,.tags,.visibility,.contribute,.templateName],
+        pasteExclusions:"input:not([type=file]),textarea,[contenteditable]:not([contenteditable=false]),[role=textbox],dialog,[role=dialog],[role=alertdialog]",
+        templateTimeout:editor_timeout("template"),
+        unavailable:"Template unavailable.",
+        notice:3200,error:8500,
+    })
+}
+
+@derive(std.Json)
+priv struct StudioKey {
+    priv key:str,
+    priv shiftKey:bool,
+    priv ctrlKey:bool,
+    priv altKey:bool,
+    priv metaKey:bool,
+    priv isComposing:bool,
+}
+
+@derive(std.Json)
+priv enum StudioShortcut { Release {restore:bool}, Commit {refocus:bool}, Edit {edit:LayerEdit} }
+
+priv fn studio_shortcut(key:StudioKey,dragging:bool,layers:u64,scope:str) -> Option<StudioShortcut> {
+    if key.isComposing {return .None}
+    match scope {
+        "layers" => return match key.key {
+            "ArrowLeft" => .Some(.Edit {edit:.previous}),
+            "ArrowRight" => .Some(.Edit {edit:.next}),
+            _ => .None,
+        },
+        "number" if key.key=="Enter" => return .Some(.Commit {refocus:true}),
+        "canvas" if !key.ctrlKey && !key.altKey && !key.metaKey => (),
+        _ => return .None,
+    }
+    if dragging && key.key=="Escape" {return .Some(.Release {restore:true})}
+    if layers==0 {return .None}
+    let step:i64=if key.shiftKey {10} else {1}
+    let edit:LayerEdit=match key.key {
+        "ArrowLeft" => .Move {dx: -step,dy:0},
+        "ArrowRight" => .Move {dx:step,dy:0},
+        "ArrowUp" => .Move {dx:0,dy: -step},
+        "ArrowDown" => .Move {dx:0,dy:step},
+        "+" | "=" => .Resize {delta:step},
+        "-" => .Resize {delta: -step},
+        _ => return .None,
+    }
+    .Some(.Edit {edit})
+}
+
+priv fn studio_key(args:Vec<str>) -> str {
+    if args.len()!=5 {return "null"}
+    let key:StudioKey=std.json.decode(args[1]) ?? return "null"
+    std.json.encode(studio_shortcut(key,args[2]=="true",std.num.parse_u64(args[3]) ?? 0,args[4]))
+}
+
+test "creator shortcuts respect IME, focus, modifiers and capture" {
+    let key=StudioKey {key:"ArrowRight",ctrlKey:true,altKey:false,metaKey:false,isComposing:false,shiftKey:true}
+    assert studio_shortcut(key,false,2,"canvas").is_none()
+    assert studio_shortcut(key,false,2,"layers") is .Some(.Edit {edit:.next})
+    key.ctrlKey=false
+    let .Some(.Edit {edit:.Move {dx,dy}})=studio_shortcut(key,false,2,"canvas") else {assert false;return}
+    assert dx==10 && dy==0
+    assert studio_shortcut(key,false,0,"canvas").is_none()
+    key.key="Escape"
+    assert studio_shortcut(key,true,1,"canvas") is .Some(.Release {restore:true})
+    key.key="Enter"
+    assert studio_shortcut(key,false,2,"number") is .Some(.Commit {refocus:true})
+    key.isComposing=true
+    assert studio_shortcut(key,false,2,"number").is_none()
+}
+
+@derive(std.Json)
+priv struct TemplateField {
+    priv controls:Vec<blood_web.Control<ReviewNode>>,
+    priv invalid:bool,
+    priv focus:bool,
+    priv reveal:u64,
+}
+
+priv fn template_field(args:Vec<str>) -> str {
+    if args.len()!=3 {return "invalid"}
+    let show=args[2]=="true" && args[1]!="reset"
+    let invalid=show && args[1]=="invalid"
+    let opt=show && args[1]=="change"
+    let message=if invalid {"Enter a name for your public template."} else {""}
+    std.json.encode(TemplateField {controls:[
+        blood_web.Control {target:.message,text:.Some(message)},
+        blood_web.Control {target:.templateLabel,hidden:.Some(!show)},
+        blood_web.Control {target:.templateName,required:.Some(show),ariaInvalid:.Some(invalid)},
+    ],invalid,focus:invalid || opt,reveal:if opt {20} else {0}})
+}
+
+test "inspector follows layer selection but does not disturb typing or dragging" {
+    let state=Composition {width:500,height:500,selected:0,layers:[]}
+    let pair:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.pair))?
+    assert pair.commands[0] is .Rebuild {..}
+    let .Label {label}=pair.commands[2] else {assert false;return}
+    assert label.pressed
+    assert pair.commands[4] is .Reveal {refocus:false,..}
+    let .Inspect {controls}=pair.commands[5] else {assert false;return}
+    assert (controls[3].ariaLabel ?? "")=="Choose layer, 1 of 2"
+    assert pair.commands[6] is .Focus {target:.caption}
+    let raw=std.json.encode(pair.state)
+    let drag:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.1,dy:0.2}))?
+    assert drag.commands.is_empty()
+    let step:CompositionUpdate=std.json.decode(apply_edit(raw,.next))?
+    assert step.commands.len()==5 && step.commands[3] is .Reveal {refocus:true,..}
+    assert step.commands[4] is .Inspect {..}
+}
+
+test "sticky focus and layer scrolling move only obscured controls" {
+    let box=StudioRect {top:205.0,left:0.0,width:40.0,height:30.0}
+    let event=CreatorLayout.Focus {box,viewport:600.0,stage:.Some(180.0),readout:20.0}
+    assert creator_layout(std.json.encode(event))=="start"
+    let desktop=CreatorLayout.Focus {box,viewport:600.0,stage:.None,readout:20.0}
+    assert creator_layout(std.json.encode(desktop))=="none"
+    let strip=CreatorLayout.Strip {offsetLeft:90.0,offsetWidth:30.0,scrollLeft:10.0,clientWidth:100.0}
+    assert (std.num.parse_f64(creator_layout(std.json.encode(strip))) ?? 0.0)==90.0
+}
+
+test "template validation announces only rejected opt-ins" {
+    let invalid:TemplateField=std.json.decode(template_field(["template-field","invalid","true"]))?
+    assert (invalid.controls[2].required ?? false) && invalid.focus && invalid.invalid && (invalid.controls[0].text ?? "")!=""
+    let editing:TemplateField=std.json.decode(template_field(["template-field","clear","true"]))?
+    assert (editing.controls[2].required ?? false) && !editing.focus && !editing.invalid && (editing.controls[0].text ?? "x")==""
+    let reset:TemplateField=std.json.decode(template_field(["template-field","reset","true"]))?
+    assert (reset.controls[1].hidden ?? false) && !(reset.controls[2].required ?? true) && !reset.invalid
+}

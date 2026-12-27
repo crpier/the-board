@@ -5,27 +5,20 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
-// Parents before children. Seed registry before the post insert trigger runs.
-const tables = [
-  "users",
-  "registry",
-  "memes",
-  "templates",
-  "reports",
-  "comparisons",
-  "similar",
-  "retired",
-];
+import { bridge } from "./web/bridge.mjs";
 
-function literal(value) {
-  if (value === null) return "NULL";
+const offline = bridge(
+  new WebAssembly.Module(readFileSync(new URL("offline/convert.wasm", import.meta.url))),
+);
 
-  // Avoid SQL file splitters interpreting punctuation, comments and newlines.
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Preserve SQLite TEXT affinity even for numeric strings.
-  if (typeof value === "string") return `CAST(X'${Buffer.from(value).toString("hex")}' AS TEXT)`;
+const plan = (...args) => offline("d1", ...args);
 
-  if (Number.isFinite(value)) return String(value);
-  throw Error("Unsupported D1 value");
+function projection(target) {
+  const schema = target.prepare(plan("schema"));
+
+  return JSON.parse(plan("tables")).map((table) =>
+    offline.plan("d1", "project", table, JSON.stringify(schema.get(table))),
+  );
 }
 
 // An equal row count is not enough: an audience or owner change is data loss.
@@ -33,12 +26,7 @@ function literal(value) {
 export function compareRuntime(source, target) {
   const counts = {};
 
-  for (const table of tables) {
-    const keys = target
-      .prepare(`SELECT name FROM pragma_table_info('${table}') WHERE pk>0 ORDER BY pk`)
-      .all();
-
-    const query = `SELECT * FROM ${table} ORDER BY ${keys.map(({ name }) => name).join(",")}`;
+  for (const { table, compare: query } of projection(target)) {
     const incoming = target.prepare(query).iterate();
     let count = 0;
 
@@ -62,34 +50,26 @@ export function exportD1(db, destination) {
   try {
     target.exec(schema);
 
-    if (db.prepare("PRAGMA foreign_key_check").get()) throw Error("Orphaned content");
+    for (const [sql, message] of JSON.parse(plan("checks"))) {
+      if (db.prepare(sql).get()) throw Error(message);
+    }
 
-    if (
-      db
-        .prepare("SELECT 1 FROM users WHERE google_sub IS NULL OR trim(google_sub)='' LIMIT 1")
-        .get()
-    )
-      throw Error("Reconcile unmapped Google identities first");
     const fd = openSync(destination, "wx", 0o600);
 
     try {
       writeFileSync(fd, schema + "\n");
 
-      for (const table of tables) {
-        const columns = target
-          .prepare(`SELECT * FROM ${table}`)
-          .columns()
-          .map((column) => column.name)
-          .join(",");
-
-        const rows = db.prepare(`SELECT ${columns} FROM ${table}`);
+      for (const { table, columns, select } of projection(target)) {
+        const rows = db.prepare(select);
         rows.setReturnArrays(true);
 
         for (const row of rows.iterate()) {
-          const sql = `INSERT INTO ${table}(${columns}) VALUES(${row.map(literal).join(",")});\n`;
+          // JSON would silently turn nonfinite SQLite numbers into null.
+          if (row.includes(Infinity) || row.includes(-Infinity) || row.includes(NaN))
+            throw Error("Unsupported D1 value");
+          const sql = plan("insert", table, columns, JSON.stringify(row));
 
-          if (Buffer.byteLength(sql) > 100000)
-            throw Error(`Statement exceeds D1 limit in ${table}`);
+          if (!sql.startsWith("INSERT")) throw Error(sql);
           target.exec(sql);
           writeFileSync(fd, sql);
         }

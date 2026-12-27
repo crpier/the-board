@@ -1,0 +1,142 @@
+namespace board_blood
+
+// A bitmap stays local to the request until the last ticket and URL check.
+// A decoded replacement may need approval; adding a layer never does.
+@derive(Copy,std.Json)
+priv enum StudioFocus { selection, base, insert, copy, download, details, addCaption, title }
+
+@derive(std.Json)
+priv enum StudioCommand {
+    Show {studio:Studio},
+    Edit {edit:LayerEdit},
+    Resume {sticky:StudioFocus,desktop:StudioFocus},
+    Focus {target:StudioFocus},
+    Notice {text:str,error:bool},
+    Clear {launch:Option<LaunchEvent>},
+    Insert {width:u64,height:u64},
+    Replace {state:Composition,path:str,local:bool},
+    Download {filename:str},
+    Preview {margin:u64},
+}
+
+@derive(Copy,std.Json)
+priv enum StudioEffect { identify, decode, confirm, copy, encode }
+
+@derive(std.Json)
+priv struct StudioPlan {
+    priv commands:Vec<StudioCommand> = [],
+    priv source:Option<StudioRequest> = .None,
+    priv effect:Option<StudioEffect> = .None,
+    priv dialog:str="local",
+    priv label:str="",
+    priv warning:str="",
+    priv preparing:str="",
+    priv delay:u64=0,
+}
+
+@derive(Copy,std.Json)
+priv enum StudioTask { Discard, Run {work:StudioWork} }
+
+@derive(std.Json)
+priv struct StudioRequest {
+    priv ticket:u64,
+    priv task:StudioTask,
+    priv mime:str="",
+    priv path:str="",
+}
+
+@derive(std.Json)
+priv enum StudioResult {
+    Identified {mime:str},
+    Decoded {width:u64,height:u64},
+    Approved {width:u64,height:u64},
+    Failed {message:str},
+    Confirmed,
+    Cancelled,
+    Encoded,
+}
+
+priv fn cancel_studio(move s:StudioSession,message:str) -> StudioPlan {
+    let .Some(work)=s.work else {return StudioPlan {}}
+    s.work=.None
+    let target:StudioFocus=match work {
+        .base=>.base, .insert=>.insert, .copy=>.copy, .download=>.download, .details=>.details,
+    }
+    let next=StudioPlan {commands:[.Show {studio:project_studio(s,false)},.Focus {target}]}
+    if message!="" {
+        let text=if work is .copy {"Couldn’t copy. Use Download PNG to save the image."} else {message.clone()}
+        next.commands.push(.Notice {text,error:true})
+    }
+    next
+}
+
+priv fn plan_work(move s:StudioSession,source:StudioRequest,stage:StudioResult,path:str) -> StudioPlan {
+    if s.ticket!=source.ticket {return StudioPlan {}}
+    let .Run {work}=source.task else {
+        if s.work.is_some() || s.screen is .Picker {return StudioPlan {}}
+        if stage is .Failed {message} {return StudioPlan {commands:[.Notice {text:message.clone(),error:true}]}}
+        if !(stage is .Confirmed) {return StudioPlan {}}
+        let cleared=StudioSession {ticket:s.ticket+1}
+        return StudioPlan {commands:[.Show {studio:project_studio(cleared,true)},.Clear {launch:.Some(.Clear)},.Focus {target:.base}]}
+    }
+    let .Some(active)=s.work else {return StudioPlan {}}
+    if active!=work {return StudioPlan {}}
+    if stage is .Cancelled || path!=source.path {return cancel_studio(s,"")}
+    if stage is .Failed {message} {return cancel_studio(s,message)}
+    match work {
+        .copy | .download | .details if stage is .Encoded => {
+            s.work=.None
+            if work is .details {s.screen=.Review}
+            let show=StudioCommand.Show {studio:project_studio(s,false)}
+            match work {
+                .copy => StudioPlan {commands:[show,.Notice {text:"Image copied",error:false},.Focus {target:.copy}]},
+                .download => StudioPlan {commands:[show,.Notice {text:"PNG download started",error:false},
+                    .Download {filename:"meme.png"},.Focus {target:.download}]},
+                _ => StudioPlan {commands:[show,.Notice {text:"",error:false},.Preview {margin:72},.Focus {target:.title}]},
+            }
+        },
+        .base | .insert => match stage {
+            .Identified {mime} if mime==source.mime => StudioPlan {effect:.Some(.decode)},
+            .Identified {..} => cancel_studio(s,"Can’t use this file. Pick a still JPG, PNG or WebP."),
+            .Decoded {width,height} => ready_image(s,source,width,height,false),
+            .Approved {width,height} => ready_image(s,source,width,height,true),
+            _ => cancel_studio(s,""),
+        },
+        _ => cancel_studio(s,""),
+    }
+}
+
+priv fn ready_image(move s:StudioSession,source:StudioRequest,width:u64,height:u64,approved:bool) -> StudioPlan {
+    if !valid_creator_size(width,height) {return cancel_studio(s,creator_size_error)}
+    let insert=s.work is .Some(.insert)
+    s.work=.None
+    if insert {
+        return StudioPlan {commands:[.Insert {width,height},.Show {studio:project_studio(s,false)},.Focus {target:.selection}]}
+    }
+    if !(s.screen is .Picker) && !approved {
+        return StudioPlan {effect:.Some(.confirm),label:"Replace the composition",
+            warning:"$discard_warning New image: ${width}×${height}."}
+    }
+    s.screen=.Editor
+    let state=Composition {width,height,layers:[],selected:0}
+    let local=source.path==""
+    let launch:Option<LaunchEvent> = if local {.Some(.Clear)} else {.None}
+    StudioPlan {commands:[.Clear {launch},.Show {studio:project_studio(s,true)},
+        .Replace {state,path:source.path.clone(),local},.Focus {target:.addCaption}]}
+}
+
+priv fn creator_work(args:Vec<str>) -> str {
+    let s:StudioSession=std.json.decode(args[1]) ?? return "invalid"
+    if args.len()==3 {return std.json.encode(begin_studio(s,std.json.decode(args[2]) ?? return "invalid"))}
+    if args.len()!=5 {return "invalid"}
+    let source:StudioRequest=std.json.decode(args[2]) ?? return "invalid"
+    let stage:StudioResult=std.json.decode(args[3]) ?? return "invalid"
+    let path=if source.path=="" {""} else {launch_path(std.json.decode(args[4]) ?? [])}
+    std.json.encode(plan_work(s,source,stage,path))
+}
+
+priv const creator_size_error:str="Use an image up to 16 megapixels."
+
+priv fn valid_creator_size(width:u64,height:u64) -> bool {
+    width>0 && height>0 && width<=16000000 && height<=16000000 && width*height<=16000000
+}

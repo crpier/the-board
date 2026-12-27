@@ -1,0 +1,68 @@
+namespace blood_web
+
+// Snapshot for an editable combobox. No active descendant is distinct from
+// the first option; Tab and Enter must remain native until selection.
+@derive(std.Json)
+pub struct ListboxKey {
+    pub key:str,
+    pub selected:Option<u64> = .None,
+    pub count:u64,
+    pub composing:bool=false,
+    pub modified:bool=false,
+}
+
+// A consumer can refine Dismiss to Blur when there is nothing left to close.
+@derive(Copy,std.Json)
+pub enum ListboxAction { Native, Select {index:u64}, Accept, Dismiss, Blur }
+
+pub fn listbox_key(input:ListboxKey) -> ListboxAction {
+    if input.composing || input.modified {return .Native}
+    if input.key=="Escape" {return .Dismiss}
+    if input.count==0 {return .Native}
+    let last=input.count-1
+    let current=input.selected ?? input.count
+    match input.key {
+        "Tab" | "Enter" => if current<=last {.Accept} else {.Native},
+        "ArrowUp" => .Select {index:if current==0 || current>last {last} else {current-1}},
+        "ArrowDown" => .Select {index:if current>=last {0} else {current+1}},
+        _ => .Native,
+    }
+}
+
+test "arrows wrap in either direction and begin at opposite ends" {
+    let input=ListboxKey {key:"ArrowUp",count:3}
+    assert std.json.encode(listbox_key(input))==r#"{"Select":{"index":2}}"#
+    input.selected=.Some(0)
+    assert listbox_key(input) is .Select {index:2}
+    input.key="ArrowDown"
+    assert listbox_key(input) is .Select {index:1}
+    input.selected=.Some(2)
+    assert listbox_key(input) is .Select {index:0}
+    input.selected=.None
+    assert listbox_key(input) is .Select {index:0}
+    input.count=0
+    assert listbox_key(input) is .Native
+}
+
+test "only a live selection can take over Tab or Enter" {
+    for key in ["Tab","Enter"] {
+        let input=ListboxKey {key:key.clone(),count:1}
+        assert listbox_key(input) is .Native
+        input.selected=.Some(1)
+        assert listbox_key(input) is .Native
+        input.selected=.Some(0)
+        assert listbox_key(input) is .Accept
+        input.modified=true
+        assert listbox_key(input) is .Native
+    }
+}
+
+test "Escape can dismiss an empty list, except during composition or a shortcut" {
+    let input=ListboxKey {key:"Escape",count:0}
+    assert listbox_key(input) is .Dismiss
+    input.composing=true
+    assert listbox_key(input) is .Native
+    input.composing=false
+    input.modified=true
+    assert listbox_key(input) is .Native
+}

@@ -1,17 +1,15 @@
-// Match the existing origin's object stores. All related writes commit together.
-async function transaction(draft, mode, run) {
-  const name = draft ? "drafts" : "entries";
+import { bindCommands } from "../platform/effects.mjs";
+
+async function transaction(board, operation, payload, files = []) {
+  const intent = snapshot(operation);
+  const { database, name, keyPath, mode, commands } = storagePlan(board, "local-open", intent);
 
   const db = await new Promise((resolve, reject) => {
     let blocked = false;
-
-    const request = indexedDB.open(
-      draft ? "the-board-upload-drafts-v1" : "the-board-share-inbox-v1",
-      1,
-    );
+    const request = indexedDB.open(database, 1);
 
     request.onupgradeneeded = () => {
-      request.result.createObjectStore(name, draft ? undefined : { keyPath: "id" });
+      request.result.createObjectStore(name, { keyPath });
       request.result.createObjectStore("files");
     };
 
@@ -31,64 +29,89 @@ async function transaction(draft, mode, run) {
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction([name, "files"], mode);
-      let result;
-      let reason;
-      tx.oncomplete = () => resolve(result);
+      const records = tx.objectStore(name);
+      const blobs = tx.objectStore("files");
+      const bodies = [];
+      let record, plan, reason;
+      tx.oncomplete = () => resolve({ record, plan, bodies });
       tx.onabort = () => reject(reason || tx.error || Error("Local storage failed."));
 
-      const complete = (value) => {
-        result = value;
-      };
+      const issue = bindCommands({
+        Get: ({ key }) => {
+          record = records.get(key);
+        },
+        Scan: ({ markers }) =>
+          read(records.getAll(), (rows) => {
+            const scan = { payload, rows, now: Date.now() };
 
-      const abort = (message) => {
-        reason = Error(message);
-        tx.abort();
-      };
+            if (markers) scan.markers = rows.filter(({ id }) => marked(id)).map(({ id }) => id);
 
-      run(tx.objectStore(name), tx.objectStore("files"), complete, abort);
+            return storagePlan(board.page, snapshot({ [operation]: scan }));
+          }),
+        Revision: ({ key }) =>
+          read(records.get(key), (row) => {
+            const revision = snapshot(row?.revision ?? null);
+
+            return storagePlan(board, "local-resume", intent, snapshot(payload), revision);
+          }),
+        ReadFile: ({ key, index }) => bodies.push({ index, request: blobs.get(key) }),
+        Insert({ entry, index }) {
+          records.add(entry);
+          blobs.add(files[index], entry.id);
+        },
+        Put: ({ key, record }) => records.put(record, key),
+        PutFile: ({ key, index }) => blobs.put(files[index], key),
+        Delete: ({ key }) => records.delete(key),
+        DeleteFile: ({ key }) => blobs.delete(key),
+      });
+
+      function read(request, resume) {
+        record = request;
+        request.onsuccess = () => execute(resume);
+      }
+
+      // Resume synchronously while IndexedDB still permits requests. Even a
+      // synchronous File clone failure must abort earlier metadata writes.
+      function execute(resume) {
+        try {
+          if (resume) plan = resume(record.result);
+
+          for (const command of plan?.commands ?? commands) issue(command);
+        } catch (error) {
+          reason = error;
+          tx.abort();
+        }
+      }
+
+      execute();
     });
   } finally {
     db.close();
   }
 }
 
-function snapshot(rows) {
-  return JSON.stringify(rows.map((row) => ({ order: 0, batchId: "", ...row })));
+function snapshot(value) {
+  return JSON.stringify(value) ?? "";
+}
+
+export function storagePlan(board, ...args) {
+  const raw = board(...args);
+
+  if (!raw.startsWith("{") && !raw.startsWith("[")) throw Error(raw);
+
+  return JSON.parse(raw);
 }
 
 export async function receive(files, board) {
-  const metadata = JSON.stringify(
-    files.map((file) => ({
-      id: crypto.randomUUID(),
-      name: file.name,
-      type: file.type,
-      size: file.size,
-    })),
+  const batch = crypto.randomUUID();
+
+  const metadata = files.map((file) =>
+    file instanceof File ? { id: crypto.randomUUID(), name: file.name, ...blobInfo(file) } : null,
   );
 
-  return transaction(false, "readwrite", (records, blobs, done, abort) => {
-    const existing = records.getAll();
-    existing.onsuccess = () => {
-      const plan = board(
-        "receive",
-        snapshot(existing.result),
-        crypto.randomUUID(),
-        String(Date.now()),
-        metadata,
-      );
+  const { plan } = await transaction(board, "Receive", { batch, files: metadata }, files);
 
-      if (!plan.startsWith("{")) return abort(plan);
-      const { entries, destination } = JSON.parse(plan);
-
-      for (const [index, entry] of entries.entries()) {
-        if (!entry.batchId) delete entry.batchId;
-        records.add(entry);
-        blobs.add(files[index], entry.id);
-      }
-
-      done(destination);
-    };
-  });
+  return plan.response;
 }
 
 // Bridge server acceptance and local deletion across accounts, reloads and
@@ -96,163 +119,93 @@ export async function receive(files, board) {
 const accepted = new Set();
 const prefix = "board:accepted-share:";
 
-function marked(id) {
-  if (accepted.has(id)) return true;
-
+function durable(operation) {
   try {
-    return localStorage.getItem(prefix + id) === "1";
+    return operation(localStorage);
   } catch {
+    // This document still remembers acceptance when storage is denied.
     return false;
   }
 }
 
-export function markAccepted(id) {
-  accepted.add(id);
-
-  try {
-    localStorage.setItem(prefix + id, "1");
-  } catch {
-    // This document still remembers acceptance when storage is denied.
-  }
+function marked(id) {
+  return accepted.has(id) || durable((store) => store.getItem(prefix + id) === "1");
 }
 
-function inReceipt(entry, mode, receiptId) {
-  if (mode === "shared") return entry.batchId === receiptId;
-
-  return mode === "share" && !entry.batchId && entry.id === receiptId;
+export function markAccepted(id) {
+  accepted.add(id);
+  durable((store) => store.setItem(prefix + id, "1"));
 }
 
 // Check each phone row immediately before sending, not just at review time.
-export async function stillPending(id, mode, receiptId) {
-  const entry = await transaction(false, "readonly", (records, blobs, done) => {
-    const request = records.get(id);
-    request.onsuccess = () => done(request.result);
-  });
+export async function stillPending(board, id, mode, receiptId) {
+  const { record } = await transaction(board, { Verify: { id } });
 
-  return entry && inReceipt(entry, mode, receiptId) && !marked(id);
+  const row = record.result;
+  const key = row && { id: row.id, batchId: row.batchId };
+
+  return board.plan("pending-share", mode, receiptId, snapshot(key), marked(id));
 }
 
-// Read the selected blobs before the metadata transaction completes.
-// Another tab can remove a group, but cannot change it between these reads.
-export function pendingShares(board, mode, receiptId, active, liveReceipts) {
-  return transaction(false, "readonly", (records, blobs, done, abort) => {
-    const request = records.getAll();
-    request.onsuccess = () => {
-      const rows = request.result;
-
-      const inspect = (list) =>
-        board("inbox", mode, receiptId, snapshot(list), JSON.stringify(active));
-
-      // Validate membership before filtering: never mask ambiguous positions.
-      let decision = inspect(rows);
-
-      if (!decision.startsWith("{")) return abort(decision);
-      const cleanup = [];
-
-      const shares = rows.filter((entry) => {
-        if (mode !== "manual" && !inReceipt(entry, mode, receiptId)) return true;
-
-        if (liveReceipts.has(entry.id) || !marked(entry.id)) return true;
-        cleanup.push(entry.id);
-
-        return false;
-      });
-
-      if (cleanup.length) decision = inspect(shares);
-
-      if (!decision.startsWith("{")) return abort(decision);
-      const plan = JSON.parse(decision);
-      const received = [];
-
-      for (const index of plan.load) {
-        const entry = shares[index];
-        const body = blobs.get(entry.id);
-        body.onsuccess = () => {
-          const blob = body.result instanceof Blob ? body.result : null;
-
-          const check = board(
-            "stored-blob",
-            entry.type,
-            String(entry.size),
-            blob?.type ?? "",
-            String(blob?.size ?? ""),
-          );
-
-          // A known row with a missing or mismatched body remains removable
-          // by its exact ID. Never hand those bytes to the preview or sender.
-          const file = check === "ok" ? new File([blob], entry.name, { type: entry.type }) : null;
-          received.push({ id: entry.id, name: entry.name, file });
-        };
-      }
-
-      done({ plan, received, cleanup });
-    };
-  });
+function blobInfo(value) {
+  return value instanceof Blob ? { type: value.type, size: value.size } : null;
 }
 
-export async function forgetShare(id) {
-  await transaction(false, "readwrite", (records, blobs) => {
-    records.delete(id);
-    blobs.delete(id);
-  });
+// Queue reads before the metadata transaction completes. The returned
+// requests belong to this exact snapshot even after another tab deletes it.
+export async function pendingShares(board, mode, receiptId, active) {
+  const { plan, record, bodies } = await transaction(board, "Review", { mode, receiptId, active });
+  const entries = bodies.map(({ index }) => record.result[index]);
+
+  const facts = entries.map(({ type, size }, index) => ({
+    type,
+    size,
+    blob: blobInfo(bodies[index].request.result),
+  }));
+
+  const available = storagePlan(board.page, snapshot({ Bodies: { bodies: facts } }));
+
+  const received = entries.map(({ id, name, type }, index) => ({
+    id,
+    name,
+    file: available[index] ? new File([bodies[index].request.result], name, { type }) : null,
+  }));
+
+  return { plan, received };
+}
+
+export async function forgetShare(board, id) {
+  await transaction(board, { Forget: { id } });
   accepted.delete(id);
 
-  try {
-    localStorage.removeItem(prefix + id);
-  } catch {
-    // The corresponding inbox record no longer exists.
-  }
+  durable((store) => store.removeItem(prefix + id));
 }
 
 export async function readDraft(board, owner) {
-  const [record, blob] = await transaction(true, "readonly", (records, blobs, done) => {
-    const meta = records.get(owner);
-    const body = blobs.get(owner);
-    body.onsuccess = () => done([meta.result, body.result]);
-  });
+  const { record, bodies } = await transaction(board, { Restore: { owner } });
+  const blob = bodies[0].request.result;
+  const info = blob === undefined ? null : (blobInfo(blob) ?? {});
+  const saved = storagePlan(board, "draft-snapshot", snapshot(record.result), snapshot(info));
 
-  if (record === undefined && blob === undefined) return { revision: null, file: null };
+  if (saved.file) saved.file = new File([blob], saved.file.name, saved.file);
 
-  const check = board(
-    "draft-snapshot",
-    JSON.stringify(record) ?? "",
-    JSON.stringify(record?.file) ?? "",
-    blob instanceof Blob ? blob.type : "",
-    blob === undefined ? "" : blob instanceof Blob ? String(blob.size) : "invalid",
-  );
-
-  if (check !== "ok") throw Error(check);
-  const file = record.file ? new File([blob], record.file.name, record.file) : null;
-
-  return { metadata: record.metadata, revision: record.revision, file };
+  return saved;
 }
 
-export function writeDraft(board, owner, revision, metadata, file, previousFile) {
-  return transaction(true, "readwrite", (records, blobs, done, abort) => {
-    const current = records.get(owner);
-    current.onsuccess = () => {
-      const info = file
-        ? { name: file.name, size: file.size, type: file.type, lastModified: file.lastModified }
-        : null;
+export async function writeDraft(board, owner, revision, metadata, file, previousFile) {
+  const info = file
+    ? { ...blobInfo(file), name: file.name, lastModified: file.lastModified }
+    : null;
 
-      const decision = board(
-        "draft-write",
-        revision ?? "",
-        current.result?.revision ?? "",
-        crypto.randomUUID(),
-        JSON.stringify(metadata),
-        JSON.stringify(info),
-        String(file === previousFile),
-      );
+  const edit = {
+    expected: revision,
+    revision: crypto.randomUUID(),
+    metadata,
+    file: info,
+    unchanged: file === previousFile,
+  };
 
-      if (!decision.startsWith("{")) return abort(decision);
-      const { action, record } = JSON.parse(decision);
-      records.put(record, owner);
+  const { plan } = await transaction(board, { Save: { owner } }, edit, [file]);
 
-      if (action === "delete") blobs.delete(owner);
-
-      if (action === "put") blobs.put(file, owner);
-      done(record.revision);
-    };
-  });
+  return plan.revision;
 }

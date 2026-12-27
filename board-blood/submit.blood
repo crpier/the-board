@@ -1,0 +1,179 @@
+namespace board_blood
+
+@derive(std.Json)
+priv struct FormIntent {
+    priv native: bool = false,
+    priv form: str = "",
+    priv action: str,
+    priv route: str,
+    priv discovery: bool = false,
+    priv busy: bool = false,
+    priv visit: u64 = 0,
+    priv id: str = "",
+}
+
+@derive(Copy, std.Json)
+priv enum EditorKind { details, crop }
+
+@derive(Copy, std.Json)
+priv enum CreatorIntent { publish, skip }
+
+// Only a renderer-approved write goes through confirmation. In particular,
+// creator buttons drive publication, never a direct multipart mutation.
+@derive(std.Json)
+priv enum SubmitJob {
+    Copy { article: str },
+    Append { after: str },
+    Create { action: CreatorIntent },
+    Write { action: str },
+}
+
+@derive(std.Json)
+priv enum FormCommand {
+    native, ignore, back,
+    focusSearch { target: str },
+    continuePost { id: str },
+    cursor { parameter: str, value: str },
+    edit { editor: EditorKind, article: str, blocker: str },
+    commit { job: SubmitJob },
+    confirm { job: SubmitJob, visit: u64, group: str, report: str, post: str, heading: str },
+}
+
+priv fn form_action(raw: str) -> FormCommand {
+    let intent: FormIntent = std.json.decode(raw) ?? return .ignore
+    if intent.native { return .native }
+    if intent.form == "creator" {
+        if intent.route != "create" { return .ignore }
+        return match intent.action {
+            "publish" => .commit { job: .Create { action: .publish } },
+            "skip" => .commit { job: .Create { action: .skip } },
+            _ => .ignore,
+        }
+    }
+    match intent.action {
+        "back" => .back,
+        "continue" => .continuePost { id: intent.id.clone() },
+        "focus-search" => .focusSearch { target: "nav input[type=search]" },
+        "share" if !intent.busy => .commit { job: .Copy { article: "article" } },
+        "edit" => .edit { editor: .details, article: "article", blocker: "dialog[open]" },
+        "crop-start" => .edit { editor: .crop, article: "article", blocker: "dialog[open]" },
+        "next" if intent.discovery => .commit { job: .Append { after: intent.id.clone() } },
+        "next" if intent.route == "create" => .cursor { parameter: "cursor", value: intent.id.clone() },
+        action if form_writes().contains(action) => .confirm {
+            job: .Write { action: action.clone() }, visit: intent.visit, group: ".comparison",
+            report: ".review-report strong", post: "article[data-post]", heading: "h1,h2,h3",
+        },
+        _ => .ignore,
+    }
+}
+
+test "form commands keep native navigation, editors and pagination out of writes" {
+    let native = form_action(r#"{"native":true,"route":"feed","action":"flag"}"#)
+    assert std.json.encode(native) == r#""native""#
+    assert form_action(r#"{"route":"feed","action":"share","busy":true}"#) is .ignore
+    assert form_action(r#"{"route":"feed","action":"next"}"#) is .ignore
+    assert form_action(r#"{"route":"feed","action":"next","discovery":true}"#) is .commit { job: .Append { .. } }
+    assert form_action(r#"{"route":"create","action":"next"}"#) is .cursor { .. }
+    assert form_action(r#"{"route":"feed","action":"edit"}"#) is .edit { editor: .details, .. }
+    assert form_action(r#"{"route":"feed","action":"crop-start"}"#) is .edit { editor: .crop, .. }
+    assert form_action(r#"{"route":"feed","form":"creator","action":"publish"}"#) is .ignore
+    assert form_action(r#"{"route":"create","form":"creator","action":"flag"}"#) is .ignore
+    let publish = form_action(r#"{"route":"create","form":"creator","action":"publish"}"#)
+    assert publish is .commit { job: .Create { action: .publish } }
+}
+
+// A confirmed action can remove several pairs, including the dialog's trigger.
+// Never take focus from a different visit or an already restored control.
+@derive(std.Json)
+priv struct ComparisonExit {
+    priv visit: u64,
+    priv state: Application,
+    priv index: i64,
+    priv count: i64,
+    priv confirmed: bool = false,
+    priv vacant: bool,
+}
+
+@derive(std.Json)
+priv struct ComparisonReturn {
+    priv index: i64,
+    priv target: str,
+    priv fallback: str,
+}
+
+priv fn comparison_return(raw: str) -> Option<ComparisonReturn> {
+    let exit: ComparisonExit = std.json.decode(raw) ?? return .None
+    if exit.index < 0 || exit.visit != exit.state.visit || !exit.confirmed || !exit.vacant { return .None }
+    let landing = review_destination(.Comparison, exit.index, exit.count)
+    .Some(ComparisonReturn { index: landing.index, target: landing.target.clone(), fallback: ".review-head h1" })
+}
+
+test "comparison return yields to cancellation, navigation and explicit focus" {
+    let exit = ComparisonExit { visit: 0, state: initial_application(), index: 4, count: 2, confirmed: true, vacant: true }
+    assert comparison_return(std.json.encode(exit)) is .Some(ComparisonReturn { index: 1, target: "h3 a", .. })
+    exit.count = 0
+    assert comparison_return(std.json.encode(exit)) is .Some(ComparisonReturn { index: -1, fallback: ".review-head h1", .. })
+    exit.vacant = false
+    assert comparison_return(std.json.encode(exit)).is_none()
+    exit.vacant = true
+    exit.confirmed = false
+    assert comparison_return(std.json.encode(exit)).is_none()
+    exit.confirmed = true
+    exit.state.visit = 2
+    assert comparison_return(std.json.encode(exit)).is_none()
+}
+
+@derive(std.Json)
+priv struct CreatorOrigin {
+    priv visit: u64,
+    priv generation: u64,
+    priv owner: str,
+}
+
+@derive(std.Json)
+priv struct CreatorAcceptance {
+    priv retained: bool,
+    priv connected: bool,
+    priv publication: CreatorOrigin,
+    priv state: Application,
+    priv post: AcceptedUpload,
+}
+
+@derive(std.Json)
+priv enum CreatorDestination {
+    ignore, dispose,
+    receipt { className: str, role: str },
+    navigate { path: str, id: str, owner: str, canvas: str },
+}
+
+// A retained creator can be reattached on a new visit while the original
+// upload is in flight. Only the initiating visit may navigate automatically.
+priv fn creator_destination(raw: str) -> CreatorDestination {
+    let accepted: CreatorAcceptance = std.json.decode(raw) ?? return .ignore
+    let id = accepted.post.id
+    if !accepted.retained || id.is_empty() || !valid_submission(id) { return .ignore }
+    if !accepted.connected { return .dispose }
+    let origin = accepted.publication
+    if !current_read(accepted.state, origin.visit, origin.generation) {
+        return .receipt { className: "creator-receipt", role: "status" }
+    }
+    let path = if accepted.post.processing { "progress" } else { "meme" }
+    return .navigate { path: "/$path/$id", id: id.clone(), owner: origin.owner.clone(), canvas: ".workspace > canvas" }
+}
+
+test "creator acceptance respects editor identity and visit, even after reattachment" {
+    let state = CreatorAcceptance {
+        retained: true, connected: true, state: initial_application(),
+        publication: CreatorOrigin { visit: 0, generation: 0, owner: "viewer" },
+        post: AcceptedUpload { id: "post", processing: true },
+    }
+    assert creator_destination(std.json.encode(state)) is .navigate { path: "/progress/post", .. }
+    state.post.processing = false
+    assert creator_destination(std.json.encode(state)) is .navigate { path: "/meme/post", .. }
+    state.state.generation = 1
+    assert creator_destination(std.json.encode(state)) is .receipt { .. }
+    state.connected = false
+    assert creator_destination(std.json.encode(state)) is .dispose
+    state.retained = false
+    assert creator_destination(std.json.encode(state)) is .ignore
+}

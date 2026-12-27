@@ -1,0 +1,165 @@
+namespace board_blood
+
+// Never move a hit target between pointerdown and pointerup. Pause at
+// the sampled time, and only resume after the last held pointer leaves.
+@derive(Copy,std.Json)
+priv enum TravelEvent { press, release, blur, interrupt }
+
+// These commands run synchronously. Capture painted coordinates (including
+// the drag release) before cancellation; scroll from the settled position;
+// take one final layout sample for the bridge. Reduced motion needs neither
+// measurement batch, but must still settle an interrupted step.
+@derive(std.Json)
+priv enum TravelCommand {
+    Capture,
+    Residual {id:str},
+    Cancel,
+    Scroll,
+    Bridge,
+    Freeze,
+    Resume,
+}
+
+@derive(Copy)
+priv enum TravelMode {key, gesture, instant}
+
+priv fn travel_step(mode:TravelMode) -> Vec<TravelCommand> {
+    match mode {
+        .instant=>[.Cancel,.Scroll],
+        .key=>[.Capture,.Cancel,.Scroll,.Bridge],
+        .gesture=>[.Capture,.Residual {id:release_animation},.Cancel,.Scroll,.Bridge],
+    }
+}
+
+test "travel captures a drag before cancellation and bridges only after the scroll" {
+    let drag=travel_step(.gesture)
+    assert drag[0] is .Capture && drag[1] is .Residual {id:release_animation}
+    assert drag[2] is .Cancel && drag[3] is .Scroll && drag[4] is .Bridge
+    assert travel_step(.key)[1] is .Cancel
+    let instant=travel_step(.instant)
+    assert instant.len()==2 && instant[0] is .Cancel && instant[1] is .Scroll
+}
+
+@derive(std.Json)
+priv struct TravelInput {
+    priv held:Vec<i64>,
+    priv event:TravelEvent,
+    priv pointer:i64=0,
+}
+
+@derive(std.Json)
+priv struct TravelControl {
+    priv held:Vec<i64> = [],
+    priv commands:Vec<TravelCommand> = [],
+}
+
+priv fn travel_control(held:Vec<i64>,event:TravelEvent,pointer:i64) -> TravelControl {
+    match event {
+        .blur=>TravelControl {commands:[.Resume]},
+        .press=>{
+            let next=TravelControl {held:held.clone(),commands:[.Freeze]}
+            if !held.contains(pointer) {next.held.push(pointer)}
+            next
+        },
+        .release=>{
+            let remaining=held.filter { id => id!=pointer }
+            let resume=remaining.is_empty() && !held.is_empty()
+            TravelControl {held:remaining,commands:if resume {[.Resume]} else {[]}}
+        },
+        .interrupt=>TravelControl {commands:[.Cancel]},
+    }
+}
+
+priv fn travel_event(raw:str) -> str {
+    let input:TravelInput=std.json.decode(raw) ?? return "null"
+    std.json.encode(travel_control(input.held,input.event,input.pointer))
+}
+
+test "travel ignores unrelated release, supports multiple pointers and resets on blur" {
+    let first=travel_control([],.press,1)
+    assert first.commands[0] is .Freeze
+    let second=travel_control(first.held,.press,2)
+    let repeated=travel_control(second.held,.press,2)
+    assert repeated.held.len()==2
+    let remaining=travel_control(second.held,.release,1)
+    assert remaining.commands.is_empty() && remaining.held.len()==1
+    assert travel_control(remaining.held,.release,1).commands.is_empty()
+    assert travel_control(remaining.held,.release,2).commands[0] is .Resume
+    let blur=travel_control(remaining.held,.blur,0)
+    assert blur.commands[0] is .Resume && blur.held.is_empty()
+    assert travel_control(remaining.held,.interrupt,0).commands[0] is .Cancel
+}
+
+priv fn travel_bindings() -> Vec<blood_web.Subscription<PresentationNode,TravelEvent>> {
+    [
+        blood_web.Subscription {target:.window,event:.pointerdown,action:.press,capture:true,passive:true},
+        blood_web.Subscription {target:.window,event:.pointerup,action:.release,capture:true,passive:true},
+        blood_web.Subscription {target:.window,event:.pointercancel,action:.release,capture:true,passive:true},
+        blood_web.Subscription {target:.window,event:.blur,action:.blur,passive:true},
+        blood_web.Subscription {target:.window,event:.wheel,action:.interrupt,passive:true},
+        blood_web.Subscription {target:.window,event:.resize,action:.interrupt,passive:true},
+    ]
+}
+
+// CSSOM serializes the computed translation of a released drag in px.
+// A missing axis (or `none`) contributes no residual movement.
+priv fn drag_axis(parts:Vec<str>,axis:u64) -> f64 {
+    let .Some(value)=parts.get_view(axis) else {return 0.0}
+    if !value.ends_with("px") {return 0.0}
+    std.num.parse_f64(value[0..value.len()-2]) ?? 0.0
+}
+
+test "residual drag coordinates tolerate omitted axes, fractions and no transform" {
+    let drag="-18.5px 2px".split(" ")
+    assert drag_axis(drag,0)== -18.5 && drag_axis(drag,1)==2.0
+    assert drag_axis(["none"],0)==0.0 && drag_axis(["18px"],1)==0.0
+}
+
+// A shared opening holds the outgoing screen while the fresh read runs.
+// Only visible media can participate. Never carry pixels or a media URL.
+@derive(std.Json)
+priv struct SharedMedia {
+    priv source:str,
+    priv top:f64,
+}
+
+// A single sample belongs to the outgoing document. The delayed shell and
+// the eventual arrival use the same direction, media origin and frame height.
+@derive(std.Json)
+priv struct ScreenTransition {
+    priv direction:f64,
+    priv before:Option<f64> = .None,
+    priv shared:Option<SharedMedia> = .None,
+}
+
+@derive(std.Json)
+priv struct DepartureSample {
+    priv before:Option<f64> = .None,
+    priv source:str="",
+    priv media:Option<CardBounds> = .None,
+    priv viewport:f64,
+}
+
+priv fn screen_transition(sample:DepartureSample,direction:f64) -> ScreenTransition {
+    let transition=ScreenTransition {direction,before:sample.before}
+    if sample.media is .Some(bounds) {
+        if sample.source!="" && bounds.top<sample.viewport && bounds.bottom>0.0 {
+            transition.shared=.Some(SharedMedia {source:sample.source.clone(),top:bounds.top})
+        }
+    }
+    transition
+}
+
+test "shared openings require media intersecting the viewport" {
+    let sample=DepartureSample {source:"post",viewport:600.0,before:.Some(70.0)}
+    sample.media=.Some(CardBounds {top:600.0,bottom:700.0})
+    let below=screen_transition(sample,1.0)
+    assert below.shared.is_none() && below.direction==1.0 && below.before==.Some(70.0)
+    sample.media=.Some(CardBounds {top:-100.0,bottom:0.0})
+    let above=screen_transition(sample,1.0)
+    assert above.shared.is_none()
+    sample.media=.Some(CardBounds {top:-100.0,bottom:1.0})
+    let visible=screen_transition(sample,1.0)
+    let .Some(shared)=visible.shared else {assert false; return}
+    assert shared.top== -100.0 && shared.source=="post"
+}
