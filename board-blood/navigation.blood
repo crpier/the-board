@@ -85,7 +85,6 @@ priv struct Page {
     priv stream: bool,
     priv random: bool,
     priv refresh: bool,
-    priv drop: bool,
     priv read_ms: u64,
     priv restore_ms: u64,
     priv correction_ms: u64,
@@ -179,7 +178,6 @@ priv fn page(args:Vec<str>) -> str {
     let stream=route=="feed" || route=="profile" || route=="search" || route=="alternates" ||
         route=="failures" || route=="duplicates" || route=="safety" || route=="reports" || route=="users"
     let refresh=stream || route=="meme"
-    let drop=route=="feed" || route=="search" || route=="meme" || route=="upload"
     let adapter=match route {"create"=>"creator","upload"=>"uploads",_=>""}
     let shared:Option<str> = if route=="meme" {.Some(id.clone())} else {.None}
     let loading=if route=="meme" {visit_shell(true,false,false)} else {""}
@@ -188,7 +186,7 @@ priv fn page(args:Vec<str>) -> str {
         .Some(upload_selection(query.single,query.group))
     } else {.None}
     std.json.encode(Page {
-        route,id,q,shared,stream,random,refresh,drop,adapter,loading,clear,
+        route,id,q,shared,stream,random,refresh,adapter,loading,clear,
         cursor:query.cursor ?? "", selection, reports:query.reports.clone(),
         read_ms:15000,restore_ms:10000,correction_ms:3000,refresh_ms:15000,
     })
@@ -250,7 +248,7 @@ priv fn continuation(origin: str, random: bool, q:str, kind:str) -> str {
 test "page routes are closed and legacy filters survive navigation" {
     let args:Vec<str> = ["page","/search",r#"[["q","summer"],["q","ignore"],["type","gif"]]"#]
     let state: Page = std.json.decode(page(args))?
-    assert state.q=="summer type:gif" && state.stream && state.drop
+    assert state.q=="summer type:gif" && state.stream && drop_route(state.route)
     assert continuation("/profile/example",false,"","")=="next"
     assert continuation("/search",true,"","")=="random"
     assert continuation("/search",false,"type:video","")=="search"

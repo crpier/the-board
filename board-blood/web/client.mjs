@@ -1306,73 +1306,48 @@ async function publish(form, action) {
   }
 }
 
-const cue = document.createElement("div");
-
-cue.id = "drop-cue";
-
-cue.hidden = true;
-
+const cue = Object.assign(document.createElement("div"), { id: "drop-cue", hidden: true });
 document.body.append(cue);
 
-function dropAction() {
-  return board.plan(
+function fileDrag(event) {
+  if (event.type === "drop") cue.hidden = true;
+  const data = event.dataTransfer;
+  if (!data.types.includes("Files")) return;
+  event.preventDefault();
+  const plan = board.plan(
     "drop",
-    page.drop,
-    state.account,
-    Boolean(state.busy || activeQueue?.busy()),
-    activeQueue?.handoff ?? false,
-    Boolean(document.querySelector("dialog[open]")),
-    route,
-    location.pathname + location.search,
-    Boolean(activeQueue),
+    JSON.stringify({
+      event: event.type,
+      route,
+      path: location.pathname + location.search,
+      signed: Boolean(state.account),
+      busy: Boolean(state.busy || activeQueue?.busy()),
+      handoff: activeQueue?.handoff ?? false,
+      dialog: Boolean(document.querySelector("dialog[open]")),
+      mounted: Boolean(activeQueue),
+    }),
   );
+  cue.hidden = !plan.prompt;
+  cue.textContent = plan.prompt;
+  if (event.type === "dragover") data.dropEffect = plan.effect;
+  if (plan.message) status.innerHTML = plan.message;
+  if (!plan.files) return;
+
+  const { destination, remember, empty } = plan.files;
+  const { files } = data;
+  if (!files.length) return status.replaceChildren(empty);
+  if (!destination) return activeQueue.addFiles(files);
+  if (remember) rememberPosition(board, app, state.pages);
+  history.pushState({}, "", destination);
+  navigate([...files]).catch(showError);
 }
 
-document.addEventListener("dragover", (event) => {
-  if (!event.dataTransfer.types.includes("Files")) return;
-  event.preventDefault();
-  const { effect, prompt } = dropAction();
-  event.dataTransfer.dropEffect = effect;
-  cue.hidden = !prompt;
-  cue.textContent = prompt;
-});
-
+for (const type of ["dragover", "drop"]) document.addEventListener(type, fileDrag);
 document.addEventListener("dragleave", (event) => {
   if (!event.relatedTarget) cue.hidden = true;
 });
-
 window.addEventListener("dragend", () => {
   cue.hidden = true;
-});
-
-document.addEventListener("drop", (event) => {
-  cue.hidden = true;
-
-  if (!event.dataTransfer.types.includes("Files")) return;
-  event.preventDefault();
-
-  const { action, prompt, destination, login, empty } = dropAction();
-
-  if (action === "ignore") return;
-
-  if (login) {
-    status.innerHTML = login;
-    status.querySelector("a").search = new URLSearchParams({ return: destination });
-
-    return;
-  }
-
-  // Read the payload only after Blood allows a local queue to receive it.
-  if (action !== "append" && action !== "open") return status.replaceChildren(prompt);
-  const { files } = event.dataTransfer;
-
-  if (!files.length) return status.replaceChildren(empty);
-
-  if (action === "append") return activeQueue.addFiles(files);
-
-  if (discovery) rememberPosition(board, app, state.pages);
-  history.pushState({}, "", destination);
-  navigate([...files]).catch(showError);
 });
 
 if ("serviceWorker" in navigator) {

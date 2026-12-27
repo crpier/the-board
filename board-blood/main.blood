@@ -198,7 +198,7 @@ pub fn browser(input:[u8]) -> str {
         "navigation" => navigation_mode(args[1]),
         "page-result" => page_result(args),
         "session" => session_transition(args),
-        "drop" => drop_policy(args),
+        "drop" => drop_policy(args[1]),
         _ => "",
     }
 }
