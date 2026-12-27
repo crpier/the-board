@@ -11,13 +11,14 @@ export function instantiate(module, imports = () => ({})) {
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const read = (ptr, len) => decoder.decode(new Uint8Array(memory.buffer, ptr >>> 0, len));
   let reply;
+  let active = false;
 
   const instance = new WebAssembly.Instance(module, {
     env: {
       ...imports(read),
       // Blood lends the result only until this synchronous import returns.
       web_reply(ptr, len) {
-        if (len > 0 && len <= 16 * 1024 * 1024) reply = read(ptr, len);
+        if (active && len > 0 && len <= 16 * 1024 * 1024) reply = read(ptr, len);
       },
     },
   });
@@ -40,9 +41,12 @@ export function instantiate(module, imports = () => ({})) {
   }
 
   function call(...args) {
+    if (active) throw Error("Reentrant Blood dispatch");
     const bytes = new TextEncoder().encode(JSON.stringify(args.map(scalar)));
 
     if (bytes.length > 2 * 1024 * 1024) throw Error("Blood input too large");
+
+    active = true;
 
     try {
       withBytes(bytes, web_dispatch);
@@ -51,6 +55,7 @@ export function instantiate(module, imports = () => ({})) {
 
       return reply;
     } finally {
+      active = false;
       reply = undefined;
     }
   }

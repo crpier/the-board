@@ -2786,6 +2786,17 @@ try {
     await reported.getByText("Report submitted").waitFor();
     await page.keyboard.press("r");
     assert.equal(await reported.locator(".overflow, [data-report]").count(), 0);
+    // The delegated invalid subscription must capture a non-bubbling event,
+    // then clear its error on the next valid edit without a server write.
+    await page.goto(`${root}/settings`);
+    const displayName = page.locator("#display-name");
+    await displayName.fill("   ");
+    await page.locator('.account-settings [value="rename"]').click();
+    await page.locator('#name-hint [role="alert"]').waitFor();
+    assert.equal(await displayName.getAttribute("aria-invalid"), "true");
+    await displayName.fill("Sample");
+    assert.equal(await displayName.getAttribute("aria-invalid"), "false");
+    assert.equal(await page.locator("#name-hint small").textContent(), "6 / 80");
     assert.deepEqual(errors, []);
     await context.close();
 

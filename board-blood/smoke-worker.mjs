@@ -94,6 +94,15 @@ async function check(origin) {
     readFileSync(new URL("dist/board.wasm", import.meta.url)),
   );
 
+  for (const name of ["dom", "effects", "runtime"]) {
+    const asset = await get(`/platform/${name}.mjs`);
+    assert.match(asset.headers.get("content-type"), /javascript/);
+    assert.deepEqual(
+      Buffer.from(await asset.arrayBuffer()),
+      readFileSync(new URL(`dist/platform/${name}.mjs`, import.meta.url)),
+    );
+  }
+
   if (mode === "--local") {
     const scheduled = await get("/__scheduled");
     assert.equal(scheduled.status, 200);

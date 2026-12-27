@@ -88,6 +88,8 @@ await test("Wasm replies are borrowed synchronously, bounded and cleared on ever
         blood_alloc: () => (mode === "oom" ? 0 : 16),
         blood_free: (ptr) => calls.push(ptr),
         web_dispatch() {
+          if (mode === "nested") return dispatch("query", "feed");
+
           if (mode === "oversize") return env.web_reply(0, 16 * 1024 * 1024 + 1);
 
           if (mode === "empty") return;
@@ -105,6 +107,8 @@ await test("Wasm replies are borrowed synchronously, bounded and cleared on ever
   });
   const dispatch = bridge(wasm);
   assert.equal(dispatch("query", "feed"), "☀ café");
+  mode = "nested";
+  assert.throws(() => dispatch("query", "feed"), /Reentrant/);
   mode = "trap";
   assert.throws(() => dispatch("query", "feed"), /trap/);
   mode = "empty";
@@ -113,7 +117,7 @@ await test("Wasm replies are borrowed synchronously, bounded and cleared on ever
   assert.throws(() => dispatch("query", "feed"), /output too large/);
   mode = "oom";
   assert.throws(() => dispatch("query", "feed"), /allocation failed/);
-  assert.deepEqual(calls, ["init", 16, 16, 16, 16]);
+  assert.deepEqual(calls, ["init", 16, 16, 16, 16, 16]);
 });
 
 await test("browser and Worker exports only dispatch their own operations", () => {
