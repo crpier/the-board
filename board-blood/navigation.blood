@@ -268,7 +268,9 @@ priv fn site_search(mut v:web.View<u32>,q:str) {
         v.attr("method","get")
         v.attr("action","/search")
         v.bool_attr("novalidate",true)
+        v.data("search","form")
         v.input { v =>
+            v.data("search","input")
             v.attr("enterkeyhint","search")
             v.attr("spellcheck","false")
             v.attr("autocapitalize","none")
@@ -286,15 +288,16 @@ priv fn site_search(mut v:web.View<u32>,q:str) {
             v.attr("value",q)
         }
         v.button { v =>
+            v.data("search","done")
             v.type_attr("button"); v.class("search-done"); v.aria_label("Close search")
             v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path("M20 12H4m7-7-7 7 7 7") }
         }
         v.div { v =>
             v.role("listbox"); v.aria_label("Search suggestions")
-            v.id("suggestions"); v.hidden(true)
+            v.id("suggestions"); v.hidden(true); v.data("search","list")
         }
         v.div { v =>
-            v.id("search-note"); v.role("status")
+            v.id("search-note"); v.role("status"); v.data("search","note")
             v.data("failed","Suggestions unavailable. You can still search.")
             v.data("loading","Looking for suggestions…")
         }
@@ -328,7 +331,7 @@ priv fn nav_actions(mut v:web.View<u32>,signed_in:bool) {
             }
         }
         v.button { v =>
-            v.attr("popovertarget","menu"); v.aria_label("Menu")
+            v.popover_target("menu"); v.aria_label("Menu"); v.data("search","menu")
             v.svg("0 0 24 24") { v => v.aria_hidden(); v.svg_path("M3 6h18M3 12h18M3 18h18") }
         }
     }

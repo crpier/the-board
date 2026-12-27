@@ -17,10 +17,10 @@ priv fn draw_suggestions(rows:Vec<Suggestion>, mut v:web.View<Msg>) {
         v.div { v =>
             v.id("suggestion-$i")
             v.on_click(.Choose(i))
-            v.attr("role", "option")
-            v.attr("aria-selected", "false")
+            v.role("option")
+            v.aria("selected","false")
             v.aria_label("${row.before}${row.after}")
-            if row.hint=="" { v.attr("title", row.label) }
+            if row.hint=="" { v.title_attr(row.label) }
             v.span { v => v.text(row.label) }
             if row.hint!="" { v.small { v => v.text(row.hint) } }
         }
@@ -53,11 +53,23 @@ priv struct Lookup {
 @derive(Copy,std.Json)
 priv enum Feedback { loading, failed }
 
+@derive(Copy,std.Json)
+priv enum ListNode { list, note, input }
+
+@derive(Copy,std.Json)
+priv enum Viewport { viewport }
+
+@derive(Copy,std.Json)
+priv enum Resize { fit }
+
 @derive(std.Json)
 priv enum Command {
     Get {request:blood_web.GetJson}
-    Display {group:str, expanded:bool}
-    Accept {before:str, after:str, more:bool, inset:u64}
+    Display {group:str, changes:Vec<blood_web.Control<ListNode>>}
+    Fit {events:Vec<blood_web.Subscription<Viewport,Resize>>}
+    Accept {before:str, after:str, inset:u64}
+    Dismiss
+    Refresh
     Notice {message:Feedback}
 }
 
@@ -83,7 +95,25 @@ priv fn choose(s:Search,msg:Msg,mut cmds:web.Cmds<Msg>) {
     let .Choose(index)=msg else {return}
     if index>=s.rows.len() {return}
     let row=s.rows[index]
-    emit(mut cmds,s.generation,.Accept {before:row.before.clone(),after:row.after.clone(),more:row.more,inset:16})
+    emit(mut cmds,s.generation,.Dismiss)
+    emit(mut cmds,s.generation,.Accept {before:row.before.clone(),after:row.after.clone(),inset:16})
+    if row.more {emit(mut cmds,s.generation,.Refresh)}
+}
+
+// Reveal the list before measuring it. Resizing is only observed for the
+// lifetime of an expanded generation, not while waiting for remote rows.
+priv fn display(s:Search,move group:str,mut cmds:web.Cmds<Msg>) {
+    let expanded= !s.rows.is_empty()
+    emit(mut cmds,s.generation,.Display {group,changes:[
+        blood_web.Control {target:.input,ariaExpanded:.Some(expanded)},
+        blood_web.Control {target:.note,text:.Some("")},
+        blood_web.Control {target:.list,hidden:.Some(!expanded),scrollTop:.Some(0)},
+    ]})
+    if expanded {
+        emit(mut cmds,s.generation,.Fit {events:[
+            blood_web.Subscription {target:.viewport,event:.resize,action:.fit,passive:true},
+        ]})
+    }
 }
 
 // Each edit or dismissal replaces the generation. Old timeouts may still
@@ -102,7 +132,7 @@ priv fn transition(mut s:Search,kind:u32,id:u32,raw:str,mut cmds:web.Cmds<Msg>) 
             .Rows {rows} => s.rows=move rows,
             .Dismiss => (),
         }
-        emit(mut cmds,s.generation,.Display {group:"",expanded:!s.rows.is_empty()})
+        display(s,"",mut cmds)
         return
     }
     if id!=s.generation {return}
@@ -129,7 +159,7 @@ priv fn transition(mut s:Search,kind:u32,id:u32,raw:str,mut cmds:web.Cmds<Msg>) 
         }
         if raw=="null" {emit(mut cmds,id,.Notice {message:.failed});return}
         s.rows=std.json.decode(raw) ?? []
-        emit(mut cmds,id,.Display {group,expanded:!s.rows.is_empty()})
+        display(s,move group,mut cmds)
     }
 }
 
@@ -182,7 +212,8 @@ test "loading ends once and a click accepts only the current option" {
     choose(s,.Choose(1),mut cmds)
     assert cmds.is_empty()
     choose(s,.Choose(0),mut cmds)
-    let accept=std.text.from_utf8_lossy(cmds.host[0].payload.view_of())
+    assert cmds.host.len()==2
+    let accept=std.text.from_utf8_lossy(cmds.host[1].payload.view_of())
     assert accept.contains("tag:sand") && accept.contains(" type:image")
 }
 
@@ -197,11 +228,23 @@ test "local options replace a pending read and dismissal collapses the combobox"
     let options=r#"{"Rows":{"rows":[{"before":"type:","after":"","more":true,"label":"type:","hint":"Media format"}]}}"#
     transition(mut s,editor,0u32,options,mut cmds)
     transition(mut s,editor,previous,"null",mut cmds)
-    assert cmds.host.len()==1 && s.rows.len()==1 && s.phase is .Idle
+    assert cmds.host.len()==2 && s.rows.len()==1 && s.phase is .Idle
     let shown:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[0].payload.view_of()))?
-    assert shown is .Display {expanded:true,..}
+    let .Display {changes,..}=shown else {assert false;return}
+    assert changes[0].ariaExpanded is .Some(true) && changes[2].hidden is .Some(false)
+    let fit:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[1].payload.view_of()))?
+    assert fit is .Fit {..}
+    cmds.clear()
+    choose(s,.Choose(0),mut cmds)
+    let dismiss:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[0].payload.view_of()))?
+    let insert:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[1].payload.view_of()))?
+    let next:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[2].payload.view_of()))?
+    assert dismiss is .Dismiss
+    assert insert is .Accept {before:"type:",..} && next is .Refresh
     cmds.clear()
     transition(mut s,editor,0u32,r#""Dismiss""#,mut cmds)
     let hidden:Command=std.json.decode(std.text.from_utf8_lossy(cmds.host[0].payload.view_of()))?
-    assert hidden is .Display {expanded:false,..} && s.rows.is_empty()
+    let .Display {changes:closed,..}=hidden else {assert false;return}
+    assert closed[0].ariaExpanded is .Some(false) && closed[2].hidden is .Some(true)
+    assert cmds.host.len()==1 && s.rows.is_empty()
 }

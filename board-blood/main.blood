@@ -175,6 +175,7 @@ pub fn browser(input:[u8]) -> str {
         "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
         "suggest" => suggestions(args),
         "suggestion-flow" => suggestion_flow(args),
+        "search-space" => search_space(args[1]),
         "search-submit" => search_submission(args[1]),
         "search-bindings" => std.json.encode(search_bindings(args[1])),
         "combobox-key" => std.json.encode(combobox_key(args)),
