@@ -59,19 +59,17 @@ priv fn mutation_endpoints() -> Map<str,str> {
 test "transfer and editor endpoints are never ordinary write buttons" {
     let paths = mutation_endpoints()
     assert paths.len() == 26
+    let intent = FormIntent { action: "", route: "feed", discovery: true }
     for action in form_writes() {
         assert paths.get(action)? == "/api/$action"
-        assert form_action(["form","false",action.clone(),"","feed","true"]) == "write"
+        intent.action = action.clone()
+        assert form_action(std.json.encode(intent)) is .write { .. }
     }
     for action in ["publish","crop-upload","restore","undo","../logout","constructor"] {
-        assert form_action(["form","false",action.clone(),"","feed","true"]) == "ignore"
+        intent.action = action.clone()
+        assert form_action(std.json.encode(intent)) is .ignore
     }
 }
-
-// A write holds exactly one lock. Native disabling removes focus, so an
-// account action instead announces unavailability without moving focus.
-@derive(Copy,std.Json)
-priv enum SubmitLock { native, account, sending }
 
 @derive(std.Json)
 priv struct SubmitButton {
@@ -86,51 +84,73 @@ priv struct SubmitButton {
 }
 
 @derive(std.Json)
-priv struct SubmitLease {
-    priv lock:SubmitLock,
-    priv pending:Option<str> = .None,
-    priv original:Option<str> = .None,
-    priv failed:Option<str> = .None,
+priv struct SendingLabels {
+    priv pending: str,
+    priv original: str,
+    priv failed: str,
 }
 
-priv fn acquire_submit(button:SubmitButton) -> Option<SubmitLease> {
+@derive(std.Json)
+priv struct SubmitLease {
+    priv start: TabEvent = .write,
+    priv attribute: str,
+    priv retry: Option<str> = .None,
+    priv labels: Option<SendingLabels> = .None,
+}
+
+// A submit holds exactly one lock. Native disabling removes focus, so an
+// account action instead announces unavailability in place. Only paging
+// can present a retry on the submitting button without a write error.
+priv enum SubmitLock { page, native, account, sending(SendingLabels) }
+
+priv fn acquire_submit(button: SubmitButton) -> Option<SubmitLock> {
     if !button.connected || button.disabled || button.unavailable || button.busy {
         return .None
     }
-    if button.sending != "" {
-        let failed = if button.retry == "" { button.label.clone() } else { button.retry.clone() }
-        return .Some(SubmitLease {
-            lock:.sending,
-            pending:.Some(button.sending.clone()),
-            original:.Some(button.label.clone()),
-            failed:.Some(failed),
-        })
+    if !button.sending.is_empty() {
+        return .Some(.sending(SendingLabels {
+            pending: button.sending.clone(), original: button.label.clone(),
+            failed: if button.retry.is_empty() { button.label.clone() } else { button.retry.clone() },
+        }))
     }
-    .Some(SubmitLease {lock:if button.account { .account } else { .native }})
+    if button.account { return .Some(.account) }
+    .Some(.native)
 }
 
-priv fn submit_lease(raw:str) -> str {
-    let button:SubmitButton = std.json.decode(raw) ?? return "null"
-    std.json.encode(acquire_submit(button))
+priv fn lock_plan(lock: SubmitLock) -> SubmitLease {
+    match lock {
+        .page => SubmitLease {
+            start: .pageStart, attribute: "disabled",
+            retry: .Some("Retry loading posts"),
+        },
+        .native => SubmitLease { attribute: "disabled" },
+        .account => SubmitLease { attribute: "aria-disabled" },
+        .sending(labels) => SubmitLease { attribute: "aria-busy", labels: .Some(labels.clone()) },
+    }
+}
+
+priv fn submit_lease(raw: str) -> str {
+    let button: SubmitButton = std.json.decode(raw) ?? return "null"
+    let .Some(lock) = acquire_submit(button) else { return "null" }
+    std.json.encode(lock_plan(lock))
 }
 
 test "submit lock rejects stale buttons and preserves distinct error and dismissal labels" {
     let button = SubmitButton {
-        connected:true, disabled:false, unavailable:false, busy:false,
-        account:false, label:"Send", sending:"", retry:"Retry",
+        connected: true, disabled: false, unavailable: false, busy: false,
+        account: false, label: "Send", sending: "", retry: "Retry",
     }
-    let .Some(ordinary) = acquire_submit(button) else {assert false;return}
-    assert ordinary.lock is .native
+    assert acquire_submit(button) is .Some(.native)
     button.account = true
-    let .Some(account) = acquire_submit(button) else {assert false;return}
-    assert account.lock is .account
+    assert acquire_submit(button) is .Some(.account)
     button.sending = "Sending…"
-    let .Some(lease) = acquire_submit(button) else {assert false;return}
-    assert lease.lock is .sending
-    assert (lease.original ?? "") == "Send" && (lease.failed ?? "") == "Retry"
+    let lease: SubmitLease = std.json.decode(submit_lease(std.json.encode(button)))?
+    assert lease.attribute == "aria-busy"
+    let .Some(labels) = lease.labels else { assert false; return }
+    assert labels.original == "Send" && labels.failed == "Retry" && labels.pending == "Sending…"
     button.retry = ""
-    let .Some(retry) = acquire_submit(button) else {assert false;return}
-    assert (retry.failed ?? "") == "Send"
+    let retry: SubmitLease = std.json.decode(submit_lease(std.json.encode(button)))?
+    assert retry.labels is .Some(SendingLabels { failed: "Send", .. })
     button.busy = true
     assert acquire_submit(button) is .None
     button.busy = false

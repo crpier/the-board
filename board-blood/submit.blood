@@ -1,0 +1,113 @@
+namespace board_blood
+
+@derive(std.Json)
+priv struct FormIntent {
+    priv native: bool = false,
+    priv form: str = "",
+    priv action: str,
+    priv route: str,
+    priv discovery: bool = false,
+    priv busy: bool = false,
+}
+
+@derive(Copy, std.Json)
+priv enum EditorKind { details, crop }
+
+@derive(Copy, std.Json)
+priv enum CreatorIntent { publish, skip }
+
+// Only a renderer-approved write goes through confirmation. In particular,
+// creator buttons drive publication, never a direct multipart mutation.
+@derive(std.Json)
+priv enum FormCommand {
+    native, ignore, back, focusSearch, continuePost,
+    cursor { parameter: str },
+    append { lease: SubmitLease },
+    share { failure: str },
+    edit { editor: EditorKind },
+    create { action: CreatorIntent },
+    write { action: str },
+}
+
+priv fn form_action(raw: str) -> FormCommand {
+    let intent: FormIntent = std.json.decode(raw) ?? return .ignore
+    if intent.native { return .native }
+    if intent.form == "creator" {
+        if intent.route != "create" { return .ignore }
+        return match intent.action {
+            "publish" => .create { action: .publish },
+            "skip" => .create { action: .skip },
+            _ => .ignore,
+        }
+    }
+    match intent.action {
+        "back" => .back,
+        "continue" => .continuePost,
+        "focus-search" => .focusSearch,
+        "share" if !intent.busy => .share { failure: "Couldn’t copy" },
+        "edit" => .edit { editor: .details },
+        "crop-start" => .edit { editor: .crop },
+        "next" if intent.discovery => .append { lease: lock_plan(.page) },
+        "next" if intent.route == "create" => .cursor { parameter: "cursor" },
+        action if form_writes().contains(action) => .write { action: action.clone() },
+        _ => .ignore,
+    }
+}
+
+test "form commands keep native navigation, editors and pagination out of writes" {
+    let native = form_action(r#"{"native":true,"route":"feed","action":"flag"}"#)
+    assert std.json.encode(native) == r#""native""#
+    assert form_action(r#"{"route":"feed","action":"share","busy":true}"#) is .ignore
+    assert form_action(r#"{"route":"feed","action":"next"}"#) is .ignore
+    assert form_action(r#"{"route":"feed","action":"next","discovery":true}"#) is .append { .. }
+    assert form_action(r#"{"route":"create","action":"next"}"#) is .cursor { .. }
+    assert form_action(r#"{"route":"feed","action":"edit"}"#) is .edit { editor: .details }
+    assert form_action(r#"{"route":"feed","action":"crop-start"}"#) is .edit { editor: .crop }
+    assert form_action(r#"{"route":"feed","form":"creator","action":"publish"}"#) is .ignore
+    assert form_action(r#"{"route":"create","form":"creator","action":"flag"}"#) is .ignore
+    let publish = form_action(r#"{"route":"create","form":"creator","action":"publish"}"#)
+    assert std.json.encode(publish) == r#"{"create":{"action":"publish"}}"#
+}
+
+@derive(std.Json)
+priv struct CreatorAcceptance {
+    priv retained: bool,
+    priv connected: bool,
+    priv current: bool,
+    priv post: AcceptedUpload,
+}
+
+@derive(std.Json)
+priv enum CreatorDestination {
+    ignore, dispose,
+    receipt { className: str, role: str },
+    navigate { path: str, id: str },
+}
+
+// A retained creator can be reattached on a new visit while the original
+// upload is in flight. Only the initiating visit may navigate automatically.
+priv fn creator_destination(raw: str) -> CreatorDestination {
+    let accepted: CreatorAcceptance = std.json.decode(raw) ?? return .ignore
+    let id = accepted.post.id
+    if !accepted.retained || id.is_empty() || !valid_submission(id) { return .ignore }
+    if !accepted.connected { return .dispose }
+    if !accepted.current { return .receipt { className: "creator-receipt", role: "status" } }
+    let path = if accepted.post.processing { "progress" } else { "meme" }
+    return .navigate { path: "/$path/$id", id: id.clone() }
+}
+
+test "creator acceptance respects editor identity and visit, even after reattachment" {
+    let state = CreatorAcceptance {
+        retained: true, connected: true, current: true,
+        post: AcceptedUpload { id: "post", processing: true },
+    }
+    assert creator_destination(std.json.encode(state)) is .navigate { path: "/progress/post", .. }
+    state.post.processing = false
+    assert creator_destination(std.json.encode(state)) is .navigate { path: "/meme/post", .. }
+    state.current = false
+    assert creator_destination(std.json.encode(state)) is .receipt { .. }
+    state.connected = false
+    assert creator_destination(std.json.encode(state)) is .dispose
+    state.retained = false
+    assert creator_destination(std.json.encode(state)) is .ignore
+}

@@ -1,5 +1,5 @@
 import { applyControls, focusTarget } from "../platform/dom.mjs";
-import { postForm, readScope, runEffects } from "../platform/effects.mjs";
+import { bindCommands, postForm, readScope, runEffects } from "../platform/effects.mjs";
 import { beginAccountWrite, prepareSettings, reviewLanding, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
@@ -1088,252 +1088,221 @@ app.addEventListener("submit", (event) => {
 });
 
 async function submit(event) {
-  const button = event.submitter;
-  const action = button?.value ?? "";
+  const { target: form, submitter: button } = event;
 
-  const effect = board(
+  const command = board.plan(
     "form",
-    event.target.hasAttribute("action"),
-    action,
-    event.target.id,
-    route,
-    discovery,
+    JSON.stringify({
+      native: form.hasAttribute("action"),
+      action: button?.value ?? "",
+      form: form.id,
+      route,
+      discovery,
+      busy: button?.ariaBusy === "true",
+    }),
   );
 
-  if (effect === "native") return;
+  if (command === "native") return;
   event.preventDefault();
 
-  if (effect === "ignore") return;
+  if (command === "ignore") return;
 
-  if (effect === "details" || effect === "crop") {
+  if (command === "back") return history.back();
+
+  if (command === "focusSearch") return app.querySelector("nav input[type=search]").focus();
+
+  if (command === "continuePost")
+    return nextPost(board, button.dataset.id, page.random).catch((error) => {
+      if (error.name !== "AbortError") showError(error);
+    });
+
+  return runSubmit(command, event);
+}
+
+const runSubmit = bindCommands({
+  async edit({ editor }, { submitter: button }) {
     cancelStep();
     transient?.remove();
     app.dispatchEvent(new Event("editing"));
-  }
-
-  if (effect === "back") return history.back();
-
-  if (effect === "details") {
-    const { details } = await import("./details.mjs");
+    const module = await (editor === "crop" ? import("./crop.mjs") : import("./details.mjs"));
     const article = button.closest("article");
 
-    if (article?.isConnected && !document.querySelector("dialog[open]"))
-      return details(board, article, mutate, journey.signal, (viewer, admin) => {
-        if (reconcile(viewer, admin) !== "keep") return false;
+    if (!article?.isConnected || document.querySelector("dialog[open]")) return;
 
-        // The authorized read may be newer than the page snapshot, even
-        // if a subsequent edit restores the previous values.
+    const services = {
+      crop: (id, fields, signal) => write("crop-upload", id, fields, { signal }),
+      details(viewer, admin) {
+        if (reconcile(viewer, admin) !== "keep") return false;
+        // The authorized read may be newer than the page snapshot.
         snapshot = null;
 
         return true;
-      });
+      },
+    };
 
-    return;
-  }
-
-  if (effect === "crop") {
-    const { crop } = await import("./crop.mjs");
-
-    if (!button.isConnected || document.querySelector("dialog[open]")) return;
-
-    return crop(board, button.closest("article"), mutate, journey.signal, (id, fields, signal) =>
-      write("crop-upload", id, fields, { signal }),
-    );
-  }
-
-  if (effect === "focus-search") {
-    app.querySelector("nav input[type=search]").focus();
-
-    return;
-  }
-
-  if (effect === "share") {
-    if (button.ariaBusy === "true") return;
+    return module[editor](board, article, mutate, journey.signal, services[editor]);
+  },
+  async share({ failure }, { submitter: button }) {
     status.replaceChildren();
     button.ariaBusy = "true";
     const { signal } = clipboard;
 
     try {
-      const result = await copyMedia(board, button.closest("article"), signal);
+      const result = await copyMedia(board, button.closest("article"), signal).catch(() => failure);
 
       if (result && !signal.aborted && button.isConnected) announce(result);
-    } catch {
-      if (!signal.aborted && button.isConnected) announce("Couldn’t copy");
     } finally {
       button.removeAttribute("aria-busy");
     }
+  },
+  cursor({ parameter }, { submitter: button }) {
+    url.searchParams.set(parameter, button.dataset.id);
+    location.assign(url);
+  },
+  append({ lease }, { target: form, submitter: button }) {
+    return commitForm(
+      form,
+      button,
+      async () => {
+        if (await appendPage(button.dataset.id, reading.signal, browsing)) status.replaceChildren();
+      },
+      lease,
+    );
+  },
+  create({ action }, { target: form, submitter: button }) {
+    return commitForm(form, button, () => publish(form, action));
+  },
+  async write({ action }, { target: form, submitter: button }) {
+    const commit = () =>
+      commitForm(form, button, () => mutate(action, button.dataset.id || "", new FormData(form)));
 
-    return;
-  }
+    const label = form.dataset.confirm ?? button.textContent;
 
-  if (effect === "continue") {
-    try {
-      await nextPost(board, button.dataset.id, page.random);
-    } catch (error) {
-      if (error.name !== "AbortError") showError(error);
+    const title =
+      form.querySelector(".review-report strong")?.textContent ??
+      button.closest("article[data-post]")?.querySelector("h1,h2,h3")?.textContent;
+
+    const comparison = button.closest(".comparison");
+    const index = comparison ? [...app.querySelectorAll(".comparison")].indexOf(comparison) : -1;
+    const visit = state.visit;
+
+    const confirmedAction = await confirmAction(board, label, action, commit, title);
+
+    // The dialog's trigger may have disappeared along with several pairs.
+    if (
+      index >= 0 &&
+      confirmedAction &&
+      visit === state.visit &&
+      document.activeElement === document.body
+    ) {
+      const pairs = app.querySelectorAll(".comparison");
+
+      const target =
+        reviewLanding("comparison", pairs, index).target ?? app.querySelector(".review-head h1");
+
+      target?.focus();
     }
 
-    return;
-  }
+    return confirmedAction;
+  },
+});
 
-  if (effect === "append") {
-    if (dispatch("pageStart") === "ignore") return;
-    const { generation, visit } = state;
-    const finish = beginAccountWrite(button);
-    button.disabled = true;
+async function commitForm(form, button, commit, pageLease) {
+  const lease =
+    pageLease ??
+    board.plan(
+      "submit-lease",
+      JSON.stringify({
+        connected: button.isConnected,
+        disabled: button.disabled,
+        unavailable: button.ariaDisabled === "true",
+        busy: button.ariaBusy === "true",
+        account: form.hasAttribute("data-account-action"),
+        label: button.textContent,
+        sending: button.dataset.sending ?? "",
+        retry: button.dataset.retry ?? "",
+      }),
+    );
 
-    try {
-      if (!(await appendPage(button.dataset.id, reading.signal, browsing))) return;
-      status.replaceChildren();
-    } catch (error) {
-      if (button.isConnected) {
-        button.textContent = "Retry loading posts";
-        showError(error);
-      }
-    } finally {
-      dispatch({ PageEnd: { generation, visit } });
-      button.disabled = false;
-      finish?.();
-    }
-
-    return;
-  }
-
-  if (effect === "cursor") {
-    url.searchParams.set("cursor", button.dataset.id);
-
-    return location.assign(url);
-  }
-
-  const label = event.target.dataset.confirm ?? button.textContent;
-
-  const title =
-    event.target.querySelector(".review-report strong")?.textContent ??
-    button.closest("article[data-post]")?.querySelector("h1,h2,h3")?.textContent;
-
-  const comparison = button.closest(".comparison");
-  const index = comparison ? [...app.querySelectorAll(".comparison")].indexOf(comparison) : -1;
-  const visit = state.visit;
-
-  const confirmedAction = await confirmAction(
-    board,
-    label,
-    action,
-    () => commitForm(event.target, button, action, effect),
-    title,
-  );
-
-  // The dialog's trigger may have disappeared along with several pairs.
-  if (
-    index >= 0 &&
-    confirmedAction &&
-    visit === state.visit &&
-    document.activeElement === document.body
-  ) {
-    const pairs = app.querySelectorAll(".comparison");
-
-    const target =
-      reviewLanding("comparison", pairs, index).target ?? app.querySelector(".review-head h1");
-
-    target?.focus();
-  }
-
-  return confirmedAction;
-}
-
-async function commitForm(form, button, action, effect) {
-  const lease = board.plan(
-    "submit-lease",
-    JSON.stringify({
-      connected: button.isConnected,
-      disabled: button.disabled,
-      unavailable: button.ariaDisabled === "true",
-      busy: button.ariaBusy === "true",
-      account: form.hasAttribute("data-account-action"),
-      label: button.textContent,
-      sending: button.dataset.sending ?? "",
-      retry: button.dataset.retry ?? "",
-    }),
-  );
-
-  if (!lease) return;
+  if (!lease || dispatch(lease.start) === "ignore") return;
+  const { visit, generation } = state;
   const finish = beginAccountWrite(button);
   const output = form.querySelector("[data-write-error]");
 
-  if (lease.lock === "sending") {
-    button.ariaBusy = "true";
-    button.textContent = lease.pending;
+  button.setAttribute(lease.attribute, "true");
+
+  if (lease.labels) {
+    button.textContent = lease.labels.pending;
 
     if (output) output.hidden = true;
-  } else if (lease.lock === "account") button.ariaDisabled = "true";
-  else button.disabled = true;
-  const { visit } = state;
-  dispatch("write");
+  }
 
   try {
-    if (effect === "creator") {
-      const editor = creator;
-      const version = state.generation;
-      const owner = state.account;
-
-      const result = await editor.submit(action, (step, fields, signal) =>
-        write(step, "", fields, { owner, signal }),
-      );
-
-      if (!result) return;
-
-      const destination = board(
-        "creator-destination",
-        editor === creator,
-        form.isConnected,
-        version === state.generation && visit === state.visit,
-        result.id,
-        result.processing,
-      );
-
-      if (destination === "ignore") return;
-
-      if (destination === "receipt") {
-        // A late receipt can remain useful after starting a new composition.
-        // Keep its link in flow, never above the next draft's actions.
-        const receipt = document.createElement("aside");
-        receipt.className = "creator-receipt";
-        receipt.role = "status";
-        receipt.innerHTML = editor.accepted(result);
-        app.querySelector(".creator-receipt")?.remove();
-        form.before(receipt);
-
-        return;
-      }
-
-      const { width, height } = form.querySelector(".workspace > canvas");
-      composition = creator = null;
-
-      if (destination === "dispose") return editor.dispose();
-
-      // Detach the accepted draft from the reusable editor immediately, but
-      // leave its inert review intact until the destination replaces it.
-      try {
-        editor.suspend();
-        history.pushState({}, "", destination);
-        await navigate([], 1, { owner, id: result.id, aspect: `${width} / ${height}` });
-      } finally {
-        editor.dispose();
-      }
-    } else await mutate(action, button.dataset.id || "", new FormData(form));
+    await commit();
   } catch (error) {
+    if (lease.retry) {
+      if (!button.isConnected) return;
+      button.textContent = lease.retry;
+
+      return showError(error);
+    }
+
     if (!output || !form.isConnected) throw error;
     output.hidden = false;
     output.textContent = error.message;
   } finally {
-    dispatch({ Written: { visit } });
+    dispatch(pageLease ? { PageEnd: { generation, visit } } : { Written: { visit } });
+    button.removeAttribute(lease.attribute);
 
-    if (lease.lock === "sending") {
-      button.removeAttribute("aria-busy");
-      button.textContent = output && !output.hidden ? lease.failed : lease.original;
-    } else if (lease.lock === "account") button.removeAttribute("aria-disabled");
-    else button.disabled = false;
+    if (lease.labels)
+      button.textContent = output && !output.hidden ? lease.labels.failed : lease.labels.original;
     finish?.();
+  }
+}
+
+async function publish(form, action) {
+  const editor = creator;
+  const { generation, visit, account: owner } = state;
+
+  const post = await editor.submit(action, (step, fields, signal) =>
+    write(step, "", fields, { owner, signal }),
+  );
+
+  if (!post) return;
+
+  const destination = board.plan(
+    "creator-destination",
+    JSON.stringify({
+      retained: editor === creator,
+      connected: form.isConnected,
+      current: generation === state.generation && visit === state.visit,
+      post,
+    }),
+  );
+
+  if (destination === "ignore") return;
+
+  if (destination.receipt) {
+    // Keep a late receipt in flow, never above the next draft’s actions.
+    const receipt = Object.assign(document.createElement("aside"), destination.receipt);
+    receipt.innerHTML = editor.accepted(post);
+    app.querySelector(`.${receipt.className}`)?.remove();
+
+    return form.before(receipt);
+  }
+
+  composition = creator = null;
+
+  try {
+    if (destination.navigate) {
+      const { width, height } = form.querySelector(".workspace > canvas");
+      // Leave the inert review intact until navigation replaces it.
+      editor.suspend();
+      history.pushState({}, "", destination.navigate.path);
+      await navigate([], 1, { owner, id: destination.navigate.id, aspect: `${width} / ${height}` });
+    }
+  } finally {
+    editor.dispose();
   }
 }
 
