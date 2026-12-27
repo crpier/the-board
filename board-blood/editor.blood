@@ -137,33 +137,147 @@ test "editor blocks departure only until confirmation expires" {
     assert editor_exit("unconfirmed")=="leave"
 }
 
+priv fn editor_icon(mut v:web.View<u32>, path:str, lens:bool) {
+    v.svg("0 0 24 24") { v =>
+        v.aria_hidden()
+        if lens {
+            v.svg_circle { v => v.attr("cx","10"); v.attr("cy","10"); v.attr("r","7") }
+        }
+        v.svg_path(path)
+    }
+}
+
+priv fn editor_action(mut v:web.View<u32>, action:str, label:str) {
+    v.button { v => v.attr("value",action); v.text(label) }
+}
+
+priv fn detail_conflicts(mut v:web.View<u32>) {
+    v.div { v =>
+        v.id("conflicts")
+        v.hidden(true)
+        v.text("\n        ")
+        v.strong { v =>
+            v.tabindex("-1")
+            v.aria("describedby","compare-note")
+            v.text("The saved details changed")
+        }
+        v.text("\n        ")
+        v.div { v =>
+            v.class("comparison")
+            v.tabindex("0")
+            v.text("\n          ")
+            v.div { v => v.span { v => v.text("Latest") }; v.el("bdi") { _ => () } }
+            v.text("\n          ")
+            v.div { v => v.span { v => v.text("My edit") }; v.el("bdi") { v => v.class("changed") } }
+            v.text("\n        ")
+        }
+        v.text("\n        ")
+        v.p { v => v.id("compare-note") }
+        v.text("\n        ")
+        v.div { v =>
+            v.class("edit-actions")
+            v.button { v => v.type_attr("button"); v.attr("value","latest"); v.text("Use latest") }
+            v.text("\n          ")
+            v.button { v => v.type_attr("button"); v.attr("value","mine"); v.text("Keep my changes") }
+        }
+        v.text("\n      ")
+    }
+}
+
+priv fn detail_discard(mut v:web.View<u32>) {
+    v.div { v =>
+        v.hidden(true)
+        v.id("discard-edit")
+        v.role("group")
+        v.aria("labelledby","discard-title")
+        v.text("\n        ")
+        v.strong { v => v.id("discard-title"); v.text("Discard your changes?") }
+        v.text("\n        ")
+        v.p { v => v.text("Your edits to this post will be lost.") }
+        v.text("\n        ")
+        v.dl { v =>
+            v.dt { v => v.text("Title") }
+            v.dd { v => v.attr("dir","auto") }
+            v.dt { v => v.text("Tags") }
+            v.dd { v => v.attr("dir","auto") }
+        }
+        v.text("\n        ")
+        v.div { v =>
+            v.class("edit-actions")
+            editor_action(mut v,"keep","Keep editing")
+            editor_action(mut v,"discard","Discard changes")
+        }
+        v.text("\n      ")
+    }
+}
+
 priv fn edit_dialog() -> str {
-    r#"<dialog id="post-details" class="post-editor" aria-labelledby="details-title">
-      <h2 id="details-title" tabindex="-1" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-6M17 3a2.8 2.8 0 0 1 4 4L12 16l-5 1 1-5zM15 5l4 4"/></svg>Edit details</h2>
-      <form><fieldset disabled>
-        <label>Title<input name="title" placeholder="Add a title"></label>
-        <label>Tags<input name="tags" placeholder="Comma-separated tags" aria-describedby="details-note"></label>
-      </fieldset>
-      <div id="conflicts" hidden>
-        <strong tabindex="-1" aria-describedby="compare-note">The saved details changed</strong>
-        <div class="comparison" tabindex="0">
-          <div><span>Latest</span><bdi></bdi></div>
-          <div><span>My edit</span><bdi class="changed"></bdi></div>
-        </div>
-        <p id="compare-note"></p>
-        <div class="edit-actions"><button type="button" value="latest">Use latest</button>
-          <button type="button" value="mine">Keep my changes</button></div>
-      </div>
-      <p role="status" id="details-note">Loading current details…</p>
-      <div class="edit-actions"><button type="button" value="cancel">Cancel</button>
-        <button type="button" value="reload" hidden>Try again</button><button value="save" aria-describedby="details-note" disabled>Save</button></div>
-      </form>
-      <div hidden id="discard-edit" role="group" aria-labelledby="discard-title">
-        <strong id="discard-title">Discard your changes?</strong>
-        <p>Your edits to this post will be lost.</p>
-        <dl><dt>Title</dt><dd dir="auto"></dd><dt>Tags</dt><dd dir="auto"></dd></dl>
-        <div class="edit-actions"><button value="keep">Keep editing</button><button value="discard">Discard changes</button></div>
-      </div></dialog>"#
+    let v=web.View.new<u32>()
+    v.dialog { v =>
+        v.id("post-details")
+        v.class("post-editor")
+        v.aria("labelledby","details-title")
+        v.text("\n      ")
+        v.h2 { v =>
+            v.id("details-title")
+            v.tabindex("-1")
+            v.bool_attr("autofocus",true)
+            editor_icon(mut v,"M13 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-6M17 3a2.8 2.8 0 0 1 4 4L12 16l-5 1 1-5zM15 5l4 4",false)
+            v.text("Edit details")
+        }
+        v.text("\n      ")
+        v.form { v =>
+            v.fieldset { v =>
+                v.disabled(true)
+                v.text("\n        ")
+                v.label { v =>
+                    v.text("Title")
+                    v.input { v => v.name_attr("title"); v.placeholder("Add a title") }
+                }
+                v.text("\n        ")
+                v.label { v =>
+                    v.text("Tags")
+                    v.input { v =>
+                        v.name_attr("tags")
+                        v.placeholder("Comma-separated tags")
+                        v.aria("describedby","details-note")
+                    }
+                }
+                v.text("\n      ")
+            }
+            v.text("\n      ")
+            detail_conflicts(mut v)
+            v.text("\n      ")
+            v.p { v => v.role("status"); v.id("details-note"); v.text("Loading current details…") }
+            v.text("\n      ")
+            v.div { v =>
+                v.class("edit-actions")
+                v.button { v => v.type_attr("button"); v.attr("value","cancel"); v.text("Cancel") }
+                v.text("\n        ")
+                v.button { v => v.type_attr("button"); v.attr("value","reload"); v.hidden(true); v.text("Try again") }
+                v.button { v =>
+                    v.attr("value","save")
+                    v.aria("describedby","details-note")
+                    v.disabled(true)
+                    v.text("Save")
+                }
+            }
+            v.text("\n      ")
+        }
+        v.text("\n      ")
+        detail_discard(mut v)
+    }
+    v.render_html(.Static)
+}
+
+test "details initially locks inputs and only Save submits the form" {
+    let html=edit_dialog()
+    assert html.contains("<form><fieldset disabled>")
+    for action in ["latest","mine","cancel","reload"] {
+        assert html.contains("<button type=\"button\" value=\"$action\"")
+    }
+    assert html.contains(r#"<button value="save" aria-describedby="details-note" disabled>Save</button>"#)
+    assert html.contains("</form>\n      <div hidden id=\"discard-edit\"")
 }
 
 @derive(std.Json)
@@ -523,47 +637,219 @@ priv fn crop_rect(args: Vec<str>) -> str {
     std.json.encode(Rect { left:x, top:y, width, height })
 }
 
+priv fn crop_tools(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("tools")
+        v.button { v =>
+            v.attr("value","zoom")
+            editor_icon(mut v,"m15 15 6 6M7 10h6m-3-3v6",true)
+            v.text("Zoom in")
+        }
+        v.text("\n          ")
+        v.button { v =>
+            v.attr("value","out")
+            v.aria_label("Zoom out")
+            v.title_attr("Zoom out")
+            editor_icon(mut v,"m15 15 6 6M7 10h6",true)
+            v.text("Zoom out")
+        }
+        v.text("\n          ")
+        v.button { v =>
+            v.attr("value","fit")
+            editor_icon(mut v,"M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5M7 9h10v6H7z",false)
+            v.text("Fit image")
+        }
+        v.text("\n          ")
+        v.button { v =>
+            v.attr("value","pan")
+            v.aria("pressed","false")
+            editor_icon(mut v,"M12 2v20M2 12h20M9 5l3-3 3 3m4 4 3 3-3 3M5 9l-3 3 3 3m4 4 3 3 3-3",false)
+            v.text("Pan view")
+        }
+        v.el("output") { v => v.aria_label("View zoom") }
+    }
+}
+
+priv fn crop_grip(mut v:web.View<u32>, edge:str, label:str) {
+    v.text("\n              ")
+    v.button { v =>
+        v.aria("describedby","crop-help")
+        v.aria_label("Resize $label")
+        v.data("grip",edge)
+    }
+}
+
+priv fn crop_workspace(mut v:web.View<u32>) {
+    v.div { v =>
+        v.id("viewport")
+        v.tabindex("0")
+        v.aria_label("Crop workspace")
+        v.div { v =>
+            v.id("surface")
+            v.text("\n            ")
+            v.canvas { v => v.aria_label("Image") }
+            v.text("\n            ")
+            v.div { v =>
+                v.id("selection")
+                v.role("group")
+                v.aria_label("Move crop")
+                v.aria("describedby","crop-help")
+                v.data("grip","move")
+                v.tabindex("0")
+                crop_grip(mut v,"nw","top left")
+                crop_grip(mut v,"n","top")
+                crop_grip(mut v,"ne","top right")
+                crop_grip(mut v,"e","right")
+                crop_grip(mut v,"se","bottom right")
+                crop_grip(mut v,"s","bottom")
+                crop_grip(mut v,"sw","bottom left")
+                crop_grip(mut v,"w","left")
+                v.text("\n            ")
+            }
+            v.text("\n          ")
+        }
+    }
+}
+
+priv fn crop_coordinate(mut v:web.View<u32>, label:str, name:str, minimum:str) {
+    v.text("\n              ")
+    v.label { v =>
+        v.text(label)
+        v.input { v =>
+            v.name_attr(name)
+            v.type_attr("number")
+            v.attr("inputmode","numeric")
+            v.attr("min",minimum)
+        }
+    }
+}
+
+priv fn crop_settings(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("crop-settings")
+        v.text("\n            ")
+        v.label { v =>
+            v.text("Aspect ratio")
+            v.select { v =>
+                v.name_attr("ratio")
+                v.option { v => v.text("Freeform") }
+                v.option { v => v.attr("value","square"); v.text("Square") }
+                v.option { v => v.text("4:3") }
+                v.option { v => v.text("16:9") }
+                v.option { v => v.text("9:16") }
+            }
+        }
+        v.text("\n            ")
+        v.details { v =>
+            v.bool_attr("open",true)
+            v.summary { v => v.text("Crop by coordinates") }
+            v.div { v =>
+                v.class("coordinates")
+                crop_coordinate(mut v,"Left","left","0")
+                crop_coordinate(mut v,"Top","top","0")
+                crop_coordinate(mut v,"Width","width","1")
+                crop_coordinate(mut v,"Height","height","1")
+                v.text("\n            ")
+            }
+            v.p { v => v.id("bounds"); v.aria_hidden() }
+            editor_action(mut v,"apply","Apply coordinates")
+        }
+        v.text("\n            ")
+        v.p { v => v.id("crop-help"); v.text("Drag to adjust. Arrow keys move 1 px, Shift + arrow moves 10 px.") }
+        v.text("\n          ")
+    }
+}
+
+priv fn crop_review(mut v:web.View<u32>) {
+    v.section { v =>
+        v.hidden(true)
+        v.text("\n          ")
+        v.div { v =>
+            v.class("crop-proof")
+            v.canvas { v => v.aria_label("Cropped image") }
+        }
+        v.text("\n          ")
+        v.div { v =>
+            v.class("crop-settings")
+            v.strong { _ => () }
+            v.p { v => v.text("Saving replaces this image permanently.") }
+            v.p { v => v.text("The link and reports stay the same.") }
+            v.p { v => v.class("crop-uncertain"); v.text("Your crop may already be saved.") }
+        }
+        v.text("\n          ")
+        v.div { v =>
+            v.class("edit-actions")
+            editor_action(mut v,"adjust","Adjust crop")
+            // The host supplies the post URL only when it is available.
+            v.el("a") { v =>
+                v.class("crop-check")
+                v.aria("describedby","crop-status")
+                v.target_blank()
+                v.aria_label("View post in a new tab")
+                v.text("View post ↗")
+            }
+            v.button { v => v.attr("value","save"); v.aria("describedby","crop-status"); v.text("Save crop") }
+        }
+        v.text("\n        ")
+    }
+}
+
 priv fn crop_dialog() -> str {
-    r#"<dialog id="crop" class="post-editor" aria-labelledby="crop-title">
-        <h2 id="crop-title" tabindex="-1" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h2m5 0h7a2 2 0 0 1 2 2v7m0 5v2"/></svg><span>Edit image</span></h2>
-        <section>
-          <div class="tools"><button value="zoom"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg>Zoom in</button>
-          <button value="out" aria-label="Zoom out" title="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6"/></svg>Zoom out</button>
-          <button value="fit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5M7 9h10v6H7z"/></svg>Fit image</button>
-          <button value="pan" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v20M2 12h20M9 5l3-3 3 3m4 4 3 3-3 3M5 9l-3 3 3 3m4 4 3 3 3-3"/></svg>Pan view</button><output aria-label="View zoom"></output></div>
-          <div id="viewport" tabindex="0" aria-label="Crop workspace"><div id="surface">
-            <canvas aria-label="Image"></canvas>
-            <div id="selection" role="group" aria-label="Move crop" aria-describedby="crop-help" data-grip="move" tabindex="0">
-              <button aria-describedby="crop-help" aria-label="Resize top left" data-grip="nw"></button>
-              <button aria-describedby="crop-help" aria-label="Resize top" data-grip="n"></button>
-              <button aria-describedby="crop-help" aria-label="Resize top right" data-grip="ne"></button>
-              <button aria-describedby="crop-help" aria-label="Resize right" data-grip="e"></button>
-              <button aria-describedby="crop-help" aria-label="Resize bottom right" data-grip="se"></button>
-              <button aria-describedby="crop-help" aria-label="Resize bottom" data-grip="s"></button>
-              <button aria-describedby="crop-help" aria-label="Resize bottom left" data-grip="sw"></button>
-              <button aria-describedby="crop-help" aria-label="Resize left" data-grip="w"></button>
-            </div>
-          </div></div>
-          <div class="crop-settings">
-            <label>Aspect ratio<select name="ratio"><option>Freeform</option><option value="square">Square</option><option>4:3</option><option>16:9</option><option>9:16</option></select></label>
-            <details open><summary>Crop by coordinates</summary><div class="coordinates">
-              <label>Left<input name="left" type="number" inputmode="numeric" min="0"></label>
-              <label>Top<input name="top" type="number" inputmode="numeric" min="0"></label>
-              <label>Width<input name="width" type="number" inputmode="numeric" min="1"></label>
-              <label>Height<input name="height" type="number" inputmode="numeric" min="1"></label>
-            </div><p id="bounds" aria-hidden="true"></p><button value="apply">Apply coordinates</button></details>
-            <p id="crop-help">Drag to adjust. Arrow keys move 1 px, Shift + arrow moves 10 px.</p>
-          </div>
-          <div id="crop-map" aria-hidden="true" hidden><i></i><b></b></div>
-          <div class="edit-actions"><button value="reset">Reset</button><button value="review">Review crop</button></div>
-        </section>
-        <section hidden>
-          <div class="crop-proof"><canvas aria-label="Cropped image"></canvas></div>
-          <div class="crop-settings"><strong></strong><p>Saving replaces this image permanently.</p><p>The link and reports stay the same.</p><p class="crop-uncertain">Your crop may already be saved.</p></div>
-          <div class="edit-actions"><button value="adjust">Adjust crop</button><a class="crop-check" aria-describedby="crop-status" target="_blank" rel="noopener noreferrer" aria-label="View post in a new tab">View post ↗</a><button value="save" aria-describedby="crop-status">Save crop</button></div>
-        </section>
-        <p role="status" id="crop-status"></p><button value="cancel">Cancel</button>
-    </dialog>"#
+    let v=web.View.new<u32>()
+    v.dialog { v =>
+        v.id("crop")
+        v.class("post-editor")
+        v.aria("labelledby","crop-title")
+        v.text("\n        ")
+        v.h2 { v =>
+            v.id("crop-title")
+            v.tabindex("-1")
+            v.bool_attr("autofocus",true)
+            editor_icon(mut v,"M6 2v14a2 2 0 0 0 2 2h14M2 6h2m5 0h7a2 2 0 0 1 2 2v7m0 5v2",false)
+            v.span { v => v.text("Edit image") }
+        }
+        v.text("\n        ")
+        v.section { v =>
+            v.text("\n          ")
+            crop_tools(mut v)
+            v.text("\n          ")
+            crop_workspace(mut v)
+            v.text("\n          ")
+            crop_settings(mut v)
+            v.text("\n          ")
+            v.div { v =>
+                v.id("crop-map")
+                v.aria_hidden()
+                v.hidden(true)
+                v.el("i") { _ => () }
+                v.el("b") { _ => () }
+            }
+            v.text("\n          ")
+            v.div { v =>
+                v.class("edit-actions")
+                editor_action(mut v,"reset","Reset")
+                editor_action(mut v,"review","Review crop")
+            }
+            v.text("\n        ")
+        }
+        v.text("\n        ")
+        crop_review(mut v)
+        v.text("\n        ")
+        v.p { v => v.role("status"); v.id("crop-status") }
+        editor_action(mut v,"cancel","Cancel")
+        v.text("\n    ")
+    }
+    v.render_html(.Static)
+}
+
+test "crop exposes all grips and leaves the review link unbound" {
+    let html=crop_dialog()
+    for grip in ["move","nw","n","ne","e","se","s","sw","w"] {
+        assert html.contains("data-grip=\"$grip\"")
+    }
+    assert html.contains(r#"<option value="square">Square</option><option>4:3</option>"#)
+    assert html.contains(r#"<a class="crop-check" aria-describedby="crop-status" target="_blank" rel="noopener noreferrer""#)
+    assert !html.contains("href=")
 }
 
 @derive(std.Json)
@@ -658,20 +944,93 @@ test "arrows stay native, incomplete chords cannot delete and discovery permits 
     assert shortcut(e)=="ignore"
 }
 
+priv fn shortcut_key(mut v:web.View<u32>, key:str) {
+    v.kbd { v => v.text(key) }
+}
+
+priv fn single_shortcut(mut v:web.View<u32>, label:str, key:str) {
+    v.p { v => v.text("$label "); shortcut_key(mut v,key) }
+}
+
+priv fn shortcut_pair(mut v:web.View<u32>, first:str, separator:str, second:str) {
+    shortcut_key(mut v,first)
+    v.text(separator)
+    shortcut_key(mut v,second)
+}
+
+priv fn browse_shortcuts(mut v:web.View<u32>) {
+    v.section { v =>
+        v.h3 { v => v.text("Browse") }
+        v.text("\n    ")
+        v.p { v => v.text("Next "); v.span { v => shortcut_pair(mut v,"J"," or ","L") } }
+        v.text("\n    ")
+        v.p { v => v.text("Previous "); v.span { v => shortcut_pair(mut v,"H"," or ","K") } }
+        v.text("\n    ")
+        single_shortcut(mut v,"Shortcut help","?")
+        v.text("\n    ")
+        v.p { v => v.text("Home "); v.span { v => shortcut_pair(mut v,"G"," then ","H") } }
+        v.text("\n    ")
+        v.p { v =>
+            v.text("Search ")
+            v.span { v =>
+                shortcut_key(mut v,"/")
+                v.text(" or ")
+                shortcut_pair(mut v,"G"," then ","S")
+            }
+        }
+        v.text("\n    ")
+        v.p { v => v.text("Random "); v.span { v => shortcut_pair(mut v,"G"," then ","R") } }
+    }
+}
+
+priv fn post_shortcuts(mut v:web.View<u32>) {
+    v.section { v =>
+        v.h3 { v => v.text("On a post") }
+        v.text("\n    ")
+        single_shortcut(mut v,"Edit details","E")
+        single_shortcut(mut v,"Report","R")
+        single_shortcut(mut v,"Toggle sound","M")
+        v.text("\n    ")
+        single_shortcut(mut v,"Hide","X")
+        single_shortcut(mut v,"Delete","D")
+        v.text("\n    ")
+        v.p { v =>
+            v.class("danger")
+            v.text("Remove permanently ")
+            v.span { v => shortcut_pair(mut v,"Shift"," + ","D") }
+        }
+    }
+}
+
 priv fn shortcut_dialog() -> str {
-    r#"<dialog id="keys" aria-label="Keyboard shortcuts"><h2>Keyboard shortcuts</h2>
-    <div><section><h3>Browse</h3>
-    <p>Next <span><kbd>J</kbd> or <kbd>L</kbd></span></p>
-    <p>Previous <span><kbd>H</kbd> or <kbd>K</kbd></span></p>
-    <p>Shortcut help <kbd>?</kbd></p>
-    <p>Home <span><kbd>G</kbd> then <kbd>H</kbd></span></p>
-    <p>Search <span><kbd>/</kbd> or <kbd>G</kbd> then <kbd>S</kbd></span></p>
-    <p>Random <span><kbd>G</kbd> then <kbd>R</kbd></span></p></section>
-    <section><h3>On a post</h3>
-    <p>Edit details <kbd>E</kbd></p><p>Report <kbd>R</kbd></p><p>Toggle sound <kbd>M</kbd></p>
-    <p>Hide <kbd>X</kbd></p><p>Delete <kbd>D</kbd></p>
-    <p class="danger">Remove permanently <span><kbd>Shift</kbd> + <kbd>D</kbd></span></p></section></div>
-    <form method="dialog"><button autofocus>Close <kbd>Esc</kbd></button></form></dialog>"#
+    let v=web.View.new<u32>()
+    v.dialog { v =>
+        v.id("keys")
+        v.aria_label("Keyboard shortcuts")
+        v.h2 { v => v.text("Keyboard shortcuts") }
+        v.text("\n    ")
+        v.div { v =>
+            browse_shortcuts(mut v)
+            v.text("\n    ")
+            post_shortcuts(mut v)
+        }
+        v.text("\n    ")
+        v.form { v =>
+            v.attr("method","dialog")
+            v.button { v =>
+                v.bool_attr("autofocus",true)
+                v.text("Close ")
+                shortcut_key(mut v,"Esc")
+            }
+        }
+    }
+    v.render_html(.Static)
+}
+
+test "shortcut help separates keys and closes through a native dialog form" {
+    let html=shortcut_dialog()
+    assert html.contains("Search <span><kbd>/</kbd> or <kbd>G</kbd> then <kbd>S</kbd></span>")
+    assert html.contains(r#"<form method="dialog"><button autofocus>Close <kbd>Esc</kbd></button></form>"#)
 }
 
 test "selection uses inclusive image edges, preset ratios and bounded integer coordinates" {
