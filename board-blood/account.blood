@@ -4,16 +4,68 @@ namespace board_blood
 // order of moderation buttons are not part of the navigation protocol.
 priv enum AccountLink { Tab(str), Refresh, Login }
 
+@derive(std.Json)
+priv struct PendingLogin {
+    priv label:str="Signing in…",
+    priv delay:u64=150,
+    priv reset:blood_web.EventKind=.pageshow,
+}
+
+@derive(std.Json)
+priv struct AccountNavigation {
+    @std.Json(omit_empty) priv refresh:Option<blood_web.EventKind> = .None,
+    @std.Json(omit_empty) priv pending:Option<PendingLogin> = .None,
+}
+
 priv fn account_link(mut v:web.View<u32>,link:AccountLink) {
-    v.bool_attr("data-account-nav",true)
+    let navigation=AccountNavigation {}
     match link {
         .Tab(key) => v.data("account-tab",key),
-        .Refresh => v.bool_attr("data-refresh",true),
-        .Login => {
-            v.data("pending","Signing in…")
-            v.data("pending-delay","150")
+        .Refresh => {
+            v.bool_attr("data-refresh",true)
+            navigation.refresh=.Some(.navigatesuccess)
         },
+        .Login => navigation.pending=.Some(PendingLogin {}),
     }
+    v.data("account-nav",std.json.encode(navigation))
+}
+
+@derive(Copy,std.Json)
+priv enum AccountHost { app, navigation }
+
+@derive(Copy,std.Json)
+priv enum AccountSampler { repeat, focus, click, navigate, resume }
+
+@derive(std.Json)
+priv struct AccountPulse {
+    priv boxShadow:Vec<str> = ["0 0 0 3px #8ceac55c","0 0 0 5px #8ceac500"],
+}
+
+@derive(std.Json)
+priv struct AccountBindings {
+    priv events:Vec<blood_web.Subscription<AccountHost,AccountSampler>>,
+    priv pulse:AccountPulse=AccountPulse {},
+    priv options:MotionOptions=MotionOptions {duration:360,easing:"ease-out"},
+    priv rows:str="form[data-account-action]",
+    priv writes:str="[data-account-action], [data-account-more]",
+    priv repeated:str="[data-queue-key]",
+    priv repeatKey:str="Enter",
+    priv busy:str=r#"[data-refresh][aria-busy="true"]"#,
+    priv report:str=".review-report",
+    priv ready:str="main:not([aria-busy])",
+}
+
+priv fn account_bindings(navigation:bool) -> AccountBindings {
+    let bindings=AccountBindings {events:[
+        blood_web.Subscription {target:.app,event:.keydown,action:.repeat},
+        blood_web.Subscription {target:.app,event:.focusin,action:.focus},
+        blood_web.Subscription {target:.app,event:.click,action:.click},
+    ]}
+    if navigation {
+        bindings.events.push(blood_web.Subscription {target:.navigation,event:.navigate,action:.navigate})
+        bindings.events.push(blood_web.Subscription {target:.navigation,event:.navigatesuccess,action:.resume})
+    }
+    bindings
 }
 
 @derive(Copy,std.Json)
@@ -23,48 +75,35 @@ priv enum ReviewResult { same, replaced }
 priv struct ReviewLanding {
     priv index:i64,
     priv target:str,
-    priv result:Option<ReviewResult> = .None,
 }
 
 // A fresh authorized queue is the only source of destinations. After
 // moderation, prefer the row occupying the old position, then its predecessor.
 // A refresh can instead follow the same report when the queue has shifted.
 @derive(Copy)
-priv enum ReviewMove { Field, Write, Comparison, Refresh(i64) }
+priv enum ReviewMove { Field, Write, Comparison }
 
 priv fn review_destination(mode:ReviewMove,position:i64,count:i64) -> ReviewLanding {
     let index=if count<=0 || position<0 {-1} else {std.num.min(position,count-1)}
-    let target=match mode {.Field=>"input",.Comparison=>"h3 a",.Write | .Refresh(_)=>"a,button"}
-    let landing=ReviewLanding {index,target}
-    if mode is .Refresh(found) {
-        if found>=0 && found<count {
-            landing.index=found
-            landing.result=.Some(.same)
-        } else {landing.result=.Some(.replaced)}
-    }
-    landing
+    let target=match mode {.Field=>"input",.Comparison=>"h3 a",.Write=>"a,button"}
+    ReviewLanding {index,target}
 }
 
 priv fn review_landing(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let mode=match args[1] {
-        "refresh"=>ReviewMove.Refresh(std.num.parse_i64(args[4]) ?? -1),
-        "comparison"=>ReviewMove.Comparison,
-        _=>return "invalid",
-    }
-    std.json.encode(review_destination(mode,std.num.parse_i64(args[2]) ?? -1,std.num.parse_i64(args[3]) ?? 0))
+    if args.len()!=4 || args[1]!="comparison" {return "invalid"}
+    std.json.encode(review_destination(.Comparison,std.num.parse_i64(args[2]) ?? -1,std.num.parse_i64(args[3]) ?? 0))
 }
 
 test "review focus follows a refreshed report but clamps after removal" {
-    let args:Vec<str> = ["review-landing","refresh","5","4","1"]
-    let same:ReviewLanding=std.json.decode(review_landing(args))?
-    assert same.index==1 && same.result is .Some(.same)
-    args[4]="-1"
-    let replacement:ReviewLanding=std.json.decode(review_landing(args))?
-    assert replacement.index==3 && replacement.result is .Some(.replaced)
-    args[1]="comparison"
-    args[3]="0"
-    let empty:ReviewLanding=std.json.decode(review_landing(args))?
+    let same=refreshed(5,4,1)
+    assert same[0] is .Confirm {index:1,result:.same,..}
+    assert same[1] is .Align {index:1}
+    assert same[2] is .Land {index:1,returned:true,..}
+    let replacement=refreshed(5,4,-1)
+    assert replacement[0] is .Confirm {index:3,result:.replaced,..}
+    let vacant=refreshed(5,0,-1)
+    assert vacant.len()==1 && vacant[0] is .Land {index:-1,..}
+    let empty:ReviewLanding=std.json.decode(review_landing(["review-landing","comparison","5","0"]))?
     assert empty.index== -1 && empty.target=="h3 a"
 }
 

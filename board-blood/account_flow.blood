@@ -1,11 +1,24 @@
 namespace board_blood
 
-// Navigation entries and DOM nodes live only in the host. A delayed queue
-// read remembers a keyboard destination until a fresh main is mounted.
+// Only presentation keys survive a mount. The host associates a Return
+// command with the actual NavigationHistoryEntry, not its mutable URL.
+@derive(std.Json)
+priv enum AccountCommand {
+    Heading {selector:str}
+    Tab {key:str}
+    Return {key:str}
+    Confirm {index:i64, selector:str, result:ReviewResult}
+    Align {index:i64}
+    Land {index:i64, selector:str, returned:bool, fallback:Vec<str>}
+    Appended {selector:str, fallback:Vec<str>}
+    Focus {control:AccountControl}
+    Reveal {selector:str}
+}
+
 @derive(std.Json)
 priv struct AccountFocus {
     priv initial:bool=true,
-    priv follow:str="",
+    priv follow:Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -19,9 +32,8 @@ priv enum AccountEvent {
 priv struct AccountChange {
     priv state:AccountFocus,
     priv prevent:bool=false,
-    priv remember:str="",
-    priv heading:bool=false,
-    priv tab:str="",
+    priv remember:Option<AccountCommand> = .None,
+    priv commands:Vec<AccountCommand> = [],
 }
 
 priv fn account_change(move state:AccountFocus,event:AccountEvent) -> AccountChange {
@@ -34,74 +46,59 @@ priv fn account_change(move state:AccountFocus,event:AccountEvent) -> AccountCha
             }
             // Return to a visible report link, not an action which may no
             // longer apply after switching queues and navigating back.
-            next.remember=if tab!="" && report!="" && top>=0.0 && bottom<=height {report.clone()} else {origin.clone()}
-            next.state.follow=if keyboard {tab.clone()} else {""}
+            let key=if tab!="" && report!="" && top>=0.0 && bottom<=height {report.clone()} else {origin.clone()}
+            if key!="" {next.remember=.Some(.Return {key})}
+            next.state.follow=if keyboard && tab!="" {.Some(tab.clone())} else {.None}
         },
         .Focus {busy,tab} => {
-            if busy && next.state.follow!="" {next.state.follow=tab.clone()}
+            if busy && next.state.follow.is_some() {
+                next.state.follow=if tab=="" {.None} else {.Some(tab.clone())}
+            }
         },
         .Mount {ready,settings,busy,idle} => {
-            next.heading=next.state.initial && settings && !busy && idle
+            if next.state.initial && settings && !busy && idle {
+                next.commands.push(.Heading {selector:".account-panel h1"})
+            }
             if ready {
                 next.state.initial=false
-                next.tab=std.mem.take(mut next.state.follow)
+                if next.state.follow is .Some(key) {
+                    next.commands.push(.Tab {key:key.clone()})
+                    next.state.follow=.None
+                }
             }
         },
     }
     next
 }
 
-@derive(Copy,std.Json)
-priv struct AccountRestore {
-    priv same_url:bool,
-    priv same_entry:bool,
-    priv idle:bool,
-    priv inside:bool,
-    priv connected:bool,
-    priv feedback:bool,
-    priv more:bool,
-    priv field:bool,
-    priv index:i64,
-    priv count:i64,
-}
-
-@derive(std.Json)
-priv enum AccountTarget {
-    none,
-    Form {feedback:bool},
-    Append {target:str},
-    Row {index:i64,target:str},
-}
-
-// A later navigation or deliberate focus change always wins, even if the
-// original form remains attached when a confirmation dialog closes.
-priv fn account_target(s:AccountRestore) -> AccountTarget {
-    if !s.same_url || !s.same_entry || (!s.idle && !s.inside) {return .none}
-    if s.connected {return .Form {feedback:s.feedback}}
-    if s.more {return .Append {target:"a,button"}}
-    let mode=if s.field {ReviewMove.Field} else {ReviewMove.Write}
-    let row=review_destination(mode,s.index,s.count)
-    .Row {index:row.index,target:row.target}
-}
-
-@derive(std.Json)
-priv struct AccountPulse {
-    priv boxShadow:Vec<str>=["0 0 0 3px #8ceac55c","0 0 0 5px #8ceac500"],
-}
-
-@derive(std.Json)
-priv struct AccountBindings {
-    priv pulse:AccountPulse=AccountPulse {},
-    priv options:MotionOptions=MotionOptions {duration:360,easing:"ease-out"},
+// Align after exposing the live status, before scrolling the focus target
+// into view. The host keeps the original pixel offset and the fresh nodes.
+priv fn refreshed(position:i64,count:i64,found:i64) -> Vec<AccountCommand> {
+    let same=found>=0 && found<count
+    let row=review_destination(.Write,if same {found} else {position},count)
+    let commands:Vec<AccountCommand> = []
+    if row.index>=0 {
+        let result:ReviewResult=if same {.same} else {.replaced}
+        commands.push(.Confirm {index:row.index,selector:"output[data-same]",result})
+        commands.push(.Align {index:row.index})
+    }
+    commands.push(.Land {index:row.index,selector:row.target,returned:true,fallback:[".review-empty"]})
+    commands
 }
 
 priv fn account_flow(args:Vec<str>) -> str {
     match args[1] {
-        "bindings" => std.json.encode(AccountBindings {}),
+        "bindings" => std.json.encode(account_bindings(args.len()==3 && args[2]=="true")),
+        "write" if args.len()==3 => {
+            let start:AccountWrite=std.json.decode(args[2]) ?? return "invalid"
+            std.json.encode(account_lease(start))
+        },
         "restore" if args.len()==3 => {
             let snapshot:AccountRestore=std.json.decode(args[2]) ?? return "invalid"
-            std.json.encode(account_target(snapshot))
+            std.json.encode(account_restore(snapshot))
         },
+        "refresh" if args.len()==5 => std.json.encode(refreshed(std.num.parse_i64(args[2]) ?? -1,
+            std.num.parse_i64(args[3]) ?? 0,std.num.parse_i64(args[4]) ?? -1)),
         "change" if args.len()==4 => {
             let state:AccountFocus=std.json.decode(args[2]) ?? return "invalid"
             let event:AccountEvent=std.json.decode(args[3]) ?? return "invalid"
@@ -114,40 +111,22 @@ priv fn account_flow(args:Vec<str>) -> str {
 test "queue tabs follow keyboard changes through loading and consume the destination once" {
     let click=account_change(AccountFocus {},.Click {tab:"reports",keyboard:true,busy:false,
         origin:"",report:"report-1",top:20.0,bottom:400.0,height:500.0})
-    assert click.remember=="report-1"
+    assert click.remember is .Some(.Return {key:"report-1"})
     let focus=account_change(click.state.clone(),.Focus {busy:true,tab:"failures"})
     let loading=account_change(focus.state.clone(),.Mount {ready:false,settings:false,busy:true,idle:true})
-    assert loading.tab=="" && loading.state.initial
+    assert loading.commands.is_empty() && loading.state.initial
     let ready=AccountEvent.Mount {ready:true,settings:false,busy:false,idle:true}
     let landed=account_change(loading.state.clone(),ready)
-    assert landed.tab=="failures" && !landed.state.initial
-    assert account_change(landed.state.clone(),ready).tab==""
-}
-
-test "account restoration respects navigation and intentional focus after a write" {
-    let s=AccountRestore {same_url:true,same_entry:true,idle:true,inside:false,connected:false,
-        feedback:false,index:3,count:2,more:true,field:false}
-    assert account_target(s) is .Append {target:"a,button"}
-    s.more=false
-    assert account_target(s) is .Row {index:1,target:"a,button"}
-    s.field=true
-    assert account_target(s) is .Row {index:1,target:"input"}
-    s.connected=true
-    s.feedback=true
-    assert account_target(s) is .Form {feedback:true}
-    s.idle=false
-    assert account_target(s) is .none
-    s.inside=true
-    s.same_entry=false
-    assert account_target(s) is .none
+    assert landed.commands[0] is .Tab {key:"failures"} && !landed.state.initial
+    assert account_change(landed.state.clone(),ready).commands.is_empty()
 }
 
 test "account host snapshots skip hidden reports and do not steal settings focus" {
     let click=account_flow(["account-flow","change","{}",
         r#"{"Click":{"tab":"reports","keyboard":false,"busy":false,"origin":"","report":"report-1","top":-0.5,"bottom":90,"height":100}}"#])
     let result:AccountChange=std.json.decode(click)?
-    assert result.remember=="" && result.state.follow==""
+    assert result.remember.is_none() && result.state.follow.is_none()
     let mount=AccountEvent.Mount {ready:true,settings:true,busy:false,idle:true}
     let first=account_change(result.state.clone(),mount)
-    assert first.heading && !account_change(first.state.clone(),mount).heading
+    assert first.commands[0] is .Heading {..} && account_change(first.state.clone(),mount).commands.is_empty()
 }
