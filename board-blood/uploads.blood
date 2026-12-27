@@ -7,7 +7,7 @@ priv const chip_units:u64=4096
 // Each UTF-16 code unit contributes at least one UTF-8 byte. One extra
 // unit is enough to detect overflow without copying unbounded input.
 priv fn batch_limits() -> str {
-    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1},\"chipUnits\":$chip_units,\"pollMs\":3000,\"timeoutMs\":10000,\"parallel\":4}"
+    "{\"rows\":$batch_rows,\"titleUnits\":${title_bytes+1},\"chipUnits\":$chip_units}"
 }
 
 @derive(std.Json)

@@ -444,6 +444,40 @@ test "a handoff cannot pull in a different batch or a standalone receipt with th
 }
 
 
+// A missed read leaves its link pending. Never retry publication or overlap
+// batches: even a partially failed batch returns to the normal wait interval.
+priv fn receipt_poll(args:Vec<str>) -> str {
+    let stop=r#"{"effect":""}"#
+    if args.len()!=6 || args[4]!="true" || (std.num.parse_u64(args[3]) ?? 0)==0 {return stop}
+    let wait=r#"{"effect":"wait","ms":3000}"#
+    match args[1] {
+        "" | "batch" => wait,
+        "wait" if args[2]=="ok" => if args[5]=="false" {r#"{"effect":"batch","parallel":4,"timeoutMs":10000}"#} else {wait},
+        _ => stop,
+    }
+}
+
+test "receipt polling waits between visible batches and stops on interruption or drain" {
+    let args:Vec<str> = ["receipt-poll","","ok","5","true","false"]
+    let wait=receipt_poll(args)
+    assert wait.contains("wait")
+    args[1]="wait"
+    assert receipt_poll(args).contains(r#""parallel":4"#)
+    args[5]="true"
+    assert receipt_poll(args)==wait
+    args[2]="error"
+    assert receipt_poll(args)==r#"{"effect":""}"#
+    args[1]="batch"
+    assert receipt_poll(args)==wait
+    args[2]="ok"
+    assert receipt_poll(args)==wait
+    args[4]="false"
+    assert receipt_poll(args)==r#"{"effect":""}"#
+    args[4]="true"
+    args[3]="0"
+    assert receipt_poll(args)==r#"{"effect":""}"#
+}
+
 // Keep filenames and local cleanup controls intact while processing changes.
 @derive(std.Json)
 priv struct UploadProgress { priv viewer:str, priv rows:Vec<Progress> }

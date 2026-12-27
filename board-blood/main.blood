@@ -92,6 +92,7 @@ pub fn canvas(input:[u8],mut output:[u8]) -> u32 {
         "draft-write" => draft_write(args),
         "draft-snapshot" => draft_snapshot(args),
         "upload-receipt" => upload_receipt(args),
+        "receipt-poll" => receipt_poll(args),
         "upload-progress" => upload_progress(args),
         "upload-reply" => upload_reply(args),
         "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },

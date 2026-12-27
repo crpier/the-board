@@ -1,4 +1,5 @@
 import { applyControls } from "./controls.mjs";
+import { runEffects } from "./effects.mjs";
 import { confirmAction } from "./interactions.mjs";
 import {
   pendingShares,
@@ -63,71 +64,87 @@ function reveal(control, block = "nearest") {
 
 // A retained queue may be detached during navigation. Watch the live link,
 // not the filename or row index: either can be reused by a later upload.
-function receipts(board, viewer, main, signal, limits) {
+function receipts(board, viewer, main, signal) {
   const pending = new Set();
-  let timer;
+  let poll = { effect: "" };
+
+  function advance(plan, outcome) {
+    poll = board.plan(
+      "receipt-poll",
+      plan.effect,
+      outcome,
+      pending.size,
+      main.isConnected,
+      document.hidden,
+    );
+
+    return poll;
+  }
 
   function schedule() {
-    if (!timer && pending.size && main.isConnected && !signal.aborted)
-      timer = setTimeout(() => void poll(), limits.pollMs);
+    if (!poll.effect && pending.size)
+      void runEffects(advance(poll, "ok"), { wait, batch }, advance, signal);
   }
 
-  async function check(link) {
+  function wait({ ms }) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(done, ms);
+
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  async function check(link, timeoutMs) {
     const id = link.dataset.uploadProgress;
 
-    try {
-      const response = await fetch(`/api/progress?${new URLSearchParams({ id })}`, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(limits.timeoutMs)]),
-        cache: "no-store",
-      });
+    const response = await fetch(`/api/progress?${new URLSearchParams({ id })}`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+      cache: "no-store",
+    });
 
-      if (!response.ok) return;
-      const update = board("upload-progress", viewer, id, await response.text());
+    if (!response.ok) return;
+    const update = board("upload-progress", viewer, id, await response.text());
 
-      if (!update || signal.aborted || !link.isConnected) return;
-      const { status, label, path, failed } = JSON.parse(update);
-      const state = link.parentElement.querySelector("[data-upload-state]");
+    if (!update || signal.aborted || !link.isConnected) return;
+    const { status, label, path, failed } = JSON.parse(update);
+    const state = link.parentElement.querySelector("[data-upload-state]");
 
-      if (state) {
-        state.textContent = status;
-        state.toggleAttribute("data-failed", failed);
-      }
+    if (state) {
+      state.textContent = status;
+      state.toggleAttribute("data-failed", failed);
+    }
 
-      link.href = path;
-      link.textContent = label;
+    link.href = path;
+    link.textContent = label;
 
-      if (!failed) delete link.dataset.uploadProgress;
+    if (!failed) delete link.dataset.uploadProgress;
+    pending.delete(link);
+  }
+
+  function batch({ parallel, timeoutMs }) {
+    const links = [];
+
+    for (const link of pending) {
+      if (!link.isConnected) pending.delete(link);
+      else links.push(link);
+
+      if (links.length === parallel) break;
+    }
+
+    // Rotate before starting reads. Only confirmed terminal replies leave the set.
+    for (const link of links) {
       pending.delete(link);
-    } catch {
-      // A missed read never retries the upload. Keep its manual status link.
-    }
-  }
-
-  async function poll() {
-    if (main.isConnected && !document.hidden && !signal.aborted) {
-      // Rotate through large batches without starting a request per file at once.
-      const batch = [];
-
-      for (const link of pending) {
-        if (!link.isConnected) pending.delete(link);
-        else batch.push(link);
-
-        if (batch.length === limits.parallel) break;
-      }
-
-      for (const link of batch) {
-        pending.delete(link);
-        pending.add(link);
-      }
-
-      await Promise.all(batch.map(check));
+      pending.add(link);
     }
 
-    timer = undefined;
-    schedule();
+    return Promise.allSettled(links.map((link) => check(link, timeoutMs)));
   }
-
-  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
 
   return {
     show(element, result, mode, name = "", audience = "") {
@@ -508,7 +525,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   const { signal } = controller;
   const main = document.querySelector("main");
   const limits = board.plan("batch-limits", "");
-  const receipt = receipts(board, viewer, main, signal, limits);
+  const receipt = receipts(board, viewer, main, signal);
   let writing = () => false;
   const queue = document.querySelector("#queue");
   const items = queue.querySelector("#items");
