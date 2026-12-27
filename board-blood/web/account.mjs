@@ -80,12 +80,6 @@ const execute = bindCommands({
   },
 });
 
-export function reviewLanding(mode, group, position) {
-  const plan = browser.plan("review-landing", mode, position, group.length);
-
-  return { target: group[plan.index]?.querySelector(plan.target) };
-}
-
 export function beginAccountWrite(button) {
   const form = button.form;
 

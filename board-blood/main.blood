@@ -139,7 +139,6 @@ pub fn browser(input:[u8]) -> str {
         "app" => application(args),
         "notice" => dispatch_undo(args[1]),
         "notice-mount" => std.json.encode(undo_mount()),
-        "review-landing" => review_landing(args),
         "mutation-endpoints" => std.json.encode(mutation_endpoints()),
         "submit-lease" => submit_lease(args[1]),
         "submit-result" => submit_result(args[1]),

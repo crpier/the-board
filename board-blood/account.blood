@@ -89,11 +89,6 @@ priv fn review_destination(mode:ReviewMove,position:i64,count:i64) -> ReviewLand
     ReviewLanding {index,target}
 }
 
-priv fn review_landing(args:Vec<str>) -> str {
-    if args.len()!=4 || args[1]!="comparison" {return "invalid"}
-    std.json.encode(review_destination(.Comparison,std.num.parse_i64(args[2]) ?? -1,std.num.parse_i64(args[3]) ?? 0))
-}
-
 test "review focus follows a refreshed report but clamps after removal" {
     let same=refreshed(5,4,1)
     assert same[0] is .Confirm {index:1,result:.same,..}
@@ -103,7 +98,7 @@ test "review focus follows a refreshed report but clamps after removal" {
     assert replacement[0] is .Confirm {index:3,result:.replaced,..}
     let vacant=refreshed(5,0,-1)
     assert vacant.len()==1 && vacant[0] is .Land {index:-1,..}
-    let empty:ReviewLanding=std.json.decode(review_landing(["review-landing","comparison","5","0"]))?
+    let empty=review_destination(.Comparison,5,0)
     assert empty.index== -1 && empty.target=="h3 a"
 }
 
