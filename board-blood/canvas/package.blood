@@ -4,7 +4,7 @@ Package {
     deps: [Dep { name: "board_blood" }]
     caps: []
     ffi: Ffi {
-        symbols: ["board_dispatch","board_reply"]
+        symbols: ["board_dispatch", "board_reply", "canvas_advance", "canvas_font", "canvas_line"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }

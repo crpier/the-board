@@ -779,7 +779,7 @@ async function mountPage({
     }
 
     if (version !== state.generation) return;
-    creator = host.setupCanvas(bridge(creatorModule), board, showError);
+    creator = host.setupCanvas(creatorModule, board);
     composition = app.querySelector("#creator");
   }
 

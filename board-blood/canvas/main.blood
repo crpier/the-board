@@ -1,10 +1,21 @@
 namespace board_canvas
 
-priv extern service Host {
+priv extern service Browser {
     fn reply(text:[u8]) = "board_reply"
+    fn advance(text:[u8]) -> u32 = "canvas_advance"
+    fn font(size:f64,stroke:f64) = "canvas_font"
+    fn line(text:[u8],x:f64,y:f64,width:f64,panorama:u32) -> f64 = "canvas_line"
+}
+
+priv layer CanvasHost: board_blood.Canvas needs { Browser } {
+    fn advance(text:str) -> u64 { Browser.advance(text).to_u64() }
+    fn font(size:f64,stroke:f64) { Browser.font(size,stroke) }
+    fn line(text:str,x:f64,y:f64,width:f64,panorama:bool) -> f64 {
+        Browser.line(text,x,y,width,if panorama {1} else {0})
+    }
 }
 
 @export("board_dispatch")
-pub fn dispatch(input:[u8]) needs { Host } {
-    Host.reply(board_blood.canvas(input))
+pub fn dispatch(input:[u8]) {
+    provide { Browser, CanvasHost } { Browser.reply(board_blood.canvas(input)) }
 }

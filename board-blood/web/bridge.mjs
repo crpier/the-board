@@ -7,13 +7,16 @@ function scalar(value) {
 }
 
 // A request owns its Wasm heap. Never retain one viewer's buffers for the next.
-export function bridge(module) {
+export function bridge(module, canvas) {
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   const read = (ptr, len) => decoder.decode(new Uint8Array(memory.buffer, ptr >>> 0, len));
   let reply;
 
   const instance = new WebAssembly.Instance(module, {
     env: {
+      canvas_advance: (ptr, len) => canvas.advance(read(ptr, len)),
+      canvas_font: (size, stroke) => canvas.font(size, stroke),
+      canvas_line: (ptr, len, ...args) => canvas.line(read(ptr, len), ...args),
       // Blood lends the result only until this synchronous import returns.
       board_reply(ptr, len) {
         if (len > 0 && len <= 16 * 1024 * 1024) reply = read(ptr, len);

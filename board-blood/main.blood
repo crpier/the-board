@@ -64,7 +64,7 @@ pub fn server(input:[u8]) -> str {
     }
 }
 
-pub fn canvas(input:[u8]) -> str {
+pub fn canvas(input:[u8]) -> str needs { Canvas } {
     let text=std.text.from_utf8_slice(input) ?? return ""
     let args: Vec<str> = std.json.decode(text) ?? return ""
     if args.len()<2 {return ""}
@@ -78,8 +78,7 @@ pub fn canvas(input:[u8]) -> str {
         "compose" => compose(args),
         "target" => layer_target(args),
         "publication" => publication_event(args),
-        "lettering" => lettering(args),
-        "caption-words" => caption_words(args[1]),
+        "paint" => paint_caption(args),
         "receive" => share_receipt(args),
         "stored-blob" => stored_blob(args),
         "share-policy" => share_policy(args),

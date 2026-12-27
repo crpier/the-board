@@ -97,9 +97,6 @@ await test("browser and Worker exports only dispatch their own operations", () =
     new WebAssembly.Module(readFileSync(new URL("dist/creator.wasm", import.meta.url))),
   );
 
-  assert.equal(JSON.parse(creator("caption-words", "a ".repeat(1000))).length, 1000);
-  assert.equal(JSON.parse(creator("caption-words", "a".repeat(2000)))[0].glyphs.length, 2000);
-
   assert.equal(creator("template-intent", "load", "base", "false", "1"), "/base/base");
   assert.equal(creator("receive", "[]", "batch", "1", "[]"), "Choose at least one file.");
   assert.throws(() => browser("receive", "[]", "batch", "1", "[]"), /Unknown operation/);

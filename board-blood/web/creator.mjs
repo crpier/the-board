@@ -1,3 +1,4 @@
+import { bridge } from "./bridge.mjs";
 import { applyControls } from "./controls.mjs";
 import { runEffects } from "./effects.mjs";
 import { confirmAction } from "./interactions.mjs";
@@ -32,72 +33,65 @@ export async function prepareFont(signal) {
   loadedFont = font;
 }
 
-function measureCaption(board, ctx, text) {
-  ctx.font = "1000px Anton, sans-serif";
-  const widths = new Map();
+export function canvasBridge(module, ctx) {
+  // The cache belongs to one editor, and only the active layer binds it during paint.
+  let widths;
 
-  function measure(text) {
-    if (!widths.has(text)) widths.set(text, Math.round(ctx.measureText(text).width));
+  const board = bridge(module, {
+    advance(text) {
+      if (!widths.has(text)) widths.set(text, Math.round(ctx.measureText(text).width));
 
-    return widths.get(text);
-  }
+      return widths.get(text);
+    },
+    font(size, stroke) {
+      ctx.font = `${size}px Anton, sans-serif`;
+      ctx.lineWidth = stroke;
+    },
+    line(text, x, y, width, panorama) {
+      ctx.strokeText(text, x, y, width);
+      ctx.fillText(text, x, y, width);
 
-  const words = board.plan("caption-words", text);
+      return panorama ? ctx.measureText(text).width : 0;
+    },
+  });
 
-  for (const word of words) {
-    word.width = measure(word.text);
+  board.drawText = (layer, metrics, index) => {
+    const text = layer.uppercase ? layer.text.toUpperCase() : layer.text;
 
-    for (const glyph of word.glyphs) glyph.width = measure(glyph.text);
-  }
+    if (metrics[index]?.text !== text) {
+      metrics[index] = { text, widths: new Map() };
+      ctx.font = "1000px Anton, sans-serif";
+    }
 
-  return { words: JSON.stringify(words), space: String(measure(" ")) };
+    widths = metrics[index].widths;
+    ctx.textAlign = layer.align;
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = layer.stroke;
+    ctx.fillStyle = layer.color;
+
+    const { y, height, ink, stroke } = board.plan(
+      "paint",
+      JSON.stringify({ ...layer, text }),
+      ctx.canvas.height,
+      ctx.canvas.width,
+    );
+
+    widths = undefined;
+    layer.y = y;
+    layer.height = height;
+    Object.assign(metrics[index], { ink, stroke });
+  };
+
+  return board;
 }
 
-function drawText(board, ctx, layer, metrics, index) {
-  const { width, align, uppercase } = layer;
-  const text = uppercase ? layer.text.toUpperCase() : layer.text;
-
-  // Keep only the current measurement for each layer while dragging.
-  if (metrics[index]?.text !== text) metrics[index] = { text, ...measureCaption(board, ctx, text) };
-  const { words, space } = metrics[index];
-
-  const { size, anchor, stroke, baselines, panorama, lines, y, height } = board.plan(
-    "lettering",
-    JSON.stringify(layer),
-    words,
-    space,
-    ctx.canvas.height,
-    ctx.canvas.width,
-  );
-
-  layer.y = y;
-  layer.height = height;
-
-  ctx.font = `${size}px Anton, sans-serif`;
-  ctx.textAlign = align;
-  ctx.textBaseline = "middle";
-  ctx.lineJoin = "round";
-  ctx.strokeStyle = layer.stroke;
-  ctx.fillStyle = layer.color;
-  ctx.lineWidth = stroke;
-
-  if (panorama) {
-    metrics[index].ink = Math.max(0, ...lines.map((line) => ctx.measureText(line).width));
-    metrics[index].stroke = stroke;
-  }
-
-  for (const [i, line] of lines.entries()) {
-    const baseline = baselines[i];
-    ctx.strokeText(line, anchor, baseline, width);
-    ctx.fillText(line, anchor, baseline, width);
-  }
-}
-
-export function setupCanvas(board, browser) {
+export function setupCanvas(module, browser) {
   const form = document.querySelector("#creator");
   const field = (name) => form.elements.namedItem(name);
   const canvas = form.querySelector("canvas");
   const ctx = canvas.getContext("2d");
+  const board = canvasBridge(module, ctx);
   const outline = form.querySelector(".outline");
   const panel = form.querySelector("#composition");
   const selected = form.querySelector("#selected");
@@ -282,7 +276,7 @@ export function setupCanvas(board, browser) {
     for (const [index, layer] of state.layers.entries()) {
       if (layer.image)
         ctx.drawImage(images.get(layer.image), layer.x, layer.y, layer.width, layer.height);
-      else drawText(board, ctx, layer, metrics, index);
+      else board.drawText(layer, metrics, index);
     }
 
     const layer = state.layers[state.selected];

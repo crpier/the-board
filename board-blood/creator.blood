@@ -311,21 +311,17 @@ priv struct Layer {
     priv scale: u64,
 }
 
-@derive(std.Json)
 priv struct Glyph { priv text: str, priv width: u64 }
-@derive(std.Json)
 priv struct Measured {
     priv text: str,
     priv width: u64,
     priv newline: bool,
     priv glyphs: Vec<Glyph>,
 }
-@derive(std.Json)
 priv struct Lettering {
     priv size: f64,
     priv anchor: f64,
     priv baselines: Vec<f64>,
-    priv panorama: bool,
     priv stroke: f64,
     priv lines: Vec<str>,
     priv y: u64,
@@ -334,7 +330,7 @@ priv struct Lettering {
 
 // Canvas only supplies advances. Preserve explicit line breaks (including
 // empty lines) while collapsing other whitespace into inter-word gaps.
-priv fn caption_words(text:str) -> str {
+priv fn caption_words(text:str) -> Vec<Measured> {
     let words: Vec<Measured> = []
     let newline=false
     for line in text.split("\n") {
@@ -356,11 +352,11 @@ priv fn caption_words(text:str) -> str {
         if first {words.push(Measured {text:"",width:0,newline,glyphs:[]})}
         newline=true
     }
-    std.json.encode(words)
+    words
 }
 
 test "caption measurement preserves emoji clusters, accents and trailing blank lines" {
-    let words: Vec<Measured> = std.json.decode(caption_words("  👩‍💻\té \n\n hello  world\n"))?
+    let words: Vec<Measured> = caption_words("  👩‍💻\té \n\n hello  world\n")
     assert words.len()==6 && words[0].glyphs.len()==1 && words[1].glyphs.len()==1
     assert words[2].newline && words[2].text=="" && words[3].newline && !words[4].newline
     assert words[5].newline && words[5].text==""
@@ -368,13 +364,42 @@ test "caption measurement preserves emoji clusters, accents and trailing blank l
 
 // Canvas supplies advances in thousandths of an em. Keep wrapping and
 // baseline placement in source coordinates for both preview and download.
-priv fn lettering(args:Vec<str>) -> str {
-    if args.len()!=5 && args.len()!=6 {return "invalid"}
+pub service Canvas {
+    fn advance(text:str) -> u64
+    fn font(size:f64,stroke:f64)
+    fn line(text:str,x:f64,y:f64,width:f64,panorama:bool) -> f64
+}
+
+@derive(Copy, std.Json)
+priv struct Painted {
+    priv y:u64,
+    priv height:u64,
+    priv ink:f64,
+    priv stroke:f64,
+}
+
+priv fn paint_caption(args:Vec<str>) -> str needs { Canvas } {
+    if args.len()!=4 {return "invalid"}
     let layer:Layer=std.json.decode(args[1]) ?? return "invalid"
-    let words: Vec<Measured> = std.json.decode(args[2]) ?? return "invalid"
-    let space=std.num.parse_u64(args[3]) ?? 0
-    let canvas=std.num.parse_u64(args[4]) ?? return "invalid"
+    let canvas=std.num.parse_u64(args[2]) ?? return "invalid"
     if canvas==0 || layer.aspect_width==0 {return "invalid"}
+    let panorama=(std.num.parse_u64(args[3]) ?? 0)>3*canvas
+    let words=caption_words(layer.text)
+    for word in mut words {
+        word.width=Canvas.advance(word.text)
+        for glyph in mut word.glyphs {glyph.width=Canvas.advance(glyph.text)}
+    }
+    let layout=lettering(layer,words,Canvas.advance(" "),canvas)
+    Canvas.font(layout.size,layout.stroke)
+    let ink:f64=0.0
+    for i in 0..layout.lines.len() {
+        let width=Canvas.line(layout.lines[i],layout.anchor,layout.baselines[i],layer.width.to_f64(),panorama)
+        if width>ink {ink=width}
+    }
+    std.json.encode(Painted {y:layout.y,height:layout.height,ink,stroke:if panorama {layout.stroke} else {0.0}})
+}
+
+priv fn lettering(layer:Layer,words:Vec<Measured>,space:u64,canvas:u64) -> Lettering {
     // Scale from the original single line, never from a previous wrap.
     // A longer caption grows upward near the bottom edge before shrinking.
     let base=positive((layer.aspect_height*layer.width+layer.aspect_width/2)/layer.aspect_width)
@@ -422,31 +447,27 @@ priv fn lettering(args:Vec<str>) -> str {
     let stroke=if font<12.0 {1.0} else {font*0.09}
     let baselines:Vec<f64> = []
     for i in 0..lines.len() {baselines.push(first+i.to_f64()*step)}
-    let panorama=args.len()==6 && (std.num.parse_u64(args[5]) ?? 0)>3*canvas
-    std.json.encode(Lettering { size:font,anchor,baselines,panorama,stroke,lines,y,height })
+    Lettering { size:font,anchor,baselines,stroke,lines,y,height }
 }
 
 test "caption layout keeps explicit blank lines and centers the text" {
     let layer=caption(500,500,"top")
-    let args: Vec<str> = []
-    args.push("lettering")
-    args.push(std.json.encode(layer))
-    args.push(r#"[{"text":"a","width":400,"newline":false,"glyphs":[]},{"text":"","width":0,"newline":true,"glyphs":[]},{"text":"b","width":400,"newline":true,"glyphs":[]}]"#)
-    args.push("200")
-    args.push("500")
-    let layout:Lettering=std.json.decode(lettering(args))?
+    let words=caption_words("a\n\nb")
+    words[0].width=400
+    words[2].width=400
+    let layout=lettering(layer,words,200,500)
     assert layout.lines.len()==3 && layout.lines[1]=="" && layout.anchor==250.0
     layer.y=420
-    args[1]=std.json.encode(layer)
-    args[2]=r#"[{"text":"ab","width":9000,"newline":false,"glyphs":[{"text":"a","width":4500},{"text":"b","width":4500}]}]"#
-    let wrapped:Lettering=std.json.decode(lettering(args))?
+    let long=caption_words("ab")
+    long[0].width=9000
+    for glyph in mut long[0].glyphs {glyph.width=4500}
+    let wrapped=lettering(layer,long,200,500)
     assert wrapped.lines.len()==2 && wrapped.lines[1]=="b"
     assert wrapped.y+wrapped.height==500 && wrapped.y<420
     layer.scale=50
     layer.y=wrapped.y
     layer.height=wrapped.height
-    args[1]=std.json.encode(layer)
-    let smaller:Lettering=std.json.decode(lettering(args))?
+    let smaller=lettering(layer,long,200,500)
     assert smaller.lines.len()==1 && smaller.size<wrapped.size
     assert smaller.y+smaller.height==500
 }
