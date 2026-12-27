@@ -2800,6 +2800,13 @@ try {
     await displayName.fill("Sample");
     assert.equal(await displayName.getAttribute("aria-invalid"), "false");
     assert.equal(await page.locator("#name-hint small").textContent(), "6 / 80");
+    // Sign-out bypasses the normal Worker mutation router but still uses
+    // the same browser multipart binding. Check the real form, not a direct POST.
+    await page.getByRole("button", { name: "Menu", exact: true }).click();
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await page.waitForURL(`${root}/`);
+    await page.getByRole("button", { name: "Menu", exact: true }).click();
+    await page.getByRole("link", { name: "Sign in to post" }).waitFor();
     assert.deepEqual(errors, []);
     await context.close();
 

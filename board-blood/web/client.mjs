@@ -843,6 +843,7 @@ const mutations = Object.fromEntries(
     "rename",
     "report",
     "retry-optimization",
+    "logout",
   ].map((action) => [action, `/api/${action}`]),
 );
 
