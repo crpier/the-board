@@ -242,7 +242,7 @@ async function navigate(initial = [], direction = 0, published) {
     };
 
     const { transition } = entry({ Open: { destination } }, scope);
-    await load(initial, false, published);
+    await load({ initial, published });
     entry({ Loaded: { visit: scope.visit, current: state.visit } }, transition, returning);
   } finally {
     scope.finish?.();
@@ -315,19 +315,6 @@ function readSignal(signal) {
   return AbortSignal.any([signal, AbortSignal.timeout(page.read_ms)]);
 }
 
-async function fetchPage(after, signal) {
-  const params = new URLSearchParams({ q, id, cursor: after });
-  const response = await fetch(`/api/${route}?${params}`, { signal: readSignal(signal) });
-
-  if (!response.ok) throw Error("Couldn’t load more posts.");
-  const { viewer, admin, rows } = await response.json();
-  signal.throwIfAborted();
-
-  if (reconcile(viewer, admin) !== "keep") throw Error("Viewer changed.");
-
-  return rows;
-}
-
 function appendRows(rows, mounted) {
   const container = document.createElement("template");
   container.innerHTML = board(
@@ -356,16 +343,6 @@ function appendRows(rows, mounted) {
   tails.push(rows);
 }
 
-async function appendPage(after, signal, mounted) {
-  const version = state.generation;
-  const rows = await fetchPage(after, signal);
-
-  if (version !== state.generation) return false;
-  appendRows(rows, mounted);
-
-  return true;
-}
-
 function activity() {
   return {
     visible: !document.hidden,
@@ -383,10 +360,10 @@ function activity() {
   };
 }
 
-async function load(initial = [], background = false, published) {
-  const signal = reading.start();
+async function load({ initial = [], background = false, published, append } = {}) {
+  const signal = append?.signal ?? reading.start();
 
-  const address = JSON.stringify({ route, id, q, cursor: page.cursor });
+  const address = JSON.stringify({ route, id, q, cursor: append?.after ?? page.cursor });
 
   const start = board.plan(
     "start-page",
@@ -394,6 +371,7 @@ async function load(initial = [], background = false, published) {
     address,
     background,
     Boolean(composition),
+    Boolean(append),
   );
 
   state = start.state;
@@ -406,6 +384,11 @@ async function load(initial = [], background = false, published) {
   let payload;
 
   const execute = bindCommands({
+    Append() {
+      appendRows(payload.rows, append.mounted);
+
+      return true;
+    },
     Mount: () =>
       mountPage({
         initial,
@@ -433,7 +416,7 @@ async function load(initial = [], background = false, published) {
     const { status } = response;
     const body = decode.includes(status) ? await response.json() : null;
 
-    if (signal.aborted) return;
+    signal.throwIfAborted();
     const { viewer, admin, rows, error } = body ?? {};
     const depth = payload ? refreshed.length + 2 : 1;
 
@@ -471,8 +454,10 @@ async function load(initial = [], background = false, published) {
   }
 
   try {
-    await read(start.request);
+    return await read(start.request);
   } catch (error) {
+    if (append) throw error;
+
     if (signal.aborted) return;
     const effect = dispatch({ ReadError: { generation, background, visit } });
 
@@ -664,7 +649,7 @@ async function mountPage({
         if (!step.Append) break;
 
         try {
-          if (!(await appendPage(step.Append.cursor, replay))) return;
+          if (!(await load({ append: { after: step.Append.cursor, signal: replay } }))) return;
         } catch (error) {
           failure = { error, button: more };
         }
@@ -1146,7 +1131,11 @@ async function commitForm(job, { target: form, submitter: button }) {
     Copy: async ({ article }) => ({
       copied: await copyMedia(board, button.closest(article), signal),
     }),
-    Append: async ({ after }) => ({ appended: await appendPage(after, reading.signal, browsing) }),
+    Append: async ({ after }) => ({
+      appended: Boolean(
+        await load({ append: { after, signal: reading.signal, mounted: browsing } }),
+      ),
+    }),
     Create: ({ action }) => publish(form, action, lease.publication),
     Write: ({ action }) => mutate(action, button.dataset.id || "", new FormData(form)),
   });
@@ -1301,7 +1290,7 @@ async function refresh() {
   try {
     if (mode === "content") {
       // Starting a content read allocates its generation synchronously.
-      const loading = load([], true);
+      const loading = load({ background: true });
       version = state.generation;
       await loading;
     } else {
