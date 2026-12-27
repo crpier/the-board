@@ -803,7 +803,7 @@ priv fn search_results(mut v:web.View<u32>,args:Vec<str>,viewer:str,is_admin:boo
                 if term.field!="type" {continue}
                 v.p { v =>
                     v.class("no-previews"); v.text("No matching ${format_plural(term.value)}. ")
-                    v.a("/search") { v => v.data("unfiltered",without_filters(args[5],parts.filters)); v.text("Show all formats") }
+                    v.a(with_query("/search","q",without_filters(args[5],parts.filters))) { v => v.text("Show all formats") }
                 }
                 break
             }

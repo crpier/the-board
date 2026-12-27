@@ -779,8 +779,7 @@ priv fn search_empty(query:str,terms:Vec<Clause>,filters:Vec<Hit>) -> str {
                 else if format_only {format_choices(mut v,kind)}
                 else {
                     v.text("No matching ${format_plural(kind)}. ")
-                    v.a("/search") { v =>
-                        v.data("unfiltered",other)
+                    v.a(with_query("/search","q",other)) { v =>
                         let format=if kind=="gif" {"GIF"} else {kind.clone()}
                         v.text("Remove $format filter")
                     }
@@ -874,8 +873,7 @@ priv fn search_heading(query:str,terms:Vec<Clause>,parts:QueryParts,show_count:b
                 }
             }
             for chip in chips {
-                v.a("/search") { v =>
-                    v.data("unfiltered",chip.other)
+                v.a(with_query("/search","q",chip.other)) { v =>
                     v.aria_label("Remove ${chip.label} filter")
                     v.el("bdi") { v => v.text(chip.label) }
                     v.svg_el("svg") { v =>
@@ -914,7 +912,7 @@ test "title hierarchy retains original clauses and evidence stays focused" {
     let terms:Vec<Clause> = std.json.decode(parse_with_parts(query,false,mut parts))?
     let html=search_heading(query,terms,parts,true)
     assert html.contains("Morning &amp; night") && html.contains("Remove Images filter")
-    assert html.contains("Remove #studio filter") && html.contains("type:image title:&quot;Morning &amp; night&quot;")
+    assert html.contains("Remove #studio filter") && html.contains("/search?q=type%3Aimage+title%3A%22Morning+%26+night%22")
     let tag=tag_excerpt("Tag","cats, studio, art",terms[2],terms)
     assert tag.contains("<mark>studio</mark>") && !tag.contains("cats")
     let ocr:Vec<Clause> = std.json.decode(parse_search("ocr:quiet"))?
@@ -928,8 +926,8 @@ test "filter chips preserve primary wording, quoted filters and repeated media c
     let terms:Vec<Clause> = std.json.decode(parse_with_parts(query,false,mut parts))?
     let html=search_heading(query,terms,parts,true)
     assert html.contains("<bdi>🌲</bdi>")
-    assert html.contains("data-unfiltered=\"author:&quot;Moon &amp; lake&quot; 🌲\"")
-    assert html.contains("data-unfiltered=\"Type:gif  🌲 type:gif\"")
+    assert html.contains("href=\"/search?q=author%3A%22Moon+%26+lake%22+%F0%9F%8C%B2\"")
+    assert html.contains("href=\"/search?q=Type%3Agif++%F0%9F%8C%B2+type%3Agif\"")
     assert html.split("Remove GIFs filter").len()==2
 }
 
@@ -939,6 +937,6 @@ test "empty search keeps exact editable tokens and a native action" {
     let terms:Vec<Clause> = std.json.decode(parse_with_parts(query,false,mut parts))?
     let html=search_empty(query,terms,parts.filters)
     assert html.contains(r#"<button name="action" value="focus-search" data-prefix="title:&quot;A &amp; B&quot;  " data-filter="TYPE:&quot;gif&quot;">Edit search</button>"#)
-    assert html.contains(r#"No matching GIFs. <a href="/search" data-unfiltered="title:&quot;A &amp; B&quot;    sky">Remove GIF filter</a>"#)
+    assert html.contains(r#"No matching GIFs. <a href="/search?q=title%3A%22A+%26+B%22++++sky">Remove GIF filter</a>"#)
     assert !html.contains("data-b=") && !html.contains("data-bw-")
 }
