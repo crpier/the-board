@@ -1,0 +1,276 @@
+namespace board_blood
+
+// A continuation lives only for one Worker invocation. Never accept one from
+// the network. The form and any existing creator ticket have separate keys:
+// detaching damaged bytes must not overwrite the incoming replacement key.
+@derive(std.Json)
+priv struct CreatorTicket {
+    priv key:Option<str>, priv digest:str, priv mime:str, priv kind:str,
+    priv title:str, priv tags:str, priv visibility:str, priv name:str,
+}
+
+@derive(std.Json)
+priv struct WriteFlow {
+    priv plan:WritePlan,
+    priv tx:Transaction,
+    priv data:WriteFields,
+    priv uuid:str,
+    priv resume:bool,
+    priv index:u64=0,
+    priv ticket:Option<CreatorTicket> = .None,
+    priv key:str="",
+    priv kind:str="",
+    priv mime:str="",
+    priv digest:str="",
+    priv still:bool=false,
+}
+
+@derive(std.Json)
+priv struct WriteCommand {
+    priv flow:WriteFlow,
+    priv effect:str,
+    priv action:str="",
+    priv operation:str,
+    priv key:str,
+    priv digest:Option<str>,
+}
+
+@derive(std.Json)
+priv struct WriteReply {
+    priv status:u64,
+    priv body:Option<str> = .None,
+    priv headers:Vec<Vec<str>> = [],
+    priv wake:str="",
+}
+
+priv fn write_failure(reason:str) -> str {
+    if reason=="400" || reason=="409" || reason=="410" {
+        return std.json.encode(WriteReply {status:std.num.parse_u64(reason) ?? 400})
+    }
+    let body="{\"error\":${std.json.encode(reason)}}"
+    std.json.encode(WriteReply {status:400,body:.Some(body)})
+}
+
+priv fn finish_write(flow:WriteFlow,state:str,id:str,wake:str) -> str {
+    let result=transaction_result(state,id,flow.uuid)
+    if !result.starts_with("{") {return write_failure(result)}
+    std.json.encode(WriteReply {status:200,body:.Some(result),wake:wake.clone(),
+        headers:[["Cache-Control","private, no-store"]]})
+}
+
+priv fn write_command(flow:WriteFlow) -> str {
+    if flow.index>=flow.tx.steps.len() {return write_failure("409")}
+    let step=flow.tx.steps[flow.index]
+    let command=WriteCommand {flow:flow.clone(),effect:"first",operation:flow.plan.operation.clone(),
+        key:flow.key.clone(),digest:if flow.digest=="" {.None} else {.Some(flow.digest.clone())}}
+    match step {
+        .inspect=>command.effect="inspect",
+        .hash=>command.effect="hash",
+        .accepted | .receipt=>command.action=flow.plan.receipt.clone(),
+        .restore | .reuse=>command.action="creator-file",
+        .verify=>command.effect="verify",
+        .detach=>{
+            let .Some(ticket)=flow.ticket else {return "invalid"}
+            command.effect="run"
+            command.action="creator-missing"
+            command.key=ticket.key.clone() ?? return "invalid"
+            command.digest=.Some(ticket.digest.clone())
+        },
+        .reserve=>command.action="limit-${flow.plan.quota}",
+        .retry=>{
+            command.action="retry"
+            command.operation=flow.plan.quota.clone()
+        },
+        .retire=>{
+            command.effect="run"
+            command.action="retire"
+        },
+        .store=>command.effect="store",
+        .commit=>{
+            command.effect="run"
+            command.action=flow.tx.sql.clone()
+        },
+        .delete=>command.effect="delete",
+        .crop_receipt=>command.action="crop-receipt",
+    }
+    std.json.encode(command)
+}
+
+// The host bounds the number and UTF-16 size of text fields before crossing
+// the bridge. Account and metadata errors outrank a missing file.
+priv fn prepare_write(args:Vec<str>) -> str {
+    if args.len()<8 || args.len()%2!=0 {return write_failure("400")}
+    let plan:WritePlan=std.json.decode(args[1]) ?? return write_failure("400")
+    let shape=file_parts(plan,args[5],args[6]=="true")
+    if shape=="400" {return write_failure("400")}
+    let fields=args.view_of()[8..]
+    for i in 0..fields.len()/2 {
+        if fields[2*i]=="file" {return write_failure("400")}
+    }
+    let data=match parse_fields(args[2],args[3],fields) {
+        .Err(reason)=>return write_failure(reason),
+        .Ok(value)=>value,
+    }
+    if shape=="missing" {return write_failure("400")}
+    let resume=args[4]=="resume"
+    let tx=plan_transaction(plan,data.creator,resume,data.submission!="") ?? return write_failure("400")
+    write_command(WriteFlow {plan,tx,data,uuid:args[7].clone(),resume})
+}
+
+@derive(std.Json)
+priv struct SubmissionReceipt { priv id:str, priv status:str, priv digest:Option<str> }
+@derive(std.Json)
+priv struct CropReceipt { priv state:str }
+@derive(std.Json)
+priv struct RetryWindow { priv retry:u64 }
+
+priv fn quota_reply(row:str,now:str) -> str {
+    let retry:RetryWindow=std.json.decode(row) ?? RetryWindow {retry:0}
+    let limit=throttle(retry.retry,std.num.parse_u64(now) ?? 0)
+    let body="{\"error\":${std.json.encode(limit.error)}}"
+    std.json.encode(WriteReply {status:429,body:.Some(body),
+        headers:[["Retry-After",limit.seconds],["Cache-Control","private, no-store"]]})
+}
+
+// Replace the current step rather than advancing when an effect needs more
+// information. Only a confirmed zero-change commit enters the conflict path.
+priv fn write_event(args:Vec<str>) -> str {
+    if args.len()<3 {return "invalid"}
+    let f:WriteFlow=std.json.decode(args[1]) ?? return "invalid"
+    if f.index>=f.tx.steps.len() {return "invalid"}
+    let step=f.tx.steps[f.index]
+    let value=args[2]
+    match step {
+        .inspect=>{
+            if args.len()!=7 {return "invalid"}
+            let header=UploadHeader {mime:value.clone(),prefix:args[4].clone(),
+                name:f.data.name.clone(),visibility:f.data.visibility.clone()}
+            let target=match upload_target(f.plan,header,args[3],f.data.creator,args[5]) {
+                .Err(reason)=>return write_failure(reason),
+                .Ok(target)=>target,
+            }
+            if target.create {f.data.id=args[6].clone()}
+            f.still=target.still
+            f.key=target.key
+            f.kind=target.kind
+            f.mime=value.clone()
+        },
+        .hash=>{
+            if !valid_hash(value) {return write_failure("400")}
+            f.digest=value.clone()
+        },
+        .accepted | .receipt=>{
+            if value!="null" {
+                let row:SubmissionReceipt=std.json.decode(value) ?? return "invalid"
+                let state=if step is .accepted {receipt_state(["receipt-state","resume",row.status])}
+                    else {receipt_state(["receipt-state",f.digest.clone(),row.digest ?? "",row.status])}
+                return finish_write(f,state,row.id,"")
+            }
+        },
+        .restore | .reuse | .verify=>{
+            let actual=value.clone()
+            if !(step is .verify) {
+                f.ticket=std.json.decode(value) ?? return "invalid"
+                actual="absent"
+                if f.ticket is .Some(row) {
+                    if (row.key ?? "")!="" {actual="read"}
+                }
+            }
+            let expected=if f.ticket is .Some(row) {row.digest.clone()} else {""}
+            let decision=staged_object(f.resume,expected,f.digest,actual)
+            match decision {
+                "read" | "detach"=>{
+                    f.tx.steps[f.index]=if decision=="read" {.verify} else {.detach}
+                    return write_command(f)
+                },
+                "resume"=>{
+                    let .Some(row)=f.ticket else {return "invalid"}
+                    if args.len()!=4 {return "invalid"}
+                    f.data.id=args[3].clone()
+                    f.data.title=row.title.clone()
+                    f.data.tags=row.tags.clone()
+                    f.data.visibility=row.visibility.clone()
+                    f.data.name=row.name.clone()
+                    f.digest=row.digest.clone()
+                    f.key=row.key.clone() ?? return "invalid"
+                    f.mime=row.mime.clone()
+                    f.kind=row.kind.clone()
+                },
+                "continue"=>(),
+                _=>return finish_write(f,decision,f.data.id,""),
+            }
+        },
+        .detach=>{
+            if value=="0" {
+                // Publication raced the detach. Only a receipt can now win.
+                f.tx.steps=[if f.resume {.accepted} else {.receipt}]
+                f.index=0
+                return write_command(f)
+            }
+            if f.resume {return finish_write(f,"missing",f.data.id,"")}
+        },
+        .reserve=>{
+            if value=="null" {
+                f.tx.steps[f.index]=.retry
+                return write_command(f)
+            }
+        },
+        .retry=>return quota_reply(value,args.get_cloned(3) ?? ""),
+        .store=>{
+            if value!="verified" {
+                return std.json.encode(WriteReply {status:502,headers:[["X-Board-Upload","uncommitted"]]})
+            }
+        },
+        .commit=>{
+            let changes=std.num.parse_u64(value) ?? return "invalid"
+            if changes>0 {return finish_write(f,f.tx.success,f.data.id,f.tx.wake)}
+            f.tx.steps=f.tx.conflict.clone()
+            f.index=0
+            return write_command(f)
+        },
+        .crop_receipt=>{
+            let row:CropReceipt=std.json.decode(value) ?? return write_failure("409")
+            return finish_write(f,row.state,f.data.id,"")
+        },
+        .delete | .retire=>(),
+    }
+    f.index+=1
+    write_command(f)
+}
+
+test "write preparation reports changed account before a missing upload" {
+    let input:Vec<str> = ["write-plan","publish","publish","false","100"]
+    let args:Vec<str> = ["prepare-write",write_plan(input),"publish","a","publish","0","false","uuid","expectedAccount","b","visibility","public"]
+    let changed:WriteReply=std.json.decode(prepare_write(args))?
+    assert changed.status==409
+    args[8]="file"
+    let malformed:WriteReply=std.json.decode(prepare_write(args))?
+    assert malformed.status==400
+    args[8]="expectedAccount"
+    args[9]="a"
+    let missing:WriteReply=std.json.decode(prepare_write(args))?
+    assert missing.status==400
+    args[5]="1"
+    args[6]="true"
+    let start:WriteCommand=std.json.decode(prepare_write(args))?
+    assert start.effect=="inspect" && start.flow.tx.wake==""
+}
+
+test "a restore racing publication checks the winning receipt without waking a second job" {
+    let plan=write_plan(["write-plan","resume-meme","resume","true","100"])
+    let start:WriteCommand=std.json.decode(prepare_write(["prepare-write",plan,"resume-meme","a","resume","0","false","uuid","submission","item"]))?
+    assert start.action=="receipt"
+    let lookup:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(start.flow),"null"]))?
+    assert lookup.action=="creator-file"
+    let ticket=CreatorTicket {key:.Some("old"),digest:"abc",kind:"image",mime:"image/png",title:"",name:"",tags:"",visibility:"hidden"}
+    let verify:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(lookup.flow),std.json.encode(ticket)]))?
+    assert verify.effect=="verify"
+    let detach:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(verify.flow),"","id"]))?
+    assert detach.action=="creator-missing" && detach.key=="old"
+    let raced:WriteCommand=std.json.decode(write_event(["write-event",std.json.encode(detach.flow),"0"]))?
+    assert raced.action=="receipt"
+    let reply:WriteReply=std.json.decode(write_event(["write-event",std.json.encode(raced.flow),r#"{"id":"other","status":"processing","digest":null}"#]))?
+    assert reply.status==200 && reply.wake=="" && (reply.body ?? "").contains("other")
+    let conflict:WriteReply=std.json.decode(write_event(["write-event",std.json.encode(raced.flow),"null"]))?
+    assert conflict.status==409
+}

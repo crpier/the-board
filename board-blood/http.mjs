@@ -192,7 +192,7 @@ export async function handle(request, env, board, user, context) {
 
   const file = form.get("file");
 
-  const parsed = board(
+  let command = board.plan(
     "prepare-write",
     rawPlan,
     action,
@@ -200,112 +200,25 @@ export async function handle(request, env, board, user, context) {
     policy,
     files,
     file instanceof File,
+    crypto.randomUUID(),
     ...fields,
   );
 
-  if (parsed === "400" || parsed === "409") return fail(Number(parsed));
-
-  if (!parsed.startsWith("{")) return Response.json({ error: parsed }, { status: 400 });
-
-  const { data, tx } = JSON.parse(parsed);
-  data.submission ||= null;
-  data.uuid = crypto.randomUUID();
-  data.operation = plan.operation;
-
-  function finish(state, id = data.id) {
-    const result = board("transaction-result", state, id, data.uuid);
-
-    return result.startsWith("{") ? json(JSON.parse(result)) : fail(Number(result));
+  function sql({ action, flow, operation, key, digest }) {
+    const { data, uuid, kind, mime } = flow;
+    return query(action, {
+      ...data,
+      uuid,
+      kind,
+      mime,
+      operation,
+      key,
+      digest,
+      submission: data.submission || null,
+    });
   }
 
-  async function receipt(accepted = false) {
-    const row = await query(plan.receipt, data).first();
-
-    if (!row) return;
-
-    const state = accepted
-      ? board("receipt-state", "resume", row.status)
-      : board("receipt-state", data.digest, row.digest ?? "", row.status);
-
-    return finish(state, row.id);
-  }
-
-  async function reserve(operation) {
-    const reservation = await query(`limit-${operation}`, {}).first();
-
-    if (!reservation) {
-      const row = await query("retry", { operation }).first();
-
-      const { seconds, error } = board.plan("throttle", row?.retry ?? "", Date.now());
-
-      return Response.json(
-        { error },
-        { status: 429, headers: { "Retry-After": seconds, "Cache-Control": "private, no-store" } },
-      );
-    }
-  }
-
-  async function staged(mode) {
-    const stored = await query("creator-file", data).first();
-
-    const decide = (digest) =>
-      board("staged-object", mode, stored?.digest ?? "", data.digest ?? "", digest);
-
-    let action = decide(stored?.key ? "read" : "absent");
-
-    if (action === "read") {
-      const object = await env.MEDIA.get(stored.key);
-      action = decide(object ? await digestHex(object.body) : "");
-    }
-
-    if (action === "detach") {
-      const result = await query("creator-missing", {
-        ...data,
-        key: stored.key,
-        digest: stored.digest,
-      }).run();
-
-      if (!result.meta.changes) return (await receipt(mode === "restore")) ?? fail(409);
-      action = decide("absent");
-    }
-
-    if (action === "continue") return;
-
-    if (action !== "resume") return finish(action);
-    Object.assign(data, stored, { id: crypto.randomUUID() });
-  }
-
-  async function inspect() {
-    const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
-
-    const raw = board(
-      "upload-target",
-      rawPlan,
-      file.type,
-      file.size,
-      bytes.toHex(),
-      data.name,
-      data.visibility,
-      data.creator,
-      crypto.randomUUID(),
-    );
-
-    if (raw === "invalid") return fail(400);
-
-    if (!raw.startsWith("{")) return Response.json({ error: raw }, { status: 400 });
-    const target = JSON.parse(raw);
-
-    if (target.still && board.still(new Uint8Array(await file.arrayBuffer())) !== file.type)
-      return fail(400);
-
-    if (target.create) data.id = crypto.randomUUID();
-    data.kind = target.kind;
-    data.mime = file.type;
-    data.key = target.key;
-    data.digest = await digestHex(file.stream());
-  }
-
-  async function store() {
+  async function store({ flow: data }) {
     try {
       await env.MEDIA.put(data.key, file.stream(), {
         sha256: data.digest,
@@ -323,55 +236,47 @@ export async function handle(request, env, board, user, context) {
 
       if (state !== "verified") {
         await env.MEDIA.delete(data.key);
-        throw Error("Stored bytes differ");
       }
+      return [state];
     } catch {
       // The retirement record covers abandoned bytes. Never set this header
       // after attempting the SQL write: its outcome could be unknown.
-      return new Response(null, { status: 502, headers: { "X-Board-Upload": "uncommitted" } });
+      return ["failed"];
     }
   }
 
   const effects = {
-    inspect,
-    restore: () => staged("restore"),
-    reuse: () => staged("reuse"),
+    first: async (step) => [JSON.stringify((await sql(step).first()) ?? null), Date.now()],
+    run: async (step) => [(await sql(step).run()).meta.changes],
+    inspect: async () => {
+      const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+      return [file.type, file.size, bytes.toHex(), crypto.randomUUID(), crypto.randomUUID()];
+    },
+    hash: async ({ flow }) => {
+      if (flow.still && board.still(new Uint8Array(await file.arrayBuffer())) !== file.type)
+        return [""];
+      return [await digestHex(file.stream())];
+    },
+    verify: async ({ flow }) => {
+      const object = await env.MEDIA.get(flow.ticket.key);
+      return [object ? await digestHex(object.body) : "", crypto.randomUUID()];
+    },
     store,
-    receipt,
-    accepted: () => receipt(true),
-    reserve: () => reserve(plan.quota),
-    retire: async () => {
-      await query("retire", { key: data.key }).run();
-    },
-    delete: async () => {
-      await env.MEDIA.delete(data.key);
-    },
-    "crop-receipt": async () =>
-      finish((await query("crop-receipt", data).first())?.state ?? "conflict"),
-    commit: async () => {
-      const result = await query(tx.sql, data).run();
-
-      if (!result.meta.changes) return execute(tx.conflict);
-
-      // D1 is the durable queue. A missed wake-up must not turn a committed
-      // upload into a failed transfer or prompt a second client submission.
-      if (tx.wake && env.OPTIMIZER && env.UPLOADS) context.waitUntil(env.UPLOADS.send(tx.wake));
-
-      return finish(tx.success);
+    delete: async ({ key }) => {
+      await env.MEDIA.delete(key);
+      return ["ok"];
     },
   };
 
-  async function execute(steps) {
-    for (const step of steps) {
-      const response = await effects[step]();
-
-      if (response) return response;
-    }
-
-    return fail(409);
+  while (command.effect) {
+    const facts = await effects[command.effect](command);
+    command = board.plan("write-event", JSON.stringify(command.flow), ...facts);
   }
-
-  return execute(tx.steps);
+  if (command.wake && env.OPTIMIZER && env.UPLOADS)
+    context.waitUntil(env.UPLOADS.send(command.wake));
+  const { body, ...init } = command;
+  if (body !== null) init.headers.push(["Content-Type", "application/json"]);
+  return new Response(body, init);
 }
 
 async function digestHex(body) {

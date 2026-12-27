@@ -113,45 +113,6 @@ test "comparisons retain peer guards and advance across unmatched samples" {
     assert writes.last=="b" && writes.next=="compared" && comparison_next(64)=="advance"
 }
 
-// The host bounds the number and UTF-16 size of text fields before crossing
-// the bridge. Reject malformed parts before parsing metadata, but let
-// metadata and account errors outrank a missing file.
-priv fn prepare_write(args:Vec<str>) -> str {
-    if args.len()<7 || args.len()%2!=1 {return "400"}
-    let plan:WritePlan=std.json.decode(args[1]) ?? return "400"
-    let shape=file_parts(plan,args[5],args[6]=="true")
-    if shape=="400" {return "400"}
-    let fields=args.view_of()[7..]
-    for i in 0..fields.len()/2 {
-        if fields[2*i]=="file" {return "400"}
-    }
-    let data=match parse_fields(args[2],args[3],fields) {
-        .Err(reason)=>return reason,
-        .Ok(value)=>value,
-    }
-    if shape=="missing" {return "400"}
-    let tx=plan_transaction(plan,data.creator,args[4]=="resume",data.submission!="")
-    if tx=="invalid" {return "400"}
-    "{\"data\":${std.json.encode(data)},\"tx\":$tx}"
-}
-
-test "write preparation reports changed account before a missing upload" {
-    let input:Vec<str> = ["write-plan","publish","publish","false","100"]
-    let args:Vec<str> = ["prepare-write",write_plan(input),"publish","a","publish","0","false","expectedAccount","b","visibility","public"]
-    assert prepare_write(args)=="409"
-    args[7]="file"
-    assert prepare_write(args)=="400"
-    args[7]="expectedAccount"
-    args[8]="a"
-    assert prepare_write(args)=="400"
-    args[5]="1"
-    args[6]="true"
-    assert prepare_write(args).contains("\"steps\":[\"inspect\",\"retire\",\"store\",\"commit\"]")
-    input[3]="true"
-    args[1]=write_plan(input)
-    assert prepare_write(args).contains("\"wake\":\"upload\"")
-}
-
 // Both the service binding and the container adapter use the same allowlist
 // as processor_request. Health is internal, never a service operation.
 priv fn codec_plan(args:Vec<str>) -> str {
