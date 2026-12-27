@@ -141,6 +141,8 @@ pub fn browser(input:[u8]) -> str {
         "review-landing" => review_landing(args),
         "mutation-endpoints" => std.json.encode(mutation_endpoints()),
         "submit-lease" => if args.len()==2 {submit_lease(args[1])} else {"null"},
+        "submit-result" => submit_result(args[1]),
+        "submit-focus" => std.json.encode(comparison_return(args[1])),
         "account-flow" => account_flow(args),
         "mutation" => mutation(args),
         "transfer-error" => "Transfer interrupted. Retry this file.",

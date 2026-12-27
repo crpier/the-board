@@ -1077,6 +1077,8 @@ async function submit(event) {
       native: form.hasAttribute("action"),
       action: button?.value ?? "",
       form: form.id,
+      visit: state.visit,
+      generation: state.generation,
       route,
       discovery,
       busy: button?.ariaBusy === "true",
@@ -1123,39 +1125,33 @@ const runSubmit = bindCommands({
 
     return module[editor](board, article, mutate, journey.signal, services[editor]);
   },
-  async share({ failure }, { submitter: button }) {
-    status.replaceChildren();
-    button.ariaBusy = "true";
+  share({ lease }, event) {
     const { signal } = clipboard;
+    const article = event.submitter.closest("article");
 
-    try {
-      const result = await copyMedia(board, button.closest("article"), signal).catch(() => failure);
+    const copy = async () => ({ copied: await copyMedia(board, article, signal) });
 
-      if (result && !signal.aborted && button.isConnected) announce(result);
-    } finally {
-      button.removeAttribute("aria-busy");
-    }
+    return commitForm(event, copy, lease, signal);
   },
   cursor({ parameter }, { submitter: button }) {
     url.searchParams.set(parameter, button.dataset.id);
     location.assign(url);
   },
-  append({ lease }, { target: form, submitter: button }) {
-    return commitForm(
-      form,
-      button,
-      async () => {
-        if (await appendPage(button.dataset.id, reading.signal, browsing)) status.replaceChildren();
-      },
-      lease,
-    );
+  append({ lease }, event) {
+    const append = async () => ({
+      appended: await appendPage(event.submitter.dataset.id, reading.signal, browsing),
+    });
+
+    return commitForm(event, append, lease);
   },
-  create({ action }, { target: form, submitter: button }) {
-    return commitForm(form, button, () => publish(form, action));
+  create({ action }, event) {
+    return commitForm(event, () => publish(event.target, action));
   },
-  async write({ action }, { target: form, submitter: button }) {
+  async write({ action, visit, group }, event) {
+    const { target: form, submitter: button } = event;
+
     const commit = () =>
-      commitForm(form, button, () => mutate(action, button.dataset.id || "", new FormData(form)));
+      commitForm(event, () => mutate(action, button.dataset.id || "", new FormData(form)));
 
     const label = form.dataset.confirm ?? button.textContent;
 
@@ -1163,82 +1159,74 @@ const runSubmit = bindCommands({
       form.querySelector(".review-report strong")?.textContent ??
       button.closest("article[data-post]")?.querySelector("h1,h2,h3")?.textContent;
 
-    const comparison = button.closest(".comparison");
-    const index = comparison ? [...app.querySelectorAll(".comparison")].indexOf(comparison) : -1;
-    const visit = state.visit;
+    const comparison = button.closest(group);
+    const index = comparison ? [...app.querySelectorAll(group)].indexOf(comparison) : -1;
+    const confirmed = await confirmAction(board, label, action, commit, title);
 
-    const confirmedAction = await confirmAction(board, label, action, commit, title);
+    if (index < 0) return;
+    const vacant = document.activeElement === document.body;
+    const exit = { visit, current: state.visit, confirmed, vacant };
+    const focus = board.plan("submit-focus", JSON.stringify(exit));
 
-    // The dialog's trigger may have disappeared along with several pairs.
-    if (
-      index >= 0 &&
-      confirmedAction &&
-      visit === state.visit &&
-      document.activeElement === document.body
-    ) {
-      const pairs = app.querySelectorAll(".comparison");
-
-      const target =
-        reviewLanding("comparison", pairs, index).target ?? app.querySelector(".review-head h1");
-
-      target?.focus();
-    }
-
-    return confirmedAction;
+    if (!focus) return;
+    const { target } = reviewLanding(focus.mode, app.querySelectorAll(group), index);
+    (target ?? app.querySelector(focus.fallback))?.focus();
   },
 });
 
-async function commitForm(form, button, commit, pageLease) {
-  const lease =
-    pageLease ??
-    board.plan(
-      "submit-lease",
-      JSON.stringify({
-        connected: button.isConnected,
-        disabled: button.disabled,
-        unavailable: button.ariaDisabled === "true",
-        busy: button.ariaBusy === "true",
-        account: form.hasAttribute("data-account-action"),
-        label: button.textContent,
-        sending: button.dataset.sending ?? "",
-        retry: button.dataset.retry ?? "",
-      }),
-    );
-
-  if (!lease || dispatch(lease.start) === "ignore") return;
-  const { visit, generation } = state;
-  const finish = beginAccountWrite(button);
+async function commitForm({ target: form, submitter: button }, commit, lease, signal) {
   const output = form.querySelector("[data-write-error]");
+  lease ??= board.plan(
+    "submit-lease",
+    JSON.stringify({
+      visit: state.visit,
+      connected: button.isConnected,
+      disabled: button.disabled,
+      unavailable: button.ariaDisabled === "true",
+      busy: button.ariaBusy === "true",
+      account: form.hasAttribute("data-account-action"),
+      output: Boolean(output),
+      label: button.textContent,
+      sending: button.dataset.sending ?? "",
+      retry: button.dataset.retry ?? "",
+    }),
+  );
 
+  if (!lease || (lease.scope && dispatch(lease.scope.start) === "ignore")) return;
+  const finish = lease.scope && beginAccountWrite(button);
+  const nodes = { button, output, status };
   button.setAttribute(lease.attribute, "true");
-
-  if (lease.labels) {
-    button.textContent = lease.labels.pending;
-
-    if (output) output.hidden = true;
-  }
+  applyControls(nodes, lease.controls);
+  let result, failure;
 
   try {
-    await commit();
+    result = await commit();
   } catch (error) {
-    if (lease.retry) {
-      if (!button.isConnected) return;
-      button.textContent = lease.retry;
-
-      return showError(error);
-    }
-
-    if (!output || !form.isConnected) throw error;
-    output.hidden = false;
-    output.textContent = error.message;
+    failure = error;
   } finally {
-    dispatch(pageLease ? { PageEnd: { generation, visit } } : { Written: { visit } });
+    if (lease.scope) dispatch(lease.scope.end);
     button.removeAttribute(lease.attribute);
-
-    if (lease.labels)
-      button.textContent = output && !output.hidden ? lease.labels.failed : lease.labels.original;
-    finish?.();
   }
+
+  const observation = {
+    ...result,
+    recovery: lease.recovery,
+    connected: button.isConnected,
+    inline: Boolean(output && form.isConnected),
+    visible: output?.hidden === false,
+    failed: Boolean(failure),
+    aborted: signal?.aborted,
+  };
+
+  const plan = board.plan("submit-result", JSON.stringify(observation));
+  applyControls(nodes, plan.controls);
+
+  if (plan.announcement) announce(plan.announcement);
+
+  if (plan.error) nodes[plan.error].textContent = failure.message;
+  finish?.();
+
+  if (plan.propagate) throw failure;
 }
 
 async function publish(form, action) {

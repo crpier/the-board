@@ -8,6 +8,8 @@ priv struct FormIntent {
     priv route: str,
     priv discovery: bool = false,
     priv busy: bool = false,
+    priv visit: u64 = 0,
+    priv generation: u64 = 0,
 }
 
 @derive(Copy, std.Json)
@@ -23,10 +25,10 @@ priv enum FormCommand {
     native, ignore, back, focusSearch, continuePost,
     cursor { parameter: str },
     append { lease: SubmitLease },
-    share { failure: str },
+    share { lease: SubmitLease },
     edit { editor: EditorKind },
     create { action: CreatorIntent },
-    write { action: str },
+    write { action: str, visit: u64, group: str },
 }
 
 priv fn form_action(raw: str) -> FormCommand {
@@ -44,12 +46,14 @@ priv fn form_action(raw: str) -> FormCommand {
         "back" => .back,
         "continue" => .continuePost,
         "focus-search" => .focusSearch,
-        "share" if !intent.busy => .share { failure: "Couldn’t copy" },
+        "share" if !intent.busy => .share { lease: clipboard_lease() },
         "edit" => .edit { editor: .details },
         "crop-start" => .edit { editor: .crop },
-        "next" if intent.discovery => .append { lease: lock_plan(.page) },
+        "next" if intent.discovery => .append { lease: page_lease(intent.visit, intent.generation) },
         "next" if intent.route == "create" => .cursor { parameter: "cursor" },
-        action if form_writes().contains(action) => .write { action: action.clone() },
+        action if form_writes().contains(action) => .write {
+            action: action.clone(), visit: intent.visit, group: ".comparison",
+        },
         _ => .ignore,
     }
 }
@@ -67,6 +71,41 @@ test "form commands keep native navigation, editors and pagination out of writes
     assert form_action(r#"{"route":"create","form":"creator","action":"flag"}"#) is .ignore
     let publish = form_action(r#"{"route":"create","form":"creator","action":"publish"}"#)
     assert std.json.encode(publish) == r#"{"create":{"action":"publish"}}"#
+}
+
+// A confirmed action can remove several pairs, including the dialog's trigger.
+// Never take focus from a different visit or an already restored control.
+@derive(Copy, std.Json)
+priv struct ComparisonExit {
+    priv visit: u64,
+    priv current: u64,
+    priv confirmed: bool = false,
+    priv vacant: bool,
+}
+
+@derive(std.Json)
+priv struct ComparisonReturn {
+    priv mode: str,
+    priv fallback: str,
+}
+
+priv fn comparison_return(raw: str) -> Option<ComparisonReturn> {
+    let exit: ComparisonExit = std.json.decode(raw) ?? return .None
+    if exit.visit != exit.current || !exit.confirmed || !exit.vacant { return .None }
+    .Some(ComparisonReturn { mode: "comparison", fallback: ".review-head h1" })
+}
+
+test "comparison return yields to cancellation, navigation and explicit focus" {
+    let exit = ComparisonExit { visit: 1, current: 1, confirmed: true, vacant: true }
+    assert comparison_return(std.json.encode(exit)) is .Some(ComparisonReturn { mode: "comparison", .. })
+    exit.vacant = false
+    assert comparison_return(std.json.encode(exit)).is_none()
+    exit.vacant = true
+    exit.confirmed = false
+    assert comparison_return(std.json.encode(exit)).is_none()
+    exit.confirmed = true
+    exit.current = 2
+    assert comparison_return(std.json.encode(exit)).is_none()
 }
 
 @derive(std.Json)
