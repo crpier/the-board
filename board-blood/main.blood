@@ -157,6 +157,7 @@ pub fn browser(input: [u8], mut output: [u8]) -> u32 {
         "shortcuts" => shortcut_dialog(),
         "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
         "suggest" => suggestions(args),
+        "suggestion-effects" => std.json.encode(suggestion_effects(args)),
         "search-submit" => search_submission(args[1]),
         "tag-query" => "tag:${search_literal(args[1])}",
         "suggestion-list" => suggestion_list(args[1]),

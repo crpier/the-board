@@ -1,3 +1,5 @@
+import { runEffects } from "./effects.mjs";
+
 export function attachSuggestions(app, board) {
   const input = app.querySelector('nav [role="combobox"]');
   const list = app.querySelector("#suggestions");
@@ -59,6 +61,10 @@ export function attachSuggestions(app, board) {
 
   function close() {
     reset();
+    hide();
+  }
+
+  function hide() {
     list.hidden = true;
     input.ariaExpanded = "false";
     list.replaceChildren();
@@ -82,8 +88,6 @@ export function attachSuggestions(app, board) {
 
   function display(options, group = "") {
     list.dataset.group = group;
-    clearTimeout(pending);
-    note.textContent = "";
     const plan = board.plan("suggestion-list", JSON.stringify(options));
     list.innerHTML = plan.html;
     list.style.setProperty("--search-space", plan.space);
@@ -113,18 +117,22 @@ export function attachSuggestions(app, board) {
     if (composing || cursor !== input.selectionEnd) return close();
     const value = input.value;
     const parts = [value.slice(0, cursor), value.slice(cursor)];
-    const plan = board.plan("suggest", ...parts);
-
-    if (Array.isArray(plan)) return display(plan);
-    close();
-    const { endpoint, q, delay, timeout } = plan;
+    const plan = board.plan("suggestion-effects", ...parts);
     request = new AbortController();
     const { signal } = request;
 
-    async function lookup() {
-      pending = setTimeout(() => (note.textContent = note.dataset.loading), plan.pending);
+    const handlers = {
+      debounce({ lookup }) {
+        hide();
 
-      try {
+        return new Promise((resolve) => {
+          timer = setTimeout(resolve, lookup.delay);
+          signal.addEventListener("abort", resolve, { once: true });
+        });
+      },
+      async request() {
+        const { endpoint, q, timeout, pending: wait } = plan.lookup;
+        pending = setTimeout(() => (note.textContent = note.dataset.loading), wait);
         const read = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
 
         const response = await fetch(`/api/${endpoint}?${new URLSearchParams({ q })}`, {
@@ -135,16 +143,32 @@ export function attachSuggestions(app, board) {
         const { rows } = await response.json();
         read.throwIfAborted();
 
-        if (value !== input.value || cursor !== input.selectionStart) return;
-        display(board.plan("suggest", ...parts, JSON.stringify(rows)), plan.label);
-      } catch {
-        if (signal.aborted) return;
+        return JSON.stringify(rows);
+      },
+      display: ({ options }) => display(options, plan.lookup?.label),
+      failed() {
         close();
         note.textContent = note.dataset.failed;
-      }
+      },
+    };
+
+    function advance(step, status, result) {
+      if (status === "ok" && step.next) return step.next;
+      clearTimeout(pending);
+      note.textContent = "";
+
+      return board.plan(
+        "suggestion-effects",
+        ...parts,
+        status,
+        input.value,
+        parts[0].length === input.selectionStart,
+        parts[0].length === input.selectionEnd,
+        status === "ok" ? result : "",
+      );
     }
 
-    timer = setTimeout(() => void lookup(), delay);
+    void runEffects(plan, handlers, advance, signal);
   }
 
   input.addEventListener("compositionstart", () => {
