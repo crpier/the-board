@@ -142,7 +142,8 @@ Wasm files separately when reviewing bundle impact.
 
 ## Runtime boundaries
 
-The library exports `browser`, `canvas`, `server`, `offline` and `still_format`.
+The library exports `browser`, `canvas`, `upload`, `receive_share`, `server`,
+`offline` and `still_format`.
 Each Wasm package exposes its own dispatch entry point; only the browser and
 server expose still-image detection. Helpers and record fields are explicitly
 private. JSON field names remain part of the interface with the host.
@@ -150,7 +151,9 @@ private. JSON field names remain part of the interface with the host.
 `frontend.blood` composes static `web.View` components for the feed, post,
 profile, search, settings shell, creator, upload and admin pages. Pass plain
 text to `v.text` and `v.attr`; use `raw_trusted` only for complete fragments
-already escaped by their renderer. Static views need no island download. `backend.blood` builds parameterized D1
+already escaped by their renderer. Static views need no island download.
+
+`backend.blood` builds parameterized D1
 statements including visibility, ownership, report and undo rules. For app
 reads, writes and jobs, `statement` returns SQL with positional placeholders,
 ordered slot names and derived values together. Reserve `:name` for slots in
@@ -198,8 +201,9 @@ checks crop uploads for a still PNG container and selects write errors,
 resource lookups, version checks, HTTP range response metadata,
 sign-in return paths, cookie attributes and registration defaults. Logout
 expires the session and both pending sign-in cookies. On confirmation, the
-browser clears editors and reloads the home entry as a guest. `worker_plans.blood` normalizes R2 range
-metadata, groups search previews by creator, and builds revision-guarded
+browser clears editors and reloads the home entry as a guest.
+`storage_response.blood` validates R2 range metadata. `worker_plans.blood`
+groups search previews by creator, and builds revision-guarded
 comparison writes. An inconsistent storage range stops delivery before any body is sent. JavaScript handles DOM events, canvas,
 fetching, Worker request parsing, input
 size checks, OAuth, Web Crypto, cookie sessions, D1 and R2 calls. A server request
@@ -249,7 +253,8 @@ Upload and creator transfers bind to the account that started them.
    `page_read.blood` reconciles responses, while `page_mount.blood` chooses
    the editor, publication handoff and report target. `visits.blood` renders recovery with the reconciled identity.
    `reading.blood` bounds replay and corrects late layout shifts. The browser owns actual history entries.
-2. `card_events.blood` tracks selection, shortcut chords and swipe state.
+2. `browse_bindings.blood` connects native events to `card_events.blood`,
+   which tracks selection, shortcut chords and swipe state.
    `motion.blood`, `presentation.blood` and `card_travel.blood` project layout
    samples into animations. `autoplay.blood` tracks the active player and
    rejected play attempts. `video_transport.blood` and `player_range.blood`
@@ -264,8 +269,9 @@ Upload and creator transfers bind to the account that started them.
    owns gesture rollback, review and transfer decisions. `editor_session.blood`
    gates departure from both. `artwork.blood` checks SVG metadata and records;
    native XML parsing and image decoding stay in the host.
-5. `creator_work.blood`, `creator_gesture.blood` and `creator_panels.blood`
-   coordinate image import, gestures, export and inspector controls. Canvas
+5. `creator_launch.blood` resolves templates and history receipts. `creator_edit.blood`
+   applies layer edits. `creator_work.blood`, `creator_gesture.blood` and
+   `creator_panels.blood` coordinate image import, gestures, export and inspector controls. Canvas
    drawing, font metrics and live image handles stay in the browser.
 6. `file_drop.blood` gates file access. `draft.blood` plans autosave, submission
    and recovery. `upload_queue.blood` and `upload_feedback.blood` drive batch

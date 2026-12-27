@@ -25,8 +25,9 @@ Anomaly's `web` is distinct from the local `blood_web` platform.
 
 ## Static views
 
-The main browser module renders the native account popover and confirmation
-forms with `web.View.render_html(.Static)` in `board-blood/navigation.blood`.
+The main browser module renders the feed, player, admin views, search shell,
+account popover, editor dialogs and confirmations with `web.View` in static
+mode. The upload module does the same for queue rows and draft previews.
 They require no island mount. The menu renders links for the current viewer;
 authorization is still enforced on the server. All editors use the main
 browser dispatcher for confirmation, keeping the static renderer out of the
@@ -50,8 +51,10 @@ cancel the shared download.
 local options or a lookup. `suggestions.blood` owns the current rows,
 debounce, pending feedback, failure and selection. `web.Cmds.timeout` carries
 the generation of the edit, so retired timers cannot start another lookup
-or change the status. `HOST_CUSTOM` with ID zero replaces the plan (an empty
-list dismisses it); a matching nonzero ID delivers rows or a failed read.
+or change the status. `HOST_CUSTOM` with ID zero replaces the plan with `Rows {rows}`,
+`Remote {lookup}` or `Dismiss`. A matching nonzero ID delivers rows or a
+failed read. `Display.expanded` controls the native combobox state; the
+host does not infer it from the rendered row count.
 Clicks and keyboard acceptance both dispatch `Msg.Choose` through `bw_event`.
 
 The pinned host has no application command callback. After source verification,
