@@ -29,6 +29,7 @@ export async function handle(request, env, board, user, context) {
       legacy: env.LEGACY_SHARE_ORIGIN ?? "",
       app: URL.parse(env.APP_ORIGIN ?? "")?.origin ?? "",
       optimized: Boolean(env.OPTIMIZER),
+      opening: request.headers.get("X-Board-View") === "feed-v1",
       length: request.headers.get("Content-Length") ?? "",
       versions: searchParams.getAll("v"),
       range: request.headers.get("Range") ?? "",
@@ -125,7 +126,7 @@ export async function handle(request, env, board, user, context) {
 
       return new Response(body, response);
     },
-    read: async ({ statements, payload, response, group }) => {
+    read: async ({ statements, payload, response, group, opening }) => {
       const batch = statements.map(bind);
 
       const [posts, creators] =
@@ -135,7 +136,13 @@ export async function handle(request, env, board, user, context) {
         ? board.plan("search-people", JSON.stringify(creators.results))
         : creators?.results;
 
-      return Response.json({ ...payload, rows: posts?.results ?? [], people }, response);
+      const rows = posts?.results ?? [];
+
+      const view = opening
+        ? board("opening", viewer, payload.admin, JSON.stringify(rows))
+        : undefined;
+
+      return Response.json({ ...payload, rows, people, view }, response);
     },
     reply: ({ response }) => {
       if (response.wake && env.OPTIMIZER && env.UPLOADS)

@@ -12,6 +12,7 @@ priv struct HttpRequest {
     priv legacy:str,
     priv app:str,
     priv optimized:bool,
+    priv opening:bool=false,
     priv length:str,
     priv versions:Vec<str> = [],
     priv range:str="",
@@ -43,7 +44,7 @@ priv enum HttpPlan {
     first {query:HttpQuery,next:HttpNext},
     fetch {key:str,read:MediaRead},
     preview {response:HttpReply,lookup:Option<HttpQuery>,page:PreviewPage},
-    read {response:HttpReply,payload:ReadPayload,statements:Vec<HttpQuery>,group:bool},
+    read {response:HttpReply,payload:ReadPayload,statements:Vec<HttpQuery>,group:bool,opening:bool},
     form {next:HttpNext,fields:u64,characters:u64,failure:HttpReply},
     inspect {next:HttpNext},
     classify {next:HttpNext},
@@ -181,7 +182,8 @@ priv fn api_read(request:HttpRequest,action:str,lookup:bool) -> HttpPlan {
         }
     }
     let group=params.secondary=="people"
-    return .read {response,payload,statements,group}
+    let opening=request.opening && action=="feed" && params.cursor=="" && params.q=="" && params.id==""
+    return .read {response,payload,statements,group,opening}
 }
 
 priv fn route_request(req:HttpRequest) -> HttpPlan {

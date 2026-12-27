@@ -20,6 +20,7 @@ pub fn server(input:[u8]) -> str {
     if args.len() < 2 { return "" }
     match args[0] {
         "http" => http_plan(args[1]),
+        "opening" => opening_feed(args),
         "still-policy" => std.json.encode(still_policy()),
         "unfurl" => preview_meta(args),
         "query" => query(args[1]),

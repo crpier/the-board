@@ -630,6 +630,29 @@ priv fn invalid_search(mut v:web.View<u32>,args:Vec<str>) {
     }
 }
 
+// Render the same feed on either side of the network without linking the
+// editor, moderation and other route views into the Worker.
+priv fn opening_feed(args:Vec<str>) -> str {
+    if args.len()!=4 {return ""}
+    let viewer=args[1]
+    let admin=args[2]=="1"
+    let v=web.View.new<u32>()
+    navbar(mut v,viewer,admin,"")
+    v.main_el { v =>
+        feed_arrows(mut v)
+        feed(mut v,["view","feed",viewer.clone(),args[2].clone(),args[3].clone(),""],"feed",viewer,admin)
+    }
+    v.render_html(.Static)
+}
+
+priv fn feed_arrows(mut v:web.View<u32>) {
+    v.div { v =>
+        v.class("arrows")
+        post_arrow(mut v,true)
+        post_arrow(mut v,false)
+    }
+}
+
 priv fn render(args:Vec<str>) -> str {
     if args.len()!=6 && args.len()!=7 {return ""}
     let route=args[1]
@@ -639,11 +662,7 @@ priv fn render(args:Vec<str>) -> str {
     navbar(mut v,viewer,is_admin,if route=="create" || route=="signin" {""} else {args[5].clone()})
     v.main_el { v =>
         if route=="feed" || route=="profile" || route=="search" || route=="alternates" || route=="meme" {
-            v.div { v =>
-                v.class("arrows")
-                post_arrow(mut v,true)
-                post_arrow(mut v,false)
-            }
+            feed_arrows(mut v)
         }
         if route=="progress" {progress_page(mut v,args[4])}
         else if route=="signin" {signin_page(mut v,args[5])}

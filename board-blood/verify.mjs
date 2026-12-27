@@ -779,6 +779,7 @@ await test("concurrent maintenance cannot send the same bytes to two models", ()
 
 function localBinding(db) {
   return {
+    batch: (queries) => queries.map((query) => query.all()),
     prepare(sql) {
       const stmt = db.prepare(sql);
 
@@ -1386,6 +1387,43 @@ function setup() {
 
   return { run, db, board };
 }
+
+await test("cold feed markup is opt-in and matches the viewer's authorized browser render", async () => {
+  const { db, board } = setup();
+  const env = { DB: localBinding(db) };
+
+  async function read(path, user, headers = { "X-Board-View": "feed-v1" }) {
+    const response = await handle(
+      new Request(`https://board.invalid/api/${path}`, { headers }),
+      env,
+      board,
+      user,
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+
+    return response.json();
+  }
+
+  for (const user of [
+    null,
+    { viewer: "b", admin: 0 },
+    { viewer: "a", admin: 0 },
+    { viewer: "mod", admin: 1 },
+  ]) {
+    const { view, viewer, admin, rows } = await read("feed?id=&q=&cursor=", user);
+    assert.equal(view, browser("view", "feed", viewer, admin, JSON.stringify(rows), "", "[]"));
+    assert.ok(view.includes("&lt;img"));
+    assert.ok(!view.includes('<img onerror="bad">'));
+
+    if (!user) assert.doesNotMatch(view, /data-post="p[12]"/);
+  }
+
+  assert.equal((await read("feed", null, {})).view, undefined);
+  assert.equal((await read("feed?cursor=p0", null)).view, undefined);
+  assert.equal((await read("search?q=sunset", null)).view, undefined);
+});
 
 await test("review and role pages reach every row past 100, including tied names", () => {
   const { db, run } = setup();
