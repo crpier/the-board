@@ -65,7 +65,7 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
     if args.len()<2 {return ""}
     match args[0] {
         "creator-submit" => creator_submit(args),
-        "studio" => studio_event(args),
+        "studio" => if args.len()==2 {studio_event(args[1])} else {"invalid"},
         "template-intent" => template_intent(args),
         "creator-launch" => creator_launch(args[1]),
         "creator-image" => creator_image(args),
@@ -75,7 +75,7 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
         "canvas-handle" => canvas_handle(args),
         "compose" => compose(args),
         "creator-pointer" => creator_pointer(args),
-        "creator-work" => creator_work(args),
+        "creator-work" => if args.len()==2 {creator_work(args[1])} else {"invalid"},
         "creator-layout" => creator_layout(args[1]),
         "template-field" => template_field(args),
         "publication" => publication_event(args),

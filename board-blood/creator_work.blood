@@ -125,14 +125,22 @@ priv fn ready_image(move s:StudioSession,source:StudioRequest,width:u64,height:u
         .Replace {state,path:source.path.clone(),local},.Focus {target:.addCaption}]}
 }
 
-priv fn creator_work(args:Vec<str>) -> str {
-    let s:StudioSession=std.json.decode(args[1]) ?? return "invalid"
-    if args.len()==3 {return std.json.encode(begin_studio(s,std.json.decode(args[2]) ?? return "invalid"))}
-    if args.len()!=5 {return "invalid"}
-    let source:StudioRequest=std.json.decode(args[2]) ?? return "invalid"
-    let stage:StudioResult=std.json.decode(args[3]) ?? return "invalid"
-    let path=if source.path=="" {""} else {launch_path(std.json.decode(args[4]) ?? [])}
-    std.json.encode(plan_work(s,source,stage,path))
+@derive(std.Json)
+priv enum StudioEvent {
+    Begin {session:StudioSession,input:StudioInput},
+    Resume {session:StudioSession,source:StudioRequest,stage:StudioResult,templates:Vec<str>},
+}
+
+priv fn creator_work(raw:str) -> str {
+    let event:StudioEvent=std.json.decode(raw) ?? return "invalid"
+    let plan=match event {
+        .Begin {session,input} => begin_studio(session,input),
+        .Resume {session,source,stage,templates} => {
+            let path=if source.path=="" {""} else {launch_path(templates)}
+            plan_work(session,source,stage,path)
+        },
+    }
+    std.json.encode(plan)
 }
 
 priv const creator_size_error:str="Use an image up to 16 megapixels."

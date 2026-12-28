@@ -133,7 +133,6 @@ export function setupCanvas(module, browser) {
   const sticky = () => getComputedStyle(stage).position === "sticky";
   const layout = (event) => board("creator-layout", JSON.stringify(event));
   let studio;
-  const session = () => JSON.stringify(studio?.session) ?? "";
   let noticeTimeout;
 
   function feedback(text = "", error = false) {
@@ -207,7 +206,7 @@ export function setupCanvas(module, browser) {
   }
 
   function transition(action) {
-    showStudio(board.plan("studio", action, session()));
+    showStudio(board.message("studio", { action, session: studio?.session ?? {} }));
   }
 
   transition("reset");
@@ -362,7 +361,7 @@ export function setupCanvas(module, browser) {
       frozen: Boolean(pending),
     };
 
-    const plan = board.plan("creator-launch", JSON.stringify(request));
+    const plan = board.message("creator-launch", request);
 
     if (plan.deferReceipt) acceptedTemplates.set(pending.entry, plan.deferReceipt);
 
@@ -467,7 +466,7 @@ export function setupCanvas(module, browser) {
     if (details.disabled) return;
     const { type: mime, size } = file ?? {};
     const input = { action, layer, path, frozen: Boolean(pending), mime, size };
-    const first = board.plan("creator-work", session(), JSON.stringify(input));
+    const first = board.message("creator-work", { Begin: { session: studio.session, input } });
     const local = { file };
     const apply = (plan) => plan.commands.forEach((command) => execute(command, local));
     feedback();
@@ -475,17 +474,18 @@ export function setupCanvas(module, browser) {
 
     if (!first.source) return;
 
-    const source = JSON.stringify(first.source);
-    const current = () => first.source.ticket === studio.session.ticket;
+    const { source } = first;
+    const current = () => source.ticket === studio.session.ticket;
 
     const plan = (stage) =>
-      board.plan(
-        "creator-work",
-        session(),
-        source,
-        JSON.stringify(stage),
-        path && JSON.stringify(new URL(location.href).searchParams.getAll("template")),
-      );
+      board.message("creator-work", {
+        Resume: {
+          session: studio.session,
+          source,
+          stage,
+          templates: path ? new URL(location.href).searchParams.getAll("template") : [],
+        },
+      });
 
     const advance = (_, outcome, value) =>
       plan(outcome === "error" ? { Failed: { message: value.message } } : value);
@@ -595,10 +595,12 @@ export function setupCanvas(module, browser) {
     const excluded = Boolean(event.target.closest?.(bindings.pasteExclusions));
     const types = sources.map((item) => (item.kind === "string" ? "" : item.type));
 
-    const candidates = board.plan(
-      "creator-paste",
-      JSON.stringify({ pick: studio.pick, modal, excluded, types }),
-    );
+    const candidates = board.message("creator-paste", {
+      pick: studio.pick,
+      modal,
+      excluded,
+      types,
+    });
 
     for (const index of candidates) {
       const item = sources[index];
@@ -692,7 +694,13 @@ export function setupCanvas(module, browser) {
     if (!snapshot || details.disabled) return;
     const metadata = { submission, size: snapshot.size, local: Boolean(original) };
     const draft = pending ? "" : JSON.stringify({ ...values(bindings.review), ...metadata });
-    const first = board.plan("creator-submit", action, session(), pending?.state ?? "", draft);
+    const first = board.plan(
+      "creator-submit",
+      action,
+      JSON.stringify(studio.session),
+      pending?.state ?? "",
+      draft,
+    );
 
     if (!first) return;
 

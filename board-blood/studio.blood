@@ -36,13 +36,20 @@ priv fn project_studio(session:StudioSession,reset:bool) -> Studio {
 }
 
 // A suspended local draft can return, but its outstanding browser work can't.
-priv fn studio_event(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
-    let s:StudioSession=if args[2]=="" {StudioSession {}} else {std.json.decode(args[2]) ?? return "invalid"}
+@derive(Copy,std.Json)
+priv enum StudioTransition { reset, leave }
+
+@derive(std.Json)
+priv struct StudioVisit { priv action:StudioTransition, priv session:StudioSession }
+
+priv fn studio_event(raw:str) -> str {
+    let visit:StudioVisit=std.json.decode(raw) ?? return "invalid"
+    let s=visit.session
     s.ticket+=1
     s.work=.None
-    if args[1]=="reset" {s.screen=.Picker}
-    std.json.encode(project_studio(s,args[1]=="reset"))
+    let reset=visit.action is .reset
+    if reset {s.screen=.Picker}
+    std.json.encode(project_studio(s,reset))
 }
 
 priv fn start_work(action:str,screen:StudioScreen) -> Option<StudioWork> {

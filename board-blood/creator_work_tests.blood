@@ -29,7 +29,7 @@ test "studio imports validate bytes, recheck template identity after approval an
 
 test "studio clipboard preserves activation and exports settle only once on their own visit" {
     let editor=StudioSession {ticket:3,screen:.Editor}
-    let copy:StudioPlan=std.json.decode(creator_work(["creator-work",std.json.encode(editor),r#"{"action":"copy"}"#]))?
+    let copy:StudioPlan=std.json.decode(creator_work(std.json.encode(StudioEvent.Begin {session:editor,input:StudioInput {action:"copy"}})))?
     assert copy.effect is .Some(.copy) && copy.delay==0
     let .Some(source)=copy.source else {assert false;return}
     let .Show {studio}=copy.commands[0] else {assert false;return}
@@ -43,7 +43,7 @@ test "studio clipboard preserves activation and exports settle only once on thei
     assert done.commands[2] is .Focus {target:.copy}
     let .Show {studio:finished}=done.commands[0] else {assert false;return}
     assert plan_work(finished.session,source,.Encoded,"").commands.is_empty()
-    let left:Studio=std.json.decode(studio_event(["studio","leave",std.json.encode(s)]))?
+    let left:Studio=std.json.decode(studio_event(std.json.encode(StudioVisit {action:.leave,session:s})))?
     assert !left.locked && left.base && plan_work(left.session,source,.Encoded,"").commands.is_empty()
 }
 

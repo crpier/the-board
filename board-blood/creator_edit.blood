@@ -160,7 +160,7 @@ priv struct StudioPaste {
 }
 
 priv fn studio_paste(raw:str) -> str {
-    let data:StudioPaste=std.json.decode(raw) ?? return "[]"
+    let data:StudioPaste=std.json.decode(raw) ?? return "invalid"
     let candidates:Vec<u64> = []
     if data.pick && !data.modal && !data.excluded {
         for i in 0..data.types.len() {
