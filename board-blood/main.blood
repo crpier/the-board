@@ -105,25 +105,26 @@ pub fn upload(input:[u8]) -> str {
     let text=std.text.from_utf8_slice(input) ?? return ""
     let args:Vec<str> = std.json.decode(text) ?? return ""
     if args.len()<2 {return ""}
+    let raw=if args.len()==2 {args[1]} else {""}
     match args[0] {
         "receive" | "share-policy" | "share-failure" => receiver_operation(args),
-        "local-resume" => local_resume(args),
         "share-rejected" => std.json.encode(share_rejected(args[1])),
-        "local-open" => local_open(args[1]),
-        "stored-blobs" => stored_blobs(args[1]),
-        "pending-share" => pending_share(args),
-        "inbox" => inbox(args),
-        "draft-snapshot" => draft_snapshot(args),
-        "receipt-poll" => receipt_poll(args[1]),
-        "upload-progress" => upload_progress(args[1]),
-        "queue-item" => queue_item(args[1]),
-        "queue-event" => queue_event(args[1]),
-        "queue-session" => queue_session(args[1]),
-        "draft-event" => draft_event(args[1]),
-        "batch" => batch(args[1]),
-        "batch-limits" => batch_limits(args[1]),
-        "jump-files" => jump_files(args[1]),
-        "transfer-view" => transfer_view(args[1]),
+        // Installed share receivers retain their scalar ABI above. All other
+        // known upload operations decode exactly one JSON message.
+        "local-open" => local_open(raw),
+        "pending-share" => pending_share(raw),
+        "draft-snapshot" => draft_snapshot(raw),
+        "draft-write" => draft_write(raw),
+        "receipt-poll" => receipt_poll(raw),
+        "upload-progress" => upload_progress(raw),
+        "queue-item" => queue_item(raw),
+        "queue-event" => queue_event(raw),
+        "queue-session" => queue_session(raw),
+        "draft-event" => draft_event(raw),
+        "batch" => batch(raw),
+        "batch-limits" => batch_limits(raw),
+        "jump-files" => jump_files(raw),
+        "transfer-view" => transfer_view(raw),
         _=>"",
     }
 }

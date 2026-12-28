@@ -1,8 +1,7 @@
 import { bindCommands } from "../platform/effects.mjs";
 
 async function transaction(board, operation, payload, files = []) {
-  const intent = snapshot(operation);
-  const { database, name, keyPath, mode, commands } = storagePlan(board, "local-open", intent);
+  const { database, name, keyPath, mode, commands } = board.message("local-open", operation);
 
   const db = await new Promise((resolve, reject) => {
     let blocked = false;
@@ -42,17 +41,31 @@ async function transaction(board, operation, payload, files = []) {
         },
         Scan: ({ markers }) =>
           read(records.getAll(), (rows) => {
-            const scan = { payload, rows, now: Date.now() };
+            const entries = rows.map(({ id, batchId, order, name, type, size, receivedAt }) => ({
+              id,
+              batchId,
+              order,
+              name,
+              type,
+              size,
+              receivedAt,
+            }));
+
+            const scan = { payload, rows: entries, now: Date.now() };
 
             if (markers) scan.markers = rows.filter(({ id }) => marked(id)).map(({ id }) => id);
 
-            return storagePlan(board.page, snapshot({ [operation]: scan }));
+            return storagePlan(board.page, JSON.stringify({ [operation]: scan }));
           }),
         Revision: ({ key }) =>
           read(records.get(key), (row) => {
-            const revision = snapshot(row?.revision ?? null);
-
-            return storagePlan(board, "local-resume", intent, snapshot(payload), revision);
+            return draftPlan(
+              board.message("draft-write", {
+                owner: key,
+                edit: payload,
+                current: row?.revision ?? null,
+              }),
+            );
           }),
         ReadFile: ({ key, index }) => bodies.push({ index, request: blobs.get(key) }),
         Insert({ entry, index }) {
@@ -90,8 +103,10 @@ async function transaction(board, operation, payload, files = []) {
   }
 }
 
-function snapshot(value) {
-  return JSON.stringify(value) ?? "";
+function draftPlan(plan) {
+  if (plan.error) throw Error(plan.error);
+
+  return plan;
 }
 
 export function storagePlan(board, ...args) {
@@ -142,9 +157,9 @@ export async function stillPending(board, id, mode, receiptId) {
   const { record } = await transaction(board, { Verify: { id } });
 
   const row = record.result;
-  const key = row && { id: row.id, batchId: row.batchId };
+  const key = row ? { id: row.id, batchId: row.batchId } : null;
 
-  return board.plan("pending-share", mode, receiptId, snapshot(key), marked(id));
+  return board.message("pending-share", { mode, receiptId, key, marked: marked(id) });
 }
 
 function blobInfo(value) {
@@ -163,7 +178,7 @@ export async function pendingShares(board, mode, receiptId, active) {
     blob: blobInfo(bodies[index].request.result),
   }));
 
-  const available = storagePlan(board.page, snapshot({ Bodies: { bodies: facts } }));
+  const available = storagePlan(board.page, JSON.stringify({ Bodies: { bodies: facts } }));
 
   const received = entries.map(({ id, name, type }, index) => ({
     id,
@@ -185,7 +200,30 @@ export async function readDraft(board, owner) {
   const { record, bodies } = await transaction(board, { Restore: { owner } });
   const blob = bodies[0].request.result;
   const info = blob === undefined ? null : (blobInfo(blob) ?? {});
-  const saved = storagePlan(board, "draft-snapshot", snapshot(record.result), snapshot(info));
+  // Only an absent store key means a new draft. Preserve a damaged row or
+  // missing file field as distinct from an explicit deletion (file: null).
+  const row = record.result;
+  const { revision, metadata, file } = row ?? {};
+
+  const projected =
+    row === undefined
+      ? null
+      : {
+          revision,
+          metadata: metadata && {
+            title: metadata.title,
+            tagsText: metadata.tagsText,
+            visibility: metadata.visibility,
+          },
+          file: file && {
+            name: file.name,
+            type: file.type,
+            size: file.size,
+            lastModified: file.lastModified,
+          },
+        };
+
+  const saved = draftPlan(board.message("draft-snapshot", { record: projected, blob: info }));
 
   if (saved.file) saved.file = new File([blob], saved.file.name, saved.file);
 

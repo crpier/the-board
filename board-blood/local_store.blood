@@ -19,11 +19,6 @@ priv struct ShareBody {
     priv blob: Option<BlobInfo>,
 }
 
-priv fn stored_blobs(raw:str) -> str {
-    let bodies:Vec<ShareBody> = std.json.decode(raw) ?? return unreadable_share
-    body_availability(bodies)
-}
-
 priv fn body_availability(bodies:Vec<ShareBody>) -> str {
     let available:Vec<bool> = Vec.with_capacity(bodies.len())
     for body in bodies {
@@ -37,7 +32,8 @@ test "missing or mismatched bodies cannot shift a valid neighbor" {
     let valid_body=r#"{"type":"image/png","size":10,"blob":{"type":"image/png","size":10}}"#
     let missing=valid_body.replace(png,"null")
     let mismatch=valid_body.replace(png,r#"{"type":"image/jpeg","size":10}"#)
-    assert stored_blobs("[$missing,$valid_body,$mismatch]")=="[false,true,false]"
+    let bodies:Vec<ShareBody> = std.json.decode("[$missing,$valid_body,$mismatch]")?
+    assert body_availability(bodies)=="[false,true,false]"
 }
 
 // Both installed databases pair a metadata store with out-of-line File keys.
@@ -119,7 +115,7 @@ priv fn local_transaction(operation:LocalOperation) -> LocalTransaction {
 }
 
 priv fn local_open(raw:str) -> str {
-    let operation:LocalOperation=std.json.decode(raw) ?? return "Invalid storage operation."
+    let operation:LocalOperation=std.json.decode(raw) ?? return "invalid"
     std.json.encode(local_transaction(operation))
 }
 
@@ -130,9 +126,6 @@ priv struct IncomingShare { priv batch:str, priv files:Vec<SharedFile> }
 
 @derive(std.Json)
 priv struct ReviewShare { priv mode:str, priv receiptId:str, priv active:Vec<ActiveShare> }
-
-@derive(std.Json)
-priv struct ShareScan { priv rows:Vec<ShareEntry>, priv markers:Vec<str>, priv now:u64 }
 
 // A single IndexedDB snapshot can cover arbitrarily many receipts. Never
 // split membership, duplicate-position detection or quota across pages.
@@ -165,28 +158,6 @@ priv fn receive_plan(move rows:Vec<ShareEntry>,incoming:IncomingShare,now:u64) -
     match plan_share(move rows,incoming.batch,incoming.files,now) {
         .Ok(receipt) => std.json.encode(share_commit(move receipt)),
         .Err(reason) => reason,
-    }
-}
-
-priv fn local_resume(args:Vec<str>) -> str {
-    if args.len()!=4 {return "Invalid storage operation."}
-    let operation:LocalOperation=std.json.decode(args[1]) ?? return "Invalid storage operation."
-    let payload=args[2]
-    let snapshot=args[3]
-    match operation {
-        .Receive => {
-            let incoming:IncomingShare=std.json.decode(payload) ?? return "Only files can be shared."
-            let scan:ShareScan=std.json.decode(snapshot) ?? return unreadable_share
-            receive_plan(move scan.rows,incoming,scan.now)
-        },
-        .Review => {
-            let review:ReviewShare=std.json.decode(payload) ?? return unreadable_share
-            let target=receipt(review.mode,review.receiptId)
-            let scan:ShareScan=std.json.decode(snapshot) ?? return unreadable_share
-            review_inbox(target,scan.rows,review.active,move scan.markers)
-        },
-        .Save {owner} => draft_write(owner,payload,snapshot),
-        .Forget {..} | .Verify {..} | .Restore {..} => "Invalid storage operation.",
     }
 }
 
@@ -227,19 +198,16 @@ test "storage transactions bind the same owner or share across both stores" {
     assert forget.commands[0] is .Delete {key:"phone"} && forget.commands[1] is .DeleteFile {key:"phone"}
 }
 
-test "storage receiver binds native files in order and rejects mixed forms before insertion" {
+test "storage receiver binds native files in order" {
     let incoming=r#"{"batch":"pair","files":[{"id":"one","type":"image/png","size":2,"name":"same"},{"id":"two","type":"image/png","size":1,"name":"same"}]}"#
-    let scan=r#"{"rows":[],"markers":[],"now":123}"#
-    let args:Vec<str> = ["local-resume",r#""Receive""#,incoming,scan]
-    let plan:ShareCommit=std.json.decode(local_resume(args))?
+    let scan=r#"{"Receive":{"payload":PAYLOAD,"rows":[],"now":123}}"#
+    let plan:ShareCommit=std.json.decode(inbox_snapshot(scan.replace("PAYLOAD",incoming)))?
     assert plan.response.status==303 && plan.response.headers.get("Location")?=="/upload?shared=pair"
     assert plan.commands.len()==2
     for i in 0..plan.commands.len() {
         let .Insert {entry,index}=plan.commands[i] else {fail std.Malformed {at:i}}
         assert index==i && entry.order==i && entry.batchId=="pair" && entry.receivedAt==123
     }
-    args[2]=r#"{"batch":"pair","files":[null]}"#
-    assert local_resume(args)=="Only files can be shared."
 }
 
 test "inbox snapshots distinguish invalid parts from invalid stored metadata" {

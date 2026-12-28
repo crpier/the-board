@@ -368,7 +368,8 @@ test "another window superseding a published draft offers restore instead of cle
     let accepted=draft_step(move state,.Published {raw:r#"{"id":"post","processing":false}"#},.None)
     let clear=draft_step(move accepted.state,.Reset {editor:draft_sample()},.None)
     let edit=DraftEdit {expected:.Some(clear.state.revision.clone()),revision:"empty",metadata:draft_sample().metadata(),file:.None,unchanged:false}
-    let text=draft_write("owner",std.json.encode(edit),r#""b""#)
+    let fault:DraftFault=std.json.decode(draft_commit("owner",edit.clone(),.Some("b")))?
+    let text=fault.error
     assert text==draft_conflict
     let conflict=draft_step(move clear.state,.Fault {effect:.write,text},.None)
     assert !conflict.warn && !conflict.busy && conflict.state.writes==0
@@ -437,26 +438,37 @@ priv struct RestoredDraft {
     priv file:Option<DraftFile>,
 }
 
+@derive(std.Json)
+priv struct DraftFault { priv error:str }
+
+priv fn draft_fault(message:str) -> str {
+    std.json.encode(DraftFault {error:message.clone()})
+}
+
 // A damaged audience must never silently become public on restore. Only a
 // completely absent pair of records can default to an empty public draft.
-priv fn draft_snapshot(args:Vec<str>) -> str {
-    let invalid="Saved draft metadata is unreadable. Nothing was overwritten."
-    let missing="Saved file unavailable or damaged. Keep your original."
-    if args.len()!=3 {return invalid}
-    if args[1]=="" && args[2]=="null" {
+priv fn draft_snapshot(raw:str) -> str {
+    let root=std.json.Cursor.new(raw)
+    let record=root.field("record") ?? return "invalid"
+    let blob=root.field("blob") ?? return "invalid"
+    let invalid=draft_fault("Saved draft metadata is unreadable. Nothing was overwritten.")
+    let missing=draft_fault("Saved file unavailable or damaged. Keep your original.")
+    let saved:Option<DraftRecord> = record.decode() ?? return invalid
+    let .Some(row)=saved else {
+        let body:Option<BlobInfo> = blob.decode() ?? return invalid
+        if body.is_some() {return invalid}
         let metadata=DraftMetadata {title:"",tagsText:"",visibility:.public}
         return std.json.encode(RestoredDraft {revision:"",metadata,open:false,hint:"",file:.None})
     }
-    let row:DraftRecord=std.json.decode(args[1]) ?? return invalid
     if row.revision=="" {return invalid}
-    let body:Option<BlobInfo> = std.json.decode(args[2]) ?? return missing
+    let body:Option<BlobInfo> = blob.decode() ?? return missing
     if row.file is .Some(file) {
         if !matches_blob(body,file.type,file.size) {return missing}
-        if upload_file_issue(file.type,file.size) is .Some(error) {return error}
+        if upload_file_issue(file.type,file.size) is .Some(error) {return draft_fault(error)}
     } else {
         // Option decodes an absent field as None. A valid deletion explicitly
         // stores null; don't accept a truncated record as a deletion.
-        std.json.Cursor.new(args[1]).field("file") ?? return invalid
+        record.field("file") ?? return invalid
         if body.is_some() {return missing}
     }
     let open=row.file.is_some() || row.metadata.title!="" || row.metadata.tagsText!="" || row.metadata.visibility is .hidden
@@ -476,22 +488,28 @@ priv struct DraftEdit {
 @derive(std.Json)
 priv struct DraftCommit { priv revision:str, priv commands:Vec<LocalCommand> }
 
+@derive(std.Json)
+priv struct DraftWrite { priv owner:str, priv edit:DraftEdit, priv current:Option<str> }
+
+priv fn draft_write(raw:str) -> str {
+    let input:DraftWrite=std.json.decode(raw) ?? return "invalid"
+    let root=std.json.Cursor.new(raw)
+    root.field("current") ?? return "invalid"
+    let edit=root.field("edit") ?? return "invalid"
+    edit.field("file") ?? return "invalid"
+    draft_commit(input.owner,move input.edit,input.current)
+}
+
 // IndexedDB owns File identity. Match the saved revision before choosing
 // whether this commit needs to touch the potentially large blob.
-priv fn draft_write(owner:str,raw:str,snapshot:str) -> str {
-    let invalid="Invalid draft."
-    let edit:DraftEdit=std.json.decode(raw) ?? return invalid
+priv fn draft_commit(owner:str,move edit:DraftEdit,current:Option<str>) -> str {
     let expected=edit.expected ?? ""
-    let current:Option<str> = std.json.decode(snapshot) ?? return invalid
-    if expected!=(current ?? "") {return draft_conflict}
-    if edit.revision=="" || !valid_submission(edit.revision) {return invalid}
+    if expected!=(current ?? "") {return draft_fault(draft_conflict)}
+    if edit.revision=="" || !valid_submission(edit.revision) {return draft_fault("Invalid draft.")}
     let body:Option<LocalCommand> = match edit.file {
-        .None => {
-            std.json.Cursor.new(raw).field("file") ?? return invalid
-            .Some(.DeleteFile {key:owner.clone()})
-        },
+        .None => .Some(.DeleteFile {key:owner.clone()}),
         .Some(info) => {
-            if upload_file_issue(info.type,info.size) is .Some(error) {return error}
+            if upload_file_issue(info.type,info.size) is .Some(error) {return draft_fault(error)}
             if !edit.unchanged || expected=="" {.Some(.PutFile {key:owner.clone(),index:0})} else {.None}
         },
     }
@@ -503,46 +521,47 @@ priv fn draft_write(owner:str,raw:str,snapshot:str) -> str {
 }
 
 test "draft restore validates audience, file metadata and stored bytes together" {
-    let args:Vec<str> = ["draft-snapshot","","null"]
-    let empty:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    let raw=r#"{"record":ROW,"blob":BODY}"#
+    let empty:RestoredDraft=std.json.decode(draft_snapshot(raw.replace("ROW","null").replace("BODY","null")))?
     assert !empty.open && empty.metadata.visibility is .public
     let hidden=r#"{"revision":"r","metadata":{"title":"","tagsText":"","visibility":"hidden"},"file":null}"#
-    args[1]=hidden.replace("hidden","unknown")
-    assert !draft_snapshot(args).starts_with("{")
-    args[1]=hidden.replace(r#","file":null"#,"")
-    assert !draft_snapshot(args).starts_with("{")
-    args[1]=hidden.clone()
-    let saved:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    let no_file=raw.replace("BODY","null")
+    for damaged in [hidden.replace("hidden","unknown"),hidden.replace(r#","file":null"#,"")] {
+        let fault:DraftFault=std.json.decode(draft_snapshot(no_file.replace("ROW",damaged)))?
+        assert fault.error.contains("unreadable")
+    }
+    let saved:RestoredDraft=std.json.decode(draft_snapshot(no_file.replace("ROW",hidden)))?
     assert saved.open && saved.file.is_none()
-    args[2]=r#"{"type":"image/png","size":100}"#
-    assert !draft_snapshot(args).starts_with("{")
-    args[1]=hidden.replace("null",r#"{"name":"a.png","type":"image/png","size":100,"lastModified":123}"#)
-    let restored:RestoredDraft=std.json.decode(draft_snapshot(args))?
+    let body=r#"{"type":"image/png","size":100}"#
+    let orphan:DraftFault=std.json.decode(draft_snapshot(raw.replace("ROW",hidden).replace("BODY",body)))?
+    assert orphan.error.contains("unavailable")
+    let row=hidden.replace("null",r#"{"name":"a.png","type":"image/png","size":100,"lastModified":123}"#)
+    let restored:RestoredDraft=std.json.decode(draft_snapshot(raw.replace("ROW",row).replace("BODY",body)))?
     assert restored.open && restored.hint!="" && restored.file.is_some()
     for blob in ["null","{}",r#"{"type":"image/jpeg","size":100}"#,r#"{"type":"image/png","size":99}"#] {
-        args[2]=blob.clone()
-        assert !draft_snapshot(args).starts_with("{")
+        let fault:DraftFault=std.json.decode(draft_snapshot(raw.replace("ROW",row).replace("BODY",blob)))?
+        assert fault.error.contains("unavailable")
     }
 }
 
 test "metadata edits keep the blob, discard retains a revision and stale writes fail" {
     let metadata=DraftMetadata {title:"Test",tagsText:"",visibility:.hidden}
     let edit=DraftEdit {expected:.Some("a"),revision:"b",metadata,file:.None,unchanged:true}
-    let raw=std.json.encode(edit)
-    assert draft_write("owner",raw.replace(r#","file":null"#,""),r#""a""#)=="Invalid draft."
-    let discard:DraftCommit=std.json.decode(draft_write("owner",raw,r#""a""#))?
+    let raw=std.json.encode(DraftWrite {owner:"owner",edit:edit.clone(),current:.Some("a")})
+    assert draft_write(raw.replace(r#","file":null"#,""))=="invalid"
+    let discard:DraftCommit=std.json.decode(draft_write(raw))?
     assert discard.revision=="b" && discard.commands[1] is .DeleteFile {key:"owner"}
     assert std.json.encode(discard.commands[0]).contains(r#""file":null"#)
     edit.file=.Some(DraftFile {name:"a.png",type:"image/png",size:100,lastModified:123})
-    let kept:DraftCommit=std.json.decode(draft_write("owner",std.json.encode(edit),r#""a""#))?
+    let kept:DraftCommit=std.json.decode(draft_commit("owner",edit.clone(),.Some("a")))?
     assert kept.commands.len()==1
     edit.unchanged=false
-    let replaced:DraftCommit=std.json.decode(draft_write("owner",std.json.encode(edit),r#""a""#))?
+    let replaced:DraftCommit=std.json.decode(draft_commit("owner",edit.clone(),.Some("a")))?
     assert replaced.commands[1] is .PutFile {key:"owner",index:0}
-    assert draft_write("owner",std.json.encode(edit),r#""newer""#).starts_with("Draft changed")
+    assert draft_commit("owner",edit.clone(),.Some("newer"))==draft_fault(draft_conflict)
     edit.expected=.None
     edit.unchanged=true
-    let initial:DraftCommit=std.json.decode(draft_write("owner",std.json.encode(edit),"null"))?
+    let initial:DraftCommit=std.json.decode(draft_commit("owner",edit.clone(),.None))?
     assert initial.commands[1] is .PutFile {key:"owner",index:0}
 }
 

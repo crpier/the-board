@@ -159,7 +159,7 @@ test "empty handoffs distinguish no files from visible receipts" {
 @derive(std.Json)
 priv struct TransferView { priv label:str, priv summary:str }
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct TransferProgress { priv percent:u64, priv position:Option<u64>, priv total:Option<u64> }
 
 priv fn transfer_view(raw:str) -> str {
@@ -208,7 +208,7 @@ priv struct UploadMount {
     priv controls:Vec<blood_web.Control<QueueNode>>,
 }
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct BatchMount { priv handoff:bool }
 
 priv fn batch_limits(raw:str) -> str {

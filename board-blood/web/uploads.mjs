@@ -457,6 +457,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
           total: names.length,
           names: names.slice(i, i + limits.rows),
         });
+
         fileList.insertAdjacentHTML("beforeend", options);
       }
 

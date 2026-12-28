@@ -35,10 +35,7 @@ await test("large receipts stay atomic across accumulated inbox scans and manual
   }
 
   assert.ok(JSON.stringify(rows).length > 6 * 1024 * 1024);
-  assert.throws(
-    () => upload("inbox", "manual", "", JSON.stringify(rows), "[]", "[]"),
-    /input too large/,
-  );
+  assert.throws(() => upload.message("batch", { rows }), /input too large/);
   rows.reverse();
   const { pending } = JSON.parse(review("manual"));
 

@@ -74,14 +74,12 @@ test "share storage checks pending bytes and rejects ambiguous batch positions" 
     rows[0].batchId="group"
     rows[1].batchId="group"
     rows[1].id="b"
-    let selection: Vec<str> = std.json.decode(r#"["inbox","shared","group","","[]","[]"]"#)?
-    selection[3]=std.json.encode(rows)
-    assert inbox(selection)==unreadable_share
+    let target=receipt("shared","group")
+    assert review_inbox(target,rows,[],[])==unreadable_share
     rows[1].order=5
     // The old receiver called Date.now() separately for each file.
     rows[1].receivedAt=2
-    selection[3]=std.json.encode(rows)
-    let valid:Inbox=std.json.decode(inbox(selection))?
+    let valid:Inbox=std.json.decode(review_inbox(target,rows,[],[]))?
     assert valid.commands.len()==2 && valid.commands[0] is .ReadFile {key:"a",index:0}
     rows[0].size=262144001
     assert (pending_bytes(rows) ?? 0)==0
@@ -143,14 +141,14 @@ test "receipt membership respects saved order across tree splits and interleaved
     }
     rows.push(ShareEntry {id:"other",batchId:"second",order:0,name:"other.png",
         type:"image/png",size:1,receivedAt:1})
-    let args: Vec<str> = ["inbox","shared","group",std.json.encode(rows),r#"[{"id":"id127","accepted":false},{"id":"gone","accepted":false}]"#,"[]"]
-    let result:Inbox=std.json.decode(inbox(args))?
+    let active:Vec<ActiveShare> = [ActiveShare {id:"id127",accepted:false},ActiveShare {id:"gone",accepted:false}]
+    let target=receipt("shared","group")
+    let result:Inbox=std.json.decode(review_inbox(target,rows,active,[]))?
     assert result.commands.len()==127 && result.commands[0] is .ReadFile {key:"id126",index:126}
     assert result.commands[126] is .ReadFile {key:"id0",index:0}
     assert result.remove.len()==1 && result.remove[0]==1
     rows[0].order=0
-    args[3]=std.json.encode(rows)
-    assert inbox(args)==unreadable_share
+    assert review_inbox(target,rows,active,[])==unreadable_share
 }
 
 test "share receipts preserve file order and never expose filenames in the destination" {
@@ -224,10 +222,13 @@ priv fn Receipt.includes(target:Receipt,id:str,batch:str) -> bool {
 @derive(std.Json)
 priv struct ShareKey { priv id:str, priv batchId:str="" }
 
-priv fn pending_share(args:Vec<str>) -> str {
-    if args.len()!=5 || args[4]!="false" {return "false"}
-    let key:ShareKey=std.json.decode(args[3]) ?? return "false"
-    std.json.encode(receipt(args[1],args[2]).includes(key.id,key.batchId))
+@derive(std.Json)
+priv struct PendingShare { priv mode:str, priv receiptId:str, priv key:Option<ShareKey>, priv marked:bool }
+
+priv fn pending_share(raw:str) -> str {
+    let input:PendingShare=std.json.decode(raw) ?? return "invalid"
+    let .Some(key)=input.key else {return "false"}
+    std.json.encode(!input.marked && receipt(input.mode,input.receiptId).includes(key.id,key.batchId))
 }
 
 @derive(std.Json)
@@ -235,14 +236,6 @@ priv struct ActiveShare { priv id:str, priv accepted:bool }
 
 // Keep blobs and DOM references in the host. Indices refer to the immutable
 // snapshots used for this call, so two files with the same name stay distinct.
-priv fn inbox(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let active: Vec<ActiveShare> = std.json.decode(args[4]) ?? return "invalid"
-    let rows: Vec<ShareEntry> = std.json.decode(args[3]) ?? return unreadable_share
-    let marked: Vec<str> = std.json.decode(args[5]) ?? return "invalid"
-    review_inbox(receipt(args[1],args[2]),rows,active,move marked)
-}
-
 priv fn review_inbox(target:Receipt,rows:Vec<ShareEntry>,active:Vec<ActiveShare>,move marked:Vec<str>) -> str {
     pending_bytes(rows) ?? return unreadable_share
     let result=Inbox {pending:"",remove:[],empty:true,cleanup:[]}
@@ -399,18 +392,15 @@ test "processing receipts preserve the status, filename and polling link boundar
 }
 
 test "a handoff cannot pull in a different batch or a standalone receipt with the same key" {
-    let args: Vec<str> = ["inbox","shared","x","[]",r#"[{"id":"a","accepted":false},{"id":"gone","accepted":false}]"#,"[]"]
-    args[3]=r#"[{"id":"a","batchId":"x","name":"<one>","receivedAt":1,"order":0,"type":"image/png","size":1},{"id":"x","batchId":"","name":"two","receivedAt":2,"order":0,"type":"image/png","size":1},{"id":"b","batchId":"x","name":"three","receivedAt":1,"order":1,"type":"image/png","size":1}]"#
-    let group:Inbox=std.json.decode(inbox(args))?
+    let active:Vec<ActiveShare> = [ActiveShare {id:"a",accepted:false},ActiveShare {id:"gone",accepted:false}]
+    let rows:Vec<ShareEntry> = std.json.decode(r#"[{"id":"a","batchId":"x","name":"<one>","receivedAt":1,"order":0,"type":"image/png","size":1},{"id":"x","batchId":"","name":"two","receivedAt":2,"order":0,"type":"image/png","size":1},{"id":"b","batchId":"x","name":"three","receivedAt":1,"order":1,"type":"image/png","size":1}]"#)?
+    let group:Inbox=std.json.decode(review_inbox(receipt("shared","x"),rows,active,[]))?
     assert group.commands.len()==1 && group.commands[0] is .ReadFile {key:"b",index:2}
     assert group.remove.len()==1 && group.remove[0]==1
-    args[1]="manual"
-    let list:Inbox=std.json.decode(inbox(args))?
+    let list:Inbox=std.json.decode(review_inbox(.Manual,rows,active,[]))?
     assert list.pending.starts_with("<a href=\"/upload?share=x\"><bdi>two")
     assert list.pending.contains("&lt;one&gt;") && list.pending.contains("share=x") && !list.pending.contains("three")
-    args[1]="shared"
-    args[2]=""
-    let missing:Inbox=std.json.decode(inbox(args))?
+    let missing:Inbox=std.json.decode(review_inbox(receipt("shared",""),rows,active,[]))?
     assert missing.empty && missing.commands.is_empty()
 }
 
@@ -542,27 +532,25 @@ test "recovery skips accepted rows without reindexing blobs or clearing live rec
             type:"image/png",size:1,receivedAt:1})
     }
     rows[3].batchId=""
-    let args:Vec<str> = ["inbox","shared","group",std.json.encode(rows),
-        r#"[{"id":"id1","accepted":true}]"#, r#"["id0","id1","id3"]"#]
-    let handoff:Inbox=std.json.decode(inbox(args))?
+    let active:Vec<ActiveShare> = [ActiveShare {id:"id1",accepted:true}]
+    let markers:Vec<str> = ["id0","id1","id3"]
+    let target=receipt("shared","group")
+    let handoff:Inbox=std.json.decode(review_inbox(target,rows,active,markers.clone()))?
     assert handoff.cleanup.len()==1 && handoff.cleanup[0]=="id0"
     assert handoff.commands.len()==1 && handoff.commands[0] is .ReadFile {key:"id2",index:2} && handoff.remove.is_empty()
-    args[1]="manual"
-    let manual:Inbox=std.json.decode(inbox(args))?
+    let manual:Inbox=std.json.decode(review_inbox(.Manual,rows,active,markers.clone()))?
     assert manual.cleanup.len()==2 && manual.pending.contains("1.png") && !manual.pending.contains("3.png")
     rows[0].order=2
-    args[1]="shared"
-    args[3]=std.json.encode(rows)
-    assert inbox(args)==unreadable_share
-    let check:Vec<str> = ["pending-share","share","id3",r#"{"id":"id3"}"#,"false"]
-    assert pending_share(check)=="true"
-    check[3]=r#"{"id":"id3","batchId":"group"}"#
-    assert pending_share(check)=="false"
-    check[1]="shared"
-    check[2]="group"
-    assert pending_share(check)=="true"
-    check[4]="true"
-    assert pending_share(check)=="false"
+    assert review_inbox(target,rows,active,move markers)==unreadable_share
+    let check=PendingShare {mode:"share",receiptId:"id3",key:.Some(ShareKey {id:"id3"}),marked:false}
+    assert pending_share(std.json.encode(check))=="true"
+    check.key=.Some(ShareKey {id:"id3",batchId:"group"})
+    assert pending_share(std.json.encode(check))=="false"
+    check.mode="shared"
+    check.receiptId="group"
+    assert pending_share(std.json.encode(check))=="true"
+    check.marked=true
+    assert pending_share(std.json.encode(check))=="false"
 }
 
 test "old shares count toward quota and new single receipts omit batchId" {
