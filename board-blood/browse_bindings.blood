@@ -53,6 +53,10 @@ priv fn card_action(command:CardCommand,index:i64) -> CardEffect {
             index,selector:"$ready details:has([value=report])",
             menu:".commands[popover]:not(:popover-open)",field:"input:not([type=hidden]),select",
         },
+        .Copy | .CopyLink=>return .SubmitCard {
+            index,selector:"$ready button[value=share]",
+            job:.Copy {article:"article",linkOnly:command==.CopyLink},
+        },
         .Mute=>".player [value=sound]",
         .Edit=>"button[value=edit]",
         .Delete=>"button[value=delete]",

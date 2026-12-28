@@ -22,7 +22,7 @@ priv enum CreatorIntent { publish, skip }
 // creator buttons drive publication, never a direct multipart mutation.
 @derive(std.Json)
 priv enum SubmitJob {
-    Copy { article: str },
+    Copy { article: str, linkOnly: bool },
     Append { after: str },
     Create { action: CreatorIntent },
     Write { action: str },
@@ -54,7 +54,7 @@ priv fn form_action(raw: str) -> FormCommand {
         "back" => .back,
         "continue" => .continuePost { id: intent.id.clone() },
         "focus-search" => .focusSearch { target: "nav input[type=search]" },
-        "share" if !intent.busy => .commit { job: .Copy { article: "article" } },
+        "share" if !intent.busy => .commit { job: .Copy { article: "article", linkOnly: false } },
         "edit" => .edit { editor: .details, article: "article", blocker: "dialog[open]" },
         "crop-start" => .edit { editor: .crop, article: "article", blocker: "dialog[open]" },
         "next" if intent.discovery => .commit { job: .Append { after: intent.id.clone() } },

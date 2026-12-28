@@ -182,7 +182,7 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
         v.details { v =>
             v.class("desktop")
             v.summary { v => v.text("Keyboard shortcuts") }
-            v.p { v => v.text("J / L Next · H / K Previous · X Hide · D Delete · Shift+D Remove permanently · E Edit · R Report · M Sound") }
+            v.p { v => v.text("J / L Next · H / K Previous · C Copy image or link · Shift+C Copy media URL · X Hide · D Delete · Shift+D Remove permanently · E Edit · R Report · M Sound") }
         }
     }
 }
@@ -308,7 +308,8 @@ priv fn post_actions(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,de
         v.form { v =>
             v.button { v =>
                 action_attrs(mut v,"share",post.id)
-                v.data("progress",if post.kind=="image" {"Copying image…"} else {"Copying link…"})
+                v.aria("keyshortcuts","c Shift+c")
+                v.data("progress","Copying…")
                 v.span { v => v.text(copy_label(post.kind)) }
             }
             v.span { v => v.class("sr-only"); v.role("status") }

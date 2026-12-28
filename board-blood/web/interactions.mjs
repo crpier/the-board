@@ -85,7 +85,7 @@ function manualCopy(board, { html, bindings, modifiers }, url, signal) {
   showDialog(dialog, dispose, signal);
 }
 
-export async function copyMedia(board, card, signal) {
+export async function copyMedia(board, card, signal, linkOnly) {
   const media = card.querySelector("img,video");
   const url = media.src;
   const button = card.querySelector('[value="share"]');
@@ -96,6 +96,7 @@ export async function copyMedia(board, card, signal) {
   function advance({ effect, payload }, outcome, result) {
     const state = {
       completed: effect,
+      linkOnly,
       payload,
       outcome,
       device,
@@ -207,7 +208,7 @@ function installPicture(board, root, signal, mode) {
   update("Mount");
 }
 
-export function browse(app, board, route, routeBusy) {
+export function browse(app, board, route, routeBusy, submitCard) {
   const controller = new AbortController();
   const { signal } = controller;
   const cards = [...app.querySelectorAll("article[data-post]")];
@@ -409,6 +410,11 @@ export function browse(app, board, route, routeBusy) {
     },
     Click: ({ selector }) => app.querySelector(selector)?.click(),
     ClickCard: (target) => control(target)?.click(),
+    SubmitCard(target) {
+      const button = control(target);
+
+      if (button) submitCard(target.job, button);
+    },
     Disclose(target) {
       const form = control(target);
 

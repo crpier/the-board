@@ -18,6 +18,7 @@ priv struct CopyObservation {
     priv contained:bool,
     priv unchanged:bool,
     priv supported:bool=false,
+    priv linkOnly:bool=false,
     priv dialog:bool=false,
     priv device:Option<CopyDevice> = .None,
     priv completed:Option<CopyEffect> = .None,
@@ -54,7 +55,7 @@ priv fn copy_success(state:CopyObservation) -> CopyPlan {
 priv fn copy_plan(state:CopyObservation) -> CopyPlan {
     // Check on every resumption, including between decode and canvas capture.
     if !state.connected || !state.contained || !state.unchanged {return CopyPlan {}}
-    let image=state.kind==.image
+    let image=state.kind==.image && !state.linkOnly
     let png="image/png"
     let link=CopyPlan {effect:.Some(.Link)}
     let .Some(done)=state.completed else {
@@ -192,6 +193,18 @@ test "manual copy explains the changed payload and device-specific action" {
 
 priv fn copy_sample() -> CopyObservation {
     CopyObservation {kind:.image,connected:true,contained:true,unchanged:true,supported:true}
+}
+
+test "an explicit link skips pixels and never reports an image failure" {
+    let state=copy_sample()
+    state.linkOnly=true
+    assert copy_plan(state).effect==.Some(.Link)
+    state.completed=.Some(.Link)
+    assert copy_plan(state).payload==.Some(.Link)
+    state.completed=.Some(.Inspect)
+    state.device=.Some(CopyDevice {touch:false,mac:false})
+    let .Some(dialog)=copy_plan(state).dialog else {assert false;return}
+    assert !dialog.html.contains("Couldn’t copy the image")
 }
 
 test "clipboard preserves PNG bytes and decodes only other formats" {

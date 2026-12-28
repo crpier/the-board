@@ -949,7 +949,7 @@ test "crop exposes all grips and leaves the review link unbound" {
 }
 
 @derive(Copy,std.Eq)
-priv enum CardCommand { Mute, Report, Edit, Delete, Remove, Hide }
+priv enum CardCommand { Copy, CopyLink, Mute, Report, Edit, Delete, Remove, Hide }
 
 @derive(Copy,std.Eq)
 priv enum Shortcut {
@@ -1004,6 +1004,7 @@ priv fn shortcut(e:KeyEvent) -> Shortcut {
         if e.shiftKey {return .Ignore}
         return match key {"h"=>.Home,"s"=>.Search,"r"=>.Random,_=>.Ignore}
     }
+    if key=="c" {return .Action(if e.shiftKey {.CopyLink} else {.Copy})}
     if e.shiftKey {return if key=="d" {.Action(.Remove)} else {.Ignore}}
     match key {
         "i" if e.reasons && (!e.control || e.title || e.reasons_control)=>.MatchReasons,
@@ -1016,6 +1017,22 @@ priv fn shortcut(e:KeyEvent) -> Shortcut {
         "m"=>.Action(.Mute),
         _=>.Ignore,
     }
+}
+
+test "copy keys distinguish the media action from a direct link and leave native copy alone" {
+    let e=KeyEvent {key:"c",now:100,dialog:false,busy:false,discovering:false,control:true,title:true}
+    assert shortcut(e)==.Action(.Copy)
+    e.key="C"
+    e.shiftKey=true
+    assert shortcut(e)==.Action(.CopyLink)
+    e.ctrlKey=true
+    assert shortcut(e)==.Ignore
+    e.ctrlKey=false
+    e.metaKey=true
+    assert shortcut(e)==.Ignore
+    e.metaKey=false
+    e.until=200
+    assert shortcut(e)==.Ignore
 }
 
 test "match reasons require a search switch and respect native controls and chords" {
@@ -1118,6 +1135,11 @@ priv fn post_shortcuts(mut v:web.View<u32>) {
     v.section { v =>
         v.h3 { v => v.text("On a post") }
         v.text("\n    ")
+        single_shortcut(mut v,"Copy image or link","C")
+        v.p { v =>
+            v.text("Copy media URL ")
+            v.span { v => shortcut_pair(mut v,"Shift"," + ","C") }
+        }
         single_shortcut(mut v,"Edit details","E")
         single_shortcut(mut v,"Report","R")
         single_shortcut(mut v,"Toggle sound","M")

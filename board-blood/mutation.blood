@@ -114,21 +114,21 @@ priv struct SubmitLease {
 priv fn start_submission(state: Application, job: SubmitJob, button: SubmitButton) -> Option<SubmitLease> {
     let visit = state.visit
     let generation = state.generation
-    match job {
-        .Append { .. } => {
-            let next = transition(state.clone(), .pageStart)
-            if next.effect == "ignore" { return .None }
-            return .Some(SubmitLease {
-                state: next.state.clone(), attribute: "disabled", recovery: .Page { visit, generation },
-            })
-        },
-        .Copy { .. } => return .Some(SubmitLease {
+    if job is .Append { .. } {
+        let next = transition(state.clone(), .pageStart)
+        if next.effect == "ignore" { return .None }
+        return .Some(SubmitLease {
+            state: next.state.clone(), attribute: "disabled", recovery: .Page { visit, generation },
+        })
+    }
+    // Keyboard copy and form submission share the same live button lock.
+    if !button.connected || button.disabled || button.unavailable || button.busy { return .None }
+    if job is .Copy { .. } {
+        return .Some(SubmitLease {
             state: state.clone(), attribute: "aria-busy", recovery: .CopyMedia, account: false,
             controls: [blood_web.Control { target: .status, text: .Some("") }],
-        }),
-        .Create { .. } | .Write { .. } => (),
+        })
     }
-    if !button.connected || button.disabled || button.unavailable || button.busy { return .None }
     let lease = SubmitLease {
         state: transition(state.clone(), .write).state.clone(),
         recovery: .Write { visit, sending: .None },
@@ -307,7 +307,10 @@ test "page recovery keeps a superseded read silent and retries only from a live 
 }
 
 test "clipboard recovery never locks navigation or announces after cancellation or removal" {
-    let job = SubmitJob.Copy { article: "article" }
+    let job = SubmitJob.Copy { article: "article", linkOnly: false }
+    let busy = submit_trigger()
+    busy.busy = true
+    assert start_submission(initial_application(), job, busy).is_none()
     let .Some(lease) = start_submission(initial_application(), job, submit_trigger()) else { assert false; return }
     assert !lease.state.busy && !lease.account && lease.attribute == "aria-busy"
     let result = SubmitResult { recovery: lease.recovery.clone(), copied: "Link copied" }

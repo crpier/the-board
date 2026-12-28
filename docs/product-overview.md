@@ -270,7 +270,8 @@ The product should let guests browse public content immediately, let authenticat
   paused/playing state, restores 75% volume if it was zero, and shares the existing
   session-wide sound preference. It does not grant permanent audible-autoplay
   permission; browser autoplay fallback still applies.
-  All six shortcuts also work on feed, search and profile browsing cards. The
+  `C` uses the post’s Copy action and `Shift+C` copies its direct media URL.
+  These shortcuts also work on feed, search and profile browsing cards. The
   single current detail card remains authoritative when present (including over
   alternate-post previews). Otherwise actions use the explicitly selected card:
   J/L or H/K selects after positioning it, focusing a card control selects it,
@@ -507,6 +508,10 @@ The product should let guests browse public content immediately, let authenticat
 
 ### Sharing
 
+- On a selected post or in detail, `C` is equivalent to pressing **Copy image**
+  or **Copy link**. `Shift+C` always requests the direct media URL, even for
+  still images. Both keep focus in place on success. Native Ctrl+C and Cmd+C
+  still copy the browser selection.
 - Web feed/detail Share copies still-image pixels to the clipboard when browser
   permissions and image access permit it. PNG is copied directly; other still
   formats are converted to PNG. GIFs/videos, unsupported image clipboard APIs,

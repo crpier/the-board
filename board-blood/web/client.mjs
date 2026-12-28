@@ -492,7 +492,7 @@ function recoveryPage(recovery) {
   }
 
   if (recovery.browse) {
-    browsing = browse(app, board, route, routeBusy);
+    browsing = browse(app, board, route, routeBusy, submitCard);
     closeSuggestions = attachSuggestions(app, board);
   }
 
@@ -683,7 +683,7 @@ async function mountPage({
   }
 
   attachNavigation(app, board);
-  browsing = browse(app, board, route, routeBusy);
+  browsing = browse(app, board, route, routeBusy, submitCard);
 
   if (placement) {
     restorePosition(app, place, restoring.signal);
@@ -1117,6 +1117,13 @@ const runSubmit = bindCommands({
   },
 });
 
+function submitCard(job, button) {
+  const { signal } = journey;
+  commitForm(job, { target: button.form, submitter: button }).catch((error) => {
+    if (!signal.aborted) showError(error);
+  });
+}
+
 async function commitForm(job, { target: form, submitter: button }) {
   const output = form.querySelector("[data-write-error]");
 
@@ -1141,8 +1148,8 @@ async function commitForm(job, { target: form, submitter: button }) {
   const { signal } = clipboard;
 
   const commit = bindCommands({
-    Copy: async ({ article }) => ({
-      copied: await copyMedia(board, button.closest(article), signal),
+    Copy: async ({ article, linkOnly }) => ({
+      copied: await copyMedia(board, button.closest(article), signal, linkOnly),
     }),
     Append: async ({ after }) => ({
       appended: Boolean(

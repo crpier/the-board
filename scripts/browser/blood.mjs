@@ -729,7 +729,23 @@ try {
       });
     });
     const share = first.getByRole("button", { name: /^Share / });
+    assert.equal(await share.getAttribute("aria-keyshortcuts"), "c Shift+c");
+    await first.locator("h2 a").focus();
+    await page.keyboard.press("Shift+c");
+    await page.getByText("Link copied", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.copied), `${root}/media/post/first?v=0`);
+    await page.keyboard.press("c");
+    await page.getByText("Image copied", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.copied), sample.toString("base64"));
+    await first.locator("h2 a:focus").waitFor();
+    await page.evaluate(() => {
+      window.copied = "";
+      window.scrollBy(0, 60);
+    });
+    await page.keyboard.press("Shift+c");
+    assert.equal(await page.evaluate(() => window.copied), "");
     await share.click();
+    await page.waitForFunction(() => window.copied !== "");
     await page.getByText("Image copied").waitFor();
     assert.equal(
       await page.evaluate(() => window.copied),

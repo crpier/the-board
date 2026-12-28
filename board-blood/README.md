@@ -908,7 +908,10 @@ canvas passes long presses through to the original GIF. Video
 controls remain mounted on errors; retry reloads the player without a page
 reload. Touch volume previews a change before release. A canceled gesture
 keeps the previous sound choice; canceling a seek restores its starting time.
-Clipboard denial leaves a selectable URL if link copying also fails.
+On the selected card or current detail, C uses the same clipboard flow as the
+footer button. Shift+C bypasses image preparation and copies the direct media
+URL. Both share the button’s pending lock and feedback. Keyboard help (`?`)
+lists both actions. Clipboard denial leaves a selectable URL if link copying also fails.
 Copy image copies PNG bytes directly and falls back to the same authorized
 `/media/post/ID?v=REVISION` URL used for playback. Other stills are converted
 to PNG in canvas. R2 suffix and omitted range bounds are normalized before
