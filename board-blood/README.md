@@ -307,7 +307,10 @@ The continuation accepts only the expected `HttpResult` variant. A D1 row
 stays encoded as `rowJson` until its owning step selects a decoder; a D1
 write returns a numeric change count. Multipart text travels as ordered
 key/value records so duplicate fields remain detectable. Files, streams
-and storage handles stay in the Worker.
+and storage handles stay in the Worker. R2 delivery takes `{read, object}`;
+missing objects remain distinct from malformed range metadata (404 vs 502).
+Job commands carry named lease, count and continuation fields. Do not nest
+large raw model responses, inline bytes or signed upload queries in them.
 Blood supplies the next operation, SQL bindings and failure response. `write_flow.blood`
 and `transactions.blood` order inspection, receipt lookup, quota reservation,
 storage, commit and conflict recovery. A write continuation is private to one
@@ -365,6 +368,8 @@ A visit, a page read and a mounted view can end at different times:
    resolves key events before selection or permission checks. Change a post
    binding in `post_key` once: dispatch, both help views and the controls’
    accessibility labels derive their keys from that definition.
+   Card events carry `{state, event, y}` and video events carry
+   `{sample, savedVolume, sessionAudio}`. Both return ordered effects.
    `motion.blood`, `presentation.blood` and `card_travel.blood` project layout
    samples into animations. `autoplay.blood` tracks the active player and
    rejected play attempts. `video_transport.blood` and `player_range.blood`
@@ -380,7 +385,10 @@ A visit, a page read and a mounted view can end at different times:
    native search input with the [suggestions island](islands/README.md#autocomplete).
 4. `detail_session.blood` owns edit conflicts and retries. `crop_session.blood`
    owns gesture rollback, review and transfer decisions. `editor_session.blood`
-   gates departure from both. `artwork.blood` checks SVG metadata and records;
+   gates departure from both. Detail events bind `{session, input, rows}`;
+   crop sessions bind `{state, event}`. Crop geometry takes `Map`, `Reveal`,
+   `Layout`, `Zoom` or `Reflow` records of measured boxes, never DOM handles.
+   A skipped animation is JSON `null`, not an invalid request. `artwork.blood` checks SVG metadata and records;
    native XML parsing and image decoding stay in the host.
 5. `creator_launch.blood` resolves templates and history receipts. `creator_edit.blood`
    applies layer edits. `creator_work.blood`, `creator_gesture.blood` and

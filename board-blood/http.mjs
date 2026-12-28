@@ -115,11 +115,7 @@ export async function handle(request, env, board, user, context) {
           mime: object.httpMetadata?.contentType,
         };
 
-        return board.plan(
-          "storage-delivery",
-          JSON.stringify(read),
-          JSON.stringify(metadata ?? null),
-        );
+        return board.message("storage-delivery", { read, object: metadata ?? null });
       });
     },
     preview: async ({ lookup, page, response }) => {
