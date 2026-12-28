@@ -78,7 +78,8 @@ The product should let guests browse public content immediately, let authenticat
   invalidates the opening read so stale account controls cannot activate.
   Keep a typed query and its selection across that interruption only if the
   fresh feed belongs to the same viewer.
-  Back and Forward wait for restoration before presenting the feed.
+  Before the page shell is ready, show the Board mark rather than bare
+  loading text. Respect reduced motion and announce progress to screen readers.
 - When the unfiltered public feed has no posts, the homepage explicitly says
   that there is nothing to show yet rather than leaving the content area blank.
   An empty media-filtered feed instead names the unavailable media type, makes
@@ -318,10 +319,10 @@ The product should let guests browse public content immediately, let authenticat
   timestamp already communicates recency, so there is no separate date summary.
 - Search is open to everyone through one input in the global nav. Typing never
   starts discovery or changes the URL; Enter commits a shareable `/search?q=`
-  results route. The results page has no duplicate form. The visible page heading
-  names a populated query or media format and distinguishes actual empty
-  results. Empty text search gives the status the headline and shows the
-  committed query on a secondary line. Populated results form a navigable outline with result groups beneath
+  results route. Keep the query in the search bar, not a second visible heading
+  or empty-state caption. Text results retain a screen-reader heading naming
+  the query. Media-only browse titles and empty-result headings remain visible.
+  Populated results form a navigable outline with result groups beneath
   it and meme-card titles beneath their group. The content-matches heading stays
   available to assistive technology but is not displayed when it is the only
   result group for a text query. Populated format-only searches use the same
@@ -346,11 +347,11 @@ The product should let guests browse public content immediately, let authenticat
   Creator names remain out of persisted meme search data; post search joins the
   current display name at read time so profile renames stay live everywhere
   without rewriting authored memes (ADR 0044).
-- Every content-index meme search result explains its relevance above the media,
-  directly below the byline, with a labeled, bounded excerpt from the matching
-  title, Tag, OCR text, description, or transcript. The matching words are
-  highlighted so viewers can scan results without opening each meme. Blood
-  highlights title matches in place and labels them below the byline. Search,
+- **Match reasons** beside the post count or the `I` shortcut toggles labeled
+  excerpts below the post actions, including on newly loaded results. Start
+  each new search with reasons off. Returning to the same results or refreshing
+  them in the background preserves the choice. Highlight matching words in the
+  title itself and in excerpts from Tags, OCR, descriptions or transcripts. Search,
   indexed details and owner corrections use the same source wording: **Text in
   image**, **Text in GIF** or **Text in video**. Opening a transcript match
   keeps the full **Video transcript** region visible and highlights the matching query
@@ -417,14 +418,17 @@ The product should let guests browse public content immediately, let authenticat
   content on a detail page doesn't change that saved position. Keep the same
   card at the same height in the viewport when possible, even if posts appeared
   above it. The first visible feed should already be at that position, not at
-  the top followed by a jump. If fresh pages are still loading, show and
-  announce that the app is restoring the reader's place instead of exposing
-  earlier cards. Prefer the visible post being opened, and search up to three
+  the top followed by a jump. When returning from the same detail, position
+  the already open card immediately while the fresh read runs. Follow scrolling
+  on that card instead of jumping to the top when results arrive. Keep its controls
+  inert until authorized results arrive. Use a slim progress line and accessible
+  announcement rather than a toast over the meme. Prefer the visible post
+  being opened, and search up to three
   extra pages for it. Never wait for unrelated media; correct late layout
   shifts above the post for up to three seconds after positioning.
   Reload previously appended pages without caching post content;
   fall back to the saved page offset if the card is no longer available. User input
-  cancels restoration; waiting is bounded to ten seconds and positions to the last
+  cancels further alignment during page replay; waiting is bounded to ten seconds and positions to the last
   100 remembered entries. Refresh or new-tab opens retain URL context but not these
   in-memory offsets. Validated, bounded contextual URLs reconstruct route state
   from fresh, currently authorized subscriptions (ADRs 0035, 0036, 0041, and 0059).
@@ -436,15 +440,13 @@ The product should let guests browse public content immediately, let authenticat
   visible controls: `/` opens and focuses Search. Only `J`/`L` move
   to the next meme and `H`/`K` move to the previous meme by keyboard.
   Arrow keys never navigate memes; they retain native scrolling, text selection,
-  search suggestions and media/control behavior. Clickable side arrows and
-  mobile swipes remain available. In overview
-  feeds these focus the card title and align the entire card below the measured
-  sticky navbar plus a 12px gap (rather than centering the title); in detail they
-  navigate the session. Overview focus stays at the first/last loaded card at
-  boundaries. Stepping dismisses the previous card’s open action menu.
-  After manual scrolling, side arrows use the card at the viewport center,
-  retaining the previous origin across gaps and respecting stream boundaries.
-  This does not select a post for action shortcuts.
+  search suggestions and media/control behavior. Only single-meme detail and
+  Random sessions show side arrows on desktop. Mobile swipes and keyboard
+  steps remain available in scrolling lists. They align the card below the
+  measured sticky navbar plus a 12px gap. Keep title focus for Enter and
+  shortcuts without highlighting it during a step. Tab navigation still shows
+  a clear focus ring. Overview steps stop at the first/last loaded card and
+  dismiss the previous card’s open action menu.
   H/J/K/L also work with a focused button, link, media player or
   non-text control; overview navigation starts from that control's containing
   card rather than restarting at the first card. Session letter navigation is
@@ -866,7 +868,7 @@ The product should let guests browse public content immediately, let authenticat
   attempt, then parks the Meme Index as failed for an admin to re-run; failure
   does not alter the meme's audience.
 - Post headers group the title and author/time attribution without a media-format
-  badge. Browsing titles underline on hover and keyboard focus; the detail title
+  badge. Links use contrast rather than hover or focus underlines; the detail title
   is plain text. Signed-in viewers also see the audience indicator. At every width,
   post footers show tags, Share and a trailing 44px overflow button when
   commands remain. Editing, reporting, visibility and destructive commands
@@ -879,7 +881,7 @@ The product should let guests browse public content immediately, let authenticat
   feedback are scoped to the meme ID: navigating to another meme closes editing
   and discards unsaved card edits. Live updates to the same
   meme retain the current draft; no edit is automatically submitted on departure. Author profile links use the mint link color, distinct from the muted
-  timestamp, with an underline on hover. Report, owner Edit details/Hide/Delete and moderator Hide/Remove permanently
+  timestamp, and brighten on hover. Report, owner Edit details/Hide/Delete and moderator Hide/Remove permanently
   are inside a native popover at all widths with Escape/outside dismissal. Permissions and
   confirmations remain unchanged; permanent removal is separated and destructive.
   Long attribution wraps rather than displacing card controls. Action failures remain

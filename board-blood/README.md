@@ -791,7 +791,12 @@ its authorized media loads. The review stays inert until the route changes or
 the slow-read placeholder appears. The detail page never reuses preview pixels.
 Still images that finish loading after the detail mounts fade in briefly unless
 reduced motion is enabled. Back restores the source card and
-reading offset. New destinations focus a heading unless a more specific
+reading offset. For a matching detail, `visits.blood` aligns the inert outgoing
+card at the saved top immediately. Native scrolling can move it while the first
+read runs; measure it again before replacing the detail. The progress line and live announcement
+replace a floating notice. Fresh data is still required for the surrounding
+stream and its actions. Before the page shell loads, the static Board mark
+works without the browser module and stays still with reduced motion. New destinations focus a heading unless a more specific
 control has taken focus. Reload, sign-in, downloads and external links use
 native navigation. Short status messages overlay rather than displace the
 page. Motion preferences apply to menus, confirmations, card transitions,
@@ -848,6 +853,8 @@ a discovery request and ignores late replies while a dialog is open.
 Missing revisions, unsupported kinds and repeated IDs skip preloading.
 The destination reserves space for the post until a fresh authorized read
 completes, including when a warmed candidate is selected.
+Only detail and Random have side arrows. List stepping focuses the title
+without a visible highlight; blurring it restores normal Tab styling.
 Next and Random share a pending navigation lock. J/L and H/K navigate
 while arrow keys retain their native behavior. An unrecognized G chord
 cannot trigger a standalone post action. While discovery waits, E can interrupt to edit;
@@ -983,7 +990,11 @@ errors and empty results offer direct format choices. Mixed text searches have
 removable format, creator and tag filters.
 Inside quoted values, `\"` represents a quote and `\\` a backslash.
 Tag links and suggestions use the same escaping.
-Title matches keep the highlight in the title and label it below the byline.
+The field shows the query; the text-results heading is screen-reader only.
+Title matches stay highlighted. Press I or use **Match reasons** to show or
+hide excerpts below post actions. This starts off for new searches. The
+reading bookmark retains only the switch value alongside position hints,
+not the excerpts.
 Search excerpts, expanded details and owner corrections share the labels
 **Text in image**, **Text in GIF** and **Text in video**. The video transcript
 is a named region outside the indexed-context disclosure.
