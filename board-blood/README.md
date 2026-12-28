@@ -205,8 +205,18 @@ private. JSON field names remain part of the interface with the host.
 Use `board.message(operation, input)` for one explicit JSON record and a JSON
 reply. Project native handles into plain data first. Blood rejects malformed
 records with `invalid`; the adapter throws rather than mistaking that sentinel
-for a successful JSON `null`. Scalar/text operations, page records and the
+for a successful JSON `null`. Catch `InvalidMessage` when a workflow can
+recover from a rejected record; do not catch unrelated `TypeError`s.
+Scalar/text operations, page records and the
 installed share receiver retain their separate calling conventions.
+
+`pnpm build` runs `scripts/check-messages.mjs` against the compiled targets.
+Use direct `.message("operation", input)` calls with a literal name. The check
+parses JS calls and probes the matching Wasm dispatcher with `null`, without
+creating requests or supplying host resources. It checks operation names,
+targets and argument count, not the shape of the payload. Add real-Wasm
+contract cases in `verify*.mjs` for valid records and malformed inputs.
+When moving code between host modules, review the target mapping in the check.
 
 Tab transitions use `tabTransition` in `web/runtime.mjs`. Each `app` call
 carries one `TabInput` record. Only `init` accepts no state; every later event
@@ -392,7 +402,11 @@ A visit, a page read and a mounted view can end at different times:
    native XML parsing and image decoding stay in the host.
 5. `creator_launch.blood` resolves templates and history receipts. `creator_edit.blood`
    applies layer edits. `creator_work.blood`, `creator_gesture.blood` and
-   `creator_panels.blood` coordinate image import, gestures, export and inspector controls. Canvas
+   `creator_panels.blood` coordinate image import, gestures, export and inspector controls.
+   Canvas commands send named studio snapshots through `board.message`.
+   Draft submission and retained publication retries are distinct variants.
+   Native files and bitmaps stay in the host; receipt parsing uses the original
+   response text to distinguish malformed, staged and missing results. Canvas
    drawing, font metrics and live image handles stay in the browser.
 6. `file_drop.blood` gates file access. `draft.blood` plans autosave, submission
    and recovery. `upload_queue.blood` and `upload_feedback.blood` drive batch
@@ -425,6 +439,10 @@ any changes after an internal await. Cancellation does not undo a server write.
    lookup at a time. A confirmed meme survives an independent template
    failure. `inbox.blood` schedules bounded receipt checks; missed reads do
    not resend an upload. Polling pauses while hidden and stops on detachment.
+   Draft writes send the observed revision and return storage faults separately
+   from malformed messages. Draft metadata is projected explicitly, without
+   copying native files. Keep whole-inbox scans on `board.page` and preserve
+   the installed share receiver’s calling convention.
 4. `clipboard.blood` chooses image conversion, pixel or link writes and the
    manual dialog. A change to the source suppresses fallback and feedback.
 

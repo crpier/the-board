@@ -1,5 +1,7 @@
 import { instantiate } from "../platform/runtime.mjs";
 
+export class InvalidMessage extends TypeError {}
+
 export function bridge(module, canvas) {
   const {
     call: board,
@@ -18,7 +20,7 @@ export function bridge(module, canvas) {
   board.message = (operation, input) => {
     const result = board(operation, JSON.stringify(input));
 
-    if (result === "invalid") throw TypeError(`Invalid ${operation} message`);
+    if (result === "invalid") throw new InvalidMessage(`Invalid ${operation} message`);
 
     return JSON.parse(result);
   };

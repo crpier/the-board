@@ -1,5 +1,6 @@
 import { applyControls, focusTarget, subscribe } from "../platform/dom.mjs";
 import { bindCommands, delay, runEffects } from "../platform/effects.mjs";
+import { InvalidMessage } from "./bridge.mjs";
 import { confirmAction } from "./interactions.mjs";
 import { browser } from "./runtime.mjs";
 import {
@@ -242,7 +243,7 @@ function draft(board, owner, publish, signal, status, receipt, { bindings, settl
       if (
         event === "Invalid" ||
         (error.message !== "Blood input too large" &&
-          error.message !== "Invalid draft-event message" &&
+          !(error instanceof InvalidMessage) &&
           !(error instanceof SyntaxError))
       )
         throw error;

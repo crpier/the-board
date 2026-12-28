@@ -13,6 +13,7 @@ build board_receiver.dispatch dist/creator.wasm
 build board_server.dispatch server/worker.wasm
 build board_offline.dispatch offline/convert.wasm
 build board_islands.root dist/islands.wasm
+node ../scripts/check-messages.mjs
 node ../scripts/build-island-host.mjs
 cp islands/.wrangler/upstream/LICENSE dist/blood-web-license.txt
 node --input-type=module <<'JS'

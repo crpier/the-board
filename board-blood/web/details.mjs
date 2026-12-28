@@ -1,4 +1,5 @@
 import { applyControls, listen } from "../platform/dom.mjs";
+import { InvalidMessage } from "./bridge.mjs";
 import { guardEditor } from "./editor-session.mjs";
 import { labelCard } from "./interactions.mjs";
 
@@ -34,7 +35,7 @@ export function details(board, article, mutate, visit, checkViewer) {
       return board.message("details-event", { session, input, rows });
     } catch (error) {
       // A malformed read must release a pending conflict refresh just like a missing row.
-      if (event.event !== "loaded" || !(error instanceof TypeError)) throw error;
+      if (event.event !== "loaded" || !(error instanceof InvalidMessage)) throw error;
 
       return board.message("details-event", { session, input, rows: [] });
     }
