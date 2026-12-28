@@ -2057,14 +2057,38 @@ try {
       (r) => r.fulfill({ json: { id: "first", processing: true } }),
       { times: 1 },
     );
+    // A terminal status replaces the processing view within the same visit.
+    // Its poll must be gone before the next tick, not only after navigating.
+    await page.addInitScript(() => {
+      if (location.pathname !== "/progress/first") return;
+      const start = window.setInterval;
+      const stop = window.clearInterval;
+      const polls = new Set();
+      window.processingPolls = polls;
+      window.setInterval = (callback, ms, ...args) => {
+        const timer = start(callback, ms, ...args);
+        const target = document.querySelector("[data-poll-ms]");
+
+        if (target && Number(target.dataset.pollMs) === ms) polls.add(timer);
+
+        return timer;
+      };
+
+      window.clearInterval = (timer) => {
+        polls.delete(timer);
+        stop(timer);
+      };
+    });
     await page.goto(`${root}/progress/first`);
     const depth = await page.evaluate(() => history.length);
     await page.getByText("Couldn’t refresh. Retrying…").waitFor();
+    assert.equal(await page.evaluate(() => window.processingPolls.size), 1);
     await page.getByRole("button", { name: "Retry processing" }).click();
     await page.getByText("Processing media").waitFor();
     await page.getByRole("link", { name: "View meme" }).waitFor();
     assert.equal(await page.evaluate(() => history.length), depth);
     assert.deepEqual(stages, []);
+    assert.equal(await page.evaluate(() => window.processingPolls.size), 0);
     await page.route(
       "**/canvas.wasm",
       (route) => route.fulfill({ status: 503, body: "Unavailable" }),

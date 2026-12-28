@@ -30,13 +30,16 @@ import {
   searchOrigin,
 } from "./navigation.mjs";
 import { announceLoading, loading, resumeSearch, takeOpening } from "./opening.mjs";
-import { initializeRuntime } from "./runtime.mjs";
+import { initializeRuntime, pageView } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
 const app = document.querySelector("#app");
 const status = document.querySelector("#status");
 
+let view = pageView();
+
 function retryPage(retryLoad = () => location.reload()) {
+  view.release();
   app.removeAttribute("aria-busy");
   app.replaceChildren();
   const retry = document.createElement("button");
@@ -119,22 +122,15 @@ let uploadEngine;
 const queues = new Map();
 let activeQueue;
 let composition;
-let browsing;
-let closeSuggestions;
 const reading = readScope();
-let clipboard = new AbortController();
-let tails = [];
 
 let position;
 let restore = new AbortController();
-let snapshot;
 let journey = new AbortController();
 const routeBusy = () => state.busy;
 
 function releaseView() {
-  browsing?.release();
-  closeSuggestions?.();
-  browsing = null;
+  view.release();
   restore.abort();
 }
 
@@ -149,7 +145,6 @@ const entryEffects = {
     journey.abort();
   },
   abortReads() {
-    clipboard.abort();
     reading.abort();
   },
   releaseView,
@@ -161,7 +156,7 @@ const entryEffects = {
   currentPage,
   detach() {
     delete app.dataset.restoring;
-    snapshot = activeQueue = null;
+    activeQueue = null;
   },
   lookup() {
     position = savedPosition(board);
@@ -312,7 +307,9 @@ function readSignal(signal) {
   return AbortSignal.any([signal, AbortSignal.timeout(page.read_ms)]);
 }
 
-function appendRows(rows, mounted) {
+function appendRows(rows) {
+  // Replay builds the stream before activation. Manual pagination extends it.
+  const mounted = view.cards;
   const container = document.createElement("template");
   container.innerHTML = board.page(
     JSON.stringify({
@@ -329,7 +326,7 @@ function appendRows(rows, mounted) {
   more.replaceWith(...entries.children);
   mounted?.append(cards);
   dispatch("append");
-  tails.push(rows);
+  view.appended(rows);
 }
 
 function activity() {
@@ -375,7 +372,7 @@ async function load({ initial = [], background = false, published, append, openi
 
   const execute = bindCommands({
     Append() {
-      appendRows(payload.rows, append.mounted);
+      appendRows(payload.rows);
 
       return true;
     },
@@ -479,9 +476,8 @@ async function editorAssets(adapter, signal) {
 
 function recoveryPage(recovery) {
   releaseView();
-  clipboard.abort();
+  view = pageView();
   delete app.dataset.restoring;
-  snapshot = null;
 
   if (!recovery.browse) document.querySelector("#crop")?.close();
   app.innerHTML = recovery.html;
@@ -492,8 +488,8 @@ function recoveryPage(recovery) {
   }
 
   if (recovery.browse) {
-    browsing = browse(app, board, route, routeBusy, submitCard);
-    closeSuggestions = attachSuggestions(app, board);
+    view.attachCards(browse(app, board, route, routeBusy, submitCard));
+    view.onRelease(attachSuggestions(app, board));
   }
 
   status.replaceChildren();
@@ -517,8 +513,7 @@ async function mountPage({
   const { viewer, admin, rows, people = [] } = payload;
   const value = JSON.stringify(payload);
 
-  if (background && snapshot === value && JSON.stringify(tails) === JSON.stringify(refreshed))
-    return;
+  if (background && view.matches(value, refreshed)) return;
   const stale = () => signal.aborted || version !== state.generation;
   const { selection, random, reports } = page;
   const queue = queues.get(selection?.key);
@@ -540,7 +535,7 @@ async function mountPage({
   let refocus, host;
 
   if (mount.remember) {
-    refocus = browsing?.rememberFocus();
+    refocus = view.cards?.rememberFocus();
     const card = document.activeElement.closest(mount.remember);
     position = rememberPosition(board, app, state.pages, card);
     beginRestore();
@@ -572,15 +567,10 @@ async function mountPage({
   });
 
   if (!paint) return settings?.close();
-  snapshot = value;
-  clipboard.abort();
-  clipboard = new AbortController();
-  tails = [];
+  view.release();
   state = paint.state;
 
   if (mount.redirect) return location.replace(mount.redirect);
-  browsing?.release();
-  closeSuggestions?.();
 
   const markup = activate
     ? null
@@ -610,6 +600,8 @@ async function mountPage({
   const returning = app.querySelector("main.returning > article");
 
   if (position && returning) position.top = returning.getBoundingClientRect().top;
+
+  view = pageView(value);
 
   if (activate) activate();
   else app.innerHTML = markup;
@@ -683,7 +675,7 @@ async function mountPage({
   }
 
   attachNavigation(app, board);
-  browsing = browse(app, board, route, routeBusy, submitCard);
+  view.attachCards(browse(app, board, route, routeBusy, submitCard));
 
   if (placement) {
     restorePosition(app, place, restoring.signal);
@@ -708,7 +700,7 @@ async function mountPage({
   }
 
   resumeSearch(viewer);
-  closeSuggestions = attachSuggestions(app, board);
+  view.onRelease(attachSuggestions(app, board));
 
   const execute = bindCommands({
     Random: ({ target, suffix }) => app.querySelector(target).after(suffix),
@@ -723,7 +715,7 @@ async function mountPage({
         else clearInterval(timer);
       }, Number(poll.dataset.pollMs));
 
-      journey.signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+      view.onRelease(() => clearInterval(timer));
     },
     Title({ target, fallback }) {
       document.title = app.querySelector(target)?.textContent || fallback;
@@ -1088,7 +1080,7 @@ const runSubmit = bindCommands({
       details(viewer, admin) {
         if (reconcile(viewer, admin) !== "keep") return false;
         // The authorized read may be newer than the page snapshot.
-        snapshot = null;
+        view.invalidate();
 
         return true;
       },
@@ -1149,16 +1141,14 @@ async function commitForm(job, button, form = button.form) {
   state = lease.state;
   const finish = lease.account ? beginAccountWrite(button) : undefined;
   const nodes = { button, output, status };
-  const { signal } = clipboard;
+  const { signal } = view;
 
   const commit = bindCommands({
     Copy: async ({ article, linkOnly }) => ({
       copied: await copyMedia(board, button.closest(article), signal, linkOnly),
     }),
     Append: async ({ after }) => ({
-      appended: Boolean(
-        await load({ append: { after, signal: reading.signal, mounted: browsing } }),
-      ),
+      appended: Boolean(await load({ append: { after, signal: reading.signal } })),
     }),
     Create: ({ action }) => publish(form, action, lease.publication),
     Write: ({ action }) => mutate(action, button.dataset.id || "", new FormData(form)),

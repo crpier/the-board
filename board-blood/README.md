@@ -306,6 +306,22 @@ late completions from a previous visit are ignored. Missing pages retain
 the identity used to compare cached editors against the next viewer.
 Upload and creator transfers bind to the account that started them.
 
+### Browser resource lifetimes
+
+A visit, a page read and a mounted view can end at different times:
+
+- `history.blood` decides when a visit ends. `journey` in `web/client.mjs`
+  cancels visit work, including pending transitions. Account-owned drafts
+  and transfers are not view resources.
+- `reading` cancels superseded reads. An unchanged background response leaves
+  the mounted view running. Restoration has its own interruptible lifetime
+  because it starts before replacement and can correct layout afterward.
+- `pageView` in `web/runtime.mjs` owns a single rendering’s card stream,
+  comparison snapshot and appended rows. Use its signal for clipboard work
+  and `onRelease` for suggestion cleanup and polling. Replacement retires
+  these resources even on the same visit. Recovery gets a fresh view. An
+  inline edit invalidates the comparison without tearing down the controls.
+
 ### Where browser decisions live
 
 1. `history.blood`, `return_trail.blood` and `discovery.blood` decide which
