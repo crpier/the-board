@@ -506,11 +506,15 @@ priv struct UploadProgress { priv viewer:str, priv rows:Vec<ReceiptRow> }
 @derive(std.Json)
 priv struct ReceiptUpdate { priv status:str, priv label:str, priv path:str, priv failed:bool, priv watchOnResume:bool=false }
 
-priv fn upload_progress(args:Vec<str>) -> str {
-    if args.len()!=4 || args[1]=="" || args[2]=="" || !valid_submission(args[2]) {return "null"}
-    let reply:UploadProgress=std.json.decode(args[3]) ?? return "null"
-    let id=args[2]
-    if reply.viewer!=args[1] || reply.rows.len()!=1 || reply.rows[0].id!=id {return "null"}
+@derive(std.Json)
+priv struct ProgressCheck { priv viewer:str, priv id:str, priv raw:str }
+
+priv fn upload_progress(raw:str) -> str {
+    let input:ProgressCheck=std.json.decode(raw) ?? return "invalid"
+    let id=input.id
+    if input.viewer=="" || id=="" || !valid_submission(id) {return "null"}
+    let reply:UploadProgress=std.json.decode(input.raw) ?? return "null"
+    if reply.viewer!=input.viewer || reply.rows.len()!=1 || reply.rows[0].id!=id {return "null"}
     match reply.rows[0].status {
         .ready=>std.json.encode(ReceiptUpdate {status:"Published",label:"View meme",path:"/meme/$id",failed:false}),
         .failed=>std.json.encode(ReceiptUpdate {status:"Processing failed",label:"Review and retry",path:"/progress/$id",failed:true,watchOnResume:true}),
@@ -519,15 +523,15 @@ priv fn upload_progress(args:Vec<str>) -> str {
 }
 
 test "receipt updates require a matching owner, post and terminal processing state" {
-    let args:Vec<str> = std.json.decode(r#"["upload-progress","owner","post",""]"#)?
+    let input=ProgressCheck {viewer:"owner",id:"post",raw:""}
     let raw=r#"{"viewer":"owner","admin":0,"rows":[{"id":"post","status":"ready"}]}"#
-    args[3]=raw.clone()
-    assert upload_progress(args).contains("/meme/post")
-    args[3]=raw.replace("ready","failed")
-    assert upload_progress(args).contains("/progress/post")
+    input.raw=raw.clone()
+    assert upload_progress(std.json.encode(input)).contains("/meme/post")
+    input.raw=raw.replace("ready","failed")
+    assert upload_progress(std.json.encode(input)).contains("/progress/post")
     for value in [raw.replace("owner","other"),raw.replace("post","other"),raw.replace("ready","processing"),"{}"] {
-        args[3]=value.clone()
-        assert upload_progress(args)=="null"
+        input.raw=value.clone()
+        assert upload_progress(std.json.encode(input))=="null"
     }
 }
 

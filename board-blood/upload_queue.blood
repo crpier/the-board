@@ -159,13 +159,17 @@ test "empty handoffs distinguish no files from visible receipts" {
 @derive(std.Json)
 priv struct TransferView { priv label:str, priv summary:str }
 
-priv fn transfer_view(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let percent=std.num.parse_u64(args[1]) ?? 0
+@derive(std.Json)
+priv struct TransferProgress { priv percent:u64, priv position:Option<u64>, priv total:Option<u64> }
+
+priv fn transfer_view(raw:str) -> str {
+    let input:TransferProgress=std.json.decode(raw) ?? return "invalid"
+    let percent=input.percent
+    if input.position.is_some()!=input.total.is_some() {return "invalid"}
     let label=if percent==0 {"Uploading…"} else if percent>=100 {"Confirming…"} else {"Uploading $percent%"}
-    let summary=if args[3]=="" || (percent!=0 && percent<100) {""} else {
-        let index=std.num.parse_u64(args[2]) ?? 0
-        let total=std.num.parse_u64(args[3]) ?? 0
+    let summary=if input.total.is_none() || (percent!=0 && percent<100) {""} else {
+        let index=input.position ?? 0
+        let total=input.total ?? 0
         if index>=total {"Uploading…"}
         else if percent==0 {"Uploading ${index+1} of $total…"}
         else {"Confirming ${index+1} of $total…"}
@@ -174,17 +178,13 @@ priv fn transfer_view(args:Vec<str>) -> str {
 }
 
 test "transfer feedback distinguishes a draft from a batch awaiting confirmation" {
-    let args:Vec<str> = ["transfer-view","100","",""]
-    let draft:TransferView=std.json.decode(transfer_view(args))?
+    let draft:TransferView=std.json.decode(transfer_view(r#"{"percent":100}"#))?
     assert draft.label=="Confirming…" && draft.summary==""
-    args[2]="2"
-    args[3]="3"
-    let final:TransferView=std.json.decode(transfer_view(args))?
+    let final:TransferView=std.json.decode(transfer_view(r#"{"percent":100,"position":2,"total":3}"#))?
     assert final.summary=="Confirming 3 of 3…"
-    args[1]="50"
-    let progress:TransferView=std.json.decode(transfer_view(args))?
+    let progress:TransferView=std.json.decode(transfer_view(r#"{"percent":50,"position":2,"total":3}"#))?
     assert progress.label=="Uploading 50%" && progress.summary==""
-    let chunk:TransferView=std.json.decode(transfer_view(["transfer-view","0","128","257"]))?
+    let chunk:TransferView=std.json.decode(transfer_view(r#"{"percent":0,"position":128,"total":257}"#))?
     assert chunk.summary=="Uploading 129 of 257…"
     assert draft_preview("video/webm").html.contains("playsinline")
     assert preview_media("image/png","<name>").contains("&lt;name&gt;")
@@ -208,7 +208,12 @@ priv struct UploadMount {
     priv controls:Vec<blood_web.Control<QueueNode>>,
 }
 
-priv fn batch_limits(handoff:bool) -> str {
+@derive(std.Json)
+priv struct BatchMount { priv handoff:bool }
+
+priv fn batch_limits(raw:str) -> str {
+    let input:BatchMount=std.json.decode(raw) ?? return "invalid"
+    let handoff=input.handoff
     let controls:Vec<blood_web.Control<QueueNode>> = [
         blood_web.Control {target:.pick,hidden:.Some(handoff)},
         blood_web.Control {target:.manual,hidden:.Some(handoff)},
@@ -231,11 +236,15 @@ priv fn batch_limits(handoff:bool) -> str {
 
 // Cards include accepted receipts, so their indices need not match active
 // entries. Rebuild only on an insertion or deletion, in bounded chunks.
-priv fn jump_files(args:Vec<str>) -> str {
-    if args.len()<4 || args.len()>batch_rows+3 {return "invalid"}
-    let offset=std.num.parse_u64(args[1]) ?? return "invalid"
-    let total=std.num.parse_u64(args[2]) ?? return "invalid"
-    if offset>total || args.len()-3>total-offset {return "invalid"}
+@derive(std.Json)
+priv struct JumpFiles { priv offset:u64, priv total:u64, priv names:Vec<str> }
+
+priv fn jump_files(raw:str) -> str {
+    let input:JumpFiles=std.json.decode(raw) ?? return "invalid"
+    let offset=input.offset
+    let total=input.total
+    let names=input.names
+    if names.is_empty() || names.len()>batch_rows || offset>total || names.len()>total-offset {return "invalid"}
     let v=web.View.new<u32>()
     if offset==0 {
         v.option { v =>
@@ -244,23 +253,23 @@ priv fn jump_files(args:Vec<str>) -> str {
             v.text("Choose from $total files")
         }
     }
-    for i in 3..args.len() {
-        let label="${offset+(i-2)} · ${args[i]}"
-        v.option { v => v.attr("data-position","${offset+(i-2)} of $total"); v.text(label) }
+    for i in 0..names.len() {
+        let label="${offset+i+1} · ${names[i]}"
+        v.option { v => v.attr("data-position","${offset+i+1} of $total"); v.text(label) }
     }
-    v.render_html(.Static)
+    std.json.encode(v.render_html(.Static))
 }
 
 test "phone mounts and jump options use card positions, including prior receipts" {
-    let mount:UploadMount=std.json.decode(batch_limits(true))?
+    let mount:UploadMount=std.json.decode(batch_limits(r#"{"handoff":true}"#))?
     assert mount.fallback=="#manual-link" && mount.rows==batch_rows && mount.titleUnits==301
     for event in mount.subscriptions {assert !(event.action is .Pick)}
     let total=QueueTotals {rows:3}
     assert !queue_view(total,true,4,5).rebuild
     assert queue_view(total,true,4,4).rebuild
-    let first=jump_files(["jump-files","0","129","<first>"])
+    let first=jump_files(r#"{"offset":0,"total":129,"names":["<first>"]}"#)
     assert first.contains("Choose from 129 files") && first.contains("1 · &lt;first&gt;")
-    let last=jump_files(["jump-files","128","129","final"])
+    let last=jump_files(r#"{"offset":128,"total":129,"names":["final"]}"#)
     assert last.contains("129 · final") && !last.contains("Choose")
 }
 

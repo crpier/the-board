@@ -865,26 +865,30 @@ priv fn queue_row(valid:bool,id:str,uuid:str) -> QueueRow {
 @derive(std.Json)
 priv struct QueueItem { priv html:str, priv state:QueueRow, priv active:ActiveShare }
 
-priv fn queue_item(args: Vec<str>) -> str {
-    if args.len() != 6 { return "Missing file." }
-    let error=file_error(args[2],args[3])
+@derive(std.Json)
+priv struct QueueFile { priv name:str, priv file:Option<BlobInfo>, priv uuid:str, priv id:str }
+
+priv fn queue_item(raw:str) -> str {
+    let input:QueueFile=std.json.decode(raw) ?? return "invalid"
+    let file=input.file ?? BlobInfo {type:"",size:0}
+    let error=upload_file_issue(file.type,file.size)
     let v=web.View.new<u32>()
     v.article { v =>
-        v.aria_label(args[1])
+        v.aria_label(input.name)
         v.aria("live","polite")
         v.tabindex("-1")
         v.h3 { v =>
             v.tabindex("-1")
-            v.el("bdi") { v => v.text(args[1]) }
+            v.el("bdi") { v => v.text(input.name) }
         }
-        if args[3]=="unavailable" {
+        if input.file.is_none() {
             v.p { v => v.role("alert"); v.text("Shared file unavailable. Remove it and share it again.") }
-        } else if error!="ok" {
-            v.p { v => v.role("alert"); v.text(error) }
+        } else if error is .Some(issue) {
+            v.p { v => v.role("alert"); v.text(issue) }
             v.small { v => v.text("Choose JPEG, PNG, WebP, GIF, MP4, MOV or WebM.") }
         } else {
-            draw_preview_media(mut v,args[2],args[1])
-            upload_title(mut v,.Quick,"title-error-${args[4]}")
+            draw_preview_media(mut v,file.type,input.name)
+            upload_title(mut v,.Quick,"title-error-${input.uuid}")
             upload_audience(mut v,.Quick)
         }
         v.button { v => v.type_attr("button"); v.text("Remove") }
@@ -896,7 +900,7 @@ priv fn queue_item(args: Vec<str>) -> str {
             v.text("Retry file")
         }
     }
-    let state=queue_row(error=="ok",args[5],args[4])
+    let state=queue_row(error.is_none(),input.id,input.uuid)
     std.json.encode(QueueItem {html:upload_html(v),active:state.active(),state})
 }
 
@@ -996,14 +1000,14 @@ test "draft chips append only new escaped tags and delete by normalized position
 }
 
 test "queue markup, eligibility and detailed previews agree on file validation" {
-    let item:QueueItem=std.json.decode(queue_item(["queue-item","<file>","image/png","1","sample",""]))?
+    let item:QueueItem=std.json.decode(queue_item(r#"{"name":"<file>","file":{"type":"image/png","size":1},"uuid":"sample","id":""}"#))?
     assert item.state.stage is .Editable && item.html.contains("&lt;file&gt;")
     assert item.html.starts_with(r#"<article aria-label="&lt;file&gt;" aria-live="polite" tabindex="-1">"#) && item.html.ends_with("</article>")
     assert item.html.contains("aria-describedby=\"title-error-sample\"")
     assert item.html.contains("id=\"title-error-sample\"")
     assert preview_media("image/png","a'&\".jpg")==r#"<img alt="a'&amp;&quot;.jpg">"#
     assert preview_media("video/mp4","")==r#"<video controls playsinline preload="metadata"></video>"#
-    let missing:QueueItem=std.json.decode(queue_item(["queue-item","file","","unavailable","sample",""]))?
+    let missing:QueueItem=std.json.decode(queue_item(r#"{"name":"file","file":null,"uuid":"sample","id":""}"#))?
     assert missing.state.stage is .Unsupported && !missing.html.contains("<input")
     assert file_error("","1")=="Unsupported media format."
     assert draft_preview("").label=="Choose draft file"
@@ -1017,7 +1021,7 @@ test "only quick picks allow multiple files and the saved draft starts locked" {
     assert pickers[1].contains(r#"<form id="draft"><fieldset disabled>"#)
     assert pickers[2].contains(r#"aria-describedby="draft-file-error""#)
     assert pickers[2].contains(r#"<select name="visibility">"#)
-    let item:QueueItem=std.json.decode(queue_item(["queue-item","file","image/png","1","sample",""]))?
+    let item:QueueItem=std.json.decode(queue_item(r#"{"name":"file","file":{"type":"image/png","size":1},"uuid":"sample","id":""}"#))?
     assert !item.html.contains(r#"name="visibility""#)
     let options=r#"<option value="public">Public</option><option value="hidden">Signed-in only</option>"#
     assert item.html.contains(options) && pickers[2].contains(options)

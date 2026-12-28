@@ -31,11 +31,11 @@ function disable(root, disabled) {
 
 // Keep the live region stable while each transfer changes phase. Transport
 // progress reaches 100% before the server has confirmed publication.
-function transfer(board, note, summary, position = "", total = "") {
+function transfer(board, note, summary, position, total) {
   note.dataset.phase = "sending";
 
   function update(percent) {
-    const view = board.plan("transfer-view", percent, position, total);
+    const view = board.message("transfer-view", { percent, position, total });
     note.style.setProperty("--sent", percent / 100);
     note.textContent = view.label;
 
@@ -71,7 +71,7 @@ function receipts(board, viewer, main, signal) {
       front: links.map((link) => (link.isConnected ? link.dataset.uploadProgress : null)),
     };
 
-    poll = board.plan("receipt-poll", JSON.stringify(observation));
+    poll = board.message("receipt-poll", observation);
 
     return poll;
   }
@@ -92,7 +92,7 @@ function receipts(board, viewer, main, signal) {
     });
 
     if (!response.ok) return;
-    const update = board.plan("upload-progress", viewer, id, await response.text());
+    const update = board.message("upload-progress", { viewer, id, raw: await response.text() });
 
     if (!update || signal.aborted || !link.isConnected) return;
     const { status, label, path, failed } = update;
@@ -236,12 +236,14 @@ function draft(board, owner, publish, signal, status, receipt, { bindings, settl
     let plan;
 
     try {
-      plan = board.plan("draft-event", JSON.stringify(observation));
+      plan = board.message("draft-event", observation);
     } catch (error) {
       // An oversized paste can exceed the bridge limit before storage runs.
       if (
         event === "Invalid" ||
-        (error.message !== "Blood input too large" && !(error instanceof SyntaxError))
+        (error.message !== "Blood input too large" &&
+          error.message !== "Invalid draft-event message" &&
+          !(error instanceof SyntaxError))
       )
         throw error;
 
@@ -354,7 +356,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   const controller = new AbortController();
   const { signal } = controller;
   const main = document.querySelector("main");
-  const limits = board.plan("batch-limits", selection.handoff);
+  const limits = board.message("batch-limits", { handoff: selection.handoff });
   const receipt = receipts(board, viewer, main, signal);
   let writing = () => ({ busy: false, warn: false });
 
@@ -382,14 +384,13 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
     fileList.selectedIndex = 0;
   }
 
-  const reduce = (operation, input) => board.plan(operation, JSON.stringify(input));
   let current = { state: limits.session };
 
   function status(event = "Inspect", context) {
     const { busy, warn } = writing();
     const focus = context?.focus;
     const input = { state: current.state, event, busy, warn, entries: entries.size, focus };
-    const plan = reduce("queue-session", input);
+    const plan = board.message("queue-session", input);
 
     current = plan;
     applyControls(nodes, plan.controls);
@@ -430,7 +431,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       const session = current.state;
       const cards = items.childElementCount;
       const options = fileList.length;
-      const part = reduce("batch", { session, totals, cards, rows: chunk, bulk, options });
+      const part = board.message("batch", { session, totals, cards, rows: chunk, bulk, options });
       ({ totals, view } = part);
       transfers.push(...part.transfers);
 
@@ -451,7 +452,11 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
       fileList.replaceChildren();
 
       for (let i = 0; i < names.length; i += limits.rows) {
-        const options = board("jump-files", i, names.length, ...names.slice(i, i + limits.rows));
+        const options = board.message("jump-files", {
+          offset: i,
+          total: names.length,
+          names: names.slice(i, i + limits.rows),
+        });
         fileList.insertAdjacentHTML("beforeend", options);
       }
 
@@ -549,7 +554,7 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
 
     function step(action) {
       const input = { state: row.state, event: action, name, sending: current.sending };
-      const plan = reduce("queue-event", input);
+      const plan = board.message("queue-event", input);
       ({ state: row.state, active: row.active } = plan);
 
       for (const change of plan.commands) command(change, row);
@@ -571,14 +576,12 @@ export function uploads(board, viewer, selection, publish, initial = [], scope =
   }
 
   function add(file, id = "", name = file.name) {
-    const { html, state, active } = board.plan(
-      "queue-item",
+    const { html, state, active } = board.message("queue-item", {
       name,
-      file?.type ?? "",
-      file?.size ?? "unavailable",
-      crypto.randomUUID(),
+      file: file ? { type: file.type, size: file.size } : null,
+      uuid: crypto.randomUUID(),
       id,
-    );
+    });
 
     items.insertAdjacentHTML("beforeend", html);
     const card = items.lastElementChild;
