@@ -270,8 +270,8 @@ main:has(#queue) details[open]#privacy summary::after {
   color: var(--mint);
   font-weight: 600;
 }
-#pending a:hover span {
-  text-decoration: underline;
+#pending a:is(:hover, :focus-visible) span {
+  color: var(--ink);
 }
 #items article:has(.upload-receipt) {
   display: block;

@@ -100,9 +100,12 @@ article[data-commit] {
   outline: none;
 }
 #app main :is(h1, h2)[tabindex="-1"]:focus-visible {
-  text-decoration: underline;
-  text-decoration-color: var(--mint);
-  text-underline-offset: 0.2em;
+  color: var(--mint);
+}
+@media (forced-colors: active) {
+  #app main :is(h1, h2)[tabindex="-1"]:focus-visible {
+    outline: 2px solid Highlight;
+  }
 }
 #status:has(button) {
   text-align: center;
@@ -529,9 +532,6 @@ article[data-post] {
   border-radius: 0.9rem;
   margin-bottom: 1rem;
 }
-.creator-receipt a {
-  color: var(--mint);
-}
 main.unavailable {
   padding-top: clamp(2rem, 18svh, 10rem);
 }
@@ -618,8 +618,10 @@ main.unavailable {
   background: none;
   color: var(--muted);
   font-size: 0.9rem;
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  font-weight: 600;
+}
+#status .failed-read a:is(:hover, :focus-visible) {
+  color: var(--mint);
 }
 #status .failed-read button {
   min-height: 44px;

@@ -31,9 +31,6 @@ nav > a:first-child,
   flex: none;
   white-space: nowrap;
 }
-nav a {
-  text-decoration: none;
-}
 nav > a:first-child {
   font-size: 1.125rem;
   font-weight: 700;
@@ -169,16 +166,25 @@ summary {
   color: #8ceac5;
   cursor: pointer;
 }
+a {
+  text-decoration: none;
+}
+a:where(:hover, :focus-visible) {
+  color: var(--ink);
+}
+/* Links within prose need a cue besides color, even before hover. */
+:where(p, .creator-receipt) > a {
+  font-weight: 650;
+}
 article :is(h2, h3) a {
   color: inherit;
-  text-underline-offset: 0.15em;
 }
 article time {
   color: #b7bbc4;
   font-size: 0.88rem;
 }
-.timestamp {
-  text-decoration: none;
+.timestamp:is(:hover, :focus-visible) time {
+  color: var(--ink);
 }
 .profile {
   display: flex;
@@ -222,9 +228,6 @@ header .avatar {
   min-height: 8rem;
   display: grid;
   place-items: center;
-}
-.timestamp:hover {
-  text-decoration: underline;
 }
 .audience {
   display: inline-flex;
@@ -401,14 +404,8 @@ article[data-post] > :is(h1, h2, h3):first-child {
 article[data-post] > h1:first-child {
   font-size: 1.75rem;
 }
-article[data-post] > :is(h2, h3) a {
-  text-decoration-color: #b7bbc473;
-  text-decoration-thickness: 1px;
-  text-underline-offset: 5px;
-}
-article[data-post] > :is(h2, h3) a:hover {
-  color: #8ceac5;
-  text-decoration-color: currentColor;
+article[data-post] > :is(h2, h3) a:is(:hover, :focus-visible) {
+  color: var(--mint);
 }
 .byline {
   display: flex;
@@ -421,13 +418,9 @@ article[data-post] > :is(h2, h3) a:hover {
 }
 .byline a:first-child {
   font-weight: 500;
-  text-decoration: none;
 }
 .byline a:first-child::before {
   content: "@" / "";
-}
-.byline a:first-child:hover {
-  text-decoration: underline;
 }
 .byline .audience {
   margin-left: auto;
@@ -1355,12 +1348,6 @@ mark {
   :where(button:enabled, .nav-actions a, .picker):active {
     scale: 0.97;
   }
-}
-article[data-post] :is(h2, h3) a {
-  text-decoration: none;
-}
-article[data-post] :is(h2, h3) a:is(:hover, :focus-visible) {
-  text-decoration: underline;
 }
 .post-actions .commands {
   min-width: min(13rem, 90vw);
