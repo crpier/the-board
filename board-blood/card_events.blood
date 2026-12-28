@@ -5,10 +5,7 @@ namespace board_blood
 @derive(std.Json)
 priv struct CardStream {
     priv detail:bool,
-    priv blocked:bool,
     priv count:i64,
-    // A scroll can move the arrow origin, never authorize a post command.
-    priv arrow_origin:i64 = 0,
     priv selected:i64 = -1,
     priv selected_y:f64 = 0.0,
     priv last_y:f64,
@@ -25,7 +22,7 @@ priv enum CardEvent {
     Player {input:PlaybackEvent},
     Moved {index:i64},
     Scroll,
-    Frame {mobile:bool, engaged:bool, center:i64, limit:f64},
+    Frame {mobile:bool, engaged:bool},
     Header {mobile:bool, hidden:bool},
     Breakpoint,
     CancelPrefix,
@@ -75,17 +72,9 @@ priv struct CardUpdate {
     priv restore:Option<str> = .None,
 }
 
-priv fn update_arrows(mut plan:CardUpdate) {
-    let state=plan.state
-    let origin=if state.selected>=0 {state.selected} else {state.arrow_origin}
-    let enabled=arrow_state(state.detail,state.count,origin,state.blocked)
-    plan.effects.push(.Arrows {previous:enabled.previous,next:enabled.next})
-}
-
 priv fn select_card(mut plan:CardUpdate,index:i64,y:f64) {
     plan.state.selected=index
     plan.state.selected_y=y
-    update_arrows(mut plan)
 }
 
 // A second scroll may return to the same pixel before the next animation
@@ -195,16 +184,7 @@ priv fn card_update(state:CardStream,event:CardEvent,y:f64) -> CardUpdate {
             plan.effects.push(.Autoplay {reason:.step,index})
         },
         .Scroll=>check_selection(mut plan,y),
-        .Frame {mobile,engaged,center,limit}=>{
-            if !state.detail && state.count>0 {
-                // Keep the last reading position across gaps between cards.
-                let origin=if y<=0.0 {0} else if y>=limit-1.0 {state.count-1}
-                    else if center>=0 && center<state.count {center} else {state.arrow_origin}
-                if origin!=state.arrow_origin {
-                    plan.state.arrow_origin=origin
-                    if state.selected<0 {update_arrows(mut plan)}
-                }
-            }
+        .Frame {mobile,engaged}=>{
             if state.last_y!=y {
                 let motion=header_motion(state.header_y,y,mobile,engaged)
                 if motion!=.Keep {
@@ -236,8 +216,7 @@ priv fn card_update(state:CardStream,event:CardEvent,y:f64) -> CardUpdate {
             }
         },
         .Arrow {direction}=>{
-            check_selection(mut plan,y)
-            move_card(mut plan,direction,state.arrow_origin,false)
+            if state.detail {move_card(mut plan,direction,-1,false)}
         },
         .Key {input,focused,playing}=>card_key(mut plan,input.clone(),focused,playing,y),
         .Touch {input,index}=>card_touch(mut plan,touch_input(input,index),index,y),
@@ -300,9 +279,10 @@ priv fn card_mount(raw:str) -> str {
     let exclude=if detail {page.post.clone()} else {""}
     let random=if exclude=="" {"/random"} else {"/random?exclude=$exclude"}
     let back=previous_post(page.history)
-    let state=CardStream {detail,blocked:!back && page.history.current!="",count:0,last_y:page.y,header_y:page.y}
+    let state=CardStream {detail,count:0,last_y:page.y,header_y:page.y}
     let initial=CardUpdate {state}
     attach_cards(mut initial,page.batch)
+    if detail && initial.state.count>0 {initial.effects.push(.Arrows {previous:back,next:true})}
     let modifiers:Vec<InputField> = [.ctrlKey,.altKey,.metaKey,.shiftKey]
     let fields=modifiers.clone()
     for key in [InputField.key,.repeat,.isComposing,.defaultPrevented] {fields.push(key)}
@@ -322,21 +302,22 @@ test "mount initializes the stream and detail history before the first event" {
     let mount:CardMount=std.json.decode(card_mount(raw))?
     assert mount.back && mount.image is .Some(.Still) && mount.random=="/random?exclude=second"
     assert mount.initial.state.last_y==2.5 && mount.initial.effects[1] is .Count {text:"1"}
+    assert mount.initial.effects[2] is .Arrows {previous:true,next:true}
     let request:Vec<str> = ["card-event",r#"{"Arrow":{"direction":"previous"}}"#,std.json.encode(mount.initial.state),"2.5"]
     let plan:CardUpdate=std.json.decode(card_event(request))?
     assert plan.effects[0] is .Click {selector:"[value=\"back\"]"}
 }
 
 test "one pixel disarms delete before scroll delivery and returning cannot rearm it" {
-    let state=CardStream {detail:false,blocked:false,count:3,last_y:100.0,header_y:100.0}
+    let state=CardStream {detail:false,count:3,last_y:100.0,header_y:100.0}
     let selected=card_update(state,.Focus {index:1,arrow:false,pointer_play:true},100.0)
-    assert selected.effects.len()==1 && selected.effects[0] is .Arrows {previous:true,next:true}
+    assert selected.effects.is_empty() && selected.state.selected==1
     let key:CardEvent=std.json.decode(r#"{"Key":{"input":{"key":"d","now":40,"control":false,"title":false,"dialog":false,"busy":false,"discovering":false},"focused":1,"playing":false}}"#)?
     let armed=card_update(selected.state,key,100.0)
     let .ClickCard {index:1,selector}=armed.effects[1] else {assert false;return}
     assert selector.ends_with("button[value=delete]") && selector.contains("[open]")
     let invalidated=card_update(selected.state,key,101.0)
-    assert invalidated.state.selected== -1 && invalidated.effects[1] is .Arrows {previous:false,next:true}
+    assert invalidated.state.selected== -1 && invalidated.effects.len()==1 && invalidated.effects[0] is .Prevent
     let away=card_update(selected.state,.Scroll,101.0)
     let back=card_update(away.state,key,100.0)
     assert back.effects.len()==1 && back.effects[0] is .Prevent
@@ -344,27 +325,28 @@ test "one pixel disarms delete before scroll delivery and returning cannot rearm
 
 test "append unlocks next without losing selection, then step settles at actual scroll" {
     let playback=Playback {owner:.Some(0),lock:.Manual {index:0},attempt:4}
-    let state=CardStream {detail:false,blocked:false,count:1,last_y:20.0,header_y:20.0,selected:0,selected_y:20.0,playback}
+    let state=CardStream {detail:false,count:1,last_y:20.0,header_y:20.0,selected:0,selected_y:20.0,playback}
     let batch=CardBatch {now:10,cards:[CardSample {kind:.image,created:"0",menu:false}],more:false}
     let appended=card_update(state,.Append {batch},20.0)
     assert appended.state.playback.owner==.Some(0) && appended.state.playback.attempt==4
     assert appended.state.playback.lock is .Manual {index:0}
-    assert appended.state.selected==0 && appended.effects[2] is .Arrows {previous:false,next:true}
-    let step=card_update(appended.state,.Arrow {direction:.next},20.0)
-    assert step.effects[0] is .Dismiss {selector:".commands:popover-open"}
-    assert step.effects[2] is .Focus {index:1}
-    assert step.effects[3] is .Move {index:1,inset:12,gesture:false}
+    assert appended.state.selected==0 && appended.effects.len()==2
+    let input=KeyEvent {key:"j",now:10,control:true,title:true,dialog:false,busy:false,discovering:false}
+    let step=card_update(appended.state,.Key {input,focused:0,playing:false},20.0)
+    assert step.effects[1] is .Dismiss {selector:".commands:popover-open"}
+    assert step.effects[3] is .Focus {index:1}
+    assert step.effects[4] is .Move {index:1,inset:12,gesture:false}
     let landed=card_update(step.state,.Moved {index:1},150.5)
     assert landed.state.selected==1 && landed.state.header_y==150.5
-    assert landed.effects[1] is .Autoplay {reason:.step,index:1}
-    assert card_update(landed.state,.Frame {mobile:true,engaged:false,center:1,limit:500.0},150.5).effects.is_empty()
+    assert landed.effects[0] is .Autoplay {reason:.step,index:1}
+    assert card_update(landed.state,.Frame {mobile:true,engaged:false},150.5).effects.is_empty()
     let header=card_update(landed.state,.Header {mobile:true,hidden:true},0.0)
     let .Restore {y}=header.effects[1] else {assert false;return}
     assert y==150.5
 }
 
 test "editing cancels a held swipe and detail swipes navigate without a collection step" {
-    let state=CardStream {detail:true,blocked:true,count:1,last_y:0.0,header_y:0.0}
+    let state=CardStream {detail:true,count:1,last_y:0.0,header_y:0.0}
     let touch=TouchSample {type:.pointerdown,pointer:1,isPrimary:true,control:false,dialog:false,
         busy:false,discovering:false,fullscreen:false,x:100,y:10}
     let held=card_update(state,.Touch {input:touch,index:0},0.0)
@@ -386,7 +368,7 @@ test "editing cancels a held swipe and detail swipes navigate without a collecti
 }
 
 test "native modified clicks bypass random discovery while plain clicks dismiss the menu" {
-    let state=CardStream {detail:false,blocked:false,count:0,last_y:0.0,header_y:0.0}
+    let state=CardStream {detail:false,count:0,last_y:0.0,header_y:0.0}
     let modified=CardEvent.Random {ctrlKey:false,metaKey:true,altKey:false,shiftKey:false}
     assert card_update(state,modified,0.0).effects.is_empty()
     let click=CardEvent.Random {ctrlKey:false,metaKey:false,altKey:false,shiftKey:false}
@@ -395,29 +377,22 @@ test "native modified clicks bypass random discovery while plain clicks dismiss 
 }
 
 test "replacement restores only an explicit selection on the same card and pixel" {
-    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0,selected:1}
+    let state=CardStream {detail:false,count:2,last_y:0.0,header_y:0.0,selected:1}
     let remember=CardEvent.Remember {index:1,selector:.Some(".timestamp")}
     assert card_update(state,remember,0.0).restore==.Some(".timestamp")
     let elsewhere=CardEvent.Remember {index:0,selector:.Some(".timestamp")}
     assert card_update(state,elsewhere,0.0).restore.is_none()
     let scrolled=card_update(state,remember,1.0)
     assert scrolled.restore.is_none() && scrolled.state.selected== -1
-    assert std.json.encode(scrolled.effects)==r#"[{"Arrows":{"previous":false,"next":true}}]"#
+    assert scrolled.effects.is_empty()
 }
 
-test "scrolling moves only the side arrow origin, including at the ends of the feed" {
-    let state=CardStream {detail:false,blocked:false,count:8,last_y:100.0,header_y:100.0,selected:1,selected_y:100.0}
+test "scroll frames leave an overview disarmed and only update header and playback" {
+    let state=CardStream {detail:false,count:8,last_y:100.0,header_y:100.0,selected:1,selected_y:100.0}
     let away=card_update(state,.Scroll,600.0)
-    let frame=CardEvent.Frame {mobile:false,engaged:false,center:5,limit:800.0}
-    let read=card_update(away.state,frame,600.0)
-    assert read.state.selected== -1 && read.state.arrow_origin==5
-    assert read.effects[0] is .Arrows {previous:true,next:true}
-    let next=card_update(read.state,.Arrow {direction:.next},600.0)
-    assert next.effects[3] is .Move {index:6,..}
-    let end=card_update(read.state,frame,800.0)
-    assert end.effects[0] is .Arrows {previous:true,next:false}
-    let previous=card_update(end.state,.Arrow {direction:.previous},800.0)
-    assert previous.effects[3] is .Move {index:6,..}
-    let top=card_update(end.state,frame,0.0)
-    assert top.effects[0] is .Arrows {previous:false,next:true}
+    let read=card_update(away.state,.Frame {mobile:true,engaged:false},600.0)
+    assert read.state.selected== -1 && read.effects.len()==2
+    assert read.effects[0] is .Header {hidden:true}
+    assert read.effects[1] is .Autoplay {reason:.scroll,index:-1}
+    assert card_update(read.state,.Arrow {direction:.next},600.0).effects.is_empty()
 }

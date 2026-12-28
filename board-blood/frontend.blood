@@ -645,13 +645,12 @@ priv fn opening_feed(input:[u8]) -> str fails { std.json.Bad } {
     let v=web.View.new<u32>()
     navbar(mut v,page.viewer,page.admin==1,"")
     v.main_el { v =>
-        feed_arrows(mut v)
         latest(mut v,page,data.rows)
     }
     v.render_html(.Static)
 }
 
-priv fn feed_arrows(mut v:web.View<u32>) {
+priv fn detail_arrows(mut v:web.View<u32>) {
     v.div { v =>
         v.class("arrows")
         post_arrow(mut v,true)
@@ -732,10 +731,7 @@ priv fn render_page(page:PageView,data:std.json.Cursor,people:std.json.Cursor) -
                 for i in 0..bounded(rows.len(),20) {report_row(mut v,rows[i])}
                 if rows.len()>20 {next_page(mut v,"More reports",rows[19].id,true)}
             },
-            .feed | .profile | .search | .alternates | .meme => {
-                if !page.append {feed_arrows(mut v)}
-                feed(mut v,page,data.decode() ?? [],people)
-            },
+            .feed | .profile | .search | .alternates | .meme |
             .safety | .failures | .duplicates | .random | .missing => feed(mut v,page,data.decode() ?? [],people),
         }
     }
@@ -799,6 +795,7 @@ priv fn feed(mut v:web.View<u32>,page:PageView,rows:Vec<Post>,people:std.json.Cu
         post_entries(mut v,page,rows,terms)
         return
     }
+    if route==.meme && !rows.is_empty() {detail_arrows(mut v)}
     if route==.meme || route==.profile {
         let profiles:Vec<Profile> = []
         if route==.profile {
@@ -1083,9 +1080,23 @@ priv fn creator(mut v:web.View<u32>,data:std.json.Cursor,viewer:str,is_admin:boo
     if rows.len()>20 {next_page(mut v,"More templates",rows[19].id,false)}
 }
 
+priv fn sample_detail_rows() -> str {
+    r#"[{"id":"a&b","created":10,"title":"<title>","author":"a","name":"A&B","kind":"video","visibility":"public","tags":"","description":"</textarea>&","transcript":"Fish & chips","ocr":"","ai_tags":"","indexed":1,"corrected":0,"revision":7,"provider":"","model":"","safety":"","reported":0,"alternates":0,"original":""}]"#
+}
+
+test "side arrows belong only to a loaded detail post" {
+    let opening=opening_feed(r#"{"viewer":"","admin":0,"rows":[]}"#)?
+    assert !opening.contains("data-step")
+    assert !render(["view","meme","","0","[]",""]).contains("data-step")
+    for route in ["feed","profile","search","alternates"] {
+        assert !render(["view",route.clone(),"","0",sample_detail_rows(),"","[]"]).contains("data-step")
+    }
+}
+
 test "detail queries stay out of markup and corrections keep plain text" {
-    let rows=r#"[{"id":"a&b","created":10,"title":"<title>","author":"a","name":"A&B","kind":"video","visibility":"public","tags":"","description":"</textarea>&","transcript":"Fish & chips","ocr":"","ai_tags":"","indexed":1,"corrected":0,"revision":7,"provider":"","model":"","safety":"","reported":0,"alternates":0,"original":""}]"#
+    let rows=sample_detail_rows()
     let html=render(["view","meme","a","0",rows,"","<img onerror=bad>"])
+    assert html.contains(r#"data-step="previous""#) && html.contains(r#"data-step="next""#)
     assert !html.contains("onerror")
     assert html.contains(r#"<h1>&lt;title&gt;</h1>"#)
     assert html.contains(r#"<video src="/media/post/a&amp;b?v=7" aria-label="&lt;/textarea&gt;&amp;""#)

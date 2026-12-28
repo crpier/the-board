@@ -6,6 +6,19 @@ import { cancelStep, discovering, nextPost } from "./navigation.mjs";
 import { preference } from "./preferences.mjs";
 import { attachPlayer } from "./video.mjs";
 
+// Keep native link activation and tab order. Only the focus acquired by a
+// post step is quiet; tabbing back to the same link must show its ring.
+function focusStep(link) {
+  if (!link) return;
+
+  if (!link.hasAttribute("data-step-focus")) {
+    link.setAttribute("data-step-focus", "");
+    link.addEventListener("blur", () => link.removeAttribute("data-step-focus"), { once: true });
+  }
+
+  focusTarget(link);
+}
+
 export function labelCard(board, card) {
   const time = card.querySelector("time");
   const title = card.querySelector("h1,h2,h3").textContent;
@@ -389,7 +402,7 @@ export function browse(app, board, route, routeBusy) {
     Restore: ({ y }) => scrollTo(0, y),
     Autoplay: autoplay,
     Dismiss: ({ selector }) => app.querySelector(selector)?.hidePopover(),
-    Focus: ({ index }) => focusTarget(cards[index].querySelector(mount.title)),
+    Focus: ({ index }) => focusStep(cards[index].querySelector(mount.title)),
     Move({ index, inset, gesture }) {
       move(cards[index], header.offsetHeight + inset, gesture);
       send({ Moved: { index } });
@@ -443,16 +456,7 @@ export function browse(app, board, route, routeBusy) {
     frame ||= requestAnimationFrame(() => {
       frame = 0;
 
-      // Hit-test the card itself, not a floating menu or other descendant.
-      const middle = arrows[0]?.getClientRects().length
-        ? document.elementsFromPoint(innerWidth / 2, innerHeight / 2)
-        : [];
-
-      const center = cards.indexOf(middle.find((node) => node.matches("article[data-post]")));
-      const limit = document.documentElement.scrollHeight - innerHeight;
-      send({
-        Frame: { mobile: mobile.matches, engaged: header.matches(mount.engaged), center, limit },
-      });
+      send({ Frame: { mobile: mobile.matches, engaged: header.matches(mount.engaged) } });
     });
   }
 
@@ -573,10 +577,11 @@ export function browse(app, board, route, routeBusy) {
 
     if (!restore) return;
     const place = cardPlace(cards[index]);
+    const focus = active.hasAttribute("data-step-focus") ? focusStep : focusTarget;
 
     return () => {
       if (document.activeElement === document.body)
-        focusTarget(cardAt(app, place)?.querySelector(restore));
+        focus(cardAt(app, place)?.querySelector(restore));
     };
   }
 

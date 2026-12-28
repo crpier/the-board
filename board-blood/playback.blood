@@ -46,11 +46,10 @@ priv fn attach_cards(mut plan:CardUpdate,batch:CardBatch) {
     }
     let count=plan.state.count
     plan.effects.push(.Count {text:if batch.more {"$count+"} else {"$count"}})
-    update_arrows(mut plan)
 }
 
 test "batch attachment labels future posts now and reserves player slots across appends" {
-    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0}
+    let state=CardStream {detail:false,count:2,last_y:0.0,header_y:0.0}
     let batch=CardBatch {now:120000,more:true,cards:[
         CardSample {kind:.gif,created:"120001",menu:true},
         CardSample {kind:.video,created:"60000",menu:false},
@@ -188,25 +187,6 @@ test "mobile header ignores jitter and stays visible near the top and during int
     assert header_motion(110.0,113.0,true,false)==.Hide
     assert header_motion(110.0,113.0,true,true)==.Show
     assert header_motion(110.0,100.0,true,false)==.Show
-}
-
-// Arrow navigation follows the reading position after scrolling. Keyboard stepping
-// still focuses it on the first keystroke, even in a one-card collection.
-@derive(Copy,std.Eq,std.Json)
-priv struct Arrows { priv previous:bool=false, priv next:bool=false }
-
-priv fn arrow_state(detail:bool,count:i64,selected:i64,blocked:bool) -> Arrows {
-    if count<=0 {return Arrows {}}
-    if detail {return Arrows {previous:!blocked,next:true}}
-    Arrows {previous:count>1 && selected>0,next:count>1 && selected<count-1}
-}
-
-test "arrows reflect collection boundaries without limiting detail discovery" {
-    assert arrow_state(false,1,-1,false)==Arrows {}
-    assert arrow_state(true,1,-1,true)==Arrows {next:true}
-    assert arrow_state(false,3,0,false)==Arrows {next:true}
-    assert arrow_state(false,3,1,false)==Arrows {previous:true,next:true}
-    assert arrow_state(false,3,2,false)==Arrows {previous:true}
 }
 
 priv fn card_step(direction:CardDirection,selected:i64,origin:i64,count:i64) -> i64 {

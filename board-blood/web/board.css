@@ -1287,8 +1287,10 @@ header.profile {
   color: var(--muted);
   font-size: 0.875rem;
 }
-main:not(:has(article[data-post])) .arrows {
-  display: none;
+article[data-post] > :is(h2, h3) a[data-step-focus]:focus {
+  color: inherit;
+  outline: none;
+  text-decoration: none;
 }
 .arrows {
   width: min(98vw, 39rem);

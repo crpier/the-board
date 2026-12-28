@@ -144,7 +144,7 @@ test "only the nearest eligible player autoplays; manual selection still require
 
 test "a still locks playback through observation until scroll" {
     let players:Vec<PlayerBounds> = [PlayerBounds {index:1,left:0.0,top:0.0,right:500.0,bottom:500.0}]
-    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1)}}
+    let state=CardStream {detail:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1)}}
     for reason in [LayoutChange.step,.observe,.scroll] {
         let input=PlaybackEvent.Layout {reason,index:0,width:800.0,height:600.0,players:players.clone(),audio:"on"}
         let plan=card_update(state,.Player {input},0.0)
@@ -158,15 +158,14 @@ test "a still locks playback through observation until scroll" {
 }
 
 test "explicit Play is issued once, with selection and prior transport refreshed before the handoff" {
-    let state=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1)}}
+    let state=CardStream {detail:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1)}}
     let chosen=card_update(state,.Player {input:.Signal {report:.Toggle,index:0,paused:true}},5.5)
-    assert chosen.effects.len()==5
-    assert chosen.effects[0] is .Arrows {previous:false,next:true}
+    assert chosen.effects.len()==4
     assert chosen.state.selected==0 && chosen.state.selected_y==5.5
-    assert chosen.effects[1] is .Pause {index:1}
-    assert chosen.effects[2] is .Refresh {index:1}
-    assert chosen.effects[3] is .Play {index:0,muted:.None,fallback:.None}
-    assert chosen.effects[4] is .Refresh {index:0}
+    assert chosen.effects[0] is .Pause {index:1}
+    assert chosen.effects[1] is .Refresh {index:1}
+    assert chosen.effects[2] is .Play {index:0,muted:.None,fallback:.None}
+    assert chosen.effects[3] is .Refresh {index:0}
     assert card_update(chosen.state,.Player {input:.Signal {report:.Playing,index:0,paused:false}},0.0).effects.is_empty()
     assert card_update(chosen.state,.Player {input:.Signal {report:.Playing,index:1,paused:true}},0.0).effects.is_empty()
     let paused=card_update(chosen.state,.Player {input:.Signal {report:.Toggle,index:0,paused:false}},0.0)
@@ -175,7 +174,7 @@ test "explicit Play is issued once, with selection and prior transport refreshed
 }
 
 test "paused, failed, aborted and departed attempts cannot restart playback" {
-    let active=CardStream {detail:false,blocked:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1),attempt:3}}
+    let active=CardStream {detail:false,count:2,last_y:0.0,header_y:0.0,playback:Playback {owner:.Some(1),attempt:3}}
     assert card_update(active,.Player {input:.Rejected {index:1,attempt:3,paused:true,muted:false,failed:true,error:""}},0.0).effects.is_empty()
     assert card_update(active,.Player {input:.Rejected {index:1,attempt:3,paused:true,muted:false,failed:false,error:"AbortError"}},0.0).effects.is_empty()
     let failure=PlaybackEvent.Rejected {index:1,attempt:3,paused:true,muted:false,failed:false,error:"NotAllowedError"}

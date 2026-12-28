@@ -804,7 +804,7 @@ main.unavailable .empty h1 {
   nav .board-mark + span {
     display: none;
   }
-  main > .arrows + h1 {
+  main > h1:first-child:has(~ article[data-post]) {
     font-size: 1.2rem;
     padding-block: 0.4rem;
   }
