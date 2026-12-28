@@ -71,7 +71,10 @@ const env = {
       const size = obj.bytes.length;
 
       const range = options.range
-        ? JSON.parse(previewBoard("requested-bytes", String(size), options.range.get("Range")))
+        ? previewBoard.message("requested-bytes", {
+            size,
+            header: options.range.get("Range") ?? "",
+          })
         : undefined;
 
       const body = range

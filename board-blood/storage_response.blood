@@ -86,11 +86,22 @@ priv fn delivery(read:MediaRead,object:StoredMedia) -> MediaResponse {
     reply
 }
 
-priv fn storage_delivery(args:Vec<str>) -> MediaResponse {
-    let read:MediaRead=std.json.decode(args[1]) ?? return MediaResponse {status:502}
-    let stored:Option<StoredMedia> = std.json.decode(args[2]) ?? return MediaResponse {status:502}
-    let .Some(object)=stored else {return MediaResponse {status:404}}
-    delivery(read,object)
+@derive(std.Json)
+priv struct StorageDelivery { priv read:MediaRead, priv object:Option<StoredMedia> }
+
+// Invalid metadata is a storage failure, not a missing object. Neither
+// outcome transfers the stream to the client.
+priv fn storage_delivery(raw:str) -> MediaResponse {
+    let input:StorageDelivery=std.json.decode(raw) ?? return MediaResponse {status:502}
+    let .Some(object)=input.object else {return MediaResponse {status:404}}
+    delivery(input.read,object)
+}
+
+@derive(std.Json)
+priv struct PreviewRange { priv size:u64, priv header:str }
+
+priv fn preview_range(input:PreviewRange) -> str {
+    std.json.encode(requested_bytes(input.size,input.header))
 }
 
 test "a whole object is partial only with explicit matching storage bounds" {
@@ -110,17 +121,15 @@ test "a whole object is partial only with explicit matching storage bounds" {
 }
 
 test "missing, malformed, HEAD and unsatisfiable reads do not transfer the stream" {
-    let args:Vec<str> = ["storage-delivery",std.json.encode(MediaRead.head),"null"]
-    assert storage_delivery(args).status==404
-    args[2]=r#"{"size":4,"range":{"offset":-1}}"#
-    let invalid=storage_delivery(args)
+    let input=StorageDelivery {read:.head,object:.None}
+    assert storage_delivery(std.json.encode(input)).status==404
+    let invalid=storage_delivery(r#"{"read":"head","object":{"size":4,"range":{"offset":-1}}}"#)
     assert invalid.status==502 && !invalid.body
-    args[2]=r#"{"size":4}"#
-    let head=storage_delivery(args)
+    input.object=.Some(StoredMedia {size:4,range:.None})
+    let head=storage_delivery(std.json.encode(input))
     assert head.status==200 && !head.body && head.headers.get("Content-Length")?=="4"
-    let read:MediaRead=.partial {header:"bytes=4-"}
-    args[1]=std.json.encode(read)
-    let outside=storage_delivery(args)
+    input.read=.partial {header:"bytes=4-"}
+    let outside=storage_delivery(std.json.encode(input))
     assert outside.status==416 && !outside.body && outside.headers.get("Content-Range")?=="bytes */4"
 }
 
