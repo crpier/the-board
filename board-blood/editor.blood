@@ -1004,7 +1004,7 @@ priv fn shortcut(e:KeyEvent) -> Shortcut {
         if e.shiftKey {return .Ignore}
         return match key {"h"=>.Home,"s"=>.Search,"r"=>.Random,_=>.Ignore}
     }
-    if key=="c" {return .Action(if e.shiftKey {.CopyLink} else {.Copy})}
+    if key=="y" {return .Action(if e.shiftKey {.CopyLink} else {.Copy})}
     if e.shiftKey {return if key=="d" {.Action(.Remove)} else {.Ignore}}
     match key {
         "i" if e.reasons && (!e.control || e.title || e.reasons_control)=>.MatchReasons,
@@ -1021,8 +1021,10 @@ priv fn shortcut(e:KeyEvent) -> Shortcut {
 
 test "copy keys distinguish the media action from a direct link and leave native copy alone" {
     let e=KeyEvent {key:"c",now:100,dialog:false,busy:false,discovering:false,control:true,title:true}
+    assert shortcut(e)==.Ignore
+    e.key="y"
     assert shortcut(e)==.Action(.Copy)
-    e.key="C"
+    e.key="Y"
     e.shiftKey=true
     assert shortcut(e)==.Action(.CopyLink)
     e.ctrlKey=true
@@ -1135,10 +1137,10 @@ priv fn post_shortcuts(mut v:web.View<u32>) {
     v.section { v =>
         v.h3 { v => v.text("On a post") }
         v.text("\n    ")
-        single_shortcut(mut v,"Copy image or link","C")
+        single_shortcut(mut v,"Copy image or link","Y")
         v.p { v =>
             v.text("Copy media URL ")
-            v.span { v => shortcut_pair(mut v,"Shift"," + ","C") }
+            v.span { v => shortcut_pair(mut v,"Shift"," + ","Y") }
         }
         single_shortcut(mut v,"Edit details","E")
         single_shortcut(mut v,"Report","R")
