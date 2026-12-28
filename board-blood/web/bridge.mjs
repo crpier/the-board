@@ -13,6 +13,16 @@ export function bridge(module, canvas) {
     canvas_line: (ptr, len, ...args) => canvas.line(read(ptr, len), ...args),
   }));
 
+  // Explicit JSON messages only. The caller projects native objects into data.
+  // Never expose the payload in diagnostics; JSON null is a valid reply.
+  board.message = (operation, input) => {
+    const result = board(operation, JSON.stringify(input));
+
+    if (result === "invalid") throw TypeError(`Invalid ${operation} message`);
+
+    return JSON.parse(result);
+  };
+
   let policy;
 
   function classify(bytes, purpose) {

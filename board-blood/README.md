@@ -202,6 +202,12 @@ Each Wasm package exposes its own dispatch entry point; only the browser and
 server expose still-image detection. Helpers and record fields are explicitly
 private. JSON field names remain part of the interface with the host.
 
+Use `board.message(operation, input)` for one explicit JSON record and a JSON
+reply. Project native handles into plain data first. Blood rejects malformed
+records with `invalid`; the adapter throws rather than mistaking that sentinel
+for a successful JSON `null`. Scalar/text operations, page records and the
+installed share receiver retain their separate calling conventions.
+
 Tab transitions use `tabTransition` in `web/runtime.mjs`. Each `app` call
 carries one `TabInput` record. Only `init` accepts no state; every later event
 requires the current `Application`. Invalid input is a protocol error, not
