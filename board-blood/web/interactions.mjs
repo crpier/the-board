@@ -24,7 +24,12 @@ export function labelCard(board, card) {
   const title = card.querySelector("h1,h2,h3").textContent;
   const author = card.querySelector('a[href^="/profile/"]').textContent;
 
-  const labels = board.plan("card-labels", title, author, time.textContent, card.dataset.kind);
+  const labels = board.message("card-labels", {
+    title,
+    author,
+    posted: time.textContent,
+    kind: card.dataset.kind,
+  });
 
   time.parentElement.ariaLabel = labels.open;
   card.querySelector('[value="share"]').ariaLabel = labels.share;
@@ -46,7 +51,12 @@ function createDialog(content) {
 }
 
 export function confirmAction(board, label, action = "local", commit, title) {
-  const plan = board.plan("confirmation", action, label, title ?? "", Boolean(commit));
+  const plan = board.message("confirmation", {
+    action,
+    label,
+    subject: title ?? "",
+    write: Boolean(commit),
+  });
 
   if (!plan) return commit();
 
@@ -74,7 +84,13 @@ function manualCopy(board, { html, bindings, modifiers }, url, signal) {
     cycle(event) {
       const { key, shiftKey, target } = event;
       const modified = modifiers.some((name) => event[name]);
-      const next = board.plan("copy-focus", key, modified, shiftKey, target.localName);
+
+      const next = board.message("copy-focus", {
+        key,
+        modified,
+        backward: shiftKey,
+        target: target.localName,
+      });
 
       if (!next) return;
       event.preventDefault();

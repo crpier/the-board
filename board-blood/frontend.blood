@@ -130,10 +130,18 @@ priv fn copy_label(kind:str) -> str {
     if kind=="image" {"Copy image"} else {"Copy link"}
 }
 
-priv fn card_labels(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let subject="${args[1]} by ${args[2]}, posted ${args[3]}"
-    std.json.encode(CardLabels {open:"Open $subject",share:"Share $subject — ${copy_label(args[4])}",report:"Report $subject"})
+@derive(std.Json)
+priv struct CardLabelInput {
+    priv title:str,
+    priv author:str,
+    priv posted:str,
+    priv kind:str,
+}
+
+priv fn card_labels(raw:str) -> str {
+    let input:CardLabelInput=std.json.decode(raw) ?? return "invalid"
+    let subject="${input.title} by ${input.author}, posted ${input.posted}"
+    std.json.encode(CardLabels {open:"Open $subject",share:"Share $subject — ${copy_label(input.kind)}",report:"Report $subject"})
 }
 
 @derive(Copy)

@@ -53,14 +53,14 @@ priv fn confirmation_plan(html:str,progress:str,write:bool) -> Confirmation {
 test "local choices use native submission while writes lock Enter, submit and cancel" {
     let local=confirmation_plan("","",false)
     assert local.writing.is_none() && local.ready.bindings.len()==1
-    let plan:Confirmation=std.json.decode(confirmation(["confirmation","hide","Hide","","true"]))?
+    let plan:Confirmation=std.json.decode(confirmation(r#"{"action":"hide","label":"Hide","subject":"","write":true}"#))?
     assert plan.ready.modifiers.contains(.isComposing) && plan.ready.modifiers.contains(.repeat)
     assert plan.ready.bindings[1].action is .submit
     let .Some(locked)=plan.writing else {assert false;return}
     assert locked.block && locked.bindings[1].prevent && locked.bindings[2].prevent
     assert locked.bindings[1].event is .submit && locked.bindings[2].event is .cancel
     assert locked.controls[0].ariaBusy==.Some(true) && locked.controls[2].text==.Some("Hiding…")
-    assert confirmation(["confirmation","share","Share","","true"])=="null"
+    assert confirmation(r#"{"action":"share","label":"Share","subject":"","write":true}"#)=="null"
 }
 
 // Report and card commands share the same decisions and warnings.
@@ -81,10 +81,18 @@ priv fn confirmation_kind(action:str) -> Option<ConfirmationKind> {
     }
 }
 
-priv fn confirmation(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let .Some(action)=confirmation_kind(args[1]) else {return "null"}
-    let label=args[2]
+@derive(std.Json)
+priv struct ConfirmationInput {
+    priv action:str,
+    priv label:str,
+    priv subject:str,
+    priv write:bool,
+}
+
+priv fn confirmation(raw:str) -> str {
+    let input:ConfirmationInput=std.json.decode(raw) ?? return "invalid"
+    let .Some(action)=confirmation_kind(input.action) else {return "null"}
+    let label=input.label
     let progress=match action {
         .Delete | .Remove | .Discard => "Deleting…",
         .Hide => "Hiding…",
@@ -105,14 +113,14 @@ priv fn confirmation(args:Vec<str>) -> str {
     let v=web.View.new<u32>()
     v.dialog { v =>
         v.bool_attr("data-confirmation",true)
-        v.attr("aria-labelledby",if args[3]=="" {"confirm-title"} else {"confirm-title confirm-subject"})
+        v.attr("aria-labelledby",if input.subject=="" {"confirm-title"} else {"confirm-title confirm-subject"})
         v.attr("aria-describedby","confirm-warning")
         v.form { v =>
             v.attr("method","dialog")
             v.class(tone)
             v.h2 { v => v.id("confirm-title"); v.text(title) }
-            if args[3]!="" {
-                v.p { v => v.class("subject"); v.id("confirm-subject"); v.text(args[3]) }
+            if input.subject!="" {
+                v.p { v => v.class("subject"); v.id("confirm-subject"); v.text(input.subject) }
             }
             v.p { v => v.id("confirm-warning"); v.text(warning) }
             v.div { v =>
@@ -121,12 +129,12 @@ priv fn confirmation(args:Vec<str>) -> str {
             }
         }
     }
-    std.json.encode(confirmation_plan(v.render_html(.Static),progress,args[4]=="true"))
+    std.json.encode(confirmation_plan(v.render_html(.Static),progress,input.write))
 }
 
 test "confirmation names an escaped subject only when provided" {
-    let plan:Confirmation=std.json.decode(confirmation(["confirmation","delete","Delete","<test>","true"]))?
+    let plan:Confirmation=std.json.decode(confirmation(r#"{"action":"delete","label":"Delete","subject":"<test>","write":true}"#))?
     let html=plan.html
     assert html.contains("confirm-title confirm-subject") && html.contains("&lt;test&gt;")
-    assert !confirmation(["confirmation","local","Discard","","false"]).contains("confirm-subject")
+    assert !confirmation(r#"{"action":"local","label":"Discard","subject":"","write":false}"#).contains("confirm-subject")
 }

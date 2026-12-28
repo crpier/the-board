@@ -126,6 +126,19 @@ priv fn manual_copy(image:bool,device:CopyDevice) -> ManualCopy {
 
 // Keep Tab from escaping into browser chrome, where Escape will no longer
 // close the dialog. Let the browser handle ordinary traversal and shortcuts.
+@derive(std.Json)
+priv struct CopyKey {
+    priv key:str,
+    priv modified:bool,
+    priv backward:bool,
+    priv target:str,
+}
+
+priv fn copy_focus_message(raw:str) -> str {
+    let input:CopyKey=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(copy_focus(input.key,input.modified,input.backward,input.target))
+}
+
 priv fn copy_focus(key:str,modified:bool,backward:bool,target:str) -> Option<CopyFocus> {
     if key!="Tab" || modified {return .None}
     if backward && target=="textarea" {return .Some(.button)}
