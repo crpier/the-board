@@ -911,7 +911,8 @@ queries return just the groups; author plus post terms search content.
 The original post link on an exact duplicate is restricted to that copy's
 author and moderators; eligible viewers can still browse all visible copies.
 A native popover holds secondary post commands at all widths. Blood positions
-it relative to the trigger. Resizing keeps focus and report text intact.
+it relative to the trigger. Page scrolling dismisses it; scrolling inside
+it does not. Resizing repositions it with focus and report text intact.
 Post reads include only the viewer’s own open-report flag. While open, a
 receipt replaces Report across reads and R does nothing. If no other
 commands remain the trigger disappears and focus moves to the receipt.

@@ -711,7 +711,9 @@ The product should let guests browse public content immediately, let authenticat
   or covered by the sticky header. After a crop save the board checks again
   once the new image lays out, without moving the page if focus moved elsewhere.
   At all widths the actions menu opens on the side of its button with more usable
-  space and scrolls only if the commands don’t fit. A viewport resize repositions
+  space and scrolls only if the commands don’t fit. Scrolling the page closes
+  the menu so actions never float over another post. Scrolling inside the
+  menu leaves it open. A viewport resize repositions
   the open menu without losing form focus or text. Editor focus returns to the
   overflow trigger.
   Browser Back within the board asks before discarding dirty details and stays on

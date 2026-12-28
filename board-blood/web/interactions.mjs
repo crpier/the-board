@@ -277,11 +277,18 @@ export function browse(app, board, route, routeBusy, announce) {
     const menu = cards[index].querySelector(".commands");
     trigger.popoverTargetElement = menu;
     let stop;
+    let anchorY;
 
     function position() {
+      anchorY = scrollY;
       const { top, bottom, right } = trigger.getBoundingClientRect();
       const anchor = { top, bottom, right, width: innerWidth, height: innerHeight };
       Object.assign(menu.style, board.message("action-menu", anchor));
+    }
+
+    // A scroll queued before opening or resizing may arrive after positioning.
+    function dismiss() {
+      if (scrollY !== anchorY) menu.hidePopover();
     }
 
     menu.onbeforetoggle = ({ newState }) => {
@@ -289,7 +296,7 @@ export function browse(app, board, route, routeBusy, announce) {
 
       if (newState !== "open") return;
       position();
-      stop = subscribe({ window }, mount.menu.watch, { position }, signal);
+      stop = subscribe({ window }, mount.menu.watch, { position, dismiss }, signal);
     };
 
     menu.onclick = ({ target }) => {

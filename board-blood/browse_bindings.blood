@@ -79,7 +79,7 @@ test "empty mounts keep navigation shortcuts but do not capture pointer gestures
 // Track an open native popover only. Buttons in the report subtree must
 // not dismiss its draft or hide form validation feedback.
 @derive(Copy,std.Json)
-priv enum MenuAction { position }
+priv enum MenuAction { position, dismiss }
 
 @derive(std.Json)
 priv struct MenuBindings {
@@ -90,7 +90,7 @@ priv struct MenuBindings {
 priv fn menu_bindings() -> MenuBindings {
     MenuBindings {watch:[
         blood_web.Subscription {target:.window,event:.resize,action:.position},
-        blood_web.Subscription {target:.window,event:.scroll,action:.position,passive:true},
+        blood_web.Subscription {target:.window,event:.scroll,action:.dismiss,passive:true},
     ]}
 }
 

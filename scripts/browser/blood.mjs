@@ -853,6 +853,11 @@ try {
     assert.equal(await page.locator("#shortcuts").isVisible(), false);
     await first.getByRole("button", { name: "Post actions" }).click();
     await first.getByText("Edit image").waitFor();
+    // Scrolling the feed must not leave the previous post's commands over another card.
+    await page.evaluate(() => window.scrollBy(0, 100));
+    await first.locator(".commands:popover-open").waitFor({ state: "detached" });
+    await first.getByRole("button", { name: "Post actions" }).click();
+    await first.getByText("Edit image").waitFor();
     await page.keyboard.press("Escape");
     await first.getByText("Edit image").waitFor({ state: "hidden" });
     await first.getByRole("button", { name: "Post actions" }).click();
