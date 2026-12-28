@@ -1,9 +1,5 @@
 namespace board_blood
 
-priv fn receipt_html(result:AcceptedUpload,mode:str,filename:str,audience:str) -> str {
-    upload_receipt(["upload-receipt",result.id.clone(),"${result.processing}",mode.clone(),filename.clone(),audience.clone()])
-}
-
 // The host supplies the signed-in navigation destination if available.
 priv fn transfer_error_html(message:str) -> str {
     "${escape(message)} <a data-opener>Check my posts</a>"

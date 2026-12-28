@@ -26,3 +26,42 @@ await test("studio work resumes only on its original ticket and template", () =>
   assert.throws(() => board.message("studio", { action: "unknown", session }), TypeError);
   assert.throws(() => board.message("creator-work", { Resume: { session, stage } }), TypeError);
 });
+
+await test("publication freezes the first post while retrying the template receipt", () => {
+  const session = { screen: "Review" };
+  const request = {
+    title: "Sample",
+    tags: "",
+    visibility: "hidden",
+    submission: "sample",
+    size: 125,
+    local: true,
+    contribute: true,
+    templateName: "Base",
+  };
+  const submit = (source, action = "publish") =>
+    board.message("creator-submit", { session, action, source });
+  const advance = ({ state }, outcome) => board.message("publication", { state, outcome });
+  const first = submit({ Draft: { request } });
+  assert.equal(first.forms.length, 3);
+  const confirm = advance(first, { Received: { raw: '{"staged":true}' } });
+  assert.equal(confirm.action, "resume-meme");
+  const post = { id: "sample", processing: true };
+  const template = advance(confirm, { Received: { raw: JSON.stringify(post) } });
+  assert.equal(template.action, "template");
+  const partial = advance(template, { Failed: { code: "503", message: "retry" } });
+  assert.equal(partial.mode, "skippable");
+  const retained = { Retained: { state: partial.state } };
+  assert.equal(submit(retained, "skip").mode, "accepted");
+  const retry = submit(retained);
+  assert.equal(retry.action, "resume-template");
+  assert.deepEqual(retry.forms, []);
+  const done = advance(retry, { Received: { raw: '{"id":"base","processing":false}' } });
+  assert.equal(done.mode, "accepted");
+  assert.deepEqual(done.state.post, post);
+  assert.match(board.message("upload-receipt", post), /\/progress\/sample/);
+  assert.throws(() => board.message("upload-receipt", { ...post, id: "../sample" }), TypeError);
+  assert.throws(() => advance(partial, { Received: { raw: "{}" } }), TypeError);
+  assert.throws(() => advance(first, { Failed: { code: 400 } }), TypeError);
+  assert.throws(() => submit({ Draft: { request: { ...request, size: "125" } } }), TypeError);
+});

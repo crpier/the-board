@@ -64,7 +64,7 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
     let args: Vec<str> = std.json.decode(text) ?? return ""
     if args.len()<2 {return ""}
     match args[0] {
-        "creator-submit" => creator_submit(args),
+        "creator-submit" => if args.len()==2 {creator_submit(args[1])} else {"invalid"},
         "studio" => if args.len()==2 {studio_event(args[1])} else {"invalid"},
         "template-intent" => template_intent(args),
         "creator-launch" => creator_launch(args[1]),
@@ -78,9 +78,9 @@ pub fn canvas(input:[u8]) -> str needs { Canvas } {
         "creator-work" => if args.len()==2 {creator_work(args[1])} else {"invalid"},
         "creator-layout" => creator_layout(args[1]),
         "template-field" => template_field(args),
-        "publication" => publication_event(args),
+        "publication" => if args.len()==2 {publication_event(args[1])} else {"invalid"},
         "paint" => paint_frame(args),
-        "upload-receipt" => upload_receipt(args),
+        "upload-receipt" => if args.len()==2 {creator_receipt(args[1])} else {"invalid"},
         _=>"",
     }
 }

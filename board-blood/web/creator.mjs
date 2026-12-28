@@ -693,14 +693,10 @@ export function setupCanvas(module, browser) {
   async function submit(action, transfer) {
     if (!snapshot || details.disabled) return;
     const metadata = { submission, size: snapshot.size, local: Boolean(original) };
-    const draft = pending ? "" : JSON.stringify({ ...values(bindings.review), ...metadata });
-    const first = board.plan(
-      "creator-submit",
-      action,
-      JSON.stringify(studio.session),
-      pending?.state ?? "",
-      draft,
-    );
+    const source = pending
+      ? { Retained: { state: pending.state } }
+      : { Draft: { request: { ...values(bindings.review), ...metadata } } };
+    const first = board.message("creator-submit", { action, session: studio.session, source });
 
     if (!first) return;
 
@@ -727,15 +723,17 @@ export function setupCanvas(module, browser) {
     }
 
     function advance({ state }, outcome, result) {
-      const failed = outcome === "error";
+      const observation =
+        outcome === "error"
+          ? {
+              Failed: {
+                code: String(result.upload ?? result.status ?? result.name),
+                message: String(result.message),
+              },
+            }
+          : { Received: { raw: JSON.stringify(result) ?? "" } };
 
-      return board.plan(
-        "publication",
-        outcome,
-        JSON.stringify(state),
-        failed ? (result.upload ?? result.status ?? result.name) : JSON.stringify(result),
-        failed ? String(result.message) : "",
-      );
+      return board.message("publication", { state, outcome: observation });
     }
 
     try {
@@ -748,7 +746,7 @@ export function setupCanvas(module, browser) {
       if (next.mode === "accepted") return next.state.post;
 
       if (next.mode === "editable") pending = null;
-      else pending.state = JSON.stringify(next.state);
+      else pending.state = next.state;
       applyControls(review, next.controls);
       message.innerHTML = next.status;
       focus(message);
@@ -766,7 +764,7 @@ export function setupCanvas(module, browser) {
       reset();
       void loadTemplate();
 
-      return board("upload-receipt", result.id, result.processing, "creator", "");
+      return board.message("upload-receipt", { id: result.id, processing: result.processing });
     },
     suspend() {
       templates.abort();

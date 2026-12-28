@@ -42,8 +42,7 @@ priv fn invalid_review(message:str) -> Pending {
     Pending {state:Publication {requested:false},mode:.editable,status:escape(message)}
 }
 
-priv fn creator_request(raw:str) -> Pending {
-    let request:CreatorRequest=std.json.decode(raw) ?? return invalid_review("Incomplete publication.")
+priv fn creator_request(move request:CreatorRequest) -> Pending {
     let error=file_error("image/png","${request.size}")
     if error!="ok" {return invalid_review(error)}
     let meme=MemeFields {title:request.title,tags:request.tags,visibility:request.visibility,submission:request.submission}
@@ -86,10 +85,10 @@ priv fn creator_image(args:Vec<str>) -> str {
 
 test "a library base cannot be republished as a template" {
     let raw=r#"{"title":"  New ","tags":"red,red","visibility":"hidden","submission":"test","size":128,"local":false,"contribute":true,"templateName":"Base"}"#
-    let result=creator_request(raw)
+    let result=creator_request(std.json.decode(raw)?)
     assert result.forms.len()==2 && !result.state.requested
     assert result.forms[1].fields[0][1]=="New" && result.forms[1].fields[1][1]=="red"
-    let local=creator_request(raw.replace("false","true"))
+    let local=creator_request(std.json.decode(raw.replace("false","true"))?)
     assert local.forms.len()==3 && local.state.requested
     assert local.forms[2].fields[0][1]=="Base" && local.forms[1].fields[2][1]=="hidden"
     assert local.forms[2].fields[1][1]==local.forms[0].fields[0][1]
@@ -196,25 +195,36 @@ priv fn settle_publication(move p:Publication) -> Pending {
 
 // A retained submission never samples editable fields again. Derive skip
 // from the actual receipts, not from a button or a browser-provided mode.
-priv fn submit_review(s:StudioSession,action:str,prior:str,draft:str) -> Option<Pending> {
+@derive(std.Json)
+priv enum ReviewSource { Draft {request:CreatorRequest}, Retained {state:Publication} }
+
+@derive(std.Json)
+priv struct ReviewSubmission {
+    priv session:StudioSession,
+    priv action:CreatorIntent,
+    priv source:ReviewSource,
+}
+
+priv fn submit_review(s:StudioSession,action:CreatorIntent,move source:ReviewSource) -> Option<Pending> {
     if !(s.screen is .Review) || s.work.is_some() {return .None}
-    if prior=="" {
-        if action!="publish" {return .None}
-        return .Some(creator_request(draft))
+    if source is .Draft {request} {
+        if action is .skip {return .None}
+        return .Some(creator_request(request.clone()))
     }
-    let p:Publication=std.json.decode(prior) ?? return .None
+    let .Retained {state:p}=source else {return .None}
     if !p.attempted || !(p.phase is .Settled) || p.post.is_some() && (!p.requested || p.saved) {return .None}
-    if action=="skip" && p.post.is_some() {return .Some(Pending {mode:.accepted,state:p})}
-    if action!="publish" {return .None}
+    if action is .skip {
+        if p.post.is_none() {return .None}
+        return .Some(Pending {mode:.accepted,state:p})
+    }
     p.target=if p.post.is_some() {.Template} else {.Meme}
     p.phase=.Lookup
     .Some(publication_plan(move p))
 }
 
-priv fn creator_submit(args:Vec<str>) -> str {
-    if args.len()!=5 {return "null"}
-    let s:StudioSession=std.json.decode(args[2]) ?? return "null"
-    let .Some(plan)=submit_review(s,args[1],args[3],args[4]) else {return "null"}
+priv fn creator_submit(raw:str) -> str {
+    let input:ReviewSubmission=std.json.decode(raw) ?? return "invalid"
+    let .Some(plan)=submit_review(input.session,input.action,input.source) else {return "null"}
     if plan.effect.is_some() {
         plan.controls.push(blood_web.Control {target:.details,disabled:.Some(true)})
         plan.controls.push(blood_web.Control {target:.message,focus:.Some(true)})
@@ -222,30 +232,39 @@ priv fn creator_submit(args:Vec<str>) -> str {
     std.json.encode(plan)
 }
 
-priv fn publication_event(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let p:Publication=std.json.decode(args[2]) ?? return "invalid"
+// Preserve the untrusted HTTP body as data for exact receipt validation.
+@derive(std.Json)
+priv enum PublicationOutcome { Received {raw:str}, Failed {code:str,message:str} }
+
+@derive(std.Json)
+priv struct PublicationEvent { priv state:Publication, priv outcome:PublicationOutcome }
+
+priv fn publication_event(raw:str) -> str {
+    let input:PublicationEvent=std.json.decode(raw) ?? return "invalid"
+    let p=input.state
     if p.phase is .Settled {return "invalid"}
     let detail=""
-    if args[1]=="ok" {
-        let lookup=p.phase is .Lookup
-        let reply=upload_reply(["upload-reply",publication_action(p),"$lookup",args[3].clone()])
-        if reply=="continue" {
-            p.phase=if lookup {.Upload} else {.Confirm}
-            return std.json.encode(publication_plan(move p))
-        }
-        if reply.starts_with("{") {
-            if p.target is .Meme {p.post=.Some(std.json.decode(reply) ?? return "invalid")}
-            else {p.saved=true}
-        } else {detail=publication_failure(p,"",reply)}
-    } else if args[1]=="error" {
-        // A later rejection cannot rule out acceptance of an earlier request.
-        if !p.attempted && p.target is .Meme && args[3]=="uncommitted" {
-            return std.json.encode(Pending {mode:.editable,controls:review_controls("Retry publish",false,false),
-                reveal:12,status:"Image upload failed. Your composition is still editable.",state:p})
-        }
-        detail=publication_failure(p,args[3],args[4])
-    } else {return "invalid"}
+    match input.outcome {
+        .Received {raw:body} => {
+            let lookup=p.phase is .Lookup
+            match upload_reply(publication_action(p),lookup,body) {
+                .Continue => {
+                    p.phase=if lookup {.Upload} else {.Confirm}
+                    return std.json.encode(publication_plan(move p))
+                },
+                .Accepted {receipt} => if p.target is .Meme {p.post=.Some(receipt)} else {p.saved=true},
+                .Rejected {message} => detail=publication_failure(p,"",message),
+            }
+        },
+        .Failed {code,message} => {
+            // A later rejection cannot rule out acceptance of an earlier request.
+            if !p.attempted && p.target is .Meme && code=="uncommitted" {
+                return std.json.encode(Pending {mode:.editable,controls:review_controls("Retry publish",false,false),
+                    reveal:12,status:"Image upload failed. Your composition is still editable.",state:p})
+            }
+            detail=publication_failure(p,code,message)
+        },
+    }
     if detail!="" {
         if p.errors!="" {p.errors.push("\n")}
         p.errors.push(detail)
@@ -259,44 +278,48 @@ priv fn publication_event(args:Vec<str>) -> str {
     std.json.encode(settle_publication(move p))
 }
 
-priv fn publication_result(plan:Pending,move event:str,move value:str,move detail:str) -> Pending fails { std.json.Bad } {
-    if event=="retry" {
-        return std.json.decode(creator_submit(["creator-submit","publish",std.json.encode(StudioSession {screen:.Review}),std.json.encode(plan.state),""]))?
-    }
-    std.json.decode(publication_event(["publication",event,std.json.encode(plan.state),value,detail]))?
+priv fn publication_result(move plan:Pending,move outcome:PublicationOutcome) -> Pending fails { std.json.Bad } {
+    std.json.decode(publication_event(std.json.encode(PublicationEvent {state:plan.state,outcome})))?
+}
+
+priv fn retry_publication(move plan:Pending) -> Pending fails { std.json.Bad } {
+    let submission=ReviewSubmission {session:StudioSession {screen:.Review},action:.publish,source:.Retained {state:plan.state}}
+    std.json.decode(creator_submit(std.json.encode(submission)))?
 }
 
 test "creator submit gates transfer, frozen retries and skipping on real receipts" {
     let review=StudioSession {screen:.Review}
-    let draft=r#"{"title":"New","tags":"","visibility":"hidden","submission":"test","size":128,"local":true,"contribute":true,"templateName":"Base"}"#
-    assert submit_review(StudioSession {},"publish","",draft).is_none()
-    assert submit_review(review,"skip","",draft).is_none()
-    let .Some(invalid)=submit_review(review,"publish","","{}") else {assert false;return}
+    let request=CreatorRequest {title:"New",tags:"",visibility:"hidden",submission:"test",size:128,local:true,contribute:true,templateName:"Base"}
+    let draft=ReviewSource.Draft {request:request.clone()}
+    assert submit_review(StudioSession {},.publish,draft.clone()).is_none()
+    assert submit_review(review,.skip,draft.clone()).is_none()
+    request.templateName=""
+    let .Some(invalid)=submit_review(review,.publish,.Draft {request}) else {assert false;return}
     assert invalid.mode is .editable && invalid.forms.is_empty() && invalid.status!=""
-    let first:Pending=std.json.decode(creator_submit(["creator-submit","publish",std.json.encode(review),"",draft]))?
+    let first:Pending=std.json.decode(creator_submit(std.json.encode(ReviewSubmission {session:review,action:.publish,source:draft})))?
     assert first.forms.len()==3 && first.effect.is_some()
-    let uncertain=publication_result(first,"error","TimeoutError","")?
-    let failed=publication_result(uncertain,"error","503","")?
-    assert submit_review(review,"skip",std.json.encode(failed.state),"").is_none()
-    let template=publication_result(first,"ok",r#"{"id":"post","processing":true}"# ,"")?
-    let partial=publication_result(template,"error","503","")?
-    let prior=std.json.encode(partial.state)
-    let .Some(skip)=submit_review(review,"skip",prior,"") else {assert false;return}
+    let uncertain=publication_result(first.clone(),.Failed {code:"TimeoutError",message:""})?
+    let failed=publication_result(uncertain,.Failed {code:"503",message:""})?
+    assert submit_review(review,.skip,.Retained {state:failed.state}).is_none()
+    let template=publication_result(first,.Received {raw:r#"{"id":"post","processing":true}"# })?
+    let partial=publication_result(template,.Failed {code:"503",message:""})?
+    let prior=ReviewSource.Retained {state:partial.state}
+    let .Some(skip)=submit_review(review,.skip,prior.clone()) else {assert false;return}
     assert skip.mode is .accepted && skip.launch.is_none() && skip.state.post.is_some()
-    let .Some(retry)=submit_review(review,"publish",prior,"ignored") else {assert false;return}
+    let .Some(retry)=submit_review(review,.publish,prior) else {assert false;return}
     assert retry.forms.is_empty() && retry.form is .receipt && retry.state.target is .Template
-    let accepted=publication_result(retry,"ok",r#"{"id":"base","processing":false}"# ,"")?
+    let accepted=publication_result(retry,.Received {raw:r#"{"id":"base","processing":false}"# })?
     assert accepted.launch is .Some(.Published) && accepted.mode is .accepted
 }
 
 test "creator verifies staged uploads and retains the meme through template retry" {
     let first=publication_plan(Publication {requested:true})
     assert first.effect is .Some(.transfer) && first.action=="publish" && (first.form is .publish) && first.timeout==300000
-    let confirm=publication_result(first,"ok",r#"{"staged":true}"#,"")?
+    let confirm=publication_result(first,.Received {raw:r#"{"staged":true}"#})?
     assert confirm.action=="resume-meme" && (confirm.form is .receipt) && confirm.timeout==30000
-    let template=publication_result(confirm,"ok",r#"{"id":"post","processing":true}"#,"")?
+    let template=publication_result(confirm,.Received {raw:r#"{"id":"post","processing":true}"#})?
     assert template.action=="template" && (template.form is .template)
-    let partial=publication_result(template,"error","400","<bad>")?
+    let partial=publication_result(template,.Failed {code:"400",message:"<bad>"})?
     assert partial.effect.is_none() && partial.mode is .skippable
     assert partial.status=="Template: &lt;bad&gt;<strong>Meme accepted.</strong>"
     assert !partial.controls.is_empty()
@@ -305,45 +328,45 @@ test "creator verifies staged uploads and retains the meme through template retr
         if change.target is .skip {assert !(change.hidden ?? true)}
         if change.target is .discard {assert !(change.hidden ?? true)}
     }
-    let lookup=publication_result(partial,"retry","","")?
+    let lookup=retry_publication(partial)?
     assert lookup.action=="resume-template" && (lookup.controls[0].text ?? "")=="Checking…"
-    let resend=publication_result(lookup,"ok",r#"{"missing":true}"#,"")?
+    let resend=publication_result(lookup,.Received {raw:r#"{"missing":true}"#})?
     assert resend.action=="template" && resend.timeout==300000
-    let check=publication_result(resend,"ok",r#"{"staged":true}"#,"")?
+    let check=publication_result(resend,.Received {raw:r#"{"staged":true}"#})?
     assert check.action=="resume-template" && (check.controls[0].text ?? "")=="Publishing…"
-    let accepted=publication_result(check,"ok",r#"{"id":"base","processing":false}"#,"")?
+    let accepted=publication_result(check,.Received {raw:r#"{"id":"base","processing":false}"#})?
     assert accepted.effect.is_none() && accepted.mode is .accepted && accepted.controls.is_empty()
     assert std.json.encode(accepted.state.post)==r#"{"id":"post","processing":true}"#
 }
 
 test "creator reports both failures once and looks up only missing receipts" {
     let first=publication_plan(Publication {requested:true})
-    let second=publication_result(first,"error","400","Invalid title")?
+    let second=publication_result(first,.Failed {code:"400",message:"Invalid title"})?
     assert second.action=="template"
-    let retry=publication_result(second,"error","503","Unavailable")?
+    let retry=publication_result(second,.Failed {code:"503",message:"Unavailable"})?
     assert retry.effect.is_none() && retry.status=="Meme: Invalid title\nTemplate unconfirmed. We’ll check on retry."
-    let meme=publication_result(retry,"retry","","")?
+    let meme=retry_publication(retry)?
     assert meme.action=="resume-meme"
-    let base=publication_result(meme,"error","TimeoutError","")?
+    let base=publication_result(meme,.Failed {code:"TimeoutError",message:""})?
     assert base.action=="resume-template"
-    let partial=publication_result(base,"ok",r#"{"id":"base","processing":false}"#,"")?
+    let partial=publication_result(base,.Received {raw:r#"{"id":"base","processing":false}"#})?
     assert partial.mode is .pending && partial.status=="Confirmation timed out. Retry to check the receipt.<strong>Template saved.</strong>"
-    let lookup=publication_result(partial,"retry","","")?
+    let lookup=retry_publication(partial)?
     assert lookup.action=="resume-meme"
-    let done=publication_result(lookup,"ok",r#"{"id":"post","processing":false}"#,"")?
+    let done=publication_result(lookup,.Received {raw:r#"{"id":"post","processing":false}"#})?
     assert done.mode is .accepted && done.effect.is_none()
 }
 
 test "only a definitive first rejection reopens editing and stops the template" {
     let start=publication_plan(Publication {requested:true})
-    let rejected=publication_result(start,"error","uncommitted","")?
+    let rejected=publication_result(start,.Failed {code:"uncommitted",message:""})?
     assert rejected.effect.is_none() && rejected.mode is .editable && rejected.status.contains("still editable")
-    let confirm=publication_result(publication_plan(Publication {requested:false}),"ok",r#"{"staged":true}"#,"")?
-    let missing=publication_result(confirm,"ok",r#"{"missing":true}"#,"")?
+    let confirm=publication_result(publication_plan(Publication {requested:false}),.Received {raw:r#"{"staged":true}"#})?
+    let missing=publication_result(confirm,.Received {raw:r#"{"missing":true}"#})?
     assert missing.effect.is_none() && missing.status=="Meme: Upload unavailable. Retry to upload again."
-    let lookup=publication_result(missing,"retry","","")?
-    let resend=publication_result(lookup,"ok",r#"{"missing":true}"#,"")?
-    let uncertain=publication_result(resend,"error","uncommitted","Rejected")?
+    let lookup=retry_publication(missing)?
+    let resend=publication_result(lookup,.Received {raw:r#"{"missing":true}"#})?
+    let uncertain=publication_result(resend,.Failed {code:"uncommitted",message:"Rejected"})?
     assert uncertain.mode is .pending && uncertain.status=="Meme: Rejected"
 }
 

@@ -309,44 +309,43 @@ priv fn confirmed_upload(raw:str) -> Option<AcceptedUpload> {
 
 // A 2xx status alone cannot authorize local deletion. A missing object
 // only permits retransmission during the initial receipt lookup on retry.
-priv fn upload_reply(args:Vec<str>) -> str {
+priv enum PublicationReply { Continue, Accepted {receipt:AcceptedUpload}, Rejected {message:str} }
+
+priv fn upload_reply(step:str,lookup:bool,raw:str) -> PublicationReply {
     let error="Publication not confirmed. Retry this file."
-    if args.len()!=4 {return error}
-    let step=args[1]
-    let raw=args[3]
-    if raw==r#"{"staged":true}"# && (step=="publish" || step=="template") {return "continue"}
+    if raw==r#"{"staged":true}"# && (step=="publish" || step=="template") {return .Continue}
     if raw==r#"{"missing":true}"# && (step=="resume-meme" || step=="resume-template") {
-        return if args[2]=="true" {"continue"} else {"Upload unavailable. Retry to upload again."}
+        return if lookup {.Continue} else {.Rejected {message:"Upload unavailable. Retry to upload again."}}
     }
-    let .Some(receipt)=confirmed_upload(raw) else {return error}
-    if receipt.processing && (step=="template" || step=="resume-template") {return error}
-    std.json.encode(receipt)
+    let .Some(receipt)=confirmed_upload(raw) else {return .Rejected {message:error}}
+    if receipt.processing && (step=="template" || step=="resume-template") {return .Rejected {message:error}}
+    .Accepted {receipt}
 }
 
 test "only verified publication receipts release local files" {
-    let args: Vec<str> = std.json.decode(r#"["upload-reply","resume-meme","false","{}"]"#)?
-    assert upload_reply(args).starts_with("Publication")
-    args[3]=r#"{"missing":true}"#
-    assert upload_reply(args).starts_with("Upload unavailable")
-    args[2]="true"
-    assert upload_reply(args)=="continue"
-    args[3]=r#"{"id":"../other","processing":false}"#
-    assert upload_reply(args).starts_with("Publication")
-    args[3]=r#"{"id":"post","processing":true}"#
-    assert upload_reply(args).starts_with("{")
-    args[1]="resume-template"
-    assert upload_reply(args).starts_with("Publication")
+    let missing=r#"{"missing":true}"#
+    let processing=r#"{"id":"post","processing":true}"#
+    assert upload_reply("resume-meme",false,"{}") is .Rejected {..}
+    assert upload_reply("resume-meme",false,missing) is .Rejected {..}
+    assert upload_reply("resume-meme",true,missing) is .Continue
+    assert upload_reply("resume-meme",true,r#"{"id":"../other","processing":false}"#) is .Rejected {..}
+    assert upload_reply("resume-meme",true,processing) is .Accepted {..}
+    assert upload_reply("resume-template",true,processing) is .Rejected {..}
 }
 
-priv fn upload_receipt(args:Vec<str>) -> str {
-    if (args.len()!=5 && args.len()!=6) || args[1]=="" || !valid_submission(args[1]) {return "Invalid receipt."}
-    let id=args[1]
-    let processing=args[2]=="true"
+priv fn creator_receipt(raw:str) -> str {
+    let .Some(receipt)=confirmed_upload(raw) else {return "invalid"}
+    std.json.encode(receipt_html(receipt,"creator","",""))
+}
+
+priv fn receipt_html(result:AcceptedUpload,kind:str,filename:str,visibility:str) -> str {
+    let id=result.id
+    if id=="" || !valid_submission(id) {return "Invalid receipt."}
+    let processing=result.processing
     let label=if processing {"Check processing"} else {"View meme"}
     let path=if processing {"progress"} else {"meme"}
-    let kind=args[3]
-    let audience=if args.len()==6 && args[5]=="hidden" {"Signed-in only"}
-        else if args.len()==6 && args[5]=="public" {"Public"} else {""}
+    let audience=if visibility=="hidden" {"Signed-in only"}
+        else if visibility=="public" {"Public"} else {""}
     if kind=="draft" && audience=="" {return "Invalid receipt."}
     let v=web.View.new<u32>()
     v.span { v =>
@@ -361,7 +360,7 @@ priv fn upload_receipt(args:Vec<str>) -> str {
             if kind=="draft" || kind=="queue" {
                 v.text(" ")
                 v.el("bdi") { v =>
-                    v.text(args[4])
+                    v.text(filename)
                     if audience!="" {
                         v.text(" ")
                         v.span { v => v.text(audience) }
@@ -379,15 +378,14 @@ priv fn upload_receipt(args:Vec<str>) -> str {
 }
 
 test "draft receipts pair escaped filenames with the confirmed audience" {
-    let args:Vec<str> = ["upload-receipt","first","false","draft","<sample>.png","hidden"]
-    let result=upload_receipt(args)
+    let receipt=AcceptedUpload {id:"first",processing:false}
+    let result=receipt_html(receipt,"draft","<sample>.png","hidden")
     assert result.contains("&lt;sample&gt;.png <span>Signed-in only</span>") && result.contains("/meme/first")
-    args[5]="unknown"
-    assert upload_receipt(args)=="Invalid receipt."
+    assert receipt_html(receipt,"draft","<sample>.png","unknown")=="Invalid receipt."
 }
 
 test "processing receipts preserve the status, filename and polling link boundaries" {
-    let receipt=upload_receipt(["upload-receipt","first","true","queue","a'&<b>","public"])
+    let receipt=receipt_html(AcceptedUpload {id:"first",processing:true},"queue","a'&<b>","public")
     assert receipt==r#"<span class="upload-receipt"><span data-upload-state>Processing</span> <bdi>a'&amp;&lt;b&gt; <span>Public</span></bdi> <a href="/progress/first" data-upload-progress="first">Check processing</a></span>"#
 }
 
