@@ -18,30 +18,27 @@ export async function handle(request, env, board, user, context) {
   const bind = ({ statement, bindings }) =>
     bindD1(env.DB, statement, { ...bindings, viewer, boundary, now: Date.now() });
 
-  let command = board.plan(
-    "http",
-    JSON.stringify({
-      method: request.method,
-      path: pathname,
-      viewer,
-      admin: user?.admin || 0,
-      origin,
-      legacy: env.LEGACY_SHARE_ORIGIN ?? "",
-      app: URL.parse(env.APP_ORIGIN ?? "")?.origin ?? "",
-      optimized: Boolean(env.OPTIMIZER),
-      opening: request.headers.get("X-Board-View") === "feed-v1",
-      length: request.headers.get("Content-Length") ?? "",
-      versions: searchParams.getAll("v"),
-      range: request.headers.get("Range") ?? "",
-      scope: env.DRAFT_SCOPE,
-      params: {
-        q: searchParams.get("q") ?? "",
-        format: searchParams.get("type") ?? "",
-        cursor: searchParams.get("cursor") ?? "",
-        id: searchParams.get("id") ?? "",
-      },
-    }),
-  );
+  let command = board.message("http", {
+    method: request.method,
+    path: pathname,
+    viewer,
+    admin: user?.admin || 0,
+    origin,
+    legacy: env.LEGACY_SHARE_ORIGIN ?? "",
+    app: URL.parse(env.APP_ORIGIN ?? "")?.origin ?? "",
+    optimized: Boolean(env.OPTIMIZER),
+    opening: request.headers.get("X-Board-View") === "feed-v1",
+    length: request.headers.get("Content-Length") ?? "",
+    versions: searchParams.getAll("v"),
+    range: request.headers.get("Range") ?? "",
+    scope: env.DRAFT_SCOPE,
+    params: {
+      q: searchParams.get("q") ?? "",
+      format: searchParams.get("type") ?? "",
+      cursor: searchParams.get("cursor") ?? "",
+      id: searchParams.get("id") ?? "",
+    },
+  });
 
   let file;
 
@@ -56,44 +53,57 @@ export async function handle(request, env, board, user, context) {
         else {
           characters -= key.length + value.length;
 
-          if (text.length >= 2 * fields || characters < 0) return [null];
-          text.push(key, value);
+          if (text.length >= fields || characters < 0) return "oversized";
+          text.push({ key, value });
         }
       }
 
       file = form.get("file");
 
-      return [files, file instanceof File, crypto.randomUUID(), ...text];
+      return {
+        form: { files, named: file instanceof File, uuid: crypto.randomUUID(), fields: text },
+      };
     },
-    first: async ({ query }) => [JSON.stringify((await bind(query).first()) ?? null), Date.now()],
-    run: async ({ query }) => [(await bind(query).run()).meta.changes],
+    first: async ({ query }) => ({
+      first: { rowJson: JSON.stringify((await bind(query).first()) ?? null), now: Date.now() },
+    }),
+    run: async ({ query }) => ({ run: { changes: (await bind(query).run()).meta.changes } }),
     inspect: async () => {
       const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
 
-      return [file.type, file.size, bytes.toHex(), crypto.randomUUID()];
+      return {
+        inspect: {
+          mime: file.type,
+          size: file.size,
+          prefix: bytes.toHex(),
+          key: crypto.randomUUID(),
+        },
+      };
     },
-    classify: async () => [board.still(new Uint8Array(await file.arrayBuffer()))],
-    hash: async () => [await digestHex(file.stream())],
+    classify: async () => ({
+      classify: { mime: board.still(new Uint8Array(await file.arrayBuffer())) },
+    }),
+    hash: async () => ({ hash: { digest: await digestHex(file.stream()) } }),
     verify: async ({ key, size }) => {
       const object = await env.MEDIA.get(key);
 
       if (!object || (size !== null && object.size !== size)) {
         await object?.body?.cancel?.();
 
-        return [""];
+        return { verify: { digest: "" } };
       }
 
-      return [await digestHex(object.body)];
+      return { verify: { digest: await digestHex(object.body) } };
     },
     store: async ({ key, options }) => {
       await env.MEDIA.put(key, file.stream(), options);
 
-      return [null];
+      return "stored";
     },
     delete: async ({ key }) => {
       await env.MEDIA.delete(key);
 
-      return [null];
+      return "deleted";
     },
     fetch: async ({ key, read }) => {
       const object = await env.MEDIA.get(key, read.partial ? { range: request.headers } : {});
@@ -154,17 +164,17 @@ export async function handle(request, env, board, user, context) {
     const [[effect, step]] = Object.entries(command);
 
     if (!step.next) return effects[effect](step);
-    let facts;
+    let result;
 
     try {
-      facts = await effects[effect](step);
+      result = await effects[effect](step);
     } catch (error) {
       if (!step.failure) throw error;
 
       return new Response(step.failure.body, step.failure);
     }
 
-    command = board.plan("http-event", JSON.stringify(step.next), ...facts);
+    command = board.message("http-event", { next: step.next, result });
   }
 }
 

@@ -300,7 +300,12 @@ an unconfirmed write; receipt recovery belongs to the calling workflow.
 fields and checks the expected viewer, submission IDs, tags and content
 before writes. Repeated fields and multiple file parts are rejected.
 `http_plan.blood` compiles read batches before D1 execution. The HTTP host
-executes named operations and returns native outcomes to `http-event`.
+executes named operations and returns `{next, result}` to `http-event`.
+The continuation accepts only the expected `HttpResult` variant. A D1 row
+stays encoded as `rowJson` until its owning step selects a decoder; a D1
+write returns a numeric change count. Multipart text travels as ordered
+key/value records so duplicate fields remain detectable. Files, streams
+and storage handles stay in the Worker.
 Blood supplies the next operation, SQL bindings and failure response. `write_flow.blood`
 and `transactions.blood` order inspection, receipt lookup, quota reservation,
 storage, commit and conflict recovery. A write continuation is private to one

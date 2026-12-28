@@ -136,13 +136,11 @@ priv fn write_command(move f:WriteFlow) -> HttpPlan {
 
 // The host bounds the number and UTF-16 size of text fields before crossing
 // the bridge. Account and metadata errors outrank a missing file.
-priv fn prepare_write(move plan:WritePlan,viewer:str,args:Vec<str>) -> HttpPlan {
-    if args.len()<5 || args.len()%2!=1 {return write_failure("400")}
-    let shape=file_parts(plan,args[2],args[3]=="true")
+priv fn prepare_write(move plan:WritePlan,viewer:str,files:u64,named:bool,uuid:str,fields:Vec<FormPart>) -> HttpPlan {
+    let shape=file_parts(plan,files,named)
     if shape=="400" {return write_failure("400")}
-    let fields=args.view_of()[5..]
-    for i in 0..fields.len()/2 {
-        if fields[2*i]=="file" {return write_failure("400")}
+    for field in fields {
+        if field.key=="file" {return write_failure("400")}
     }
     let data=match parse_fields(plan.action,viewer,fields) {
         .Err(reason)=>return write_failure(reason),
@@ -150,7 +148,7 @@ priv fn prepare_write(move plan:WritePlan,viewer:str,args:Vec<str>) -> HttpPlan 
     }
     if shape=="missing" {return write_failure("400")}
     let tx=plan_transaction(plan,data.creator,plan.resume,data.submission!="") ?? return write_failure("400")
-    write_command(WriteFlow {plan,tx,data,uuid:args[4].clone()})
+    write_command(WriteFlow {plan,tx,data,uuid:uuid.clone()})
 }
 
 @derive(std.Json)
@@ -162,9 +160,9 @@ priv struct CropReceipt { priv state:CropState }
 @derive(Copy,std.Json)
 priv struct RetryWindow { priv retry:u64 }
 
-priv fn quota_reply(row:str,now:str) -> HttpPlan {
+priv fn quota_reply(row:str,now:u64) -> HttpPlan {
     let retry:RetryWindow=std.json.decode(row) ?? RetryWindow {retry:0}
-    let limit=throttle(retry.retry,std.num.parse_u64(now) ?? 0)
+    let limit=throttle(retry.retry,now)
     let body="{\"error\":${std.json.encode(limit.error)}}"
     let response=json_reply(429,body)
     response.headers.insert("Retry-After",limit.seconds)
@@ -173,39 +171,41 @@ priv fn quota_reply(row:str,now:str) -> HttpPlan {
 
 // Replace the current step rather than advancing when an effect needs more
 // information. Only a confirmed zero-change commit enters the conflict path.
-priv fn write_event(move f:WriteFlow,args:Vec<str>) -> HttpPlan {
+priv fn write_event(move f:WriteFlow,result:HttpResult) -> HttpPlan fails {std.Malformed} {
     if f.index>=f.tx.steps.len() {return .reply {response:HttpReply {status:500}}}
     let step=f.tx.steps[f.index]
-    let value=args[2]
     match step {
         .inspect=>{
-            if args.len()!=6 {return .reply {response:HttpReply {status:500}}}
-            let header=UploadHeader {mime:value.clone(),prefix:args[4].clone(),
+            let .inspect {mime,size,prefix,key}=result else {fail std.Malformed {at:0}}
+            let header=UploadHeader {mime:mime.clone(),prefix:prefix.clone(),
                 name:f.data.name.clone(),visibility:f.data.visibility.clone()}
-            let target=match upload_target(f.plan,header,args[3],f.data.creator,args[5]) {
+            let target=match upload_target(f.plan,header,"$size",f.data.creator,key) {
                 .Err(reason)=>return write_failure(reason),
                 .Ok(target)=>target,
             }
             // A request creates at most one row. Its UUID is independent of the R2 key.
             if target.create {f.data.id=f.uuid.clone()}
-            f.size=std.num.parse_u64(args[3]) ?? return write_failure("400")
+            f.size=size
             f.key=target.key
             f.kind=target.kind
-            f.mime=value.clone()
+            f.mime=mime.clone()
             if target.still {
                 f.tx.steps[f.index]=.classify
                 return write_command(move f)
             }
         },
         .classify=>{
-            if value!=f.mime {return write_failure("400")}
+            let .classify {mime}=result else {fail std.Malformed {at:0}}
+            if (mime ?? "")!=f.mime {return write_failure("400")}
         },
         .hash=>{
-            if !valid_hash(value) {return write_failure("400")}
-            f.digest=value.clone()
+            let .hash {digest}=result else {fail std.Malformed {at:0}}
+            if !valid_hash(digest) {return write_failure("400")}
+            f.digest=digest.clone()
         },
         .accepted | .receipt=>{
-            let receipt:Option<SubmissionReceipt> = std.json.decode(value) ?? return .reply {response:HttpReply {status:500}}
+            let .first {rowJson,..}=result else {fail std.Malformed {at:0}}
+            let receipt:Option<SubmissionReceipt> = std.json.decode(rowJson) ?? return .reply {response:HttpReply {status:500}}
             if receipt is .Some(row) {
                 let state=receipt_state(row,if step is .accepted {.None} else {.Some(f.digest.clone())})
                 return finish_write(f,state,row.id,false)
@@ -213,9 +213,12 @@ priv fn write_event(move f:WriteFlow,args:Vec<str>) -> HttpPlan {
         },
         .restore | .reuse | .verify=>{
             let bytes:TicketBytes=.absent
-            if step is .verify {bytes=.checked(value.clone())}
-            else {
-                f.ticket=std.json.decode(value) ?? return .reply {response:HttpReply {status:500}}
+            if step is .verify {
+                let .verify {digest}=result else {fail std.Malformed {at:0}}
+                bytes=.checked(digest.clone())
+            } else {
+                let .first {rowJson,..}=result else {fail std.Malformed {at:0}}
+                f.ticket=std.json.decode(rowJson) ?? return .reply {response:HttpReply {status:500}}
                 if f.ticket is .Some(row) && (row.key ?? "")!="" {bytes=.unread}
             }
             let expected=if f.ticket is .Some(row) {row.digest.clone()} else {""}
@@ -242,7 +245,7 @@ priv fn write_event(move f:WriteFlow,args:Vec<str>) -> HttpPlan {
             }
         },
         .detach=>{
-            let changes=std.num.parse_u64(value) ?? return .reply {response:HttpReply {status:500}}
+            let .run {changes}=result else {fail std.Malformed {at:0}}
             if changes==0 {
                 // Publication raced the detach. Only a receipt can now win.
                 f.tx.steps=[if f.plan.resume {.accepted} else {.receipt}]
@@ -252,31 +255,42 @@ priv fn write_event(move f:WriteFlow,args:Vec<str>) -> HttpPlan {
             if f.plan.resume {return finish_write(f,.missing,f.data.id,false)}
         },
         .reserve=>{
-            if value=="null" {
+            let .first {rowJson,..}=result else {fail std.Malformed {at:0}}
+            if rowJson=="null" {
                 f.tx.steps[f.index]=.retry
                 return write_command(move f)
             }
         },
-        .retry=>return quota_reply(value,args.get_cloned(3) ?? ""),
+        .retry=>{
+            let .first {rowJson,now}=result else {fail std.Malformed {at:0}}
+            return quota_reply(rowJson,now)
+        },
         .readback=>{
-            if value!=f.digest {
+            let .verify {digest}=result else {fail std.Malformed {at:0}}
+            if digest!=f.digest {
                 f.tx.steps[f.index]=.discard
                 return write_command(move f)
             }
         },
-        .discard=>return .reply {response:uncommitted()},
+        .discard=>{
+            let .deleted=result else {fail std.Malformed {at:0}}
+            return .reply {response:uncommitted()}
+        },
         .commit=>{
-            let changes=std.num.parse_u64(value) ?? return .reply {response:HttpReply {status:500}}
+            let .run {changes}=result else {fail std.Malformed {at:0}}
             if changes>0 {return finish_write(f,f.tx.success,f.data.id,true)}
             f.tx.steps=f.tx.conflict.clone()
             f.index=0
             return write_command(move f)
         },
         .crop_receipt=>{
-            let row:CropReceipt=std.json.decode(value) ?? return write_failure("409")
+            let .first {rowJson,..}=result else {fail std.Malformed {at:0}}
+            let row:CropReceipt=std.json.decode(rowJson) ?? return write_failure("409")
             return finish_write(f,match row.state {.accepted=>.accepted,.expired=>.expired,.stale=>.conflict},f.data.id,false)
         },
-        .delete | .retire | .store=>(),
+        .delete=>{if !(result is .deleted) {fail std.Malformed {at:0}}},
+        .retire=>{if !(result is .run {..}) {fail std.Malformed {at:0}}},
+        .store=>{if !(result is .stored) {fail std.Malformed {at:0}}},
     }
     f.index+=1
     write_command(move f)

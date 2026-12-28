@@ -151,24 +151,24 @@ priv fn write_plan(action:str,policy:WritePolicy,optimized:bool,length:str) -> O
         processing:staged || operation=="retry-optimization",limit,operation,fields:max_form_fields,characters:65536})
 }
 
-priv fn file_parts(plan:WritePlan,files:str,named:bool) -> str {
+priv fn file_parts(plan:WritePlan,files:u64,named:bool) -> str {
     // Missing files defer to account and metadata errors, as in the
     // original inspect step. Malformed or excessive parts stop immediately.
     if plan.upload {
-        if files=="0" {return "missing"}
-        return if files=="1" && named {"file"} else {"400"}
+        if files==0 {return "missing"}
+        return if files==1 && named {"file"} else {"400"}
     }
-    if files=="0" {"text"} else {"400"}
+    if files==0 {"text"} else {"400"}
 }
 
 test "multipart files must be unique, named file and allowed by the operation" {
     let publish=write_plan("publish",.publish,true,"100") ?? fail std.Malformed {at:0}
     assert publish.fields==64 && publish.characters==65536
-    assert file_parts(publish,"1",true)=="file"
-    assert file_parts(publish,"2",true)=="400"
-    assert file_parts(publish,"1",false)=="400"
+    assert file_parts(publish,1,true)=="file"
+    assert file_parts(publish,2,true)=="400"
+    assert file_parts(publish,1,false)=="400"
     let edit=write_plan("edit",.edit,true,"100") ?? fail std.Malformed {at:0}
-    assert file_parts(edit,"1",true)=="400" && file_parts(edit,"0",false)=="text"
+    assert file_parts(edit,1,true)=="400" && file_parts(edit,0,false)=="text"
 }
 
 @derive(std.Json)
@@ -248,20 +248,20 @@ priv fn bounded_identifier(value:str,limit:u64) -> bool {
 
 // Only these form values may reach SQL. Identity, timestamps, storage keys
 // and digests are supplied independently by the host.
-priv fn parse_fields(action:str,viewer:str,args:[str]) -> Result<WriteFields,str> {
+@derive(std.Json)
+priv struct FormPart { priv key:str, priv value:str }
+
+priv fn parse_fields(action:str,viewer:str,fields:Vec<FormPart>) -> Result<WriteFields,str> {
     let data=WriteFields {submission:"",old_title:"",old_tags:"",revision:"",description:"",
         ocr:"",transcript:"",ai_tags:"",id:"",name:"",title:"",visibility:"",tags:"",details:"",reason:"",report:"",creator:false}
     // The form limit keeps a direct comparison of borrowed keys bounded.
-    if args.len()/2>max_form_fields {return .Err("400")}
-    let i:u64=0
-    while i<args.len() {
-        let key=args[i]
-        let prior:u64=0
-        while prior<i {
-            if args[prior]==key {return .Err("400")}
-            prior+=2
+    if fields.len()>max_form_fields {return .Err("400")}
+    for i in 0..fields.len() {
+        let key=fields[i].key
+        for prior in 0..i {
+            if fields[prior].key==key {return .Err("400")}
         }
-        let value=args[i+1].trim()
+        let value=fields[i].value.trim()
         match key {
             "expectedAccount"=>{if value!="" && value!=viewer {return .Err("409")}},
             "creator"=>{data.creator=value=="1"},
@@ -283,7 +283,6 @@ priv fn parse_fields(action:str,viewer:str,args:[str]) -> Result<WriteFields,str
             "report"=>{data.report=value},
             _=>(),
         }
-        i+=2
     }
     if data.creator && action!="publish" && action!="template" {return .Err("400")}
     if !valid_submission(data.submission) {return .Err("400")}
@@ -302,15 +301,14 @@ priv fn parse_fields(action:str,viewer:str,args:[str]) -> Result<WriteFields,str
 }
 
 test "write fields reject ambiguous audiences and ignore storage parameters" {
-    let fields:Vec<str> = ["visibility","hidden","key","ignored","title","  title  "]
-    let data=match parse_fields("publish","owner",fields.view_of()) {
+    let fields:Vec<FormPart> = [FormPart {key:"visibility",value:"hidden"}, FormPart {key:"key",value:"ignored"}, FormPart {key:"title",value:"  title  "}]
+    let data=match parse_fields("publish","owner",fields) {
         .Ok(value)=>value,
         .Err(_)=>fail std.Malformed {at:0},
     }
     assert data.title=="title" && data.visibility=="hidden" && !std.json.encode(data).contains("ignored")
-    fields.push("visibility")
-    fields.push("public")
-    assert match parse_fields("publish","owner",fields.view_of()) { .Ok(_)=>false, .Err(reason)=>reason=="400" }
+    fields.push(FormPart {key:"visibility",value:"public"})
+    assert match parse_fields("publish","owner",fields) { .Ok(_)=>false, .Err(reason)=>reason=="400" }
 }
 
 // A resume request only queries an existing receipt for the same

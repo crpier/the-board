@@ -55,13 +55,38 @@ priv enum HttpPlan {
     run {query:HttpQuery,next:HttpNext},
 }
 
-priv fn http_event(args:Vec<str>) -> str fails {std.json.Bad} {
-    if args.len()<3 {return "invalid"}
-    let next:HttpNext=std.json.decode(args[1])?
-    let plan=match next {
-        .form {plan,viewer}=>prepare_write(move plan,viewer,args),
-        .media(access)=>media_read(access,std.json.decode(args[2])?),
-        .write(flow)=>write_event(move flow,args),
+// A native result must match the effect requested by the continuation.
+// D1 first() returns different row shapes; only the owning step decodes one.
+@derive(std.Json)
+priv enum HttpResult {
+    form {files:u64,named:bool,uuid:str,fields:Vec<FormPart>}
+    oversized
+    first {rowJson:str,now:u64}
+    run {changes:u64}
+    inspect {mime:str,size:u64,prefix:str,key:str}
+    classify {mime:Option<str>}
+    hash {digest:str}
+    verify {digest:str}
+    stored
+    deleted
+}
+
+@derive(std.Json)
+priv struct HttpEvent { priv next:HttpNext, priv result:HttpResult }
+
+priv fn http_event(raw:str) -> str {
+    let event:HttpEvent=std.json.decode(raw) ?? return "invalid"
+    let plan=match event.next {
+        .form {plan,viewer}=>{
+            if event.result is .oversized {return std.json.encode(write_failure("400"))}
+            let .form {files,named,uuid,fields}=event.result else {return "invalid"}
+            prepare_write(move plan,viewer,files,named,uuid,fields)
+        },
+        .media(access)=>{
+            let .first {rowJson,..}=event.result else {return "invalid"}
+            media_read(access,std.json.decode(rowJson) ?? return "invalid")
+        },
+        .write(flow)=>write_event(move flow,event.result) ?? return "invalid",
     }
     std.json.encode(plan)
 }
