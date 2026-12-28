@@ -473,6 +473,7 @@ export function browse(app, board, route, routeBusy) {
   });
 
   const shortcuts = app.querySelector("#shortcuts");
+  const reasons = app.querySelector(mount.reasons);
 
   subscribe(
     { app, header, window, document, mobile, shortcuts, random },
@@ -513,6 +514,8 @@ export function browse(app, board, route, routeBusy) {
           ...context(event, mount.keyboard),
           now: Math.floor(performance.now()),
           title: Boolean(target.closest(mount.title_link)),
+          reasons: Boolean(reasons),
+          reasons_control: target === reasons,
         };
 
         const focused = indexOfCard(document.activeElement);

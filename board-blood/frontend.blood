@@ -163,9 +163,6 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
                 }
             }
         }
-        // Only search highlights here. On detail pages
-        // context.content is a query, never markup, even for video transcripts.
-        if !detail && context.content!="" {v.raw_html(web.SafeHtml.raw_trusted(context.content.clone()))}
         card_media(mut v,post,title,url,detail,context.content)
         v.raw_html(web.SafeHtml.raw_trusted(tag_links(post.tags)))
         if post.original!="" && (admin_view || viewer==post.author) {
@@ -177,6 +174,9 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
         if post.alternates==1 {v.a("/alternates/${post.id}") { v => v.text("Other posts with this media") }}
         if detail {post_index(mut v,post,viewer)}
         post_actions(mut v,post,viewer,admin_view,detail)
+        // Only search highlights here. On detail pages
+        // context.content is a query, never markup, even for video transcripts.
+        if !detail && context.content!="" {v.raw_html(web.SafeHtml.raw_trusted(context.content.clone()))}
     }
     if detail {
         v.details { v =>
@@ -883,7 +883,7 @@ priv fn search_results(mut v:web.View<u32>,page:PageView,people:std.json.Cursor,
     if count==0 && no_people {
         v.raw_html(web.SafeHtml.raw_trusted(search_empty(page.q,terms,parts.filters)))
     } else {
-        v.raw_html(web.SafeHtml.raw_trusted(search_heading(page.q,terms,parts,text_search && no_people)))
+        v.raw_html(web.SafeHtml.raw_trusted(search_heading(page.q,terms,parts,text_search && count>0)))
     }
     if !no_people {
         people_section(mut v,results.identities,if text_search {count} else {0})

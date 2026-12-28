@@ -111,6 +111,8 @@ priv fn move_card(mut plan:CardUpdate,direction:CardDirection,origin:i64,gesture
     plan.effects.push(.Move {index,inset:12,gesture})
 }
 
+priv const match_reasons_selector:str="#match-reasons"
+
 priv fn card_key(mut plan:CardUpdate,move input:KeyEvent,focused:i64,playing:bool,y:f64) {
     input.until=plan.state.until
     let key=keyboard(input)
@@ -119,6 +121,7 @@ priv fn card_key(mut plan:CardUpdate,move input:KeyEvent,focused:i64,playing:boo
     plan.effects.push(.Prevent)
     match key.command {
         .Ignore | .Prefix=>(),
+        .MatchReasons=>plan.effects.push(.Click {selector:match_reasons_selector}),
         .Help=>plan.effects.push(.Click {selector:"#shortcuts"}),
         .Search=>plan.effects.push(.Search {selector:"nav input"}),
         .Random=>plan.effects.push(.Click {selector:r#"a[href^="/random"]"#}),
@@ -283,6 +286,7 @@ priv struct CardMount {
     priv keyboard:InputBinding,
     priv touch:InputBinding,
     priv title:str=":is(h2,h3) a",
+    priv reasons:str=match_reasons_selector,
     priv title_link:str="article[data-post] :is(h2,h3) a",
     priv arrow:str="[data-step]",
     priv pointer_play:str="[value=play]:not(:focus-visible)",

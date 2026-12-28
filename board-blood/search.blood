@@ -855,10 +855,9 @@ priv fn search_heading(query:str,terms:Vec<Clause>,parts:QueryParts,show_count:b
     }
     let summary=show_count || !chips.is_empty()
     v.h1 { v =>
-        v.class("search-heading")
+        v.class("search-heading sr-only")
         if summary {v.aria("describedby","result-summary")}
-        v.span { v => v.text("Results for") }
-        v.text(" ")
+        v.text("Results for ")
         v.el("bdi") { v => v.text(title) }
     }
     if summary {
@@ -870,6 +869,14 @@ priv fn search_heading(query:str,terms:Vec<Clause>,parts:QueryParts,show_count:b
                     v.class("result-count")
                     v.text("Posts ")
                     v.span { v => v.id("post-count") }
+                }
+                v.el("label") { v =>
+                    v.class("match-toggle")
+                    v.input { v =>
+                        v.type_attr("checkbox"); v.role("switch"); v.id("match-reasons")
+                        v.aria("keyshortcuts","I")
+                    }
+                    v.text("Match reasons")
                 }
             }
             for chip in chips {
@@ -911,6 +918,7 @@ test "title hierarchy retains original clauses and evidence stays focused" {
     let parts=QueryParts {filters:[],refinements:[]}
     let terms:Vec<Clause> = std.json.decode(parse_with_parts(query,false,mut parts))?
     let html=search_heading(query,terms,parts,true)
+    assert html.contains(r#"class="search-heading sr-only""#) && html.contains(r#"id="match-reasons""#)
     assert html.contains("Morning &amp; night") && html.contains("Remove Images filter")
     assert html.contains("Remove #studio filter") && html.contains("/search?q=type%3Aimage+title%3A%22Morning+%26+night%22")
     let tag=tag_excerpt("Tag","cats, studio, art",terms[2],terms)

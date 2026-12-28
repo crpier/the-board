@@ -223,18 +223,19 @@ main > h1.search-heading:first-of-type {
   font-size: clamp(1.5rem, 4vw, 2rem);
   letter-spacing: -0.035em;
 }
-#app main h1.search-heading[tabindex="-1"]:focus-visible {
-  text-decoration: none;
+main > h1.search-heading.sr-only {
+  padding: 0;
 }
-#app main h1.search-heading[tabindex="-1"]:focus-visible > bdi {
-  text-decoration: underline var(--mint) 2px;
-  text-underline-offset: 0.2em;
+.search-heading:focus-visible + .search-filters {
+  outline: 2px solid var(--mint);
+  outline-offset: 3px;
+  border-radius: 0.75rem;
 }
 .search-filters {
   display: flex;
   flex-wrap: wrap;
   gap: 0.375rem;
-  margin: -0.375rem 0 0.875rem;
+  margin: 0.625rem 0;
 }
 .search-filters a {
   display: inline-flex;
@@ -262,13 +263,57 @@ main > h1.search-heading:first-of-type {
   stroke-linecap: round;
   stroke-width: 1.6;
 }
-.search-heading span {
-  display: block;
-  margin-bottom: 0.3125rem;
-  letter-spacing: 0;
-  font-size: 0.9375rem;
-  font-weight: 500;
+.search-filters .match-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding-inline: 0.5rem;
   color: var(--muted);
+  font-weight: 500;
+  cursor: pointer;
+}
+.match-toggle:is(:hover, :focus-within) {
+  color: var(--ink);
+}
+.match-toggle:has(:checked) {
+  color: var(--mint);
+}
+#match-reasons {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  width: 2rem;
+  height: 1.125rem;
+  padding: 0 0.125rem;
+  margin: 0;
+  border-radius: 1rem;
+  background: #39414b;
+  border-color: #798491;
+  cursor: pointer;
+}
+#match-reasons::before {
+  content: "";
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  background: var(--ink);
+}
+#match-reasons:checked {
+  background: var(--mint);
+  border-color: var(--mint);
+}
+#match-reasons:checked::before {
+  justify-self: end;
+  background: #142823;
+}
+@media (forced-colors: active) {
+  #match-reasons {
+    appearance: auto;
+  }
+  #match-reasons::before {
+    content: none;
+  }
 }
 .search-filters .result-count {
   display: flex;
@@ -322,7 +367,10 @@ main .search-group,
   min-height: 44px;
   align-items: center;
   color: var(--mint);
-  text-underline-offset: 0.25em;
+  text-decoration: none;
+  padding-inline: 0.625rem;
+  border-radius: 0.75rem;
+  background: #20342f;
 }
 .search-people .search-jump {
   background: #20342f;
@@ -348,9 +396,9 @@ main .search-group,
   font-size: 0.875rem;
   font-weight: 600;
 }
-.search-people .search-jump:hover {
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
+.search-people .search-jump:hover,
+.no-previews a:hover {
+  background: #314840;
 }
 .search-people .profile {
   gap: 0.625rem;
@@ -382,8 +430,12 @@ nav .search-done svg,
 .search-people .profile:hover svg {
   translate: 2px;
 }
+/* One switch controls all cards, including later pages. */
+.search-filters:not(:has(#match-reasons:checked)) ~ article .match {
+  display: none;
+}
 .search-heading ~ article .match {
-  margin: 0.75rem 0 1rem;
+  margin: 0.5rem 1rem;
   border-left: 2px solid #568c7b;
   padding-inline-start: 0.8125rem;
   color: #d3d8df;
@@ -465,8 +517,7 @@ nav .search-done svg,
   border-radius: 0.75rem;
   box-shadow: inset 0 0 0 1px #6b9b8a;
   color: var(--ink);
-  text-decoration: underline var(--mint) 2px;
-  text-underline-offset: 0.25em;
+  background: #20342f;
   font-size: 0.9375rem;
   font-weight: 600;
 }
