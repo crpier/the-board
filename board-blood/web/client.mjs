@@ -1022,14 +1022,24 @@ function showError(error) {
   status.textContent = error.message;
 }
 
-app.addEventListener("submit", (event) => {
+// Start synchronously so clipboard writes retain browser user activation.
+async function duringVisit(action) {
   const { signal } = journey;
-  submit(event).catch((error) => {
-    if (!signal.aborted) showError(error);
-  });
-});
 
-async function submit(event) {
+  try {
+    await action();
+  } catch (error) {
+    if (!signal.aborted) showError(error);
+  }
+}
+
+app.addEventListener("submit", (event) => void duringVisit(() => submit(event)));
+
+function submitCard(job, button) {
+  return duringVisit(() => commitForm(job, button));
+}
+
+function submit(event) {
   const { target: form, submitter: button } = event;
 
   const intent = {
@@ -1053,7 +1063,7 @@ async function submit(event) {
 
   event.preventDefault();
 
-  return runSubmit(command, event);
+  return runSubmit(command, button);
 }
 
 const runSubmit = bindCommands({
@@ -1064,7 +1074,7 @@ const runSubmit = bindCommands({
     nextPost(board, id, page.random).catch((error) => {
       if (error.name !== "AbortError") showError(error);
     }),
-  async edit({ editor, article: selector, blocker }, { submitter: button }) {
+  async edit({ editor, article: selector, blocker }, button) {
     cancelStep();
     transient?.remove();
     app.dispatchEvent(new Event("editing"));
@@ -1090,10 +1100,10 @@ const runSubmit = bindCommands({
     url.searchParams.set(parameter, value);
     location.assign(url);
   },
-  commit: ({ job }, event) => commitForm(job, event),
-  async confirm({ job, visit, group, report, post, heading }, event) {
-    const { target: form, submitter: button } = event;
-    const commit = () => commitForm(job, event);
+  commit: ({ job }, button) => commitForm(job, button),
+  async confirm({ job, visit, group, report, post, heading }, button) {
+    const { form } = button;
+    const commit = () => commitForm(job, button, form);
     const label = form.dataset.confirm ?? button.textContent;
 
     const title =
@@ -1117,14 +1127,8 @@ const runSubmit = bindCommands({
   },
 });
 
-function submitCard(job, button) {
-  const { signal } = journey;
-  commitForm(job, { target: button.form, submitter: button }).catch((error) => {
-    if (!signal.aborted) showError(error);
-  });
-}
-
-async function commitForm(job, { target: form, submitter: button }) {
+// Confirmation retains the original form even if the button is later detached.
+async function commitForm(job, button, form = button.form) {
   const output = form.querySelector("[data-write-error]");
 
   const trigger = {

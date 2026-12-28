@@ -324,7 +324,10 @@ Upload and creator transfers bind to the account that started them.
    distinguish provisional touches from seek and volume commits. Clipboard
    effects in `clipboard.blood` start during the user's gesture.
 3. `submit.blood` and `mutation.blood` separate native navigation, editors,
-   pagination and confirmed writes. `completion.blood` checks receipts and
+   pagination and confirmed writes. Native submissions and keyboard jobs
+   share one visit-scoped error handler. Only the native adapter consumes a
+   submit event; jobs use the live button and its original form.
+   `completion.blood` checks receipts and
    selects navigation and feedback. `account_flow.blood` controls focus
    continuity. `suggestion_flow.blood` and `combobox.blood` coordinate the
    native search input with the [suggestions island](islands/README.md#autocomplete).
