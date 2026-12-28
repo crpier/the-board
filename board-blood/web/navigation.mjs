@@ -1,5 +1,5 @@
 import { bindCommands, getJson, readScope } from "../platform/effects.mjs";
-import { cardPlace, cardBounds, rememberSize } from "./motion.mjs";
+import { cardPlace, readingBounds, rememberSize } from "./motion.mjs";
 import { browser } from "./runtime.mjs";
 
 const nav = globalThis.navigation;
@@ -196,8 +196,8 @@ export function rememberPosition(board, app, pages, preferred) {
   const sample = {
     header: app.querySelector("nav")?.getBoundingClientRect().bottom ?? 0,
     viewport: innerHeight,
-    cards: articles(app).map(cardBounds),
-    preferred: preferred && cardBounds(preferred),
+    cards: articles(app).map(readingBounds),
+    preferred: preferred && readingBounds(preferred),
     reasons: app.querySelector("#match-reasons")?.checked,
     key: key || crypto.randomUUID(),
     known: Boolean(key),
@@ -233,7 +233,8 @@ export function restorePosition(app, position, signal) {
 
   function align() {
     if (!anchor.isConnected || signal.aborted) return;
-    const { top, height } = anchor.getBoundingClientRect();
+    const { top, bottom } = readingBounds(anchor);
+    const height = bottom - top;
     const sample = { top, height, viewport: innerHeight, saved: Track.saved };
     const offset = browser.plan("reading-delta", JSON.stringify(sample));
 

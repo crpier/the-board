@@ -276,7 +276,15 @@ try {
     assert.equal(await editor.inputValue(), "example");
     assert.equal(await cold.evaluate(() => scrollY), resultScroll);
     await editor.blur();
-    await cold.evaluate(() => scrollTo(0, 180));
+    // Hold a mid-step translation through Back regardless of frame timing.
+    // Forward must restore the layout, not this temporary visual offset.
+    await cold.evaluate(() => {
+      for (const card of document.querySelectorAll("article[data-post]")) {
+        card.animate({ translate: ["0 80px", "0 0"] }, { duration: 200 }).pause();
+      }
+
+      scrollTo(0, 180);
+    });
     assert.equal(await cold.evaluate(() => scrollY), 180);
     await cold.evaluate(async () => {
       await navigation.back().finished;

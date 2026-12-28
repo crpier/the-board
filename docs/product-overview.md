@@ -415,6 +415,7 @@ The product should let guests browse public content immediately, let authenticat
   the reading position in the feed, Search or profile. Submitting a search
   also saves the current reading position. Back and Forward remember the latest
   position independently for each stream, even without a card click.
+  A step in progress saves the destination, not a frame of its animation.
   Scrolling through indexed
   content on a detail page doesn't change that saved position. Keep the same
   card at the same height in the viewport when possible, even if posts appeared

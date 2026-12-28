@@ -263,8 +263,18 @@ export function stepMotion(cards, signal) {
   };
 }
 
-export function cardBounds(card) {
+function cardBounds(card) {
   return { ...bounds(card), place: cardPlace(card) };
+}
+
+// Step and reflow animate CSS translate in pixels. History needs the layout
+// position, not the frame visible when the reader leaves or returns.
+export function readingBounds(card) {
+  const { top, bottom, place } = cardBounds(card);
+  const [, vertical] = getComputedStyle(card).translate.split(" ");
+  const offset = vertical?.endsWith("px") ? Number.parseFloat(vertical) : 0;
+
+  return { top: top - offset, bottom: bottom - offset, place };
 }
 
 export function reflow(app) {
