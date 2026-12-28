@@ -196,7 +196,9 @@ test "return aligns only the matching live detail without another loading overla
     let place=ReadingPlace {key:"key",pages:1,y:450.0,anchor:"post",top:94.0}
     let s=VisitSnapshot {transition:ScreenTransition {direction:-1.0},position:.Some(place),post:"post",viewport:700.0}
     let plan=pending_visit(s)
-    assert plan.begin[0] is .Inert {value:true} && plan.begin[2] is .Align {top:94.0}
+    assert plan.begin[0] is .Inert {value:true}
+    let .Align {top}=plan.begin[2] else {assert false;return}
+    assert top==94.0
     assert plan.slow.is_empty()
     s.post="other"
     assert pending_visit(s).begin.len()==2

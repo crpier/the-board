@@ -414,8 +414,29 @@ try {
     await anchor.locator("h2 a").evaluate((a) => a.click());
     await reading.locator("#return").waitFor();
     inserted = true;
+    const holdReturn = Promise.withResolvers();
+    await reading.route(
+      "**/api/feed?*",
+      async (request) => {
+        await holdReturn.promise;
+        await request.fallback();
+      },
+      { times: 1 },
+    );
+    await reading.locator("#return").click({ noWaitAfter: true });
+    await reading.locator("main.returning[inert]").waitFor();
+    assert.ok(Math.abs((await anchor.boundingBox()).y - top) < 2);
+    assert.ok(await reading.locator("#return").isHidden());
+    // A scroll during the first read moves the live stand-in, not a stale
+    // bookmark. It must not strand the reader at the start of the feed.
+    await reading.mouse.wheel(0, 80);
+    await reading.waitForFunction(
+      (y) => document.querySelector("main.returning article").getBoundingClientRect().top < y - 50,
+      top,
+    );
+    const movedTop = (await anchor.boundingBox()).y;
     const extra = reading.waitForRequest(/\/api\/feed\?.*cursor=mock19/);
-    await reading.locator("#return").click();
+    holdReturn.resolve();
     await reading.getByText("Restoring your place…").waitFor({ state: "attached" });
     assert.equal(await reading.locator(".opening").count(), 0);
     assert.equal((await reading.locator("#status").boundingBox()).height, 0);
@@ -427,7 +448,7 @@ try {
     await anchor.waitFor();
     // No unrelated decode should block the first visible frame. No shared
     // transition should pull the opened card away from its saved location.
-    assert.ok(Math.abs((await anchor.boundingBox()).y - top) < 2);
+    assert.ok(Math.abs((await anchor.boundingBox()).y - movedTop) < 2);
     stalledImage.resolve();
     await reading.locator('[data-post="mock60"] img').evaluate((image) => image.decode());
     await anchor.evaluate(async (card) => {
@@ -435,12 +456,12 @@ try {
       card.previousElementSibling.style.paddingBottom = "145px";
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
-    assert.ok(Math.abs((await anchor.boundingBox()).y - top) < 2);
+    assert.ok(Math.abs((await anchor.boundingBox()).y - movedTop) < 2);
     await anchor.locator("h2 a:focus").waitFor();
     await reading.mouse.wheel(0, 100);
     await reading.waitForFunction(
       (y) => document.querySelector('[data-post="first"]').getBoundingClientRect().top < y - 50,
-      top,
+      movedTop,
     );
     const afterScroll = await reading.evaluate(() => scrollY);
     await anchor.evaluate(async (card) => {
@@ -577,6 +598,14 @@ try {
     assert.equal(await page.locator("article").count(), 2);
     await page.keyboard.press("j");
     assert.equal(await page.locator(":focus").textContent(), "A quiet afternoon");
+    assert.deepEqual(
+      await page.locator(":focus").evaluate((el) => {
+        const style = getComputedStyle(el);
+
+        return [style.outlineStyle, style.textDecorationLine];
+      }),
+      ["none", "none"],
+    );
     await page.keyboard.press("r");
     assert.equal(page.url(), `${root}/?keep=yes`);
 
@@ -1207,6 +1236,11 @@ try {
     await page.getByRole("heading", { level: 3, name: "Updated" }).getByRole("link").click();
     await page.getByText("Back to results").waitFor();
     await first.locator("img").evaluate((img) => img.decode());
+    await page.locator("#return").click();
+    await reason.waitFor();
+    assert.ok(await reasons.isChecked());
+    await page.getByRole("heading", { level: 3, name: "Updated" }).getByRole("link").click();
+    await page.getByText("Back to results").waitFor();
     // A same-document transition can reuse the decoded search image.
     // Force a fresh request before simulating a delivery failure.
     await page.route("**/media/post/first?*", (route) => route.fulfill({ status: 503, body: "" }), {

@@ -294,7 +294,14 @@ function beginRestore() {
   const abort = () => control.abort();
   const { signal } = control;
 
-  for (const type of interrupt) window.addEventListener(type, abort, { signal, passive: true });
+  // While the open card stands in for its list entry, native scrolling moves
+  // the anchor itself. Take its final measurement just before replacing it.
+  const interruptReplay = () => {
+    if (!app.querySelector("main.returning")) abort();
+  };
+
+  for (const type of interrupt)
+    window.addEventListener(type, interruptReplay, { signal, passive: true });
   void delay(deadline, signal).then(abort);
   void delay(wait, signal).then(() => {
     if (position && !signal.aborted && !status.querySelector("button")) announceLoading(message);
@@ -599,6 +606,10 @@ async function mountPage({
       rememberSize(image);
     }
   }
+
+  const returning = app.querySelector("main.returning > article");
+
+  if (position && returning) position.top = returning.getBoundingClientRect().top;
 
   if (activate) activate();
   else app.innerHTML = markup;

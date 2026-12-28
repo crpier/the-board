@@ -64,8 +64,14 @@ export function pendingVisit(app, page, signal, transition, position) {
 
   const apply = bindCommands({
     Align({ top }) {
+      // Back can interrupt the detail entrance before its translation settles.
+      const card = outgoing.querySelector(bindings.detail);
+
+      for (const animation of card.getAnimations()) animation.cancel();
+
       outgoing.style.setProperty("--return-top", `${top}px`);
       outgoing.classList.add("returning");
+      scrollBy({ top: card.getBoundingClientRect().top - top, behavior: "instant" });
       const search = nav?.querySelector('[data-search="input"]');
 
       if (search) search.value = page.q;

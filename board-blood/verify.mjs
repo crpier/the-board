@@ -1714,16 +1714,23 @@ await test("reading places evict the oldest entry and update a revisited anchor"
   const place = (key) => ({ key: String(key), pages: 2, y: 100, anchor: "post", top: -10.5 });
   const previous = Array.from({ length: 100 }, (_, i) => place(i));
   const saved = browser("places", JSON.stringify(previous), JSON.stringify(place(100)));
-  const updated = JSON.parse(browser("places", saved, JSON.stringify({ ...place(45), top: 2.25 })));
+
+  const updated = JSON.parse(
+    browser("places", saved, JSON.stringify({ ...place(45), top: 2.25, reasons: true })),
+  );
+
   assert.equal(updated.length, 100);
-  assert.deepEqual(updated[0], { ...place(45), top: 2.25 });
+  assert.deepEqual(updated[0], { ...place(45), top: 2.25, reasons: true });
   assert.equal(updated[1].key, "100");
   assert.equal(updated.at(-1).key, "98");
   assert.deepEqual(JSON.parse(browser("saved-place", JSON.stringify(updated), "45")), updated[0]);
   assert.equal(browser("saved-place", JSON.stringify(updated), "99"), "null");
   const anchor = `1_128_${"a".repeat(128)}${"b".repeat(128)}`;
   const pair = { ...place(101), anchor };
-  assert.deepEqual(JSON.parse(browser("saved-place", JSON.stringify([pair]), "101")), pair);
+  assert.deepEqual(JSON.parse(browser("saved-place", JSON.stringify([pair]), "101")), {
+    ...pair,
+    reasons: false,
+  });
   assert.equal(browser("saved-place", '[{"key":"45"}]', "45"), "null");
   db.close();
 });
