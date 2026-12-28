@@ -12,7 +12,7 @@ import { applyControls, textField } from "./platform/dom.mjs";
 import { forwardModel } from "./provider-fetch.mjs";
 import { convert, verifyMedia, verifyBytes } from "./rehearse.mjs";
 import { bridge } from "./web/bridge.mjs";
-import { beginPageRead } from "./web/runtime.mjs";
+import { beginPageRead, tabTransition } from "./web/runtime.mjs";
 
 const wasm = new WebAssembly.Module(readFileSync(new URL("server/worker.wasm", import.meta.url)));
 
@@ -224,11 +224,23 @@ await test("browser playback wire carries a single-use fallback and stable card 
   assert.deepEqual(reject(retry.state).effects, []);
 });
 
+await test("tab initialization is the only transition without a live state", () => {
+  const { state } = tabTransition(browser, { event: "init" });
+  assert.throws(() => tabTransition(browser, { event: "read" }), /Invalid app message/);
+  assert.throws(() => tabTransition(browser, { state, event: "init" }), /Invalid app message/);
+  assert.throws(
+    () => tabTransition(browser, { state, event: { Mounted: {} } }),
+    /Invalid app message/,
+  );
+  const next = tabTransition(browser, { state, event: "read" });
+  assert.equal(next.state.generation, state.generation + 1);
+});
+
 await test("old visits cannot release a newer save, page or refresh", () => {
   let state;
 
   function send(event) {
-    const result = JSON.parse(browser("app", JSON.stringify(event), JSON.stringify(state) ?? ""));
+    const result = tabTransition(browser, { state, event });
     state = result.state;
 
     return result.effect;

@@ -137,13 +137,19 @@ priv fn transition(move state:Application,event:TabEvent) -> Transition {
     Transition {state:move state,effect}
 }
 
-priv fn application(args:Vec<str>) -> str {
-    if args.len() != 3 {return "invalid"}
-    let event:TabEvent = std.json.decode(args[1]) ?? return "invalid"
-    let state:Application = if event is .init {initial_application()} else {
-        std.json.decode(args[2]) ?? return "invalid"
-    }
-    std.json.encode(transition(move state,event))
+@derive(std.Json)
+priv struct TabInput {
+    priv state: Option<Application>,
+    priv event: TabEvent,
+}
+
+priv fn application(raw:str) -> str {
+    let input:TabInput = std.json.decode(raw) ?? return "invalid"
+    let state = if input.event is .init {
+        if input.state.is_some() {return "invalid"}
+        initial_application()
+    } else {input.state ?? return "invalid"}
+    std.json.encode(transition(move state,input.event))
 }
 
 test "a late read cannot offer retry for a newer visit" {

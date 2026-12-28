@@ -6,17 +6,24 @@ export function initializeRuntime(board) {
   browser = board;
 }
 
+// Keep protocol failures distinct from a valid JSON null (ignored work).
+// Never include the request or response body in diagnostics.
+function message(board, operation, input) {
+  const result = board(operation, JSON.stringify(input));
+
+  if (result === "invalid") throw TypeError(`Invalid ${operation} message`);
+
+  return JSON.parse(result);
+}
+
+export function tabTransition(board, { event, state = null }) {
+  return message(board, "app", { event, state });
+}
+
 // Keep the read ticket private. The caller supplies live state after each
 // await, but never has to reconstruct the address or echo positional flags.
 export function beginPageRead(board, { state, address, mode, composing }) {
-  function send(event) {
-    const result = board("page-read", JSON.stringify(event));
-
-    if (result === "invalid") throw TypeError("Invalid page-read message");
-
-    return JSON.parse(result);
-  }
-
+  const send = (input) => message(board, "page-read", input);
   const { ticket, ...start } = send({ Start: { state, address, mode, composing } });
 
   return {

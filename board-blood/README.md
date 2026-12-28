@@ -202,6 +202,11 @@ Each Wasm package exposes its own dispatch entry point; only the browser and
 server expose still-image detection. Helpers and record fields are explicitly
 private. JSON field names remain part of the interface with the host.
 
+Tab transitions use `tabTransition` in `web/runtime.mjs`. Each `app` call
+carries one `TabInput` record. Only `init` accepts no state; every later event
+requires the current `Application`. Invalid input is a protocol error, not
+an ignored event. Keep diagnostics free of request and response data.
+
 For page reads, `beginPageRead` in `web/runtime.mjs` sends a `PageRead.Start`
 record to `page-read` and keeps the returned ticket private. The mode is
 `Foreground`, `Background` or `Append`, not a combination of flags. Pass the

@@ -29,7 +29,7 @@ import {
   searchOrigin,
 } from "./navigation.mjs";
 import { announceLoading, loading, resumeSearch, takeOpening } from "./opening.mjs";
-import { beginPageRead, initializeRuntime, pageView } from "./runtime.mjs";
+import { beginPageRead, initializeRuntime, pageView, tabTransition } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
 const app = document.querySelector("#app");
@@ -98,7 +98,7 @@ if (page.loading) loading(page.loading);
 let state;
 
 function dispatch(event) {
-  const next = board.plan("app", JSON.stringify(event), JSON.stringify(state) ?? "");
+  const next = tabTransition(board, { state, event });
   state = next.state;
 
   return next.effect;

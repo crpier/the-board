@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import { handle } from "./http.mjs";
 import { bridge } from "./web/bridge.mjs";
-import { beginPageRead } from "./web/runtime.mjs";
+import { beginPageRead, tabTransition } from "./web/runtime.mjs";
 
 const worker = new WebAssembly.Module(readFileSync(new URL("server/worker.wasm", import.meta.url)));
 
@@ -96,7 +96,7 @@ await test("six-byte JSON escapes fit only through the dedicated page record bou
 });
 
 await test("read modes cross the actual browser bridge without positional flags", () => {
-  const { state } = browser.plan("app", '"init"', "");
+  const { state } = tabTransition(browser, { event: "init" });
   const input = { state, address: { route: "search", q: "clay & ink" }, composing: false };
   const search = beginPageRead(browser, { ...input, mode: "Foreground" });
   assert.deepEqual(search.request.decode, [200, 400]);
@@ -125,7 +125,7 @@ await test("read modes cross the actual browser bridge without positional flags"
 });
 
 await test("refresh retains its original address, samples activity and sends only bounded IDs", () => {
-  const { state } = browser.plan("app", '"init"', "");
+  const { state } = tabTransition(browser, { event: "init" });
   state.loaded = true;
   state.pages = 2;
   const address = { route: "profile", id: "author", cursor: "origin" };
