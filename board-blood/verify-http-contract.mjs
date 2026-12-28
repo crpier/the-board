@@ -41,3 +41,11 @@ await test("multipart continuations reject native results for a different step",
     /Invalid http-event/,
   );
 });
+
+await test("entry checks use Boolean origin and cookie facts, not truthy strings", () => {
+  const board = bridge(worker);
+  const request = { method: "POST", path: "/api/logout", sameOrigin: false, hasCookie: true };
+  assert.equal(board.message("entry", request).reject.status, 403);
+  assert.throws(() => board.message("entry", { ...request, sameOrigin: "false" }), /Invalid entry/);
+  assert.ok(board.message("entry", { ...request, sameOrigin: true }).logout);
+});

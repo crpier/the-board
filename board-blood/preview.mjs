@@ -106,28 +106,21 @@ async function serve(req, res) {
   try {
     const url = new URL(req.url, origin);
 
-    const operation = previewBoard(
-      "worker",
-      req.method,
-      url.pathname,
-      String(req.headers.origin === origin),
-    );
-
-    if (url.origin !== origin || req.headers.host !== url.host || operation === "403") {
+    if (url.origin !== origin || req.headers.host !== url.host) {
       res.writeHead(403).end();
 
       return;
     }
 
-    if (operation.startsWith("{")) {
-      const { status, message } = JSON.parse(operation);
-      res
-        .writeHead(status, {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-        })
-        .end(message);
+    const { reject } = previewBoard.message("entry", {
+      method: req.method,
+      path: url.pathname,
+      sameOrigin: req.headers.origin === origin,
+      hasCookie: Boolean(req.headers.cookie),
+    });
+
+    if (reject) {
+      res.writeHead(reject.status, Object.fromEntries(reject.headers)).end(reject.message);
 
       return;
     }

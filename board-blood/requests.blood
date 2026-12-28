@@ -15,10 +15,17 @@ priv fn refused(status:u64) -> EntryPlan {
     .reject {status,message:.None,headers:[]}
 }
 
-priv fn worker_entry(args:Vec<str>) -> EntryPlan {
-    if args.len()!=4 && args.len()!=5 {return refused(404)}
-    let method=args[1]
-    let path=args[2]
+@derive(std.Json)
+priv struct EntryRequest {
+    priv method:str,
+    priv path:str,
+    priv sameOrigin:bool,
+    priv hasCookie:bool,
+}
+
+priv fn worker_entry(req:EntryRequest) -> EntryPlan {
+    let method=req.method
+    let path=req.path
     // Never open the body or authenticate a share that missed its receiver.
     if path=="/share-target" {
         let message:Option<str> = if method=="HEAD" {.None} else {
@@ -28,7 +35,7 @@ priv fn worker_entry(args:Vec<str>) -> EntryPlan {
             ["Content-Type","text/plain; charset=utf-8"],["Cache-Control","no-store"],["X-Content-Type-Options","nosniff"],
         ]}
     }
-    if method=="POST" && args[3]!="true" {return refused(403)}
+    if method=="POST" && !req.sameOrigin {return refused(403)}
     if path=="/login" || path=="/callback" {
         if method!="GET" {return refused(405)}
         return .google {state:state_cookie,destination:return_cookie}
@@ -38,41 +45,30 @@ priv fn worker_entry(args:Vec<str>) -> EntryPlan {
         return .logout {cookie:session_cookie,statement:auth_statement(.logout),response:logged_out()}
     }
     if path.starts_with("/meme/") && (method=="GET" || method=="HEAD") {return .guest}
-    if args.len()==5 && args[4]=="false" {return .guest}
+    if !req.hasCookie {return .guest}
     return .identify {cookie:session_cookie,statement:auth_statement(.identity)}
 }
 
-priv fn preview_route(args:Vec<str>) -> str {
-    match worker_entry(args) {
-        .reject {status,message,..}=>{
-            if status!=503 {return "$status"}
-            std.json.encode(PreviewRefusal {status,message})
-        },
-        .google {..}=>"google",
-        .logout {..}=>"logout",
-        .guest=>"preview",
-        .identify {..}=>"board",
-    }
+priv fn entry_message(raw:str) -> str {
+    let request:EntryRequest=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(worker_entry(request))
 }
 
-@derive(std.Json)
-priv struct PreviewRefusal { priv status:u64, priv message:Option<str> }
-
 test "only the public post shell can skip viewer resolution with cookies" {
-    let args: Vec<str> = ["entry","GET","/meme/post","false","true"]
-    assert worker_entry(args) is .guest
-    args[1]="HEAD"
-    assert worker_entry(args) is .guest
+    let req=EntryRequest {method:"GET",path:"/meme/post",sameOrigin:false,hasCookie:true}
+    assert worker_entry(req) is .guest
+    req.method="HEAD"
+    assert worker_entry(req) is .guest
     for path in ["/api/meme","/media/post/post","/source/post","/base/post"] {
-        args[2]=path.clone()
-        let .identify {statement,..} = worker_entry(args) else {
+        req.path=path.clone()
+        let .identify {statement,..} = worker_entry(req) else {
             assert false
             return
         }
         assert statement.slots[0]=="digest" && statement.slots[1]=="now"
     }
-    args[4]="false"
-    assert worker_entry(args) is .guest
+    req.hasCookie=false
+    assert worker_entry(req) is .guest
 }
 
 priv fn write_error(args:Vec<str>) -> str {
@@ -102,16 +98,16 @@ priv fn write_error(args:Vec<str>) -> str {
 }
 
 test "only same-origin POST can end a session and sign-in uses GET" {
-    let args: Vec<str> = std.json.decode(r#"["worker","POST","/api/logout","false"]"#)?
-    assert preview_route(args)=="403"
-    args[3]="true"
-    assert preview_route(args)=="logout"
-    args[2]="/callback"
-    assert preview_route(args)=="405"
-    args[1]="GET"
-    assert preview_route(args)=="google"
-    args[2]="/api/logout"
-    assert preview_route(args)=="405"
+    let req=EntryRequest {method:"POST",path:"/api/logout",sameOrigin:false,hasCookie:true}
+    assert worker_entry(req) is .reject {status:403,..}
+    req.sameOrigin=true
+    assert worker_entry(req) is .logout {..}
+    req.path="/callback"
+    assert worker_entry(req) is .reject {status:405,..}
+    req.method="GET"
+    assert worker_entry(req) is .google {..}
+    req.path="/api/logout"
+    assert worker_entry(req) is .reject {status:405,..}
 }
 
 @derive(std.Json)

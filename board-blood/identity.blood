@@ -182,32 +182,35 @@ priv fn profile_value(raw:str,key:str) -> str fails {std.json.Bad} {
     std.json.Cursor.new(raw).field(key)?.as_str()?
 }
 
-priv fn registration(args:Vec<str>) -> Registration {
+@derive(std.Json)
+priv struct RegistrationRequest { priv profileJson:str, priv destination:str, priv now:u64 }
+
+priv fn registration(raw:str) -> Registration {
     let denied=Registration.refuse {response:auth_failure()}
-    if args.len()!=4 {return denied}
-    let subject=profile_value(args[1],"sub") ?? return denied
+    let req:RegistrationRequest=std.json.decode(raw) ?? return denied
+    let subject=profile_value(req.profileJson,"sub") ?? return denied
     if subject=="" || subject.len()>255 {return denied}
     for i in 0..subject.len() {
         let b=subject.byte(i)
         if b<33 || b>126 {return denied}
     }
-    let display=profile_value(args[1],"name") ?? ""
-    let picture=profile_value(args[1],"picture") ?? ""
+    let display=profile_value(req.profileJson,"name") ?? ""
+    let picture=profile_value(req.profileJson,"picture") ?? ""
     let name=if display.trim()=="" {"Member"} else {display.trim()}
     let avatar=if picture.starts_with("https://lh3.googleusercontent.com/") {picture.clone()} else {""}
-    let now=std.num.parse_u64(args[3]) ?? return denied
+    let now=req.now
     if now>std.u64.MAX-session_seconds*1000 {return denied}
     let values=RegistrationValues {sub:subject,name,avatar,expires:now+session_seconds*1000}
     let statements:Vec<blood_web.D1Template> = [auth_statement(.register),auth_statement(.avatar),auth_statement(.session)]
     let response=auth_redirect(session_cookies(session_seconds))
-    return .issue {values,statements,destination:return_destination(args[2]),response}
+    return .issue {values,statements,destination:return_destination(req.destination),response}
 }
 
 test "session issue requires a scalar subject, limits avatar origins and clears both login cookies" {
-    let args:Vec<str> = ["registration",r#"{"sub":["subject"]}"#,"//other.invalid","1000"]
-    assert registration(args) is .refuse {..}
-    args[1]=r#"{"sub":"subject","name":false,"picture":"https://other.invalid/avatar"}"#
-    let .issue {values,statements,destination,response} = registration(args) else {
+    let req=RegistrationRequest {profileJson:r#"{"sub":["subject"]}"#,destination:"//other.invalid",now:1000}
+    assert registration(std.json.encode(req)) is .refuse {..}
+    req.profileJson=r#"{"sub":"subject","name":false,"picture":"https://other.invalid/avatar"}"#
+    let .issue {values,statements,destination,response} = registration(std.json.encode(req)) else {
         assert false
         return
     }

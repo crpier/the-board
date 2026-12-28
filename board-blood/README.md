@@ -274,6 +274,8 @@ the server responds with 503 and recovery instructions before reading the
 body or looking up a session.
 `server/worker.wasm` contains the server
 dispatcher and SQL and stays outside the public asset directory.
+Preview and production share the `entry` request record (method, path,
+origin match and cookie presence). Credentials stay in the native host.
 Blood routes authentication, requires same-origin POSTs for Worker writes,
 checks crop uploads for a still PNG container and selects write errors,
 resource lookups, version checks, HTTP range response metadata,

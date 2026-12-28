@@ -35,13 +35,12 @@ const secret = () => crypto.randomUUID() + crypto.randomUUID();
 export async function authenticate(request, env, board, send = fetch) {
   const url = new URL(request.url);
 
-  const { reject, logout, identify, google } = board.plan(
-    "entry",
-    request.method,
-    url.pathname,
-    request.headers.get("Origin") === url.origin,
-    request.headers.has("Cookie"),
-  );
+  const { reject, logout, identify, google } = board.message("entry", {
+    method: request.method,
+    path: url.pathname,
+    sameOrigin: request.headers.get("Origin") === url.origin,
+    hasCookie: request.headers.has("Cookie"),
+  });
 
   if (reject) return new Response(reject.message, reject);
 
@@ -77,19 +76,16 @@ async function oauth(url, request, cookies, env, board, send) {
   const code = single("code");
   const { GOOGLE_CLIENT_ID: client_id, GOOGLE_CLIENT_SECRET: client_secret } = env;
 
-  const { refuse, authorize, exchange } = board.plan(
-    "sign-in",
-    JSON.stringify({
-      path: url.pathname,
-      configured: Boolean(client_id && client_secret),
-      local: url.origin === env.APP_ORIGIN,
-      code: Boolean(code),
-      matches: Boolean(expected && code_verifier && expected === single("state")),
-      parts: parts.length,
-      denied: url.searchParams.has("error"),
-      destination: single("return") || "/",
-    }),
-  );
+  const { refuse, authorize, exchange } = board.message("sign-in", {
+    path: url.pathname,
+    configured: Boolean(client_id && client_secret),
+    local: url.origin === env.APP_ORIGIN,
+    code: Boolean(code),
+    matches: Boolean(expected && code_verifier && expected === single("state")),
+    parts: parts.length,
+    denied: url.searchParams.has("error"),
+    destination: single("return") || "/",
+  });
 
   if (refuse) return reply(refuse.response);
   const redirect_uri = env.APP_ORIGIN + (authorize ?? exchange).callback;
@@ -134,12 +130,11 @@ async function oauth(url, request, cookies, env, board, send) {
 
   const { sub, name, picture } = profile ?? {};
 
-  const { refuse: failure, issue } = board.plan(
-    "registration",
-    JSON.stringify({ sub, name, picture }),
-    cookie(request, cookies.destination) ?? "",
-    Date.now(),
-  );
+  const { refuse: failure, issue } = board.message("registration", {
+    profileJson: JSON.stringify({ sub, name, picture }),
+    destination: cookie(request, cookies.destination) ?? "",
+    now: Date.now(),
+  });
 
   if (failure) return reply(failure.response);
   const session = secret();
