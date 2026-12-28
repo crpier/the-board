@@ -314,7 +314,10 @@ Upload and creator transfers bind to the account that started them.
    the editor, publication handoff and report target. `visits.blood` renders recovery with the reconciled identity.
    `reading.blood` bounds replay and corrects late layout shifts. The browser owns actual history entries.
 2. `browse_bindings.blood` connects native events to `card_events.blood`,
-   which tracks selection, shortcut chords and swipe state.
+   which tracks selection, shortcut chords and swipe state. `shortcuts.blood`
+   resolves key events before selection or permission checks. Change a post
+   binding in `post_key` once: dispatch, both help views and the controls’
+   accessibility labels derive their keys from that definition.
    `motion.blood`, `presentation.blood` and `card_travel.blood` project layout
    samples into animations. `autoplay.blood` tracks the active player and
    rejected play attempts. `video_transport.blood` and `player_range.blood`

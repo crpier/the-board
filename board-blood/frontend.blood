@@ -69,7 +69,10 @@ priv fn action_attrs(mut v:web.View<u32>,action:str,id:str) {
 priv fn button(mut v:web.View<u32>,action:str,label:str,id:str) {
     v.button { v =>
         action_attrs(mut v,action,id)
-        let key=match action {"edit"=>"e", "hide"=>"x", "delete"=>"d", "remove"=>"Shift+d", _=>""}
+        let key=match action {
+            "edit"=>aria_key(.Edit), "hide"=>aria_key(.Hide),
+            "delete"=>aria_key(.Delete), "remove"=>aria_key(.Remove), _=>"",
+        }
         if key!="" {v.aria("keyshortcuts",key)}
         if action=="report" || action=="flag" {
             v.data("sending","Submitting…"); v.data("retry","Retry report")
@@ -182,7 +185,7 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
         v.details { v =>
             v.class("desktop")
             v.summary { v => v.text("Keyboard shortcuts") }
-            v.p { v => v.text("J / L Next · H / K Previous · Y Copy image or link · Shift+Y Copy media URL · X Hide · D Delete · Shift+D Remove permanently · E Edit · R Report · M Sound") }
+            v.p { v => v.text(detail_shortcuts()) }
         }
     }
 }
@@ -308,7 +311,7 @@ priv fn post_actions(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,de
         v.form { v =>
             v.button { v =>
                 action_attrs(mut v,"share",post.id)
-                v.aria("keyshortcuts","y Shift+y")
+                v.aria("keyshortcuts","${aria_key(.Copy)} ${aria_key(.CopyLink)}")
                 v.data("progress","Copying…")
                 v.span { v => v.text(copy_label(post.kind)) }
             }
@@ -977,7 +980,7 @@ priv fn report_form(mut v:web.View<u32>,action:str,label:str,id:str) {
     v.details { v =>
         v.bool_attr("data-report",true)
         v.summary { v =>
-            if action=="report" {v.aria("keyshortcuts","r")}
+            if action=="report" {v.aria("keyshortcuts",aria_key(.Report))}
             v.text(label)
         }
         v.form { v =>

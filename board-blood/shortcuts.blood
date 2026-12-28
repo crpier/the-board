@@ -1,0 +1,300 @@
+namespace board_blood
+
+@derive(Copy,std.Eq)
+priv enum CardCommand { Copy, CopyLink, Mute, Report, Edit, Delete, Remove, Hide }
+
+// Keep key identity independent of its presentation in help and ARIA.
+priv struct PostKey {
+    priv letter: str,
+    priv label: str,
+    priv shift: bool = false,
+}
+
+priv fn post_key(command: CardCommand) -> PostKey {
+    match command {
+        .Copy => PostKey {letter:"Y", label:"Copy image or link"},
+        .CopyLink => PostKey {letter:"Y", shift:true, label:"Copy media URL"},
+        .Edit => PostKey {letter:"E", label:"Edit details"},
+        .Report => PostKey {letter:"R", label:"Report"},
+        .Mute => PostKey {letter:"M", label:"Toggle sound"},
+        .Hide => PostKey {letter:"X", label:"Hide"},
+        .Delete => PostKey {letter:"D", label:"Delete"},
+        .Remove => PostKey {letter:"D", shift:true, label:"Remove permanently"},
+    }
+}
+
+priv fn matches_post_key(command: CardCommand, letter: str, shift: bool) -> bool {
+    let key=post_key(command)
+    shift==key.shift && letter==std.text.ascii_lower_str(key.letter)
+}
+
+priv fn post_key_order() -> Vec<CardCommand> {
+    [.Copy, .CopyLink, .Edit, .Report, .Mute, .Hide, .Delete, .Remove]
+}
+
+priv fn post_chord(command: CardCommand) -> str {
+    let key=post_key(command)
+    if key.shift {"Shift+${key.letter}"} else {key.letter.clone()}
+}
+
+priv fn aria_key(command: CardCommand) -> str {
+    let key=post_key(command)
+    let letter=std.text.ascii_lower_str(key.letter)
+    if key.shift {"Shift+$letter"} else {letter}
+}
+
+priv fn detail_shortcuts() -> str {
+    let text="J / L Next · H / K Previous"
+    for command in [CardCommand.Copy,.CopyLink,.Hide,.Delete,.Remove,.Edit,.Report,.Mute] {
+        let label=match command {
+            .Edit=>"Edit", .Mute=>"Sound", _=>post_key(command).label.clone(),
+        }
+        text.push(" · ${post_chord(command)} $label")
+    }
+    text
+}
+
+@derive(Copy,std.Eq)
+priv enum Shortcut {
+    Ignore, Prefix, Help, Home, Search, Random, MatchReasons,
+    Step(CardDirection), Action(CardCommand),
+}
+
+@derive(std.Json)
+priv struct KeyEvent {
+    priv key:str,
+    priv now:u64,
+    priv until:u64 = 0,
+    priv shiftKey:bool = false,
+    priv ctrlKey:bool = false,
+    priv metaKey:bool = false,
+    priv altKey:bool = false,
+    priv defaultPrevented:bool = false,
+    priv repeat:bool = false,
+    priv isComposing:bool = false,
+    priv dialog:bool,
+    priv busy:bool,
+    priv discovering:bool,
+    priv control:bool,
+    priv title:bool,
+    priv reasons:bool = false,
+    priv reasons_control:bool = false,
+}
+
+@derive(Copy)
+priv struct KeyResult { priv command:Shortcut, priv until:u64 }
+
+priv fn keyboard(e:KeyEvent) -> KeyResult {
+    let command=shortcut(e)
+    let until=if command is .Prefix && e.now<9007199254740991 {e.now+900} else {0}
+    KeyResult {command,until}
+}
+
+priv fn shortcut(e:KeyEvent) -> Shortcut {
+    if e.busy || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing || e.dialog {return .Ignore}
+    let key=std.text.ascii_lower_str(e.key)
+    if e.discovering {
+        return if matches_post_key(.Edit,key,e.shiftKey) {.Action(.Edit)} else {.Ignore}
+    }
+    if e.control {
+        if key=="?" {return .Ignore}
+        if !e.title && (key=="/" || key=="g" || e.now<e.until) {return .Ignore}
+    }
+    if key=="?" {return .Help}
+    if !e.shiftKey && key=="/" {return .Search}
+    if !e.shiftKey && key=="g" {return .Prefix}
+    // An unrecognized second key cancels the chord. In particular, G D
+    // must not fall through to a destructive standalone command.
+    if e.now<e.until {
+        if e.shiftKey {return .Ignore}
+        return match key {"h"=>.Home,"s"=>.Search,"r"=>.Random,_=>.Ignore}
+    }
+    for command in post_key_order() {
+        if matches_post_key(command,key,e.shiftKey) {
+            return .Action(command)
+        }
+    }
+    if e.shiftKey {return .Ignore}
+    match key {
+        "i" if e.reasons && (!e.control || e.title || e.reasons_control)=>.MatchReasons,
+        "j" | "l"=>.Step(.next),
+        "k" | "h"=>.Step(.previous),
+        _=>.Ignore,
+    }
+}
+
+test "copy keys distinguish the media action from a direct link and leave native copy alone" {
+    let e=KeyEvent {key:"c",now:100,dialog:false,busy:false,discovering:false,control:true,title:true}
+    assert shortcut(e)==.Ignore
+    e.key="y"
+    assert shortcut(e)==.Action(.Copy)
+    e.key="Y"
+    e.shiftKey=true
+    assert shortcut(e)==.Action(.CopyLink)
+    e.ctrlKey=true
+    assert shortcut(e)==.Ignore
+    e.ctrlKey=false
+    e.metaKey=true
+    assert shortcut(e)==.Ignore
+    e.metaKey=false
+    e.until=200
+    assert shortcut(e)==.Ignore
+}
+
+test "match reasons require a search switch and respect native controls and chords" {
+    let e=KeyEvent {key:"i",now:100,dialog:false,busy:false,discovering:false,control:false,title:false}
+    assert shortcut(e)==.Ignore
+    e.reasons=true
+    assert shortcut(e)==.MatchReasons
+    e.control=true
+    assert shortcut(e)==.Ignore
+    e.reasons_control=true
+    assert shortcut(e)==.MatchReasons
+    e.reasons_control=false
+    e.title=true
+    assert shortcut(e)==.MatchReasons
+    e.until=200
+    assert shortcut(e)==.Ignore
+}
+
+test "slash reopens search from a stepped title but not other controls" {
+    let e=KeyEvent {key:"/",now:100,dialog:false,busy:false,discovering:false,control:true,title:true}
+    assert shortcut(e)==.Search
+    e.title=false
+    assert shortcut(e)==.Ignore
+}
+
+test "arrows stay native, incomplete chords cannot delete and discovery permits only editing" {
+    let e=KeyEvent {key:"ArrowRight",now:100,
+        dialog:false,busy:false,discovering:false,control:true,title:false}
+    assert shortcut(e)==.Ignore
+    e.key="j"
+    assert shortcut(e)==.Step(.next)
+    e.discovering=true
+    assert shortcut(e)==.Ignore
+    e.key="d"
+    assert shortcut(e)==.Ignore
+    e.key="e"
+    assert shortcut(e)==.Action(.Edit)
+    e.busy=true
+    assert shortcut(e)==.Ignore
+    e.busy=false
+    e.discovering=false
+    e.key="g"
+    assert shortcut(e)==.Ignore
+    e.title=true
+    let start=keyboard(e)
+    assert start.until==1000
+    e.until=start.until
+    e.key="d"
+    assert shortcut(e)==.Ignore
+    e.key="r"
+    assert shortcut(e)==.Random
+    e.now=1000
+    assert shortcut(e)==.Action(.Report)
+    e.isComposing=true
+    assert shortcut(e)==.Ignore
+}
+
+priv fn shortcut_key(mut v:web.View<u32>, key:str) {
+    v.kbd { v => v.text(key) }
+}
+
+priv fn single_shortcut(mut v:web.View<u32>, label:str, key:str) {
+    v.p { v => v.text("$label "); shortcut_key(mut v,key) }
+}
+
+priv fn shortcut_pair(mut v:web.View<u32>, first:str, separator:str, second:str) {
+    shortcut_key(mut v,first)
+    v.text(separator)
+    shortcut_key(mut v,second)
+}
+
+priv fn browse_shortcuts(mut v:web.View<u32>) {
+    v.section { v =>
+        v.h3 { v => v.text("Browse") }
+        v.text("\n    ")
+        v.p { v => v.text("Next "); v.span { v => shortcut_pair(mut v,"J"," or ","L") } }
+        v.text("\n    ")
+        v.p { v => v.text("Previous "); v.span { v => shortcut_pair(mut v,"H"," or ","K") } }
+        v.text("\n    ")
+        single_shortcut(mut v,"Shortcut help","?")
+        v.text("\n    ")
+        v.p { v => v.text("Home "); v.span { v => shortcut_pair(mut v,"G"," then ","H") } }
+        v.text("\n    ")
+        v.p { v =>
+            v.text("Search ")
+            v.span { v =>
+                shortcut_key(mut v,"/")
+                v.text(" or ")
+                shortcut_pair(mut v,"G"," then ","S")
+            }
+        }
+        v.text("\n    ")
+        single_shortcut(mut v,"Match reasons in search","I")
+        v.text("\n    ")
+        v.p { v => v.text("Random "); v.span { v => shortcut_pair(mut v,"G"," then ","R") } }
+    }
+}
+
+priv fn post_shortcuts(mut v:web.View<u32>) {
+    v.section { v =>
+        v.h3 { v => v.text("On a post") }
+        v.text("\n    ")
+        for command in post_key_order() {
+            let key=post_key(command)
+            v.p { v =>
+                if command==.Remove {v.class("danger")}
+                v.text("${key.label} ")
+                if key.shift {
+                    v.span { v => shortcut_pair(mut v,"Shift"," + ",key.letter) }
+                } else {shortcut_key(mut v,key.letter)}
+            }
+        }
+    }
+}
+
+priv fn shortcut_dialog() -> str {
+    let v=web.View.new<u32>()
+    v.dialog { v =>
+        v.id("keys")
+        v.aria_label("Keyboard shortcuts")
+        v.h2 { v => v.text("Keyboard shortcuts") }
+        v.text("\n    ")
+        v.div { v =>
+            browse_shortcuts(mut v)
+            v.text("\n    ")
+            post_shortcuts(mut v)
+        }
+        v.text("\n    ")
+        v.form { v =>
+            v.attr("method","dialog")
+            v.button { v =>
+                v.bool_attr("autofocus",true)
+                v.text("Close ")
+                shortcut_key(mut v,"Esc")
+            }
+        }
+    }
+    v.render_html(.Static)
+}
+
+test "shortcut help separates keys and closes through a native dialog form" {
+    let html=shortcut_dialog()
+    assert html.contains("Search <span><kbd>/</kbd> or <kbd>G</kbd> then <kbd>S</kbd></span>")
+    assert html.contains(r#"<form method="dialog"><button autofocus>Close <kbd>Esc</kbd></button></form>"#)
+}
+
+test "each advertised post key reaches its own command without collisions" {
+    let help=shortcut_dialog()
+    let detail=detail_shortcuts()
+    for command in post_key_order() {
+        let binding=post_key(command)
+        let input=KeyEvent {key:binding.letter.clone(),shiftKey:binding.shift,now:1,
+            dialog:false,busy:false,discovering:false,control:false,title:false}
+        assert keyboard(input).command==.Action(command)
+        assert help.contains(binding.label) && detail.contains("${post_chord(command)} ")
+        input.discovering=true
+        if command==.Edit {assert shortcut(input)==.Action(.Edit)} else {assert shortcut(input)==.Ignore}
+    }
+}

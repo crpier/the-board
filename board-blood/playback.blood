@@ -403,7 +403,7 @@ priv fn transport_button(mut v:web.View<u32>,action:str,label:str) {
         v.type_attr("button")
         v.attr("value",action)
         v.aria_label(label)
-        if action=="sound" {v.aria("keyshortcuts","M")}
+        if action=="sound" {v.aria("keyshortcuts",post_chord(.Mute))}
         v.text("\n        ")
         v.svg("0 0 24 24") { v =>
             v.aria_hidden()
