@@ -10,10 +10,7 @@ export async function crop(board, article, mutate, visit, upload) {
   const id = article.dataset.post;
   const sourceBox = { left: 0, top: 0, width: image.naturalWidth, height: image.naturalHeight };
 
-  const snapshot = (op, ...values) =>
-    board.plan(op, ...values.map((value) => JSON.stringify(value)));
-
-  const mount = snapshot("crop-mount", sourceBox);
+  const mount = board.message("crop-mount", sourceBox);
   document.body.insertAdjacentHTML("beforeend", mount.html);
   const dialog = document.body.lastElementChild;
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
@@ -38,8 +35,13 @@ export async function crop(board, article, mutate, visit, upload) {
   miniature.alt = "";
   map.prepend(miniature);
 
-  const viewPlan = (kind, ...boxes) =>
-    board.plan("crop-view", kind, ...boxes.map((box) => JSON.stringify(box)));
+  const viewPlan = (input) => board.message("crop-view", input);
+
+  function bounds(node) {
+    const { left, top, width, height } = node.getBoundingClientRect();
+
+    return { left, top, width, height };
+  }
 
   function clipBox() {
     const { left, top } = viewport.getBoundingClientRect();
@@ -69,14 +71,14 @@ export async function crop(board, article, mutate, visit, upload) {
     animations.length = 0;
   }
 
-  const measure = (name) => nodes[name].getBoundingClientRect();
+  const measure = (name) => bounds(nodes[name]);
 
   function animate({ node, to, kind }) {
     if (reduced.matches) return;
     const end = measure(to);
     const box = node === to ? end : measure(node);
     const { rect } = plan.state.selection;
-    const motion = snapshot("crop-animation", { kind, prior, end, box, rect });
+    const motion = board.message("crop-animation", { kind, prior, end, box, rect });
 
     if (!motion) return;
     const { handles: fade, frames, timing } = motion;
@@ -93,7 +95,7 @@ export async function crop(board, article, mutate, visit, upload) {
   function updateMap() {
     if (map.hidden || editor.hidden || surface.getAnimations().length) return;
     mapped = { picture: measure("surface"), view: clipBox() };
-    Object.assign(nodes.marker.style, viewPlan("map", mapped.picture, mapped.view));
+    Object.assign(nodes.marker.style, viewPlan({ Map: mapped }));
   }
 
   function layout() {
@@ -101,7 +103,7 @@ export async function crop(board, article, mutate, visit, upload) {
 
     Object.assign(
       surface.style,
-      viewPlan("layout", sourceBox, clipBox(), plan.state.workspace.zoom),
+      viewPlan({ Layout: { source: sourceBox, view: clipBox(), zoom: plan.state.workspace.zoom } }),
     );
     surface.style.setProperty("--picture-height", surface.style.height);
     updateMap();
@@ -126,10 +128,10 @@ export async function crop(board, article, mutate, visit, upload) {
           if (handle === overlay) break;
 
           if (handles.includes(handle))
-            hits.push({ grip: handle.dataset.grip, box: handle.getBoundingClientRect() });
+            hits.push({ grip: handle.dataset.grip, box: bounds(handle) });
         }
 
-        send({ Grab: { point: point(event), hits, box: display.getBoundingClientRect() } }, event);
+        send({ Grab: { point: point(event), hits, box: bounds(display) } }, event);
       },
       pan(event) {
         if (!plan.state.workspace.pan) return;
@@ -176,7 +178,9 @@ export async function crop(board, article, mutate, visit, upload) {
 
     if (view.width === current.width && view.height === current.height) return;
     settle();
-    viewport.scrollBy(viewPlan("reflow", picture, view, measure("surface"), current));
+    viewport.scrollBy(
+      viewPlan({ Reflow: { picture, view, next: measure("surface"), target: current } }),
+    );
     updateMap();
   });
 
@@ -326,12 +330,16 @@ export async function crop(board, article, mutate, visit, upload) {
       Zoom({ previous }) {
         const { rect } = plan.state.selection;
         const next = measure("display");
-        viewport.scrollBy(viewPlan("zoom", prior, clip, next, rect, sourceBox, previous));
+        viewport.scrollBy(
+          viewPlan({
+            Zoom: { picture: prior, view: clip, next, rect, source: sourceBox, previous },
+          }),
+        );
         updateMap();
       },
       Reveal({ handle }, target) {
         viewport.scrollBy(
-          viewPlan("reveal", (handle ? target : overlay).getBoundingClientRect(), clipBox()),
+          viewPlan({ Reveal: { box: bounds(handle ? target : overlay), view: clipBox() } }),
         );
         updateMap();
       },
@@ -393,7 +401,7 @@ export async function crop(board, article, mutate, visit, upload) {
   };
 
   function send(input, event) {
-    plan = snapshot("crop-session", plan.state, input);
+    plan = board.message("crop-session", { state: plan.state, event: input });
 
     if (plan.handled) event.preventDefault();
     void execute(plan.effects, event?.target);

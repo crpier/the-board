@@ -11,10 +11,6 @@ priv struct CropStyle { priv left:str, priv top:str, priv width:str, priv height
 @derive(std.Json)
 priv struct CropScroll { priv left:f64, priv top:f64, priv behavior:str }
 
-priv fn crop_percent(box:CropBox, source:CropBox) -> str {
-    std.json.encode(crop_style(box,source))
-}
-
 priv fn crop_style(box:CropBox,source:CropBox) -> CropStyle {
     CropStyle {
         left:"${100.0*box.left/source.width}%",top:"${100.0*box.top/source.height}%",
@@ -28,53 +24,56 @@ priv fn crop_offset(start:f64, extent:f64, room:f64) -> f64 {
     std.num.max(0.0,start+extent+24.0-room)
 }
 
-priv fn crop_view(args:Vec<str>) -> str {
-    if args.len()<4 {return "null"}
-    let box:CropBox=std.json.decode(args[2]) ?? return "null"
-    let view:CropBox=std.json.decode(args[3]) ?? return "null"
-    let x=view.left-box.left
-    let y=view.top-box.top
-    match args[1] {
-        "selection"=>crop_percent(box,view),
-        "map"=>{
+@derive(std.Json)
+priv enum CropView {
+    Map {picture:CropBox, view:CropBox}
+    Reveal {box:CropBox, view:CropBox}
+    Zoom {picture:CropBox, view:CropBox, next:CropBox, rect:Rect, source:Rect, previous:u64}
+    Reflow {picture:CropBox, view:CropBox, next:CropBox, target:CropBox}
+    Layout {source:Rect, view:CropBox, zoom:u64}
+}
+
+// Keep the anchor's center at the center of the target viewport. Anchor
+// and picture must share a coordinate system (source pixels or CSS boxes).
+priv fn crop_center(picture:CropBox,anchor:CropBox,next:CropBox,target:CropBox) -> str {
+    if picture.width<=0.0 || picture.height<=0.0 {return "invalid"}
+    let u=(anchor.left-picture.left+anchor.width/2.0)/picture.width
+    let v=(anchor.top-picture.top+anchor.height/2.0)/picture.height
+    std.json.encode(CropScroll {left:next.left+u*next.width-target.left-target.width/2.0,
+        top:next.top+v*next.height-target.top-target.height/2.0,behavior:"auto"})
+}
+
+priv fn crop_view(raw:str) -> str {
+    let request:CropView=std.json.decode(raw) ?? return "invalid"
+    match request {
+        .Map {picture,view}=>{
+            if picture.width<=0.0 || picture.height<=0.0 {return "invalid"}
+            let x=view.left-picture.left
+            let y=view.top-picture.top
             let left=std.num.max(0.0,x)
             let top=std.num.max(0.0,y)
-            crop_percent(CropBox {left,top,
-                width:std.num.min(box.width,x+view.width)-left,
-                height:std.num.min(box.height,y+view.height)-top},box)
+            std.json.encode(crop_style(CropBox {left,top,
+                width:std.num.min(picture.width,x+view.width)-left,
+                height:std.num.min(picture.height,y+view.height)-top},picture))
         },
-        "reveal"=>std.json.encode(CropScroll {
-            left:crop_offset(-x,box.width,view.width),top:crop_offset(-y,box.height,view.height),behavior:"instant"}),
-        "zoom" | "reflow" if (args[1]=="zoom" && args.len()==8) || (args[1]=="reflow" && args.len()==6)=>{
+        .Reveal {box,view}=>std.json.encode(CropScroll {
+            left:crop_offset(box.left-view.left,box.width,view.width),
+            top:crop_offset(box.top-view.top,box.height,view.height),behavior:"instant"}),
+        .Reflow {picture,view,next,target}=>crop_center(picture,view,next,target),
+        .Zoom {picture,view,next,rect,source,previous}=>{
             // Center on the selection for the first zoom only. After a pan,
             // keep the viewed source pixel stationary instead.
-            let next:CropBox=std.json.decode(args[4]) ?? return "null"
-            let u=(x+view.width/2.0)/box.width
-            let v=(y+view.height/2.0)/box.height
-            let target=view
-            if args[1]=="reflow" {
-                target=std.json.decode(args[5]) ?? return "null"
-            } else if args[7]=="1" {
-                let r:CropBox=std.json.decode(args[5]) ?? return "null"
-                let source:CropBox=std.json.decode(args[6]) ?? return "null"
-                u=(r.left+r.width/2.0)/source.width
-                v=(r.top+r.height/2.0)/source.height
-            }
-            std.json.encode(CropScroll {left:next.left+u*next.width-target.left-target.width/2.0,
-                top:next.top+v*next.height-target.top-target.height/2.0,behavior:"auto"})
+            if previous==1 {crop_center(crop_box(source),crop_box(rect),next,view)}
+            else {crop_center(picture,view,next,view)}
         },
-        "layout" if args.len()==5=>{
-            let zoom=std.num.parse_f64(args[4]) ?? return "null"
+        .Layout {source,view,zoom}=>{
+            if source.width==0 || source.height==0 || zoom==0 || zoom>8 {return "invalid"}
+            let box=crop_box(source)
             let fit=std.num.min((view.width-48.0)/box.width,(view.height-48.0)/box.height)
-            let width="${std.num.max(1.0,box.width*fit*zoom)}px"
-            let height="${std.num.max(1.0,box.height*fit*zoom)}px"
+            let width="${std.num.max(1.0,box.width*fit*zoom.to_f64())}px"
+            let height="${std.num.max(1.0,box.height*fit*zoom.to_f64())}px"
             std.json.encode(CropSize {width,height})
         },
-        "resize" | "frame" if args.len()==5=>{
-            let node:CropBox=std.json.decode(args[4]) ?? return "null"
-            crop_motion(box,view,node,args[1]=="resize")
-        },
-        _=>"null",
     }
 }
 
@@ -93,10 +92,6 @@ priv struct CropSize { priv width:str, priv height:str }
 @derive(std.Json)
 priv struct CropMotion {
     priv transformOrigin:str, priv transform:str, priv duration:u64, priv easing:str,
-}
-
-priv fn crop_motion(from:CropBox,to:CropBox,node:CropBox,resize:bool) -> str {
-    std.json.encode(crop_transform(from,to,node,resize))
 }
 
 priv fn crop_transform(from:CropBox,to:CropBox,node:CropBox,resize:bool) -> Option<CropMotion> {
@@ -147,28 +142,29 @@ priv fn crop_hit(x:f64,y:f64,hits:Vec<CropHit>) -> str {
 }
 
 test "viewport anchors selection on first zoom and respects later panning" {
-    let source=r#"{"left":0,"top":0,"width":400,"height":200}"#
-    let clip=r#"{"left":0,"top":0,"width":100,"height":100}"#
-    let next=r#"{"left":0,"top":0,"width":800,"height":400}"#
-    let args:Vec<str> = ["crop-view","zoom",source.clone(),clip,next,source.clone(),source,"1"]
-    let first:CropScroll=std.json.decode(crop_view(args))?
+    let source=Rect {left:0,top:0,width:400,height:200}
+    let picture=crop_box(source)
+    let view=CropBox {left:0.0,top:0.0,width:100.0,height:100.0}
+    let next=CropBox {left:0.0,top:0.0,width:800.0,height:400.0}
+    let zoom=CropView.Zoom {picture,view,next,rect:source,source,previous:1}
+    let first:CropScroll=std.json.decode(crop_view(std.json.encode(zoom)))?
     assert first.left==350.0 && first.top==150.0
-    args[7]="2"
-    let later:CropScroll=std.json.decode(crop_view(args))?
+    let panned=CropView.Zoom {picture,view,next,rect:source,source,previous:2}
+    let later:CropScroll=std.json.decode(crop_view(std.json.encode(panned)))?
     assert later.left==50.0 && later.top==50.0
-    args[1]="map"
-    let marker:CropStyle=std.json.decode(crop_view(args))?
+    let marker:CropStyle=std.json.decode(crop_view(std.json.encode(CropView.Map {picture,view})))?
     assert marker.width=="25.0%" && marker.height=="50.0%"
     assert crop_offset(90.0,500.0,400.0)==66.0
     assert crop_offset(30.0,50.0,100.0)==4.0
 }
 
 test "workspace reflow keeps the panned source point under the new center" {
-    let picture=r#"{"left":-200,"top":-50,"width":400,"height":400}"#
-    let view=r#"{"left":50,"top":0,"width":100,"height":100}"#
-    let next=r#"{"left":-200,"top":-50,"width":800,"height":800}"#
-    let target=r#"{"left":10,"top":20,"width":220,"height":160}"#
-    let scroll:CropScroll=std.json.decode(crop_view(["crop-view","reflow",picture,view,next,target]))?
+    let picture=CropBox {left: -200.0,top: -50.0,width:400.0,height:400.0}
+    let view=CropBox {left:50.0,top:0.0,width:100.0,height:100.0}
+    let next=CropBox {left: -200.0,top: -50.0,width:800.0,height:800.0}
+    let target=CropBox {left:10.0,top:20.0,width:220.0,height:160.0}
+    let reflow=CropView.Reflow {picture,view,next,target}
+    let scroll:CropScroll=std.json.decode(crop_view(std.json.encode(reflow)))?
     assert scroll.left==280.0 && scroll.top==50.0
 }
 
@@ -177,7 +173,7 @@ test "crop proof uses the painted box; large resize skips animation" {
     let strip=r#"{"left":0,"top":0,"width":100,"height":10}"#
     let proof=crop_proof(std.json.decode(strip)?,std.json.decode(box)?)
     assert proof.top==55.0 && proof.left==20.0 && proof.height==10.0
-    assert crop_view(["crop-view","resize",box.clone(),strip.clone(),strip.clone()])=="null"
+    assert crop_transform(std.json.decode(box)?,std.json.decode(strip)?,std.json.decode(strip)?,true).is_none()
     let canvas=crop_display(1.0,3000.0)
     assert canvas.width==1 && canvas.height==1400
 }
@@ -213,7 +209,7 @@ priv struct CropMeasurements {
 }
 
 priv fn crop_animation(raw:str) -> str {
-    let m:CropMeasurements=std.json.decode(raw) ?? return "null"
+    let m:CropMeasurements=std.json.decode(raw) ?? return "invalid"
     let from=if m.kind is .adjust {crop_proof(m.rect,m.prior)} else {m.prior}
     let to=if m.kind is .review {crop_proof(m.rect,m.end)} else {m.end}
     let .Some(motion)=crop_transform(from,to,m.box,m.kind is .resize) else {return "null"}

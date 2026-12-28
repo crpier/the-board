@@ -24,8 +24,8 @@ priv struct CropMount {
     priv canvas:CropCanvas, priv initial:CropUpdate, priv compact:str, priv keyboard:Vec<str>,
 }
 
-priv fn crop_mount(args:Vec<str>) -> str {
-    let source:Rect=std.json.decode(args[1]) ?? return "invalid"
+priv fn crop_mount(raw:str) -> str {
+    let source:Rect=std.json.decode(raw) ?? return "invalid"
     if source.width==0 || source.height==0 || source.width>100000 || source.height>100000 {return "invalid"}
     let bindings:Vec<CropBinding> = [
         CropBinding {node:.caption,selector:"#crop-title span"},

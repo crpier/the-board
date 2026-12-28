@@ -444,13 +444,15 @@ priv fn crop_reduce(mut plan:CropUpdate,event:CropEvent) {
     }
 }
 
-priv fn crop_session(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
-    let state:CropSession=std.json.decode(args[1]) ?? return "invalid"
-    let event:CropEvent=std.json.decode(args[2]) ?? return "invalid"
+@derive(std.Json)
+priv struct CropMessage {priv state:CropSession, priv event:CropEvent}
+
+priv fn crop_session(raw:str) -> str {
+    let message:CropMessage=std.json.decode(raw) ?? return "invalid"
+    let state=message.state
     if state.workspace.zoom>8 || state.selection.rect.width>100000 || state.selection.rect.height>100000 {return "invalid"}
     let plan=CropUpdate {state,effects:[]}
-    crop_reduce(mut plan,event)
+    crop_reduce(mut plan,message.event)
     if plan.state.phase is .saving {..} {plan.exit=.wait}
     std.json.encode(plan)
 }
@@ -535,7 +537,7 @@ test "crop session grabs the nearest painted grip, preserves carry and releases 
     assert !plan.handled && plan.effects.is_empty()
     point.isPrimary=true
     let grab=CropEvent.Grab {point,hits,box}
-    let captured:CropUpdate=std.json.decode(crop_session(["crop-session",std.json.encode(plan.state),std.json.encode(grab)]))?
+    let captured:CropUpdate=std.json.decode(crop_session(std.json.encode(CropMessage {state:plan.state,event:grab})))?
     assert captured.handled && captured.effects[0] is .Capture {id:5,grip:"w"}
     captured.effects=[]
     point.type=.pointermove
@@ -626,7 +628,7 @@ test "crop retry preserves recovery labels and keeps the write locked" {
     assert changes[0].text is .Some("Retry save") && changes[4].text is .Some("Save not confirmed")
     assert changes[1].disabled is .Some(true) && plan.effects[2] is .Focus {target:.post,..}
     let click=CropEvent.Click {action:.save,repeated:false,values:[]}
-    let next:CropUpdate=std.json.decode(crop_session(["crop-session",std.json.encode(plan.state),std.json.encode(click)]))?
+    let next:CropUpdate=std.json.decode(crop_session(std.json.encode(CropMessage {state:plan.state,event:click})))?
     let .Controls {changes:retry}=next.effects[0] else {assert false;return}
     assert retry[0].text is .Some("Retrying…") && retry[2].text is .Some("Close")
     assert retry[2].disabled is .Some(true) && next.exit is .wait
