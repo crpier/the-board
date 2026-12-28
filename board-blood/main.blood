@@ -222,8 +222,7 @@ pub fn browser(input:[u8]) -> str {
         "mount-replay" => mount_replay(args[1]),
         "navigation" => navigation_mode(args[1]),
         "history-entry" => history_entry(args[1]),
-        "start-page" => start_page(args),
-        "page-result" => page_result(args),
+        "page-read" => if args.len()==2 {page_read(args[1])} else {"invalid"},
         "drop" => drop_policy(args[1]),
         _ => "",
     }

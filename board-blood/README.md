@@ -202,6 +202,15 @@ Each Wasm package exposes its own dispatch entry point; only the browser and
 server expose still-image detection. Helpers and record fields are explicitly
 private. JSON field names remain part of the interface with the host.
 
+For page reads, `beginPageRead` in `web/runtime.mjs` sends a `PageRead.Start`
+record to `page-read` and keeps the returned ticket private. The mode is
+`Foreground`, `Background` or `Append`, not a combination of flags. Pass the
+current tab state and actual fetch request to `receive` on every response,
+including continuations. Background reads require fresh activity. The ticket
+retains the original address; only the current cursor and bounded row IDs
+are needed from each page for pagination. Do not send full rows or markup.
+`verify-pages.mjs` exercises the adapter against the built browser Wasm.
+
 `frontend.blood` composes static `web.View` components for the feed, post,
 profile, search, settings shell, creator, upload and admin pages. Pass plain
 text to `v.text` and `v.attr`; use `raw_trusted` only for complete fragments

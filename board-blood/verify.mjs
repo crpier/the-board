@@ -12,6 +12,7 @@ import { applyControls, textField } from "./platform/dom.mjs";
 import { forwardModel } from "./provider-fetch.mjs";
 import { convert, verifyMedia, verifyBytes } from "./rehearse.mjs";
 import { bridge } from "./web/bridge.mjs";
+import { beginPageRead } from "./web/runtime.mjs";
 
 const wasm = new WebAssembly.Module(readFileSync(new URL("server/worker.wasm", import.meta.url)));
 
@@ -240,7 +241,9 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   send({ Render: { viewer: "viewer", admin: 1 } });
   send({ Mounted: { visit: state.visit } });
   send("pageStart");
-  send("read");
+  const profile = { address: { route: "profile" }, composing: false };
+  const refresh = beginPageRead(browser, { ...profile, state, mode: "Background" });
+  state = refresh.state;
   send("pageStart");
   send({ PageEnd: { visit: state.visit, generation: 1 } });
   assert.equal(state.paging, true);
@@ -263,19 +266,15 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   const idle = activity;
   const editing = { ...activity, interacting: true };
 
-  function receive(status, activity, background = true) {
-    const { visit, generation, pages } = state;
-
-    const result = JSON.parse(
-      browser(
-        "page-result",
-        JSON.stringify(state),
-        JSON.stringify({ visit, generation, pages, route: "profile", background }),
-        JSON.stringify({ status, target: "/profile/viewer" }),
-        JSON.stringify(activity),
-        JSON.stringify({ route: "profile" }),
-      ),
-    );
+  function receive(status, activity, read = refresh) {
+    const result = read.receive({
+      state,
+      request: read.request,
+      status,
+      depth: 1,
+      target: "/profile/viewer",
+      activity,
+    });
 
     state = result.state;
 
@@ -329,10 +328,14 @@ await test("old visits cannot release a newer save, page or refresh", () => {
   send({ Refreshed: { visit: 0, generation: 2, failed: false } });
   assert.equal(send({ Refresh: { activity: idle } }), "wait");
   send({ Refreshed: { visit: state.visit, generation: 2, failed: false } });
-  assert.equal(receive(404, "", false).Recover.page.browse, false);
+  const foreground = beginPageRead(browser, { ...profile, state, mode: "Foreground" });
+  state = foreground.state;
+  assert.equal(receive(404, null, foreground).Recover.page.browse, false);
   assert.equal(state.account, "viewer");
   assert.equal(send({ Secondary: { viewer: "other", admin: 0 } }), "reset");
-  assert.equal(receive(401, editing).Recover.page.login, "/profile/viewer");
+  const challenge = beginPageRead(browser, { ...profile, state, mode: "Background" });
+  state = challenge.state;
+  assert.equal(receive(401, editing, challenge).Recover.page.login, "/profile/viewer");
   assert.equal(state.account, "");
   assert.equal(state.loaded, false);
 });

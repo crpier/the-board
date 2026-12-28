@@ -3,14 +3,16 @@ namespace board_blood
 // A read is scoped to a visit, not to the lifetime of a particular fetch.
 // A background read must also reproduce the mounted depth before it can
 // replace anything. Rows, headers and editor assets remain in the host.
+@derive(Copy,std.Json,std.Eq)
+priv enum ReadMode { Foreground, Background, Append }
+
 @derive(std.Json)
 priv struct ReadTicket {
     priv visit:u64,
     priv generation:u64,
     priv pages:u64,
-    priv background:bool,
-    priv append:bool=false,
-    priv route:str,
+    priv mode:ReadMode,
+    priv address:PageAddress,
 }
 
 @derive(Copy,std.Json)
@@ -64,24 +66,37 @@ priv struct ReadStart {
     priv request:PageFetch,
 }
 
-priv fn start_page(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let previous:Application=std.json.decode(args[1]) ?? return "invalid"
-    let address:PageAddress=std.json.decode(args[2]) ?? return "invalid"
+// The host returns the original ticket with each response, but resamples
+// the live tab and activity. A continuation cannot switch routes or modes.
+@derive(std.Json)
+priv enum PageRead {
+    Start {state:Application, address:PageAddress, mode:ReadMode, composing:bool}
+    Result {state:Application, ticket:ReadTicket, reply:PageReply, activity:Option<Activity>}
+}
+
+priv fn page_read(raw:str) -> str {
+    let event:PageRead=std.json.decode(raw) ?? return "invalid"
+    match event {
+        .Start {state,address,mode,composing}=>std.json.encode(start_page(state,address,mode,composing)),
+        .Result {state,ticket,reply,activity}=>{
+            if ticket.mode==.Background && activity.is_none() {return "invalid"}
+            std.json.encode(receive_page(state,ticket,reply,activity ?? inactive_page()))
+        },
+    }
+}
+
+priv fn start_page(previous:Application,address:PageAddress,mode:ReadMode,composing:bool) -> ReadStart {
     // Manual pagination and restoration borrow the mounted generation.
-    // Starting another generation here would retire their own parent read.
-    let append=args[5]=="true"
-    let state=if append {previous.clone()} else {transition(move previous,.read).state}
+    let state=if mode==.Append {previous.clone()} else {transition(previous.clone(),.read).state}
     let ticket=ReadTicket {visit:state.visit,generation:state.generation,pages:state.pages,
-        background:args[3]=="true",append,route:address.route.clone()}
-    let asset:Option<EditorAsset>=if append {.None} else {editor_asset(address.route,args[4]=="true")}
-    let request=page_fetch(address,!ticket.background && !append)
-    std.json.encode(ReadStart {state:move state,ticket,asset,request})
+        mode,address:address.clone()}
+    let asset:Option<EditorAsset>=if mode==.Append {.None} else {editor_asset(address.route,composing)}
+    let request=page_fetch(address,mode==.Foreground)
+    ReadStart {state:move state,ticket,asset,request}
 }
 
 test "a speculative editor download does not authorize composition reuse" {
-    let args:Vec<str>=["start-page",std.json.encode(initial_application()),r#"{"route":"create"}"#,"false","true","false"]
-    let start:ReadStart=std.json.decode(start_page(args))?
+    let start=start_page(initial_application(),PageAddress {route:"create"},.Foreground,true)
     assert start.asset is .None && start.ticket.generation==1 && start.request.path=="/api/create?id=&q=&cursor="
     let fresh=plan_mount(MountSnapshot {route:"create",id:"",viewer:"new"})
     assert fresh.asset is .Some(.canvas) && fresh.editor is .Some(.Create {..})
@@ -125,34 +140,35 @@ priv fn read_failure(depth:u64) -> PageAction {
     .Fail {message:if depth>1 {"Couldn’t load more posts."} else {"Page unavailable."}}
 }
 
-priv fn receive_page(state:Application,ticket:ReadTicket,reply:PageReply,activity:Activity,address:PageAddress) -> PageCommand {
+priv fn receive_page(state:Application,ticket:ReadTicket,reply:PageReply,activity:Activity) -> PageCommand {
     let next=PageCommand {state:state.clone()}
     if !current_read(state,ticket.visit,ticket.generation) {return next}
     let depth=reply.depth
-    let background=ticket.background
+    let background=ticket.mode==.Background
+    let append=ticket.mode==.Append
     if depth==0 || (depth>1 && (!background || depth>ticket.pages)) {return next}
     let status=reply.status
-    if ticket.append && state.pages!=ticket.pages {return next}
+    if append && state.pages!=ticket.pages {return next}
     // Revoke mounted controls even during an edit. For a successful
     // refresh, always reconcile identity before testing for inactivity.
-    if status==401 && !ticket.append {
-        recover_page(mut next,.Challenge {route:ticket.route.clone(),target:reply.target.clone()})
+    if status==401 && !append {
+        recover_page(mut next,.Challenge {route:ticket.address.route.clone(),target:reply.target.clone()})
         return next
     }
     let active=refresh_mode(state,activity)=="content" && state.pages==ticket.pages
     // A denied moderator read is a revocation, not a transient refresh
     // failure. Do not retain privileged controls just because focus moved.
-    if status==404 && moderation_read(ticket.route) {
+    if status==404 && moderation_read(ticket.address.route) {
         recover_page(mut next,.Missing)
         return next
     }
     if status!=200 && background && !active {return next}
-    if status==404 && depth==1 && !ticket.append {
+    if status==404 && depth==1 && !append {
         recover_page(mut next,.Missing)
         return next
     }
-    let correction=status==400 && ticket.route=="search" && !background && !ticket.append
-    let failure=PageCommand {state:state.clone(),action:.Some(read_failure(if ticket.append {2} else {depth}))}
+    let correction=status==400 && ticket.address.route=="search" && ticket.mode==.Foreground
+    let failure=PageCommand {state:state.clone(),action:.Some(read_failure(if append {2} else {depth}))}
     if status!=200 && !correction {return failure}
     let viewer=reply.viewer.clone() ?? return failure
     let admin=reply.admin ?? return failure
@@ -162,36 +178,26 @@ priv fn receive_page(state:Application,ticket:ReadTicket,reply:PageReply,activit
         next.reset=state.account!="" && viewer!=state.account
         next.state.account=viewer.clone()
         next.state.role=admin
-        recover_page(mut next,.InvalidSearch {query:address.q.clone(),reason})
+        recover_page(mut next,.InvalidSearch {query:ticket.address.q.clone(),reason})
         return next
     }
     let ids=reply.ids.clone() ?? return failure
-    let source:SessionSource=if background || ticket.append {.Secondary} else {.Mount}
+    let source:SessionSource=if ticket.mode==.Foreground {.Mount} else {.Secondary}
     let session=session_transition(state,viewer,admin,source)
     next.reset=session is .Reset
-    if !background && !ticket.append {next.action=.Some(.Mount)}
+    if ticket.mode==.Foreground {next.action=.Some(.Mount)}
     else if !(session is .Keep) {next.action=.Some(.Remount)}
-    else if ticket.append {next.action=.Some(.Append)}
+    else if append {next.action=.Some(.Append)}
     else if active {
         if depth<ticket.pages && ids.len()>20 {
             // Row 21 is lookahead; consuming it would skip a post.
-            if ids[19]=="" || ids[19]==address.cursor || ids[19]==reply.cursor {return failure}
-            let more=address.clone()
+            if ids[19]=="" || ids[19]==ticket.address.cursor || ids[19]==reply.cursor {return failure}
+            let more=ticket.address.clone()
             more.cursor=ids[19].clone()
             next.action=.Some(.Fetch {request:page_fetch(more,false)})
         } else {next.action=.Some(.Mount)}
     }
     next
-}
-
-priv fn page_result(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let state:Application=std.json.decode(args[1]) ?? return "invalid"
-    let ticket:ReadTicket=std.json.decode(args[2]) ?? return "invalid"
-    let reply:PageReply=std.json.decode(args[3]) ?? return "invalid"
-    let activity:Activity=std.json.decode(args[4]) ?? inactive_page()
-    let address:PageAddress=std.json.decode(args[5]) ?? return "invalid"
-    std.json.encode(receive_page(state,ticket,reply,activity,address))
 }
 
 priv fn inactive_page() -> Activity {
@@ -203,18 +209,17 @@ test "refresh checks identity before deciding whether to replace an active page"
     let state = initial_application()
     state.loaded = true
     state.account = "viewer"
-    let ticket = ReadTicket {visit:0,generation:0,pages:1,background:true,route:"feed"}
-    let address=PageAddress {route:"feed"}
+    let ticket = ReadTicket {visit:0,generation:0,pages:1,mode:.Background,address:PageAddress {route:"feed"}}
     let content=PageReply {status:200,viewer:.Some("other"),admin:.Some(0),ids:.Some([])}
-    let changed = receive_page(state,ticket,content,inactive_page(),address)
+    let changed = receive_page(state,ticket,content,inactive_page())
     assert changed.reset && changed.action is .Some(.Remount)
-    let role = receive_page(state,ticket,PageReply {status:200,viewer:.Some("viewer"),admin:.Some(1),ids:.Some([])},inactive_page(),address)
+    let role = receive_page(state,ticket,PageReply {status:200,viewer:.Some("viewer"),admin:.Some(1),ids:.Some([])},inactive_page())
     assert !role.reset && role.action is .Some(.Remount)
-    ticket.background = false
-    let foreground = receive_page(state,ticket,content,inactive_page(),address)
+    ticket.mode = .Foreground
+    let foreground = receive_page(state,ticket,content,inactive_page())
     assert foreground.reset && foreground.action is .Some(.Mount)
     ticket.visit = 1
-    let stale = receive_page(state,ticket,PageReply {status:401,target:"/"},inactive_page(),address)
+    let stale = receive_page(state,ticket,PageReply {status:401,target:"/"},inactive_page())
     assert stale.action.is_none() && stale.state.account == "viewer"
 }
 
@@ -222,15 +227,14 @@ test "revoked moderation access takes precedence over refresh activity" {
     let state=initial_application()
     state.loaded=true
     state.role=1
-    let ticket=ReadTicket {visit:0,generation:0,pages:1,background:true,route:"reports"}
-    let address=PageAddress {route:"reports"}
+    let ticket=ReadTicket {visit:0,generation:0,pages:1,mode:.Background,address:PageAddress {route:"reports"}}
     let denied=PageReply {status:404}
-    let next=receive_page(state,ticket,denied,inactive_page(),address)
+    let next=receive_page(state,ticket,denied,inactive_page())
     assert !next.state.loaded && next.action is .Some(.Recover {page:_})
-    let transient=receive_page(state,ticket,PageReply {status:503},inactive_page(),address)
+    let transient=receive_page(state,ticket,PageReply {status:503},inactive_page())
     assert transient.state.loaded && transient.action.is_none()
     ticket.visit=1
-    assert receive_page(state,ticket,denied,inactive_page(),address).action.is_none()
+    assert receive_page(state,ticket,denied,inactive_page()).action.is_none()
 }
 
 test "a refresh uses the twentieth row and stops when the mounted page changes" {
@@ -239,46 +243,44 @@ test "a refresh uses the twentieth row and stops when the mounted page changes" 
     state.pages = 2
     let activity = Activity {visible:true,refresh:true,retained:false,transferring:false,
         navigating:false,interacting:false,playing:false,typing:false}
-    let ticket = ReadTicket {visit:0,generation:0,pages:2,background:true,route:"feed"}
+    let ticket = ReadTicket {visit:0,generation:0,pages:2,mode:.Background,address:PageAddress {route:"feed"}}
     let ids:Vec<str> = []
     for i in 1..=20 {ids.push("p$i")}
-    let address=PageAddress {route:"feed"}
     let first=PageReply {status:200,viewer:.Some(""),admin:.Some(0),ids:.Some(ids.clone())}
-    let short=receive_page(state,ticket,first,activity,address)
+    let short=receive_page(state,ticket,first,activity)
     assert short.action is .Some(.Mount)
     ids.push("lookahead")
     first.ids=.Some(ids)
-    let more=receive_page(state,ticket,first,activity,address)
+    let more=receive_page(state,ticket,first,activity)
     let .Some(.Fetch {request})=more.action else {assert false;return}
     assert request.path=="/api/feed?id=&q=&cursor=p20"
     let tail=first.clone()
     tail.depth=2
-    assert receive_page(state,ticket,tail,activity,address).action is .Some(.Mount)
+    assert receive_page(state,ticket,tail,activity).action is .Some(.Mount)
     state.pages=3
     ticket.pages=3
     tail.cursor=request.cursor.clone()
-    assert receive_page(state,ticket,tail,activity,address).action is .Some(.Fail {..})
+    assert receive_page(state,ticket,tail,activity).action is .Some(.Fail {..})
     ticket.pages=2
-    assert receive_page(state,ticket,tail,activity,address).action.is_none()
+    assert receive_page(state,ticket,tail,activity).action.is_none()
     state.pages=2
     activity.typing=true
-    assert receive_page(state,ticket,tail,activity,address).action.is_none()
+    assert receive_page(state,ticket,tail,activity).action.is_none()
     activity.typing=false
     state.generation=1
-    assert receive_page(state,ticket,first,activity,address).action.is_none()
+    assert receive_page(state,ticket,first,activity).action.is_none()
 }
 
 test "malformed page identity cannot downgrade an authorized session" {
     let state=initial_application()
     state.account="member"
-    let ticket=ReadTicket {visit:0,generation:0,pages:1,background:false,route:"feed"}
-    let address=PageAddress {route:"feed"}
+    let ticket=ReadTicket {visit:0,generation:0,pages:1,mode:.Foreground,address:PageAddress {route:"feed"}}
     let reply=PageReply {status:200,ids:.Some([])}
-    let missing=receive_page(state,ticket,reply,inactive_page(),address)
+    let missing=receive_page(state,ticket,reply,inactive_page())
     assert missing.action is .Some(.Fail {..}) && !missing.reset && missing.state.account=="member"
     reply.viewer=.Some("")
     reply.admin=.Some(1)
-    assert receive_page(state,ticket,reply,inactive_page(),address).action is .Some(.Fail {..})
+    assert receive_page(state,ticket,reply,inactive_page()).action is .Some(.Fail {..})
 }
 
 
@@ -288,22 +290,21 @@ test "pagination borrows the mounted generation and rejects late rows before rec
     state.pages=2
     state.generation=7
     let address=PageAddress {route:"feed",cursor:"tail"}
-    let args:Vec<str>=["start-page",std.json.encode(state),std.json.encode(address),"false","false","true"]
-    let start:ReadStart=std.json.decode(start_page(args))?
-    assert start.ticket.append && start.ticket.generation==7 && start.request.cursor=="tail"
+    let start=start_page(state,address,.Append,false)
+    assert start.ticket.mode==.Append && start.ticket.generation==7 && start.request.cursor=="tail"
     let reply=PageReply {status:200,viewer:.Some("first"),admin:.Some(0),ids:.Some(["next"])}
     let active=inactive_page()
-    assert receive_page(state,start.ticket,reply,active,address).action is .Some(.Append)
+    assert receive_page(state,start.ticket,reply,active).action is .Some(.Append)
     reply.status=404
-    assert receive_page(state,start.ticket,reply,active,address).action is .Some(.Fail {..})
+    assert receive_page(state,start.ticket,reply,active).action is .Some(.Fail {..})
     reply.status=200
     reply.viewer=.Some("other")
-    let changed=receive_page(state,start.ticket,reply,active,address)
+    let changed=receive_page(state,start.ticket,reply,active)
     assert changed.reset && changed.action is .Some(.Remount)
     state.pages=3
-    let late=receive_page(state,start.ticket,reply,active,address)
+    let late=receive_page(state,start.ticket,reply,active)
     assert !late.reset && late.action.is_none()
     state.pages=2
     state.generation=8
-    assert receive_page(state,start.ticket,reply,active,address).action.is_none()
+    assert receive_page(state,start.ticket,reply,active).action.is_none()
 }

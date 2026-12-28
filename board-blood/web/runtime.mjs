@@ -6,6 +6,44 @@ export function initializeRuntime(board) {
   browser = board;
 }
 
+// Keep the read ticket private. The caller supplies live state after each
+// await, but never has to reconstruct the address or echo positional flags.
+export function beginPageRead(board, { state, address, mode, composing }) {
+  function send(event) {
+    const result = board("page-read", JSON.stringify(event));
+
+    if (result === "invalid") throw TypeError("Invalid page-read message");
+
+    return JSON.parse(result);
+  }
+
+  const { ticket, ...start } = send({ Start: { state, address, mode, composing } });
+
+  return {
+    ...start,
+    visit: ticket.visit,
+    generation: ticket.generation,
+    receive({ state, request, status, body, depth, target, activity = null }) {
+      // Only identity and bounded lookahead cross the bridge. In particular,
+      // never encode the opening markup or the contents of individual posts.
+      const { viewer, admin, error, rows } = body ?? {};
+
+      const reply = {
+        status,
+        viewer,
+        admin,
+        error,
+        depth,
+        target,
+        cursor: request.cursor,
+        ids: rows?.slice(0, request.window).map((row) => row.id ?? ""),
+      };
+
+      return send({ Result: { state, ticket, reply, activity } });
+    },
+  };
+}
+
 // A visit can display several views. A read can also finish without replacing
 // anything. Only replacing or leaving the view retires its live DOM resources.
 export function pageView(snapshot) {

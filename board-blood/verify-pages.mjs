@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 import { handle } from "./http.mjs";
 import { bridge } from "./web/bridge.mjs";
+import { beginPageRead } from "./web/runtime.mjs";
 
 const worker = new WebAssembly.Module(readFileSync(new URL("server/worker.wasm", import.meta.url)));
 
@@ -92,4 +93,75 @@ await test("six-byte JSON escapes fit only through the dedicated page record bou
   assert.throws(() => browser.page('["unknown"]'), /page record/);
   assert.throws(() => browser.page({ toJSON: assert.fail }), /scalar Blood argument/);
   assert.throws(() => browser.page(json + json), /input too large/);
+});
+
+await test("read modes cross the actual browser bridge without positional flags", () => {
+  const { state } = browser.plan("app", '"init"', "");
+  const input = { state, address: { route: "search", q: "clay & ink" }, composing: false };
+  const search = beginPageRead(browser, { ...input, mode: "Foreground" });
+  assert.deepEqual(search.request.decode, [200, 400]);
+  assert.equal(search.generation, state.generation + 1);
+  assert.equal(new URLSearchParams(search.request.path.split("?")[1]).get("q"), "clay & ink");
+  const append = beginPageRead(browser, { ...input, state: search.state, mode: "Append" });
+  assert.equal(append.generation, search.generation);
+  assert.deepEqual(append.request.decode, [200]);
+
+  const response = {
+    state: append.state,
+    request: append.request,
+    status: 200,
+    depth: 1,
+    body: { viewer: "", admin: 0, rows: [] },
+  };
+
+  assert.equal(append.receive(response).action, "Append");
+  const newer = beginPageRead(browser, { ...input, state: append.state, mode: "Foreground" });
+  assert.equal(append.receive({ ...response, state: newer.state }).action, null);
+  assert.throws(() => beginPageRead(browser, { ...input, mode: "append" }), /Invalid page-read/);
+  assert.throws(
+    () => beginPageRead(browser, { ...input, mode: "Foreground", composing: "false" }),
+    /Invalid page-read/,
+  );
+});
+
+await test("refresh retains its original address, samples activity and sends only bounded IDs", () => {
+  const { state } = browser.plan("app", '"init"', "");
+  state.loaded = true;
+  state.pages = 2;
+  const address = { route: "profile", id: "author", cursor: "origin" };
+  const read = beginPageRead(browser, { state, address, mode: "Background", composing: false });
+  address.id = "another";
+
+  const activity = {
+    visible: true,
+    refresh: true,
+    retained: false,
+    transferring: false,
+    navigating: false,
+    interacting: false,
+    playing: false,
+    typing: false,
+  };
+
+  const rows = Array.from({ length: 21 }, (_, i) => ({ id: `row${i + 1}`, toJSON: assert.fail }));
+  rows.push({
+    get id() {
+      throw Error("read past lookahead");
+    },
+  });
+
+  const response = {
+    state: read.state,
+    request: read.request,
+    status: 200,
+    depth: 1,
+    body: { viewer: "", admin: 0, rows, toJSON: assert.fail },
+  };
+
+  assert.throws(() => read.receive(response), /Invalid page-read/);
+  const next = read.receive({ ...response, activity }).action.Fetch.request;
+  assert.equal(next.path, "/api/profile?id=author&q=&cursor=row20");
+  assert.equal(read.receive({ ...response, request: next, depth: 2, activity }).action, "Mount");
+  activity.typing = true;
+  assert.equal(read.receive({ ...response, activity }).action, null);
 });

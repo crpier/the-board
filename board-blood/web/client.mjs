@@ -29,7 +29,7 @@ import {
   searchOrigin,
 } from "./navigation.mjs";
 import { announceLoading, loading, resumeSearch, takeOpening } from "./opening.mjs";
-import { initializeRuntime, pageView } from "./runtime.mjs";
+import { beginPageRead, initializeRuntime, pageView } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
 const app = document.querySelector("#app");
@@ -326,20 +326,15 @@ function activity() {
 async function load({ initial = [], background = false, published, append, opening } = {}) {
   const signal = append?.signal ?? reading.start();
 
-  const address = JSON.stringify({ route, id, q, cursor: append?.after ?? page.cursor });
-
-  const start = board.plan(
-    "start-page",
-    JSON.stringify(state),
-    address,
-    background,
-    Boolean(composition),
-    Boolean(append),
-  );
+  const start = beginPageRead(board, {
+    state,
+    address: { route, id, q, cursor: append?.after ?? page.cursor },
+    mode: append ? "Append" : background ? "Background" : "Foreground",
+    composing: Boolean(composition),
+  });
 
   state = start.state;
-  const { visit, generation } = start.ticket;
-  const ticket = JSON.stringify(start.ticket);
+  const { visit, generation } = start;
   const assets = start.asset && editorAssets(start.asset, signal);
   // An early challenge, cancellation or error can skip the asset await.
   assets?.catch(() => {});
@@ -376,7 +371,8 @@ async function load({ initial = [], background = false, published, append, openi
     Fetch: ({ request }) => read(request),
   });
 
-  async function read({ path, decode, window, cursor }) {
+  async function read(request) {
+    const { path, decode } = request;
     const early = opening && (await opening(path, signal));
     opening = undefined;
 
@@ -389,28 +385,16 @@ async function load({ initial = [], background = false, published, append, openi
     activate = early?.activate;
 
     signal.throwIfAborted();
-    const { viewer, admin, rows, error } = body ?? {};
-    const depth = payload ? refreshed.length + 2 : 1;
 
-    const sample = {
+    const next = start.receive({
+      state,
+      request,
       status,
-      viewer,
-      admin,
-      error,
-      depth,
-      cursor,
+      body,
+      depth: payload ? refreshed.length + 2 : 1,
       target: location.pathname + location.search,
-      ids: rows?.slice(0, window).map((row) => row.id ?? ""),
-    };
-
-    const next = board.plan(
-      "page-result",
-      JSON.stringify(state),
-      ticket,
-      JSON.stringify(sample),
-      background ? JSON.stringify(activity()) : "",
-      address,
-    );
+      activity: background ? activity() : null,
+    });
 
     state = next.state;
 
@@ -419,7 +403,7 @@ async function load({ initial = [], background = false, published, append, openi
       initial = [];
     }
 
-    if (payload) refreshed.push(rows);
+    if (payload) refreshed.push(body?.rows);
     else payload = body;
 
     if (next.action) return execute(next.action);
