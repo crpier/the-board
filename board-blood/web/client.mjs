@@ -29,7 +29,7 @@ import {
   restorePosition,
   searchOrigin,
 } from "./navigation.mjs";
-import { loading, resumeSearch, takeOpening } from "./opening.mjs";
+import { announceLoading, loading, resumeSearch, takeOpening } from "./opening.mjs";
 import { initializeRuntime } from "./runtime.mjs";
 import { attachSuggestions } from "./suggestions.mjs";
 
@@ -56,7 +56,7 @@ function retryPage(retryLoad = () => location.reload()) {
   retry.focus({ preventScroll: true });
 }
 
-if (!app.hasChildNodes()) loading();
+if (app.querySelector(".startup") && location.pathname === "/") loading();
 
 const board = await WebAssembly.compileStreaming(fetch("/board.wasm"))
   .then(bridge)
@@ -173,7 +173,7 @@ const entryEffects = {
   loading: () => loading(page.loading),
   pending(scope, { transition }) {
     status.replaceChildren();
-    scope.finish = pendingVisit(app, page.loading, journey.signal, transition);
+    scope.finish = pendingVisit(app, page, journey.signal, transition, position);
   },
   returnLink: () => history.replaceState({ ...history.state, returnToLink: true }, ""),
   save: () => rememberPosition(board, app, state.pages),
@@ -297,8 +297,7 @@ function beginRestore() {
   for (const type of interrupt) window.addEventListener(type, abort, { signal, passive: true });
   void delay(deadline, signal).then(abort);
   void delay(wait, signal).then(() => {
-    if (position && !signal.aborted && !status.querySelector("button"))
-      status.textContent = message;
+    if (position && !signal.aborted && !status.querySelector("button")) announceLoading(message);
   });
 }
 
@@ -399,7 +398,11 @@ async function load({ initial = [], background = false, published, append, openi
   async function read({ path, decode, window, cursor }) {
     const early = opening && (await opening(path, signal));
     opening = undefined;
-    const response = early ?? (await fetch(path, { signal: readSignal(signal) }));
+
+    const response =
+      early ??
+      (await fetch(path, { signal: readSignal(signal), priority: background ? "auto" : "high" }));
+
     const { status } = response;
     const body = early ? response.body : decode.includes(status) ? await response.json() : null;
     activate = early?.activate;

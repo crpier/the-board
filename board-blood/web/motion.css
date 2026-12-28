@@ -830,3 +830,50 @@ main.unavailable .empty h1 {
     text-wrap: balance;
   }
 }
+
+/* The browser can paint the mark before any module has arrived. */
+.startup {
+  display: grid;
+  place-items: center;
+  min-height: 88svh;
+}
+.startup .board-mark {
+  width: 2.5rem;
+  height: 2.5rem;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .startup .board-mark i {
+    animation: board-pulse 1.2s ease-in-out infinite alternate;
+  }
+  .startup .board-mark i:nth-child(even) {
+    animation-delay: -0.8s;
+  }
+  @keyframes board-pulse {
+    to {
+      opacity: 0.35;
+    }
+  }
+}
+body:has(#app) #status:has(> .sr-only:only-child) {
+  position: absolute;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+}
+/* The live detail stays inert and takes the stream card's place on Back. */
+main.returning {
+  position: fixed;
+  inset: var(--return-top) 0 auto;
+}
+#app main.returning > :not(article),
+main.returning article > :is([data-index], section[aria-labelledby="video-transcript"]) {
+  display: none;
+}
+main.returning article[data-post] > h1:first-child {
+  font-size: 1.25rem;
+}
+@media (min-width: 768px) {
+  main.returning article[data-post] > h1:first-child {
+    font-size: 1.375rem;
+  }
+}

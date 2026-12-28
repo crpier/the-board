@@ -34,7 +34,7 @@ export function sizeCards(root, detailAspect = "") {
   for (const [index, image] of images.entries()) image.style.aspectRatio = ratios[index];
 }
 
-export function pendingVisit(app, placeholder, signal, transition) {
+export function pendingVisit(app, page, signal, transition, position) {
   const { visit } = bindings;
   const outgoing = app.querySelector(visit.outgoing);
   const nav = app.querySelector(visit.nav);
@@ -51,7 +51,10 @@ export function pendingVisit(app, placeholder, signal, transition) {
     focused: Boolean(nav && outgoing.contains(document.activeElement)),
     transition,
     reduced: reduced.matches,
-    detail: Boolean(placeholder),
+    detail: Boolean(page.loading),
+    position,
+    post: outgoing.querySelector(bindings.detail)?.dataset.post,
+    viewport: innerHeight,
     back: globalThis.navigation?.canGoBack,
   };
 
@@ -60,6 +63,13 @@ export function pendingVisit(app, placeholder, signal, transition) {
   let wait;
 
   const apply = bindCommands({
+    Align({ top }) {
+      outgoing.style.setProperty("--return-top", `${top}px`);
+      outgoing.classList.add("returning");
+      const search = nav?.querySelector('[data-search="input"]');
+
+      if (search) search.value = page.q;
+    },
     Depart: ({ selector, animations }) => play([outgoing.querySelector(selector)], animations),
     Controls: ({ changes }) => applyControls({ heading, nav, outgoing }, changes),
     Inert({ value }) {
@@ -91,6 +101,8 @@ export function pendingVisit(app, placeholder, signal, transition) {
     if (!timer) return;
     clearTimeout(timer);
     timer = null;
+    outgoing.classList.remove("returning");
+    outgoing.style.removeProperty("--return-top");
     plan.release.forEach(apply);
     signal.removeEventListener("abort", release);
   }

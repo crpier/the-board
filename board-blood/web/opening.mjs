@@ -3,6 +3,7 @@
 const path = "/api/feed?id=&q=&cursor=";
 const app = document.querySelector("#app");
 const status = document.querySelector("#status");
+const startup = app.querySelector(".startup");
 let pending;
 let interruptedSearch;
 
@@ -136,16 +137,24 @@ async function open(signal, visit) {
   return { status: response.status, body, activate };
 }
 
+// Keep loading announcements out of the toast stack and the reading area.
+export function announceLoading(message) {
+  const label = document.createElement("span");
+  label.className = "sr-only";
+  label.textContent = message;
+  status.replaceChildren(label);
+}
+
 export function loading(placeholder) {
   if (placeholder) {
     status.replaceChildren();
     app.innerHTML = placeholder;
   } else if (location.pathname === "/") {
     app.replaceChildren(document.querySelector("#feed-loading").content.cloneNode(true));
-    status.textContent = "Loading latest memes…";
+    announceLoading("Loading latest memes…");
   } else {
-    app.replaceChildren();
-    status.textContent = "Loading The Board…";
+    app.replaceChildren(startup);
+    announceLoading("Loading The Board…");
   }
 }
 

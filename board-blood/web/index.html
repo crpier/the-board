@@ -10,8 +10,12 @@
   <link rel="preload" href="/board.wasm" as="fetch" crossorigin fetchpriority="high" />
   <script type="module" src="/client.mjs" fetchpriority="high"></script>
   <body>
-    <div id="status" role="status">Loading The Board…</div>
-    <div id="app"></div>
+    <div id="status" role="status"><span class="sr-only">Loading The Board…</span></div>
+    <div id="app">
+      <div class="startup" aria-hidden="true">
+        <span class="board-mark"><i></i><i></i><i></i><i></i></span>
+      </div>
+    </div>
     <template id="load-error">
       <section class="empty failed-read">
         <span class="board-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>

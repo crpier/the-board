@@ -12,6 +12,9 @@ priv struct VisitSnapshot {
     priv detail:bool=false,
     priv back:bool=false,
     priv reduced:bool=false,
+    priv position:Option<ReadingPlace> = .None,
+    priv post:str="",
+    priv viewport:f64=0.0,
 }
 
 // Select the live handles once. In particular, never look up the blocked
@@ -31,6 +34,7 @@ priv enum VisitNode {heading, nav, outgoing}
 
 @derive(std.Json)
 priv enum VisitCommand {
+    Align {top:f64},
     Depart {selector:str, animations:Vec<CardMotion>},
     Controls {changes:Vec<blood_web.Control<VisitNode>>},
     Inert {value:bool},
@@ -57,7 +61,7 @@ priv fn visit_back(cancellable:bool) -> str {
     if cancellable {r#"<button type="button" class="cancel-visit">Back</button>"#} else {""}
 }
 
-priv fn visit_status(mut v:web.View<u32>,detail:bool,cancellable:bool) {
+priv fn visit_status(mut v:web.View<u32>,detail:bool,cancellable:bool,overlay:bool) {
     if cancellable {
         v.button { v =>
             v.type_attr("button")
@@ -67,6 +71,7 @@ priv fn visit_status(mut v:web.View<u32>,detail:bool,cancellable:bool) {
     }
     v.p { v =>
         v.role("status")
+        if !overlay {v.class("sr-only")}
         v.text(if detail {"Loading meme…"} else {"Loading…"})
     }
 }
@@ -76,12 +81,12 @@ priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
     if overlay {
         v.div { v =>
             v.class("opening")
-            visit_status(mut v,detail,cancellable)
+            visit_status(mut v,detail,cancellable,overlay)
         }
     } else {
         v.main_el { v =>
             v.aria("busy","true")
-            visit_status(mut v,detail,cancellable)
+            visit_status(mut v,detail,cancellable,overlay)
             v.div { v => v.class("placeholder"); v.aria_hidden() }
         }
     }
@@ -91,7 +96,7 @@ priv fn visit_shell(detail:bool,overlay:bool,cancellable:bool) -> str {
 priv fn pending_visit(s:VisitSnapshot) -> VisitPlan {
     let shared=s.transition.shared.is_some()
     let plan=VisitPlan {}
-    if !shared && !s.reduced {
+    if !shared && !s.reduced && s.position.is_none() {
         let frames=CardFrames {translate:["0 0","${pixels(-s.transition.direction*12.0)} 0"],opacity:["1","0.7"]}
         let options=MotionOptions {duration:135,fill:"forwards",easing:"ease-out"}
         plan.begin.push(.Depart {selector:detail_article,animations:[CardMotion {index:0,frames,options}]})
@@ -109,6 +114,16 @@ priv fn pending_visit(s:VisitSnapshot) -> VisitPlan {
     plan.begin.push(.Inert {value:true})
     plan.begin.push(.Busy {value:.Some("true")})
 
+    if s.position is .Some(place) {
+        // Reposition only the already visible detail. Never resurrect cached
+        // results or enable controls before the fresh authorized read.
+        if s.post!="" && place.anchor==s.post && place.top<s.viewport && place.top> -s.viewport {
+            plan.begin.push(.Align {top:place.top})
+        }
+        plan.release.push(.Inert {value:false})
+        plan.release.push(.Busy {value:.None})
+        return plan
+    }
     if shared {
         plan.slow.push(.Overlay {html:visit_shell(s.detail,true,s.back)})
         plan.release.push(.Dismiss)
@@ -175,6 +190,16 @@ test "pending queue headings escape visible text and preserve focused tabs acros
     let .Controls {changes}=repeated.begin[1] else {assert false; return}
     assert next=="" && back=="" && changes[0].text==.Some("Loading <queue>…")
     assert repeated.slow[3] is .Scroll {..}
+}
+
+test "return aligns only the matching live detail without another loading overlay" {
+    let place=ReadingPlace {key:"key",pages:1,y:450.0,anchor:"post",top:94.0}
+    let s=VisitSnapshot {transition:ScreenTransition {direction:-1.0},position:.Some(place),post:"post",viewport:700.0}
+    let plan=pending_visit(s)
+    assert plan.begin[0] is .Inert {value:true} && plan.begin[2] is .Align {top:94.0}
+    assert plan.slow.is_empty()
+    s.post="other"
+    assert pending_visit(s).begin.len()==2
 }
 
 test "shared openings keep the outgoing layout and reduced motion skips departure" {
