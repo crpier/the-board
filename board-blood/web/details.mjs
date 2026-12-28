@@ -51,7 +51,11 @@ export function details(board, article, mutate, visit, checkViewer) {
 
   function refresh(card) {
     const image = article.querySelector("img");
-    const heading = article.querySelector(":scope > h1, :scope > :is(h2,h3) > a");
+    const title = article.querySelector(".post-info :is(h1,h2,h3)");
+    const heading = title.querySelector("a") ?? title;
+    title.classList.toggle("sr-only", card.untitled);
+
+    if (heading !== title) heading.tabIndex = card.untitled ? -1 : 0;
     heading.textContent = card.title;
     article.querySelector('a[href^="/profile/"]').textContent = card.name;
     labelCard(board, article);

@@ -100,7 +100,7 @@ The product should let guests browse public content immediately, let authenticat
 - A meme has one primary media item.
 - Supported media types are images, GIFs, and videos.
 - Title is optional. A blank or whitespace-only title is stored as no title.
-  “Untitled meme” is a display fallback. The app does not store or index that
+  “Untitled meme” is an accessible fallback, not a visible card title. The app does not store or index that
   fallback as a title. Untitled posts remain searchable by tags and indexed
   media content.
 - Tags are canonicalized and reusable.
@@ -128,7 +128,7 @@ The product should let guests browse public content immediately, let authenticat
   arguments are tolerated as chronological browsing, never as ranking (ADR 0065).
 - On mobile web, meme cards and media span the available viewport width without
   side gutters, enclosing borders or corner radii: homepage, search (including creator
-  previews), profiles and detail. Titles, tags and footer controls keep
+  previews), profiles and detail. Titles, tags and header controls keep
   internal readable spacing. Loading skeletons match this edge-to-edge geometry;
   desktop retains page gutters and bordered rounded cards. At 640px and above,
   feed, search/creator previews, profile and detail/Random use a centered
@@ -145,7 +145,7 @@ The product should let guests browse public content immediately, let authenticat
   Adjacent mobile feed cards use a narrow canvas gap to separate posts without
   insetting their media. Loading skeletons use the same spacing.
 - A meme detail page exists as the canonical destination for an individual meme.
-  It has one H1 using the authored title or visible “Untitled meme” fallback, and
+  It has one H1 using the authored title or visually hidden “Untitled meme” fallback, and
   the document title uses that same identity. Its title and media are current-page
   content rather than redundant links back to the open detail URL. On mobile the
   post is full-bleed, with no horizontal page gutter, border, or corner radius;
@@ -206,14 +206,13 @@ The product should let guests browse public content immediately, let authenticat
 - Every meme card shown to a signed-in viewer states whether a signed-out guest
   can access it. Public, ready memes say they are visible to everyone; Hidden
   memes say Signed-in only. Lifecycle remains a separate not-ready reason.
-  The visibility badge uses mint for public/ready, soft lavender for signed-in
-  only, and warm amber for not ready, with matching subtle borders and dark
-  tinted backgrounds. Visible labels and distinct globe/lock/clock icons
-  distinguish the states without hover or color alone.
+  In a post header, a mint globe means Public and a lavender lock means
+  Signed-in only. Each has a text alternative and a native tooltip.
   Signed-out viewers do not see this redundant status because every meme their
   authorized queries return is already guest-visible (ADRs 0050 and 0053).
-- Every feed card has an obvious detail link: its heading uses the authored title
-  or the visible fallback “Untitled meme.” Still-image media also link to the
+- Every feed card links to the detail page through its timestamp and any authored
+  title. Untitled cards keep a visually hidden heading for keyboard stepping and
+  assistive technology without adding an invisible Tab stop. Still images also link to the
   detail page; video remains an independent playback control with click-anywhere
   play/pause, in-view autoplay, continuous looping, custom progress controls, and
   a viewer-wide remembered volume. Outside fullscreen, videos are contained
@@ -878,8 +877,10 @@ The product should let guests browse public content immediately, let authenticat
 - Post headers group the title and author/time attribution without a media-format
   badge. Links use contrast rather than hover or focus underlines; the detail title
   is plain text. Signed-in viewers also see the audience indicator. At every width,
-  post footers show tags and a trailing 44px overflow button when
-  commands remain. Editing, reporting, visibility and destructive commands
+  the title (if present), author and age share one row when they fit and wrap
+  without truncation. The audience icon and a trailing 18px three-dot icon
+  with a 44px button sit on the right when available. Tags appear below media
+  only when present. Editing, reporting, visibility and destructive commands
   stay in this menu, including both deletion actions for owner-admins. When there is too
   little room above or below the trigger, the Blood menu can overlap it to keep
   the expanded report and moderation actions visible. The shortcuts dialog

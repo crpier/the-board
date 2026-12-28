@@ -1,6 +1,6 @@
 namespace board_blood
 
-priv const detail_article:str="article:has(>h1)"
+priv const detail_article:str="article[data-post]:has(.post-info > h1)"
 
 // Compile delegation once, not once per card or focus change. The native
 // popover keeps its draft, focus restoration and Escape behavior.
@@ -22,7 +22,7 @@ priv struct Presentation {
     priv instant:Vec<TravelCommand>,
     priv cards:str="article[data-post]",
     priv outgoing_detail:str=detail_article,
-    priv detail:str="article[data-post]:has(>h1)",
+    priv detail:str=detail_article,
     priv heading:str="main > h1",
     priv media:str="img",
     priv menu:str=".template-menu",

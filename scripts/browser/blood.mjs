@@ -408,6 +408,30 @@ try {
     // The card above it is also visible. Its new image stalls across Back.
     const reading = await context.newPage();
     reading.setDefaultTimeout(5000);
+    // A blank title must not take up space or add an invisible Tab stop.
+    await reading.route(
+      "**/api/feed?*",
+      async (route) => {
+        const payload = await (await route.fetch()).json();
+        delete payload.view;
+        payload.rows[0].title = "";
+        await route.fulfill({ json: payload });
+      },
+      { times: 1 },
+    );
+    await reading.goto(root);
+    const untitled = reading.locator("article[data-post]").first();
+    await untitled.locator(".post-head").waitFor();
+    assert.equal(await untitled.locator("h2 a").getAttribute("tabindex"), "-1");
+    assert.equal((await untitled.locator("h2").boundingBox()).height, 1);
+    assert.equal(
+      await untitled.locator(".timestamp").getAttribute("href"),
+      "/meme/first?returnTo=%2F",
+    );
+    await reading.keyboard.press("j");
+    await untitled.locator("h2 a:focus").waitFor();
+    await reading.keyboard.press("Enter");
+    await reading.locator("#return").waitFor();
     let inserted = false;
     const resume = Promise.withResolvers();
     await reading.route("**/media/post/mock*", (r) => r.fulfill({ path: "public/pwa-512.png" }));
@@ -603,7 +627,16 @@ try {
     await refreshedCard.locator(".overflow").focus();
     await changeNeighbor("Neighbor updated again");
     await refreshedCard.locator(".overflow:focus").waitFor();
-    await reading.evaluate(() => scrollBy(0, -50));
+
+    // The compact header can already be visible at scrollY=0.
+    const scrolled = await reading.evaluate(() => {
+      const start = scrollY;
+      scrollBy(0, start >= 50 ? -50 : 50);
+
+      return scrollY !== start;
+    });
+
+    assert.ok(scrolled);
     await changeNeighbor("Newer neighbor");
     await reading.keyboard.press("d");
     assert.equal(await reading.locator("dialog[open]").count(), 0);
@@ -740,6 +773,9 @@ try {
       await page.setViewportSize({ ...viewport, width });
       const nav = await page.locator("nav").boundingBox();
       const menu = await page.locator('nav [aria-label="Menu"]').boundingBox();
+      const trigger = first.locator(".post-head .overflow");
+      assert.equal((await trigger.boundingBox()).width, 44);
+      assert.equal((await trigger.locator("svg").boundingBox()).width, 18);
       assert.ok(nav.height <= 70 && menu.x + menu.width <= width, `Header at ${width}px`);
       assert.equal(
         (await first.boundingBox()).width,
@@ -1301,7 +1337,7 @@ try {
     assert.ok(await reason.isHidden());
     await page.keyboard.press("i");
     await reason.waitFor();
-    assert.ok(await first.locator(".post-actions ~ .match").isVisible());
+    assert.ok(await first.locator(".post-head ~ .match").isVisible());
     const group = page.getByRole("heading", { level: 2, name: "Content matches" });
     assert.equal(await group.getAttribute("class"), "sr-only");
     await page.getByRole("heading", { level: 3, name: "Updated" }).getByRole("link").click();
@@ -2915,7 +2951,7 @@ try {
     const pairs = page.locator(".comparison");
     const firstPair = pairs.first();
     await firstPair.getByText("Indexed captions match").waitFor();
-    await firstPair.getByText("Signed-in only").waitFor();
+    await firstPair.getByRole("img", { name: "Signed-in only" }).waitFor();
     const columns = firstPair.locator("article");
     await page.setViewportSize(viewport);
     assert.ok((await columns.last().boundingBox()).x > (await columns.first().boundingBox()).x);

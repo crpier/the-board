@@ -94,7 +94,7 @@ priv fn editor_card(post:Post,paused:bool) -> DetailCard {
     let title=card_title(post)
     let alt=accessible_text(post,title)
     let gif=if paused {"Play"} else {"Stop"}
-    DetailCard {name:post.name.clone(),imageLink:image_link(title,alt),gif:"$gif GIF: $alt",
+    DetailCard {untitled:post.title.is_empty(),name:post.name.clone(),imageLink:image_link(title,alt),gif:"$gif GIF: $alt",
         links:tag_links(post.tags),title,alt}
 }
 
@@ -149,17 +149,26 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
     v.article { v =>
         v.data("post",post.id); v.data("revision","${post.revision}"); v.data("kind",post.kind)
         v.aria("keyshortcuts","${aria_key(.Copy)} ${aria_key(.CopyLink)}")
-        if detail {v.h1 { v => v.text(title) }}
-        else {
-            let level=if placement is .Group {"h3"} else {"h2"}
-            v.el(level) { v =>
-                v.a(url) { v =>
-                    if context.heading=="" {v.text(title)}
-                    else {v.raw_html(web.SafeHtml.raw_trusted(context.heading.clone()))}
+        v.el("header") { v =>
+            v.class("post-head")
+            v.div { v =>
+                v.class("post-info")
+                let level=if detail {"h1"} else if placement is .Group {"h3"} else {"h2"}
+                v.el(level) { v =>
+                    // Keep the heading and keyboard stepping target without a blank row or tab stop.
+                    if post.title.is_empty() {v.class("sr-only")}
+                    if detail {v.text(title)} else {
+                        v.a(url) { v =>
+                            if post.title.is_empty() {v.tabindex("-1")}
+                            if context.heading=="" {v.text(title)}
+                            else {v.raw_html(web.SafeHtml.raw_trusted(context.heading.clone()))}
+                        }
+                    }
                 }
+                byline(mut v,post,url)
             }
+            post_actions(mut v,post,viewer,admin_view,detail)
         }
-        byline(mut v,post,url,viewer!="")
         if placement is .Safety {
             v.p { v =>
                 v.class("review-flag"); account_icon(mut v,"safety")
@@ -179,7 +188,6 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
         }
         if post.alternates==1 {v.a("/alternates/${post.id}") { v => v.text("Other posts with this media") }}
         if detail {post_index(mut v,post,viewer)}
-        post_actions(mut v,post,viewer,admin_view,detail)
         // Only search highlights here. On detail pages
         // context.content is a query, never markup, even for video transcripts.
         if !detail && context.content!="" {v.raw_html(web.SafeHtml.raw_trusted(context.content.clone()))}
@@ -193,7 +201,7 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
     }
 }
 
-priv fn byline(mut v:web.View<u32>,post:Post,url:str,signed_in:bool) {
+priv fn byline(mut v:web.View<u32>,post:Post,url:str) {
     v.div { v =>
         v.class("byline")
         v.a("/profile/${post.author}") { v => v.text(post.name) }
@@ -201,29 +209,6 @@ priv fn byline(mut v:web.View<u32>,post:Post,url:str,signed_in:bool) {
         v.el("a") { v =>
             v.class("timestamp"); v.href(url)
             v.time_el { v => v.data("ms","${post.created.to_i64()}") }
-        }
-        if signed_in {
-            v.text(" ")
-            v.span { v =>
-                if post.visibility=="public" {
-                    v.class("audience"); v.role("img"); v.aria_label("Visible to everyone")
-                    v.svg("0 0 16 16") { v =>
-                        v.aria_hidden()
-                        v.svg_circle { v => v.attr("cx","8"); v.attr("cy","8"); v.attr("r","7") }
-                        v.svg_ellipse { v => v.attr("cx","8"); v.attr("cy","8"); v.attr("rx","3"); v.attr("ry","7") }
-                        v.svg_path("M1 8h14")
-                    }
-                    v.text("Public")
-                } else {
-                    v.class("audience restricted")
-                    v.svg("0 0 16 16") { v =>
-                        v.aria_hidden()
-                        v.svg_rect { v => v.attr("x","3"); v.attr("y","7"); v.width_attr("10"); v.height_attr("8"); v.attr("rx","1") }
-                        v.svg_path("M5 7V4a3 3 0 0 1 6 0v3")
-                    }
-                    v.text("Signed-in only")
-                }
-            }
         }
     }
 }
@@ -321,12 +306,40 @@ priv fn post_actions(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,de
         if reported {
             v.p { v => v.class("report-receipt"); v.role("status"); v.tabindex("-1"); v.text("Report submitted") }
         }
+        if viewer!="" {
+            v.span { v =>
+                if post.visibility=="public" {
+                    v.class("audience"); v.role("img"); v.aria_label("Visible to everyone"); v.title_attr("Public")
+                    v.svg("0 0 16 16") { v =>
+                        v.aria_hidden()
+                        v.svg_circle { v => v.attr("cx","8"); v.attr("cy","8"); v.attr("r","7") }
+                        v.svg_ellipse { v => v.attr("cx","8"); v.attr("cy","8"); v.attr("rx","3"); v.attr("ry","7") }
+                        v.svg_path("M1 8h14")
+                    }
+                } else {
+                    v.class("audience restricted"); v.role("img"); v.aria_label("Signed-in only"); v.title_attr("Signed-in only")
+                    v.svg("0 0 16 16") { v =>
+                        v.aria_hidden()
+                        v.svg_rect { v => v.attr("x","3"); v.attr("y","7"); v.width_attr("10"); v.height_attr("8"); v.attr("rx","1") }
+                        v.svg_path("M5 7V4a3 3 0 0 1 6 0v3")
+                    }
+                }
+            }
+        }
         if !reported || admin_view {post_commands(mut v,post,viewer,admin_view,reported)}
     }
 }
 
 priv fn post_commands(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,reported:bool) {
-    v.button { v => v.class("overflow"); v.type_attr("button"); v.aria_label("Post actions"); v.text("•••") }
+    v.button { v =>
+        v.class("overflow"); v.type_attr("button"); v.aria_label("Post actions")
+        v.svg("0 0 18 18") { v =>
+            v.aria_hidden()
+            for x in ["3","9","15"] {
+                v.svg_circle { v => v.attr("cx",x); v.attr("cy","9"); v.attr("r","1.5") }
+            }
+        }
+    }
     v.div { v =>
         v.class("commands"); v.popover()
         // Implicit Enter in report details must submit only the report. Admin

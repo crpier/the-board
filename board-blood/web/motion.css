@@ -85,7 +85,7 @@ article[data-commit] {
 #app main :is(h1, h2)[tabindex="-1"]:focus {
   outline: none;
 }
-#app main :is(h1, h2)[tabindex="-1"]:not(article > h1):focus-visible {
+#app main :is(h1, h2)[tabindex="-1"]:not(.post-info > h1):focus-visible {
   color: var(--mint);
 }
 @media (forced-colors: active) {
@@ -747,13 +747,6 @@ main.unavailable .empty h1 {
   nav {
     padding-block: 0.35rem;
   }
-  article[data-post] {
-    padding-top: 0.6rem;
-  }
-  article[data-post] > :is(img, .gif, .player),
-  article[data-post] > a > img {
-    margin-top: 0.6rem;
-  }
   main > #return {
     margin-block: 0;
   }
@@ -793,22 +786,6 @@ main.unavailable .empty h1 {
   main > h1:first-child:has(~ article[data-post]) {
     font-size: 1.2rem;
     padding-block: 0.4rem;
-  }
-  article[data-post] > :is(h1, h2):first-child,
-  article[data-post] > :is(h1, h2):first-child + .byline {
-    display: inline-flex;
-    vertical-align: middle;
-    align-items: center;
-    margin-block: 0;
-    box-sizing: border-box;
-    max-width: calc(100% - 1rem);
-  }
-  article[data-post] > :is(h1, h2):first-child {
-    font-size: 1.1rem;
-  }
-  article[data-post] > :is(h1, h2):first-child + .byline {
-    font-size: 0.875rem;
-    gap: 0.45rem;
   }
   .commands [data-report][open] summary::after {
     color: var(--mint);
@@ -873,12 +850,4 @@ main.returning::before {
 #app main.returning > :not(article),
 main.returning article > :is([data-index], section[aria-labelledby="video-transcript"]) {
   display: none;
-}
-main.returning article[data-post] > h1:first-child {
-  font-size: 1.25rem;
-}
-@media (min-width: 768px) {
-  main.returning article[data-post] > h1:first-child {
-    font-size: 1.375rem;
-  }
 }

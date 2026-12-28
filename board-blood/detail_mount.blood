@@ -2,7 +2,7 @@ namespace board_blood
 
 @derive(std.Json)
 priv struct DetailCard {
-    priv title:str, priv name:str, priv imageLink:str, priv alt:str, priv gif:str, priv links:str,
+    priv title:str, priv untitled:bool, priv name:str, priv imageLink:str, priv alt:str, priv gif:str, priv links:str,
 }
 
 @derive(std.Json)
