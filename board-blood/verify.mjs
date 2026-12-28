@@ -194,7 +194,7 @@ await test("browser playback wire carries a single-use fallback and stable card 
   };
 
   const player = (state, input) =>
-    browser.plan("card-event", JSON.stringify({ Player: { input } }), JSON.stringify(state), 0);
+    browser.message("card-event", { event: { Player: { input } }, state, y: 0 });
 
   const first = player(
     { detail: false, blocked: false, count: 4, last_y: 0, header_y: 0 },

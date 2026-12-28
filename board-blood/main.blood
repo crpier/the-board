@@ -172,7 +172,7 @@ pub fn browser(input:[u8]) -> str {
         "action-menu" => action_menu(args),
         "form" => std.json.encode(form_action(args[1])),
         "details-event" => details_event(args),
-        "card-event" => card_event(args),
+        "card-event" => if args.len()==2 {card_event(args[1])} else {"invalid"},
         "shortcuts" => shortcut_dialog(),
         "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
         "suggest" => suggestions(args),
@@ -194,7 +194,7 @@ pub fn browser(input:[u8]) -> str {
         "card-sizes" => if args.len()==3 {card_sizes(args[1],args[2])} else {"[]"},
         "travel-event" => travel_event(args[1]),
         "video-bindings" => std.json.encode(video_bindings()),
-        "video-event" => video_event(args),
+        "video-event" => if args.len()==2 {video_event(args[1])} else {"invalid"},
         "control-label" => if args.len()==3 {
             let control:VideoControl=match args[1] {"retry"=>.retry,"screen"=>.screen,_=>.play}
             std.json.encode(control_label(control,args[2]=="true"))

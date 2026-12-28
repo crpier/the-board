@@ -227,12 +227,16 @@ priv fn card_update(state:CardStream,event:CardEvent,y:f64) -> CardUpdate {
     plan
 }
 
-priv fn card_event(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let event:CardEvent=std.json.decode(args[1]) ?? return "invalid"
-    let y=std.num.parse_f64(args[3]) ?? return "invalid"
-    let state:CardStream=std.json.decode(args[2]) ?? return "invalid"
-    std.json.encode(card_update(state,event,y))
+@derive(std.Json)
+priv struct CardMessage {
+    priv state:CardStream,
+    priv event:CardEvent,
+    priv y:f64,
+}
+
+priv fn card_event(raw:str) -> str {
+    let input:CardMessage=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(card_update(input.state,input.event,input.y))
 }
 
 // The host supplies same-origin history and localized dates. Bind the
@@ -304,8 +308,8 @@ test "mount initializes the stream and detail history before the first event" {
     assert mount.back && mount.image is .Some(.Still) && mount.random=="/random?exclude=second"
     assert mount.initial.state.last_y==2.5 && mount.initial.effects[1] is .Count {text:"1"}
     assert mount.initial.effects[2] is .Arrows {previous:true,next:true}
-    let request:Vec<str> = ["card-event",r#"{"Arrow":{"direction":"previous"}}"#,std.json.encode(mount.initial.state),"2.5"]
-    let plan:CardUpdate=std.json.decode(card_event(request))?
+    let request=CardMessage {state:mount.initial.state,event:.Arrow {direction:.previous},y:2.5}
+    let plan:CardUpdate=std.json.decode(card_event(std.json.encode(request)))?
     assert plan.effects[0] is .Click {selector:"[value=\"back\"]"}
 }
 

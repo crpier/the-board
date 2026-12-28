@@ -180,10 +180,16 @@ priv fn video_step(sample:VideoSample,saved:str,session:str) -> VideoUpdate {
     plan
 }
 
-priv fn video_event(args:Vec<str>) -> str {
-    if args.len()!=4 {return "invalid"}
-    let sample:VideoSample=std.json.decode(args[1]) ?? return "invalid"
-    std.json.encode(video_step(sample,args[2],args[3]))
+@derive(std.Json)
+priv struct VideoMessage {
+    priv sample:VideoSample,
+    priv savedVolume:str,
+    priv sessionAudio:str,
+}
+
+priv fn video_event(raw:str) -> str {
+    let input:VideoMessage=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(video_step(input.sample,input.savedVolume,input.sessionAudio))
 }
 
 test "video gesture retry holds keyboard focus until a frame is available" {
@@ -227,8 +233,8 @@ test "video pause synchronizes transport, buffering feedback and clock in one up
 }
 
 test "video wire accepts absent pointer coordinates and syncs a keyboard seek" {
-    let input=r#"{"event":"input","paused":true,"muted":true,"volume":"0.5","time":"1.23","duration":"3","ready":4,"failed":false,"reduced":true,"full":false,"wasFull":false,"occupied":false,"retryFocused":false,"retryPending":false,"pointer":{"press":null,"target":"seek","value":"1.28"}}"#
-    let plan:VideoUpdate=std.json.decode(video_event(["video-event",input,"0.5",""]))?
+    let input=r#"{"savedVolume":"0.5","sessionAudio":"","sample":{"event":"input","paused":true,"muted":true,"volume":"0.5","time":"1.23","duration":"3","ready":4,"failed":false,"reduced":true,"full":false,"wasFull":false,"occupied":false,"retryFocused":false,"retryPending":false,"pointer":{"press":null,"target":"seek","value":"1.28"}}}"#
+    let plan:VideoUpdate=std.json.decode(video_event(input))?
     let .Clock {clock}=plan.commands[0] else {assert false;return}
     assert clock.preview=="0:01.28" && plan.commands[1] is .Seek {..}
     assert plan.commands[3] is .Timer {event:.dismiss,delay:700}

@@ -110,7 +110,7 @@ export async function copyMedia(board, card, signal, linkOnly) {
       supported: Boolean(navigator.clipboard?.write && globalThis.ClipboardItem),
     };
 
-    return board.plan("copy-step", JSON.stringify(state));
+    return board.message("copy-step", state);
   }
 
   function clear() {
@@ -198,7 +198,7 @@ function installPicture(board, root, signal, mode) {
       alt: image.alt,
     };
 
-    const plan = board.plan("picture-step", JSON.stringify(sample));
+    const plan = board.message("picture-step", sample);
 
     if (plan.bindings.length) listen(nodes, plan.bindings, update, signal);
 
@@ -236,24 +236,21 @@ export function browse(app, board, route, routeBusy, submitCard) {
 
   const random = app.querySelector('a[href="/random"]');
 
-  const mount = board.plan(
-    "card-mount",
-    JSON.stringify({
-      route,
-      random: Boolean(random),
-      post: first?.post ?? "",
-      kind: first?.kind ?? "",
-      y: scrollY,
-      batch: batch(cards),
-      history: {
-        expected: entry?.getState()?.previousPost ?? "",
-        key: prior?.key ?? "",
-        path: path?.origin === location.origin ? path.pathname : "",
-        current: previous?.dataset.id ?? "",
-      },
-      joined: joined ? month.format(Number(joined.dataset.joined)) : "",
-    }),
-  );
+  const mount = board.message("card-mount", {
+    route,
+    random: Boolean(random),
+    post: first?.post ?? "",
+    kind: first?.kind ?? "",
+    y: scrollY,
+    batch: batch(cards),
+    history: {
+      expected: entry?.getState()?.previousPost ?? "",
+      key: prior?.key ?? "",
+      path: path?.origin === location.origin ? path.pathname : "",
+      current: previous?.dataset.id ?? "",
+    },
+    joined: joined ? month.format(Number(joined.dataset.joined)) : "",
+  });
 
   if (joined) joined.textContent = mount.joined;
 
@@ -291,7 +288,7 @@ export function browse(app, board, route, routeBusy, submitCard) {
     function position() {
       const { top, bottom, right } = trigger.getBoundingClientRect();
       const anchor = { top, bottom, right, width: innerWidth, height: innerHeight };
-      Object.assign(menu.style, board.plan("action-menu", JSON.stringify(anchor)));
+      Object.assign(menu.style, board.message("action-menu", anchor));
     }
 
     menu.onbeforetoggle = ({ newState }) => {
@@ -442,7 +439,7 @@ export function browse(app, board, route, routeBusy, submitCard) {
 
   // Commit before applying effects: focus() can synchronously re-enter here.
   function send(input, event) {
-    const plan = board.plan("card-event", JSON.stringify(input), JSON.stringify(stream), scrollY);
+    const plan = board.message("card-event", { state: stream, event: input, y: scrollY });
 
     stream = plan.state;
 

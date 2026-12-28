@@ -86,9 +86,8 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
     const audio = bindings.audio.includes(event);
     const target = extra?.pointer?.target;
 
-    const plan = board.plan(
-      "video-event",
-      JSON.stringify({
+    const plan = board.message("video-event", {
+      sample: {
         event,
         rate: video.playbackRate,
         paused: video.paused,
@@ -105,10 +104,10 @@ export function attachPlayer(board, video, signal, togglePlayback, shareSound) {
         retryFocused: document.activeElement === retry,
         retryPending: retry.ariaDisabled === "true",
         ...extra,
-      }),
-      audio ? (preference("video-volume") ?? "") : "",
-      audio ? (preference("audio") ?? "") : "",
-    );
+      },
+      savedVolume: audio ? (preference("video-volume") ?? "") : "",
+      sessionAudio: audio ? (preference("audio") ?? "") : "",
+    });
 
     if (target) presses[target] = plan.press;
 
