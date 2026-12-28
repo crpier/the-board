@@ -14,11 +14,6 @@ priv struct CropTicket { priv submission:str }
 
 priv const missing_crop_ticket:str="Crop upload not confirmed. Try again."
 
-priv fn crop_ticket(raw:str) -> str {
-    let .Some(ticket)=confirmed_ticket(raw) else {return missing_crop_ticket}
-    std.json.encode(ticket)
-}
-
 priv fn confirmed_ticket(raw:str) -> Option<CropTicket> {
     let ticket:CropTicket=std.json.decode(raw) ?? return .None
     if ticket.submission=="" || !valid_submission(ticket.submission) {return .None}
@@ -69,10 +64,10 @@ test "only a confirmed crop ticket permits retry without staging" {
     let state=start_crop(Rect {left:0,top:0,width:20,height:30}).state
     state.phase=.uncertain {ticket:CropTicket {submission:""}}
     for raw in ["null","{}",r#"{"submission":3}"#,r#"{"submission":"a/b"}"#] {
-        assert crop_ticket(raw).starts_with("Crop upload not confirmed")
+        assert confirmed_ticket(raw).is_none()
     }
     assert crop_action(state,.save,false) is .Ignore
-    let ticket:CropTicket=std.json.decode(crop_ticket(r#"{"submission":"ticket-1"}"#))?
+    let .Some(ticket)=confirmed_ticket(r#"{"submission":"ticket-1"}"#) else {assert false;return}
     state.phase=.uncertain {ticket:ticket.clone()}
     assert crop_action(state,.save,false) is .Retry
     assert crop_action(state,.adjust,false) is .Ignore

@@ -535,29 +535,6 @@ priv fn slide(edge:u64,delta:f64,low:u64,high:u64,mut carry:f64) -> u64 {
     pixel
 }
 
-// Each sample starts from the state at pointerdown, including its carry.
-priv fn adjust_rect(args: Vec<str>) -> str {
-    if args.len()!=9 && args.len()!=10 { return "Invalid adjustment." }
-    let w=std.num.parse_u64(args[1]) ?? 0
-    let h=std.num.parse_u64(args[2]) ?? 0
-    let r: Rect=std.json.decode(args[3]) ?? return "No selection."
-    let carry:CropCarry=std.json.decode(args[8]) ?? empty_carry()
-    let grip=args[4]
-    let dx=std.num.parse_f64(args[5]) ?? 0.0
-    let dy=std.num.parse_f64(args[6]) ?? 0.0
-    if args.len()==10 {
-        let box:CropBox=std.json.decode(args[9]) ?? return "Invalid adjustment."
-        if box.width<=0.0 || box.height<=0.0 {return "Invalid adjustment."}
-        dx=dx*w.to_f64()/box.width
-        dy=dy*h.to_f64()/box.height
-    }
-    let input:CropDelta=if args[0]=="crop-key" {.Key {key:args[5].clone(),shift:args[6]=="true"}}
-        else {.Pointer {dx,dy}}
-    match crop_delta(CropCanvas {width:w,height:h},Adjustment {rect:r,carry},grip,args[7],input) {
-        .Ok(next)=>std.json.encode(next), .Err(reason)=>reason.clone(),
-    }
-}
-
 priv fn empty_carry() -> CropCarry {
     CropCarry {x:0.0,y:0.0,west:0.0,east:0.0,north:0.0,south:0.0,scale:0.0}
 }
@@ -635,40 +612,35 @@ priv fn crop_delta(source:CropCanvas,original:Adjustment,grip:str,preset:str,inp
 }
 
 test "partial translations and edge resizes accumulate independently and reverse" {
-    let args:Vec<str> = ["adjust","512","512",r#"{"left":40,"top":40,"width":100,"height":100}"#,"move","0.3","0","Freeform","null"]
-    for delta in ["0.3","-0.3"] {
-        args[5]=delta.clone()
+    let canvas=CropCanvas {width:512,height:512}
+    let selection=Adjustment {rect:Rect {left:40,top:40,width:100,height:100},carry:empty_carry()}
+    let deltas:Vec<f64> = [0.3,-0.3]
+    for dx in deltas {
         for grip in ["move","w","move","w"] {
-            args[4]=grip.clone()
-            let next:Adjustment=std.json.decode(adjust_rect(args))?
-            args[3]=std.json.encode(next.rect)
-            args[8]=std.json.encode(next.carry)
+            let .Ok(next)=crop_delta(canvas,selection,grip,"Freeform",.Pointer {dx,dy:0.0}) else {assert false;return}
+            selection=next
         }
-        let rect:Rect=std.json.decode(args[3])?
-        if delta=="0.3" {assert rect.left==42 && rect.width==99}
+        let rect=selection.rect
+        if dx>0.0 {assert rect.left==42 && rect.width==99}
         else {assert rect.left==40 && rect.width==100}
     }
 }
 
 test "portrait corner keys preserve the opposite corner and restore the exact pixels" {
-    let args:Vec<str> = ["crop-key","512","512",r#"{"left":40,"top":40,"width":90,"height":160}"#,"nw","ArrowUp","false","9:16","null"]
-    let larger:Adjustment=std.json.decode(adjust_rect(args))?
+    let canvas=CropCanvas {width:512,height:512}
+    let selection=Adjustment {rect:Rect {left:40,top:40,width:90,height:160},carry:empty_carry()}
+    let .Ok(larger)=crop_delta(canvas,selection,"nw","9:16",.Key {key:"ArrowUp",shift:false}) else {assert false;return}
     assert larger.rect.height==161 && larger.rect.width==91 && larger.rect.left==39 && larger.rect.top==39
-    args[3]=std.json.encode(larger.rect)
-    args[8]=std.json.encode(larger.carry)
-    args[5]="ArrowDown"
-    let restored:Adjustment=std.json.decode(adjust_rect(args))?
+    let .Ok(restored)=crop_delta(canvas,larger,"nw","9:16",.Key {key:"ArrowDown",shift:false}) else {assert false;return}
     assert restored.rect.height==160 && restored.rect.width==90 && restored.rect.left==40 && restored.rect.top==40
 }
 
 test "opposite edge remains anchored for minimum size and preset resizes" {
-    let args: Vec<str> = std.json.decode(r#"["adjust","512","512","{\"left\":40,\"top\":40,\"width\":100,\"height\":100}","w","150","0","Freeform","null"]"#)?
-    let small:Adjustment=std.json.decode(adjust_rect(args))?
+    let canvas=CropCanvas {width:512,height:512}
+    let selection=Adjustment {rect:Rect {left:40,top:40,width:100,height:100},carry:empty_carry()}
+    let .Ok(small)=crop_delta(canvas,selection,"w","Freeform",.Pointer {dx:150.0,dy:0.0}) else {assert false;return}
     assert small.rect.left==139 && small.rect.width==1
-    args[4]="nw"
-    args[5]="-10"
-    args[7]="square"
-    let larger:Adjustment=std.json.decode(adjust_rect(args))?
+    let .Ok(larger)=crop_delta(canvas,selection,"nw","square",.Pointer {dx: -10.0,dy:0.0}) else {assert false;return}
     assert larger.rect.left==30 && larger.rect.top==30 && larger.rect.width==110 && larger.rect.height==110
 }
 
@@ -684,19 +656,6 @@ priv fn coordinate_error(error:str, horizontal:bool, vertical:bool, focus:str) -
 
 // Coordinates are always measured in source pixels. The canvas preview and
 // final upload use the same validated rectangle, even after resizing the page.
-priv fn crop_rect(args: Vec<str>) -> str {
-    match selection_result(args) {
-        .Ok(rect)=>std.json.encode(rect), .Err(problem)=>std.json.encode(problem),
-    }
-}
-
-priv fn selection_result(args:Vec<str>) -> Result<Rect,CoordinateError> {
-    if args.len() != 8 { return coordinate_error("Incomplete selection.",true,true,"width") }
-    let w = std.num.parse_u64(args[1]) ?? 0
-    let h = std.num.parse_u64(args[2]) ?? 0
-    fit_selection(w,h,args.slice(3,7),args[7])
-}
-
 priv fn fit_selection(w:u64,h:u64,values:Vec<str>,preset:str) -> Result<Rect,CoordinateError> {
     let x = std.num.parse_u64(values[0]) ?? w
     let y = std.num.parse_u64(values[1]) ?? h
@@ -949,18 +908,18 @@ test "crop exposes all grips and leaves the review link unbound" {
 }
 
 test "selection uses inclusive image edges, preset ratios and bounded integer coordinates" {
-    let edge: Vec<str> = std.json.decode(r#"["rect","20","10","19","9","1","1","Freeform"]"#)?
-    assert crop_rect(edge).contains("\"width\":1")
-    let bad: Vec<str> = std.json.decode(r#"["rect","20","10","19","9","2","1","Freeform"]"#)?
-    let problem:CoordinateError=std.json.decode(crop_rect(bad))?
+    let .Ok(edge)=fit_selection(20,10,["19","9","1","1"],"Freeform") else {assert false;return}
+    assert edge.width==1
+    let .Err(problem)=fit_selection(20,10,["19","9","2","1"],"Freeform") else {assert false;return}
     assert problem.affected.len()==2 && problem.affected[0]=="left" && problem.affected[1]=="width"
-    let wide: Vec<str> = std.json.decode(r#"["rect","160","100","0","0","160","100","16:9"]"#)?
-    assert crop_rect(wide).contains("\"height\":90")
+    let .Ok(wide)=fit_selection(160,100,["0","0","160","100"],"16:9") else {assert false;return}
+    assert wide.height==90
 }
 
 test "near vertical preset corner drags use vertical motion" {
-    let args:Vec<str> = ["adjust","800","550",r#"{"left":40,"top":40,"width":100,"height":100}"#,"nw","1","-35","square","null"]
-    let rect:Adjustment=std.json.decode(adjust_rect(args))?
+    let canvas=CropCanvas {width:800,height:550}
+    let selection=Adjustment {rect:Rect {left:40,top:40,width:100,height:100},carry:empty_carry()}
+    let .Ok(rect)=crop_delta(canvas,selection,"nw","square",.Pointer {dx:1.0,dy: -35.0}) else {assert false;return}
     assert rect.rect.width==135 && rect.rect.left==5 && rect.rect.top==5
 }
 

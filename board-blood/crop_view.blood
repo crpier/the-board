@@ -179,9 +179,12 @@ test "crop proof uses the painted box; large resize skips animation" {
 }
 
 test "pointer deltas scale from the captured display box into original pixels" {
-    let box=r#"{"left":30,"top":40,"width":100,"height":50}"#
-    let result=adjust_rect(["adjust","400","300",box.clone(),"move","3","4","Freeform","null",box])
-    assert result.contains(r#""left":42"#) && result.contains(r#""top":64"#)
+    let plan=start_crop(Rect {left:0,top:0,width:400,height:300})
+    let rect=Rect {left:30,top:40,width:100,height:50}
+    plan.state.selection.rect=rect
+    plan.state.drag=.Some(CropDrag {id:1,x:0.0,y:0.0,grip:"move",original:plan.state.selection.clone(),box:crop_box(rect)})
+    crop_move(mut plan,1,3.0,4.0,true)
+    assert plan.state.selection.rect.left==42 && plan.state.selection.rect.top==64
 }
 
 // A CSS transform moves painted pixels, never the canonical selection. The
