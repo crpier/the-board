@@ -456,7 +456,8 @@ The product should let guests browse public content immediately, let authenticat
   From a focused card title, including after stepping through search results,
   `/` and `G` then `S` both refocus Search without changing the query.
   `G` then `H`, `S`, or `R` goes home, opens Search, or opens a random meme; and
-  `?` opens the shortcut reference. Desktop also has a 44px keyboard-icon button
+  `?` opens the shortcut reference, including from a focused card title.
+  Desktop also has a 44px keyboard-icon button
   matching the hamburger geometry, with mint hover feedback and an accessible
   “Keyboard shortcuts” label; it is hidden on mobile. Shortcuts do not run while the viewer types
   in a text field/editor, uses a select, or interacts with a dialog. Arrow keys

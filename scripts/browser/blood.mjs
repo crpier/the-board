@@ -695,7 +695,9 @@ try {
     assert.equal(await page.locator(":focus").textContent(), "A second example");
     await page.keyboard.press("k");
     await page.keyboard.press("?");
-    assert.equal(await page.getByRole("dialog").count(), 0);
+    await page.getByRole("dialog").waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator("#keys").waitFor({ state: "detached" });
     await page.evaluate(() => document.activeElement.blur());
     await page.keyboard.press("?");
     await page.getByRole("dialog").waitFor();
