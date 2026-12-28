@@ -510,22 +510,21 @@ The product should let guests browse public content immediately, let authenticat
 
 ### Sharing
 
-- On a selected post or in detail, `Y` is equivalent to pressing **Copy image**
-  or **Copy link**. `Shift+Y` always requests the direct media URL, even for
+- On a selected post or in detail, `Y` copies the image or falls back to its
+  media URL. Post footers have no copy button. `Shift+Y` always requests the direct media URL, even for
   still images. Both keep focus in place on success. Native Ctrl+C and Cmd+C
   still copy the browser selection.
-- Web feed/detail Share copies still-image pixels to the clipboard when browser
+- On feeds and detail pages, `Y` copies still-image pixels to the clipboard when browser
   permissions and image access permit it. PNG is copied directly; other still
   formats are converted to PNG. GIFs/videos, unsupported image clipboard APIs,
   and image-fetch/conversion/write failures fall back to copying the absolute
   media resource URL (the same `/media/…` URL used for playback, including its
-  version query), never a post or unfurl URL. Share does not open the native
+  version query), never a post or unfurl URL. Copying does not open the native
   share sheet. Feedback distinguishes “Image copied”, “Link copied”, and
   “Couldn’t copy”; denied clipboard access is reported, not claimed successful.
-  Blood labels the actions **Copy image** and **Copy link**. When the browser
-  also refuses the link write, a dialog selects the authorized media URL for
+  When the browser also refuses the link write, a dialog selects the authorized media URL for
   manual copying; Done or Escape returns to the trigger.
-  Duplicate clicks are locked while copying. Departure or a changed media
+  Repeated copy shortcuts are ignored while the same media is being copied. Departure or a changed media
   identity cancels pending preparation and prevents subsequent fallback writes
   or stale feedback; a clipboard write already submitted cannot be revoked.
   Direct resource links retain existing access restrictions and do not grant
@@ -877,7 +876,7 @@ The product should let guests browse public content immediately, let authenticat
 - Post headers group the title and author/time attribution without a media-format
   badge. Links use contrast rather than hover or focus underlines; the detail title
   is plain text. Signed-in viewers also see the audience indicator. At every width,
-  post footers show tags, Share and a trailing 44px overflow button when
+  post footers show tags and a trailing 44px overflow button when
   commands remain. Editing, reporting, visibility and destructive commands
   stay in this menu, including both deletion actions for owner-admins. When there is too
   little room above or below the trigger, the Blood menu can overlap it to keep

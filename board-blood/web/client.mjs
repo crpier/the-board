@@ -3,7 +3,7 @@ import { bindCommands, postForm, readScope } from "../platform/effects.mjs";
 import { attachAccount, beginAccountWrite, prepareSettings, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
-import { browse, copyMedia, confirmAction, closeConfirmations } from "./interactions.mjs";
+import { browse, confirmAction, closeConfirmations } from "./interactions.mjs";
 import {
   reflow,
   sharedMedia,
@@ -448,7 +448,7 @@ function recoveryPage(recovery) {
   }
 
   if (recovery.browse) {
-    view.attachCards(browse(app, board, route, routeBusy, submitCard));
+    view.attachCards(browse(app, board, route, routeBusy, announce));
     view.onRelease(attachSuggestions(app, board));
   }
 
@@ -594,7 +594,7 @@ async function mountPage({
   }
 
   attachNavigation(app, board);
-  view.attachCards(browse(app, board, route, routeBusy, submitCard));
+  view.attachCards(browse(app, board, route, routeBusy, announce));
 
   replay?.align?.(refocus);
 
@@ -927,7 +927,6 @@ function showError(error) {
   status.textContent = error.message;
 }
 
-// Start synchronously so clipboard writes retain browser user activation.
 async function duringVisit(action) {
   const { signal } = journey;
 
@@ -940,10 +939,6 @@ async function duringVisit(action) {
 
 app.addEventListener("submit", (event) => void duringVisit(() => submit(event)));
 
-function submitCard(job, button) {
-  return duringVisit(() => commitForm(job, button));
-}
-
 function submit(event) {
   const { target: form, submitter: button } = event;
 
@@ -955,7 +950,6 @@ function submit(event) {
     visit: state.visit,
     route,
     discovery,
-    busy: button?.ariaBusy === "true",
   };
 
   const command = board.plan("form", JSON.stringify(intent));
@@ -1052,14 +1046,10 @@ async function commitForm(job, button, form = button.form) {
 
   if (!lease) return;
   state = lease.state;
-  const finish = lease.account ? beginAccountWrite(button) : undefined;
+  const finish = beginAccountWrite(button);
   const nodes = { button, output, status };
-  const { signal } = view;
 
   const commit = bindCommands({
-    Copy: async ({ article, linkOnly }) => ({
-      copied: await copyMedia(board, button.closest(article), signal, linkOnly),
-    }),
     Append: async ({ after }) => ({
       appended: Boolean(await load({ append: { after, signal: reading.signal } })),
     }),
@@ -1086,14 +1076,11 @@ async function commitForm(job, button, form = button.form) {
     inline: Boolean(output && form.isConnected),
     visible: output?.hidden === false,
     failed: Boolean(failure),
-    aborted: signal.aborted,
   };
 
   const plan = submitPlan("submit-result", { result: observation });
   state = plan.state;
   applyControls(nodes, plan.controls);
-
-  if (plan.announcement) announce(plan.announcement);
 
   if (plan.error) nodes[plan.error].textContent = failure.message;
   finish?.();

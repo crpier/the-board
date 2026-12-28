@@ -21,21 +21,7 @@ body:has(#app nav) #status:not(:empty) {
 body:has(#undo-notice) #status:not(:empty) {
   bottom: 6.5rem;
 }
-.post-actions [value="share"][aria-busy="true"] {
-  color: var(--mint);
-  cursor: progress;
-}
-.post-actions [value="share"][aria-busy="true"]::before {
-  box-sizing: border-box;
-  background: none;
-  border: 2px solid currentColor;
-  border-inline-end-color: transparent;
-  border-radius: 50%;
-}
 @media (prefers-reduced-motion: no-preference) {
-  .post-actions [value="share"][aria-busy="true"]::before {
-    animation: turn 0.72s linear infinite;
-  }
   body:has(#app nav) #status:not(:empty),
   #undo-notice {
     animation: notice-in 0.16s ease-out;

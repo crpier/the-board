@@ -328,7 +328,6 @@ article:has(h1) .player video {
     border-radius: 0;
   }
 }
-.post-actions > form,
 .commands > form {
   display: contents;
 }
@@ -463,6 +462,7 @@ article[data-post] > a > img {
   border-color: #8ceac566;
 }
 .post-actions {
+  justify-content: flex-end;
   gap: 0.5rem;
   margin: 0.5rem 0.25rem 0;
 }
@@ -476,21 +476,6 @@ article[data-post] > a > img {
   text-decoration: none;
   line-height: 44px;
   list-style: none;
-}
-.post-actions [value="share"] {
-  font-size: 0.875rem;
-  font-weight: 500;
-  color: #f3f1eb;
-  margin-right: auto;
-}
-.post-actions [value="share"]::before {
-  content: "";
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  margin-right: 0.5rem;
-  vertical-align: -2px;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23f3f1eb' stroke-width='2'%3E%3Crect x='8' y='8' width='13' height='13' rx='3'/%3E%3Cpath d='M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2'/%3E%3C/svg%3E");
 }
 .post-actions :is(button, a, summary):hover {
   background: #ffffff0d;
@@ -1410,7 +1395,6 @@ main:has(#creator) .templates {
 @media (min-width: 640px) {
   .byline,
   .byline time,
-  .post-actions [value="share"],
   .nav-actions .desktop,
   nav input,
   #return,
@@ -1419,11 +1403,6 @@ main:has(#creator) .templates {
   }
   .byline .audience {
     font-size: 0.8125rem;
-  }
-  .post-actions [value="share"]::before {
-    width: 17px;
-    height: 17px;
-    vertical-align: -3px;
   }
 }
 @media (min-width: 768px) {
@@ -1437,8 +1416,7 @@ main:has(#creator) .templates {
   .byline,
   .byline time,
   nav input,
-  .nav-actions .desktop,
-  .post-actions [value="share"] {
+  .nav-actions .desktop {
     font-size: 1rem;
   }
   article[data-post] > :is(h2, h3):first-child {
@@ -1922,7 +1900,6 @@ a.create-link {
   .byline time,
   #return,
   .result-count,
-  .post-actions [value="share"],
   :is(#privacy, [data-index], main > details.desktop) > summary {
     font-size: 1.0625rem;
   }

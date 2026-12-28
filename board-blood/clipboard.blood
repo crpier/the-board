@@ -3,13 +3,10 @@ namespace board_blood
 // The outstanding operation is also the continuation. Only the browser owns
 // the URL, blobs, and DOM nodes; no mutable session lives in the Wasm heap.
 @derive(Copy,std.Json,std.Eq)
-priv enum CopyEffect { Fetch, Decode, Encode, Pixels, Link, Inspect, Manual, Locate, Receipt }
+priv enum CopyEffect { Fetch, Decode, Encode, Pixels, Link, Inspect, Manual }
 
 @derive(Copy,std.Json,std.Eq)
 priv enum CopyOutcome { ok, error }
-
-@derive(Copy,std.Json,std.Eq)
-priv enum CopyPayload { Image, Link, Fallback }
 
 @derive(std.Json)
 priv struct CopyObservation {
@@ -24,32 +21,14 @@ priv struct CopyObservation {
     priv completed:Option<CopyEffect> = .None,
     priv outcome:CopyOutcome = .ok,
     priv mime:Option<str> = .None,
-    priv visible:bool = false,
-    priv payload:Option<CopyPayload> = .None,
 }
 
 @derive(std.Json)
 priv struct CopyPlan {
     priv effect:Option<CopyEffect> = .None,
-    priv payload:Option<CopyPayload> = .None,
     priv message:str = "",
-    priv label:str = "",
     @std.Json(omit_empty) priv dialog:Option<ManualCopy> = .None,
     @std.Json(omit_empty) priv format:str = "",
-    priv delay:u64 = 0,
-}
-
-priv fn copy_success(state:CopyObservation) -> CopyPlan {
-    let .Some(payload)=state.payload else {return CopyPlan {}}
-    let message=match payload {
-        .Image=>"Image copied",
-        .Link=>"Link copied",
-        .Fallback=>"Link copied instead of image",
-    }
-    // A covered or offscreen trigger cannot carry the local announcement.
-    if state.outcome==.error || !state.visible {return CopyPlan {message}}
-    let label=if payload==.Fallback {"Link copied instead"} else {message.clone()}
-    CopyPlan {effect:.Some(.Receipt),payload:state.payload,message,label,delay:2400}
 }
 
 priv fn copy_plan(state:CopyObservation) -> CopyPlan {
@@ -67,7 +46,6 @@ priv fn copy_plan(state:CopyObservation) -> CopyPlan {
             .Fetch | .Decode | .Encode | .Pixels=>link,
             .Link=>CopyPlan {effect:.Some(.Inspect)},
             .Inspect | .Manual=>CopyPlan {message:"Couldn’t copy"},
-            .Locate | .Receipt=>copy_success(state),
         }
     }
     match done {
@@ -77,15 +55,14 @@ priv fn copy_plan(state:CopyObservation) -> CopyPlan {
         },
         .Decode=>CopyPlan {effect:.Some(.Encode)},
         .Encode=>if state.mime.is_some() {CopyPlan {effect:.Some(.Pixels),format:png}} else {link},
-        .Pixels=>CopyPlan {effect:.Some(.Locate),payload:.Some(.Image)},
-        .Link=>CopyPlan {effect:.Some(.Locate),payload:.Some(if image {.Fallback} else {.Link})},
-        .Locate=>copy_success(state),
+        .Pixels=>CopyPlan {message:"Image copied"},
+        .Link=>CopyPlan {message:if image {"Link copied instead of image"} else {"Link copied"}},
         .Inspect=>{
             let .Some(device)=state.device else {return CopyPlan {message:"Couldn’t copy"}}
             if state.dialog {return CopyPlan {message:"Couldn’t copy"}}
             CopyPlan {effect:.Some(.Manual),dialog:.Some(manual_copy(image,device))}
         },
-        .Manual | .Receipt=>CopyPlan {},
+        .Manual=>CopyPlan {},
     }
 }
 
@@ -212,7 +189,7 @@ test "an explicit link skips pixels and never reports an image failure" {
     state.linkOnly=true
     assert copy_plan(state).effect==.Some(.Link)
     state.completed=.Some(.Link)
-    assert copy_plan(state).payload==.Some(.Link)
+    assert copy_plan(state).message=="Link copied"
     state.completed=.Some(.Inspect)
     state.device=.Some(CopyDevice {touch:false,mac:false})
     let .Some(dialog)=copy_plan(state).dialog else {assert false;return}
@@ -236,13 +213,7 @@ test "clipboard preserves PNG bytes and decodes only other formats" {
     state.mime=.Some("image/png")
     assert copy_plan(state).effect==.Some(.Pixels)
     state.completed=.Some(.Pixels)
-    let locate=copy_plan(state)
-    assert locate.effect==.Some(.Locate)
-    state.payload=locate.payload
-    state.completed=locate.effect
-    assert copy_plan(state).message=="Image copied" && copy_plan(state).effect.is_none()
-    state.visible=true
-    assert copy_plan(state).effect==.Some(.Receipt)
+    assert copy_plan(state).message=="Image copied"
     state.unchanged=false
     assert copy_plan(state).effect.is_none() && copy_plan(state).message==""
 }
@@ -257,14 +228,7 @@ test "clipboard never retries a link or opens a second dialog" {
     state.supported=false
     assert copy_plan(state).effect==.Some(.Link)
     state.completed=.Some(.Link)
-    let locate=copy_plan(state)
-    assert locate.effect==.Some(.Locate)
-    state.payload=locate.payload
-    state.completed=locate.effect
-    state.visible=true
-    let receipt=copy_plan(state)
-    assert receipt.message=="Link copied instead of image" && receipt.label=="Link copied instead" && receipt.delay==2400
-    state.completed=.Some(.Link)
+    assert copy_plan(state).message=="Link copied instead of image"
     state.outcome=.error
     assert copy_plan(state).effect==.Some(.Inspect)
     state.completed=.Some(.Inspect)
@@ -283,7 +247,7 @@ test "clipboard never retries a link or opens a second dialog" {
 
 test "clipboard drops stale completions before capture, fallback or feedback" {
     let state=copy_sample()
-    let stages:Vec<CopyEffect> = [.Fetch,.Decode,.Encode,.Pixels,.Link,.Inspect,.Locate,.Receipt]
+    let stages:Vec<CopyEffect> = [.Fetch,.Decode,.Encode,.Pixels,.Link,.Inspect,.Manual]
     for stage in stages {
         state.completed=.Some(stage)
         state.unchanged=false

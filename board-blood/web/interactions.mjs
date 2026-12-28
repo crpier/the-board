@@ -28,11 +28,9 @@ export function labelCard(board, card) {
     title,
     author,
     posted: time.textContent,
-    kind: card.dataset.kind,
   });
 
   time.parentElement.ariaLabel = labels.open;
-  card.querySelector('[value="share"]').ariaLabel = labels.share;
   const report = card.querySelector("[data-report] summary,a[data-login-report]");
 
   if (report) report.ariaLabel = labels.report;
@@ -101,23 +99,18 @@ function manualCopy(board, { html, bindings, modifiers }, url, signal) {
   showDialog(dialog, dispose, signal);
 }
 
-export async function copyMedia(board, card, signal, linkOnly) {
-  const media = card.querySelector("img,video");
+async function copyMedia(board, card, media, signal, linkOnly) {
   const url = media.src;
-  const button = card.querySelector('[value="share"]');
-  const receipt = button.nextElementSibling;
   let blob;
   let device;
 
-  function advance({ effect, payload }, outcome, result) {
+  function advance({ effect }, outcome) {
     const state = {
       completed: effect,
       linkOnly,
-      payload,
       outcome,
       device,
       dialog: device && Boolean(document.querySelector("dialog[open]")),
-      visible: result === true,
       mime: blob?.type,
       kind: card.dataset.kind,
       connected: media.isConnected,
@@ -127,11 +120,6 @@ export async function copyMedia(board, card, signal, linkOnly) {
     };
 
     return board.message("copy-step", state);
-  }
-
-  function clear() {
-    delete button.dataset.copied;
-    receipt.textContent = "";
   }
 
   const handlers = {
@@ -145,11 +133,6 @@ export async function copyMedia(board, card, signal, linkOnly) {
     },
     Pixels: ({ format }) => navigator.clipboard.write([new ClipboardItem({ [format]: blob })]),
     Link: () => navigator.clipboard.writeText(url),
-    Locate() {
-      const { left, top, width, height } = button.getBoundingClientRect();
-
-      return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
-    },
     Inspect() {
       device = {
         touch: matchMedia("(pointer: coarse)").matches,
@@ -157,15 +140,8 @@ export async function copyMedia(board, card, signal, linkOnly) {
       };
     },
     Manual: ({ dialog }) => manualCopy(board, dialog, url, signal),
-    Receipt({ message, label, delay }) {
-      button.dataset.copied = String(window.setTimeout(clear, delay));
-      receipt.textContent = message;
-      button.dataset.success = label;
-    },
   };
 
-  clearTimeout(Number(button.dataset.copied));
-  clear();
   const plan = await runEffects(advance({}), handlers, advance, signal);
 
   return plan?.message ?? "";
@@ -224,7 +200,8 @@ function installPicture(board, root, signal, mode) {
   update("Mount");
 }
 
-export function browse(app, board, route, routeBusy, submitCard) {
+export function browse(app, board, route, routeBusy, announce) {
+  const copying = new WeakSet();
   const controller = new AbortController();
   const { signal } = controller;
   const cards = [...app.querySelectorAll("article[data-post]")];
@@ -423,10 +400,21 @@ export function browse(app, board, route, routeBusy, submitCard) {
     },
     Click: ({ selector }) => app.querySelector(selector)?.click(),
     ClickCard: (target) => control(target)?.click(),
-    SubmitCard(target) {
-      const button = control(target);
+    async CopyCard(target) {
+      const media = control(target);
 
-      if (button) submitCard(target.job, button);
+      if (!media || copying.has(media)) return;
+      copying.add(media);
+
+      try {
+        const message = await copyMedia(board, cards[target.index], media, signal, target.linkOnly);
+
+        if (message && !signal.aborted && media.isConnected) announce(message);
+      } catch (error) {
+        if (!signal.aborted && media.isConnected) announce(error.message);
+      } finally {
+        copying.delete(media);
+      }
     },
     Disclose(target) {
       const form = control(target);

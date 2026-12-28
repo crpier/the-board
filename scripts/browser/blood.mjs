@@ -109,7 +109,7 @@ try {
     assert.equal(await cold.locator("#app").getAttribute("aria-busy"), "true");
     assert.ok(
       await cold
-        .locator('[value="share"]')
+        .locator(".post-actions .overflow")
         .first()
         .evaluate((button) => button.inert),
     );
@@ -136,7 +136,7 @@ try {
     assert.equal(await cold.evaluate(() => scrollY), scroll);
     assert.ok(
       !(await cold
-        .locator('[value="share"]')
+        .locator(".post-actions .overflow")
         .first()
         .evaluate((button) => button.inert)),
     );
@@ -238,7 +238,12 @@ try {
       const gate = await holdActivation();
       const before = feedReads;
       await cold.goto(`${root}/login?return=/`, { waitUntil: "commit" });
-      const old = await cold.locator('#app[aria-busy] [value="share"]').first().elementHandle();
+
+      const old = await cold
+        .locator("#app[aria-busy] .post-actions .overflow")
+        .first()
+        .elementHandle();
+
       await editor.fill("private search");
       assert.equal(await cold.locator('a[href="/settings"]').count(), 1);
       assert.ok(
@@ -774,8 +779,9 @@ try {
         },
       });
     });
-    const share = first.getByRole("button", { name: /^Share / });
-    assert.equal(await share.getAttribute("aria-keyshortcuts"), "y Shift+y");
+    assert.equal(await page.locator('article [value="share"]').count(), 0);
+    assert.equal(await first.getAttribute("aria-keyshortcuts"), "y Shift+y");
+    const titleLink = first.locator("h2 a");
     await first.locator("h2 a").focus();
     await page.keyboard.press("Shift+y");
     await page.getByText("Link copied", { exact: true }).waitFor();
@@ -790,7 +796,9 @@ try {
     });
     await page.keyboard.press("Shift+y");
     assert.equal(await page.evaluate(() => window.copied), "");
-    await share.click();
+    await titleLink.blur();
+    await titleLink.focus();
+    await page.keyboard.press("y");
     await page.waitForFunction(() => window.copied !== "");
     await page.getByText("Image copied").waitFor();
     assert.equal(
@@ -802,7 +810,7 @@ try {
         throw Error("Unavailable");
       };
     });
-    await share.click();
+    await page.keyboard.press("y");
     await page.getByText("Link copied").waitFor();
     assert.equal(await page.evaluate(() => window.copied), `${root}/media/post/first?v=0`);
     await page.evaluate(() => {
@@ -812,7 +820,7 @@ try {
         throw Error("Denied");
       };
     });
-    await share.click();
+    await page.keyboard.press("y");
     const manual = page.locator("dialog.manual-link textarea:focus");
     await manual.waitFor();
     assert.equal(await manual.inputValue(), `${root}/media/post/first?v=0`);
@@ -821,7 +829,7 @@ try {
       true,
     );
     await page.keyboard.press("Escape");
-    assert.equal(await share.evaluate((e) => e === document.activeElement), true);
+    assert.equal(await titleLink.evaluate((e) => e === document.activeElement), true);
     await first.evaluate((card) => {
       window.copied = "";
       navigator.clipboard.write = async () => {
@@ -830,11 +838,11 @@ try {
         throw Error("Rejected after update");
       };
     });
-    await share.click();
+    await page.keyboard.press("y");
     await page.waitForFunction(
       () => document.querySelector("#status").textContent === "Updated media",
     );
-    assert.equal(await share.isEnabled(), true);
+    assert.equal(await titleLink.evaluate((e) => e === document.activeElement), true);
     assert.equal(await page.evaluate(() => window.copied), "");
     await first.evaluate((card) => {
       card.querySelector("img").src = "/media/post/first?v=0";
@@ -1073,10 +1081,6 @@ try {
     await first.getByText("Use latest tags").click();
     assert.equal(await first.getByLabel("Title").inputValue(), "Updated");
     await first.getByText("Other window", { exact: true }).waitFor();
-    assert.match(
-      await first.locator('[value="share"]').getAttribute("aria-label"),
-      /^Share Other window by /,
-    );
     assert.match(
       await first.locator(".timestamp").getAttribute("aria-label"),
       /^Open Other window by /,
@@ -2805,7 +2809,7 @@ try {
     );
     // Click without scrolling away from the paused player.
     await page.getByText("Next page", { exact: true }).evaluate((button) => button.click());
-    await page.getByRole("button", { name: /^Share Appended player/ }).waitFor();
+    await page.getByRole("link", { name: /^Open Appended player/ }).waitFor();
     await page.evaluate(
       () =>
         new Promise((resolve) =>
@@ -2984,7 +2988,7 @@ try {
     assert.equal(await tail.getByLabel("Title", { exact: true }).inputValue(), "Fresh title");
     await page.keyboard.press("Escape");
     await tail.locator("dialog").waitFor({ state: "detached" });
-    await tail.getByRole("button", { name: /^Share Fresh title by Example/ }).waitFor();
+    await tail.getByRole("link", { name: /^Open Fresh title by Example/ }).waitFor();
     assert.equal(await mounted.evaluate((card) => card.isConnected), true);
     assert.equal(await page.locator("article[data-post]").count(), 22);
     changed = true;

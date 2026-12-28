@@ -38,7 +38,7 @@ priv fn browse_bindings(cards:bool,random:bool) -> Vec<blood_web.Subscription<Br
 // its new place, never a button selected by user-supplied text or a fallback.
 priv fn restore_controls() -> Vec<str> {
     let selectors=["h2 a","h3 a",".overflow",".gif",".timestamp","a:has(> img)"]
-    for value in ["share","back","continue","correct","edit","crop-start","hide","delete","remove","report","play","sound","screen"] {
+    for value in ["back","continue","correct","edit","crop-start","hide","delete","remove","report","play","sound","screen"] {
         selectors.push("button[value=\"$value\"]")
     }
     selectors
@@ -53,9 +53,8 @@ priv fn card_action(command:CardCommand,index:i64) -> CardEffect {
             index,selector:"$ready details:has([value=report])",
             menu:".commands[popover]:not(:popover-open)",field:"input:not([type=hidden]),select",
         },
-        .Copy | .CopyLink=>return .SubmitCard {
-            index,selector:"$ready button[value=share]",
-            job:.Copy {article:"article",linkOnly:command==.CopyLink},
+        .Copy | .CopyLink=>return .CopyCard {
+            index,selector:"$ready :is(img,video)",linkOnly:command==.CopyLink,
         },
         .Mute=>".player [value=sound]",
         .Edit=>"button[value=edit]",

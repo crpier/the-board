@@ -89,12 +89,10 @@ priv struct SubmitButton {
 @derive(Copy, std.Json)
 priv enum SubmitNode { button, output, status }
 
-// A continuation carries only what its own operation may release. A copy
-// cannot unlock a write; a late page completion cannot unlock a newer read.
+// A late page completion cannot unlock a newer read.
 @derive(std.Json)
 priv enum SubmitRecovery {
     Page { visit: u64, generation: u64 },
-    CopyMedia,
     Write { visit: u64, sending: Option<SendingLabel> },
 }
 
@@ -108,7 +106,6 @@ priv struct SubmitLease {
     priv controls: Vec<blood_web.Control<SubmitNode>> = [],
     priv recovery: SubmitRecovery,
     priv publication: Option<CreatorOrigin> = .None,
-    priv account: bool = true,
 }
 
 priv fn start_submission(state: Application, job: SubmitJob, button: SubmitButton) -> Option<SubmitLease> {
@@ -121,14 +118,7 @@ priv fn start_submission(state: Application, job: SubmitJob, button: SubmitButto
             state: next.state.clone(), attribute: "disabled", recovery: .Page { visit, generation },
         })
     }
-    // Keyboard copy and form submission share the same live button lock.
     if !button.connected || button.disabled || button.unavailable || button.busy { return .None }
-    if job is .Copy { .. } {
-        return .Some(SubmitLease {
-            state: state.clone(), attribute: "aria-busy", recovery: .CopyMedia, account: false,
-            controls: [blood_web.Control { target: .status, text: .Some("") }],
-        })
-    }
     let lease = SubmitLease {
         state: transition(state.clone(), .write).state.clone(),
         recovery: .Write { visit, sending: .None },
@@ -170,8 +160,6 @@ priv struct SubmitResult {
     priv inline: bool = false,
     priv visible: bool = false,
     priv appended: bool = false,
-    priv copied: str = "",
-    priv aborted: bool = false,
 }
 
 @derive(std.Json)
@@ -180,17 +168,11 @@ priv struct SubmitFeedback {
     priv controls: Vec<blood_web.Control<SubmitNode>> = [],
     priv error: Option<SubmitNode> = .None,
     priv propagate: bool = false,
-    priv announcement: str = "",
 }
 
 priv fn submit_feedback(result: SubmitResult, state: Application) -> SubmitFeedback {
     let plan = SubmitFeedback { state: state.clone() }
     match result.recovery {
-        .CopyMedia => {
-            if result.connected && !result.aborted {
-                plan.announcement = if result.failed { "Couldn’t copy" } else { result.copied.clone() }
-            }
-        },
         .Page { visit, generation } => {
             plan.state = transition(state.clone(), .PageEnd { visit, generation }).state.clone()
             if result.failed && result.connected {
@@ -304,22 +286,4 @@ test "page recovery keeps a superseded read silent and retries only from a live 
     result.connected = false
     let detached = submit_feedback(result, initial_application())
     assert detached.error.is_none() && detached.controls.is_empty() && !detached.propagate
-}
-
-test "clipboard recovery never locks navigation or announces after cancellation or removal" {
-    let job = SubmitJob.Copy { article: "article", linkOnly: false }
-    let busy = submit_trigger()
-    busy.busy = true
-    assert start_submission(initial_application(), job, busy).is_none()
-    let .Some(lease) = start_submission(initial_application(), job, submit_trigger()) else { assert false; return }
-    assert !lease.state.busy && !lease.account && lease.attribute == "aria-busy"
-    let result = SubmitResult { recovery: lease.recovery.clone(), copied: "Link copied" }
-    assert submit_feedback(result, initial_application()).announcement == "Link copied"
-    result.failed = true
-    assert submit_feedback(result, initial_application()).announcement == "Couldn’t copy"
-    result.aborted = true
-    assert submit_feedback(result, initial_application()).announcement.is_empty()
-    result.aborted = false
-    result.connected = false
-    assert submit_feedback(result, initial_application()).announcement.is_empty()
 }

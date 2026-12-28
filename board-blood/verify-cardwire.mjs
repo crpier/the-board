@@ -105,10 +105,10 @@ await test("card and player transitions reject malformed records", () => {
 });
 
 await test("card text stays literal and confirmation and copy focus distinguish null from invalid", () => {
-  const card = { title: 'A "quote" & B', author: "Alias", posted: "now", kind: "image" };
+  const card = { title: 'A "quote" & B', author: "Alias", posted: "now" };
   assert.equal(
-    board.message("card-labels", card).share,
-    `Share ${card.title} by Alias, posted now — Copy image`,
+    board.message("card-labels", card).report,
+    `Report ${card.title} by Alias, posted now`,
   );
   assert.throws(
     () => board.message("card-labels", { ...card, posted: null }),

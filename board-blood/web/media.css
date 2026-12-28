@@ -447,11 +447,6 @@ dialog.manual-link button {
   inset: 0;
   margin: auto;
 }
-.post-actions [value="share"][data-copied]::before {
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2 8L6 12L14 4' fill='none' stroke='%238ceac5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
-    center / contain no-repeat;
-}
-
 /* Keep the transcript at the same reading inset as the post title. */
 article[data-kind="video"] > .player + section > h2 {
   font-size: 1.25rem;
@@ -503,33 +498,6 @@ dialog.manual-link kbd {
   background: #303843;
   box-shadow: inset 0 0 0 1px #53606d;
   color: white;
-}
-.post-actions [value="share"] {
-  -webkit-tap-highlight-color: transparent;
-  display: inline-grid;
-  grid-template-columns: auto minmax(8em, auto);
-  align-items: center;
-  text-align: left;
-}
-article[data-kind="image"] .post-actions [value="share"] {
-  grid-template-columns: auto minmax(9.75em, auto);
-}
-.post-actions [value="share"] span,
-.post-actions [value="share"]::after {
-  grid-area: 1 / 2;
-}
-.post-actions [value="share"]:is([data-copied], [aria-busy="true"]) {
-  color: #8ceac5;
-  background: #8ceac518;
-}
-.post-actions [value="share"]:is([data-copied], [aria-busy="true"]) span {
-  visibility: hidden;
-}
-.post-actions [value="share"][aria-busy="true"]::after {
-  content: attr(data-progress);
-}
-.post-actions [value="share"][data-copied]::after {
-  content: attr(data-success);
 }
 /* The image already reserves its aspect ratio. A second loading row would
    displace the footer when decoding finishes. Keep errors in flow so Retry

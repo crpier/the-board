@@ -390,8 +390,8 @@ A visit, a page read and a mounted view can end at different times:
    distinguish provisional touches from seek and volume commits. Clipboard
    effects in `clipboard.blood` start during the user's gesture.
 3. `submit.blood` and `mutation.blood` separate native navigation, editors,
-   pagination and confirmed writes. Native submissions and keyboard jobs
-   share one visit-scoped error handler. Only the native adapter consumes a
+   pagination and confirmed writes. Native submissions have a visit-scoped
+   error handler. Only the native adapter consumes a
    submit event; jobs use the live button and its original form.
    `completion.blood` checks receipts and
    selects navigation and feedback. `account_flow.blood` controls focus
@@ -991,11 +991,11 @@ canvas passes long presses through to the original GIF. Video
 controls remain mounted on errors; retry reloads the player without a page
 reload. Touch volume previews a change before release. A canceled gesture
 keeps the previous sound choice; canceling a seek restores its starting time.
-On the selected card or current detail, Y uses the same clipboard flow as the
-footer button. Shift+Y bypasses image preparation and copies the direct media
-URL. Both share the button’s pending lock and feedback. Keyboard help (`?`)
+On the selected card or current detail, `y` sends `CopyCard` directly to the
+media element without a form or footer button. `Shift+y` copies the direct media
+URL. Both use a per-media pending lock and announce results in the live region. Keyboard help (`?`)
 lists both actions. Clipboard denial leaves a selectable URL if link copying also fails.
-Copy image copies PNG bytes directly and falls back to the same authorized
+`y` copies PNG bytes directly and falls back to the same authorized
 `/media/post/ID?v=REVISION` URL used for playback. Other stills are converted
 to PNG in canvas. R2 suffix and omitted range bounds are normalized before
 checking byte spans. A range covering the entire file still returns 206; a

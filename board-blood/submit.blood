@@ -7,7 +7,6 @@ priv struct FormIntent {
     priv action: str,
     priv route: str,
     priv discovery: bool = false,
-    priv busy: bool = false,
     priv visit: u64 = 0,
     priv id: str = "",
 }
@@ -22,7 +21,6 @@ priv enum CreatorIntent { publish, skip }
 // creator buttons drive publication, never a direct multipart mutation.
 @derive(std.Json)
 priv enum SubmitJob {
-    Copy { article: str, linkOnly: bool },
     Append { after: str },
     Create { action: CreatorIntent },
     Write { action: str },
@@ -54,7 +52,6 @@ priv fn form_action(raw: str) -> FormCommand {
         "back" => .back,
         "continue" => .continuePost { id: intent.id.clone() },
         "focus-search" => .focusSearch { target: "nav input[type=search]" },
-        "share" if !intent.busy => .commit { job: .Copy { article: "article", linkOnly: false } },
         "edit" => .edit { editor: .details, article: "article", blocker: "dialog[open]" },
         "crop-start" => .edit { editor: .crop, article: "article", blocker: "dialog[open]" },
         "next" if intent.discovery => .commit { job: .Append { after: intent.id.clone() } },
@@ -70,7 +67,7 @@ priv fn form_action(raw: str) -> FormCommand {
 test "form commands keep native navigation, editors and pagination out of writes" {
     let native = form_action(r#"{"native":true,"route":"feed","action":"flag"}"#)
     assert std.json.encode(native) == r#""native""#
-    assert form_action(r#"{"route":"feed","action":"share","busy":true}"#) is .ignore
+    assert form_action(r#"{"route":"feed","action":"share"}"#) is .ignore
     assert form_action(r#"{"route":"feed","action":"next"}"#) is .ignore
     assert form_action(r#"{"route":"feed","action":"next","discovery":true}"#) is .commit { job: .Append { .. } }
     assert form_action(r#"{"route":"create","action":"next"}"#) is .cursor { .. }

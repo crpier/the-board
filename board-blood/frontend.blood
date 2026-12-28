@@ -124,23 +124,18 @@ test "post age changes units at minute, hour and day boundaries" {
 // The browser supplies localized time and assigns these strings as DOM
 // properties. Keep the title as plain text, including quotes and ampersands.
 @derive(std.Json)
-priv struct CardLabels { priv open:str, priv share:str, priv report:str }
-
-priv fn copy_label(kind:str) -> str {
-    if kind=="image" {"Copy image"} else {"Copy link"}
-}
+priv struct CardLabels { priv open:str, priv report:str }
 
 @derive(std.Json)
 priv struct CardLabelInput {
     priv title:str,
     priv author:str,
     priv posted:str,
-    priv kind:str,
 }
 
 priv fn card_labels(input:CardLabelInput) -> str {
     let subject="${input.title} by ${input.author}, posted ${input.posted}"
-    std.json.encode(CardLabels {open:"Open $subject",share:"Share $subject — ${copy_label(input.kind)}",report:"Report $subject"})
+    std.json.encode(CardLabels {open:"Open $subject",report:"Report $subject"})
 }
 
 @derive(Copy)
@@ -153,6 +148,7 @@ priv fn card(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,placement:
     if context.transcript {url.push("?focus=transcript")}
     v.article { v =>
         v.data("post",post.id); v.data("revision","${post.revision}"); v.data("kind",post.kind)
+        v.aria("keyshortcuts","${aria_key(.Copy)} ${aria_key(.CopyLink)}")
         if detail {v.h1 { v => v.text(title) }}
         else {
             let level=if placement is .Group {"h3"} else {"h2"}
@@ -315,20 +311,11 @@ priv fn post_actions(mut v:web.View<u32>,post:Post,viewer:str,admin_view:bool,de
     let reported=viewer!="" && viewer!=post.author && post.reported==1
     v.div { v =>
         v.class("post-actions")
-        v.form { v =>
-            v.button { v =>
-                action_attrs(mut v,"share",post.id)
-                v.aria("keyshortcuts","${aria_key(.Copy)} ${aria_key(.CopyLink)}")
-                v.data("progress","Copying…")
-                v.span { v => v.text(copy_label(post.kind)) }
-            }
-            v.span { v => v.class("sr-only"); v.role("status") }
-            if detail {
-                v.span { v =>
-                    v.hidden(true)
-                    button(mut v,"back","Previous",post.id)
-                    button(mut v,"continue","Next meme",post.id)
-                }
+        if detail {
+            v.form { v =>
+                v.hidden(true)
+                button(mut v,"back","Previous",post.id)
+                button(mut v,"continue","Next meme",post.id)
             }
         }
         if reported {

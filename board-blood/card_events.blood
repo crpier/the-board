@@ -54,7 +54,7 @@ priv enum CardEffect {
     Move {index:i64, inset:u64, gesture:bool},
     Click {selector:str},
     ClickCard {index:i64, selector:str},
-    SubmitCard {index:i64, selector:str, job:SubmitJob},
+    CopyCard {index:i64, selector:str, linkOnly:bool},
     Disclose {index:i64, selector:str, menu:str, field:str},
     Discover {menu:str},
     Drag {index:i64, offset:i64, y:i64, available:bool},
