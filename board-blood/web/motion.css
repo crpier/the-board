@@ -99,7 +99,7 @@ article[data-commit] {
 #app main :is(h1, h2)[tabindex="-1"]:focus {
   outline: none;
 }
-#app main :is(h1, h2)[tabindex="-1"]:focus-visible {
+#app main :is(h1, h2)[tabindex="-1"]:not(article > h1):focus-visible {
   color: var(--mint);
 }
 @media (forced-colors: active) {

@@ -498,11 +498,6 @@ nav .search-done svg,
   padding-inline: 0.625rem;
   background: #20342f;
 }
-.search-state .long-query {
-  text-align: start;
-  font-size: 0.9375rem;
-  word-break: break-all;
-}
 .search-formats {
   display: inline-flex;
   gap: 0.5rem;

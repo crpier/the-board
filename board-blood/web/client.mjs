@@ -611,6 +611,9 @@ async function mountPage({
   if (paint.reset) scrollTo(0, 0);
   const restoring = restore;
   const place = position;
+  const reasons = app.querySelector("#match-reasons");
+
+  if (reasons && place?.reasons) reasons.checked = true;
   let placement, failure;
 
   for (const rows of refreshed) appendRows(rows);

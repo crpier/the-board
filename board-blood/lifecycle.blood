@@ -2,6 +2,7 @@ namespace board_blood
 
 @derive(std.Json)
 priv struct ReadingPlace {
+    priv reasons:bool=false,
     priv key: str,
     priv pages: u64,
     priv y: f64,

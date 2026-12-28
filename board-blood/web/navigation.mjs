@@ -198,6 +198,7 @@ export function rememberPosition(board, app, pages, preferred) {
     viewport: innerHeight,
     cards: articles(app).map(cardBounds),
     preferred: preferred && cardBounds(preferred),
+    reasons: app.querySelector("#match-reasons")?.checked,
     key: key || crypto.randomUUID(),
     known: Boolean(key),
     pages,

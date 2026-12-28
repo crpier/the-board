@@ -762,15 +762,8 @@ priv fn search_empty(query:str,terms:Vec<Clause>,filters:Vec<Hit>) -> str {
         if format_only {
             v.h1 { v => v.text("No matching ${format_plural(terms[0].value)}") }
             v.p { v => v.text("Try another format") }
-        } else if query.trim()=="" {
-            v.h1 { v => v.text("No results") }
         } else {
-            v.h1 { v => v.aria("describedby","empty-query"); v.text("No results") }
-            v.p { v =>
-                v.id("empty-query")
-                if std.text.char_count(query)>48 {v.class("long-query")}
-                v.el("bdi") { v => v.text(query) }
-            }
+            v.h1 { v => v.text("No results") }
         }
         if kind!="" || filters.is_empty() {
             v.p { v =>

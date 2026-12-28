@@ -416,7 +416,9 @@ try {
     inserted = true;
     const extra = reading.waitForRequest(/\/api\/feed\?.*cursor=mock19/);
     await reading.locator("#return").click();
-    await reading.getByText("Restoring your place…").waitFor();
+    await reading.getByText("Restoring your place…").waitFor({ state: "attached" });
+    assert.equal(await reading.locator(".opening").count(), 0);
+    assert.equal((await reading.locator("#status").boundingBox()).height, 0);
     await reading.locator("article").first().waitFor({ state: "attached" });
     await extra;
     assert.equal(await reading.locator("article").first().isVisible(), false);
@@ -578,13 +580,8 @@ try {
     await page.keyboard.press("r");
     assert.equal(page.url(), `${root}/?keep=yes`);
 
-    for (const arrow of await page.locator(".arrows button").all()) {
-      const { width, height } = await arrow.boundingBox();
-      assert.equal(width, height);
-      assert.ok(width >= 44);
-    }
-
-    await page.getByRole("button", { name: "Next post", exact: true }).click();
+    assert.equal(await page.locator(".arrows").count(), 0);
+    await page.keyboard.press("j");
     assert.equal(await page.locator(":focus").textContent(), "A second example");
     await page.keyboard.press("k");
     assert.equal(await page.locator(":focus").textContent(), "A quiet afternoon");
@@ -619,9 +616,7 @@ try {
     assert.equal(await page.locator(":focus").textContent(), "A quiet afternoon");
     await swipe(false);
     assert.equal(await page.locator(":focus").textContent(), "A second example");
-    // No synthetic click followed the swipe. A fresh press on Previous must
-    // still work, even if it is the very next pointer event (#238).
-    await page.getByRole("button", { name: "Previous post", exact: true }).click();
+    await page.keyboard.press("k");
     assert.equal(await page.locator(":focus").textContent(), "A quiet afternoon");
     await swipe(false);
     assert.equal(await page.locator(":focus").textContent(), "A second example");
@@ -1200,7 +1195,13 @@ try {
     await search.fill("type:image title:updated");
     await search.press("Enter");
     await page.locator("mark").waitFor();
-    await page.getByText("Matched in title", { exact: true }).waitFor();
+    const reasons = page.getByRole("switch", { name: "Match reasons" });
+    const reason = page.getByText("Matched in title", { exact: true });
+    assert.equal(await reasons.isChecked(), false);
+    assert.ok(await reason.isHidden());
+    await page.keyboard.press("i");
+    await reason.waitFor();
+    assert.ok(await first.locator(".post-actions ~ .match").isVisible());
     const group = page.getByRole("heading", { level: 2, name: "Content matches" });
     assert.equal(await group.getAttribute("class"), "sr-only");
     await page.getByRole("heading", { level: 3, name: "Updated" }).getByRole("link").click();
@@ -1321,6 +1322,14 @@ try {
     const warmed = page.waitForRequest("**/media/post/second?*");
     await page.goto(randomStart);
     await warmed;
+    assert.equal(await page.locator(".arrows button").count(), 2);
+
+    for (const arrow of await page.locator(".arrows button").all()) {
+      const { width, height } = await arrow.boundingBox();
+      assert.equal(width, height);
+      assert.ok(width >= 44);
+    }
+
     assert.equal(await previousPost.isDisabled(), true);
     const detailRead = Promise.withResolvers();
 

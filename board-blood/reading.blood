@@ -15,6 +15,7 @@ priv fn restoration() -> Restoration {
 
 @derive(std.Json)
 priv struct ReadingSample {
+    priv reasons:bool=false,
     priv header:f64,
     priv viewport:f64,
     priv cards:Vec<CardBounds>,
@@ -52,7 +53,7 @@ priv fn reading_card(sample:ReadingSample) -> Option<CardBounds> {
 }
 
 priv fn reading_anchor(sample:ReadingSample) -> ReadingPlace {
-    let place=ReadingPlace {key:sample.key.clone(),pages:sample.pages,y:sample.y,anchor:"",top:0.0}
+    let place=ReadingPlace {reasons:sample.reasons,key:sample.key.clone(),pages:sample.pages,y:sample.y,anchor:"",top:0.0}
     if reading_card(sample) is .Some(card) {
         place.anchor=card.place
         place.top=card.top
