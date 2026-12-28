@@ -314,8 +314,12 @@ A visit, a page read and a mounted view can end at different times:
   cancels visit work, including pending transitions. Account-owned drafts
   and transfers are not view resources.
 - `reading` cancels superseded reads. An unchanged background response leaves
-  the mounted view running. Restoration has its own interruptible lifetime
-  because it starts before replacement and can correct layout afterward.
+  the mounted view running.
+- `readingRestoration` in `web/navigation.mjs` spans the outgoing and incoming
+  views. It captures the final stand-in position, replays pages under Blood’s
+  `mount-replay` decisions, then aligns after card binding. User interruption
+  skips alignment but still binds controls. Superseded work must not clear a
+  newer replay’s marker or move focus.
 - `pageView` in `web/runtime.mjs` owns a single rendering’s card stream,
   comparison snapshot and appended rows. Use its signal for clipboard work
   and `onRelease` for suggestion cleanup and polling. Replacement retires

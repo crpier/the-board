@@ -1,5 +1,5 @@
 import { applyControls, focusTarget, listen, subscribe } from "../platform/dom.mjs";
-import { bindCommands, delay, postForm, readScope } from "../platform/effects.mjs";
+import { bindCommands, postForm, readScope } from "../platform/effects.mjs";
 import { attachAccount, beginAccountWrite, prepareSettings, showSettings } from "./account.mjs";
 import { bridge } from "./bridge.mjs";
 import { confirmed } from "./editor-session.mjs";
@@ -9,7 +9,6 @@ import {
   sharedMedia,
   arrive,
   focusDestination,
-  cardAt,
   cardPlace,
   pendingVisit,
   templateActions,
@@ -26,7 +25,7 @@ import {
   warmNext,
   rememberPosition,
   savedPosition,
-  restorePosition,
+  readingRestoration,
   searchOrigin,
 } from "./navigation.mjs";
 import { announceLoading, loading, resumeSearch, takeOpening } from "./opening.mjs";
@@ -38,8 +37,12 @@ const status = document.querySelector("#status");
 
 let view = pageView();
 
+const restoration = readingRestoration(app, (message) => {
+  if (!status.querySelector("button")) announceLoading(message);
+});
+
 function retryPage(retryLoad = () => location.reload()) {
-  view.release();
+  releaseView();
   app.removeAttribute("aria-busy");
   app.replaceChildren();
   const retry = document.createElement("button");
@@ -124,14 +127,12 @@ let activeQueue;
 let composition;
 const reading = readScope();
 
-let position;
-let restore = new AbortController();
 let journey = new AbortController();
 const routeBusy = () => state.busy;
 
 function releaseView() {
   view.release();
-  restore.abort();
+  restoration.cancel();
 }
 
 const entryEffects = {
@@ -155,20 +156,17 @@ const entryEffects = {
   },
   currentPage,
   detach() {
-    delete app.dataset.restoring;
     activeQueue = null;
   },
   lookup() {
-    position = savedPosition(board);
-
-    if (position) beginRestore();
+    restoration.start(savedPosition(board), page.restoration);
   },
-  restore: beginRestore,
+  restore: (scope) => restoration.start(scope.position, page.restoration),
   resetScroll: () => scrollTo(0, 0),
   loading: () => loading(page.loading),
   pending(scope, { transition }) {
     status.replaceChildren();
-    scope.finish = pendingVisit(app, page, journey.signal, transition, position);
+    scope.finish = pendingVisit(app, page, journey.signal, transition, scope.position);
   },
   returnLink: () => history.replaceState({ ...history.state, returnToLink: true }, ""),
   save: () => rememberPosition(board, app, state.pages),
@@ -188,7 +186,7 @@ function historyPlan(kind, snapshot) {
   return board.plan(kind, JSON.stringify(snapshot));
 }
 
-function entry(event, resource, restoring = Boolean(position)) {
+function entry(event, resource, restoring = restoration.pending) {
   const facts = { event, stream: discovery, loaded: state.loaded, restoring };
   const plan = historyPlan("history-entry", facts);
 
@@ -214,8 +212,8 @@ async function navigate(initial = [], direction = 0, published) {
 
   try {
     entry("Depart", scope);
-    position = discovery ? savedPosition(board) : null;
-    const returning = Boolean(position);
+    scope.position = discovery ? savedPosition(board) : null;
+    const returning = Boolean(scope.position);
 
     const destination = {
       departure: sharedMedia(app, page),
@@ -225,7 +223,7 @@ async function navigate(initial = [], direction = 0, published) {
       random: page.random,
     };
 
-    const { transition } = entry({ Open: { destination } }, scope);
+    const { transition } = entry({ Open: { destination } }, scope, returning);
     await load({ initial, published });
     entry({ Loaded: { visit: scope.visit, current: state.visit } }, transition, returning);
   } finally {
@@ -279,27 +277,6 @@ function intercept(event) {
 
       if (link) entry({ Link: { opener: link.hasAttribute("data-opener") } }, link);
     },
-  });
-}
-
-function beginRestore() {
-  restore.abort();
-  const control = (restore = new AbortController());
-  const { interrupt, message, delay: wait, deadline } = page.restoration;
-  const abort = () => control.abort();
-  const { signal } = control;
-
-  // While the open card stands in for its list entry, native scrolling moves
-  // the anchor itself. Take its final measurement just before replacing it.
-  const interruptReplay = () => {
-    if (!app.querySelector("main.returning")) abort();
-  };
-
-  for (const type of interrupt)
-    window.addEventListener(type, interruptReplay, { signal, passive: true });
-  void delay(deadline, signal).then(abort);
-  void delay(wait, signal).then(() => {
-    if (position && !signal.aborted && !status.querySelector("button")) announceLoading(message);
   });
 }
 
@@ -477,7 +454,6 @@ async function editorAssets(adapter, signal) {
 function recoveryPage(recovery) {
   releaseView();
   view = pageView();
-  delete app.dataset.restoring;
 
   if (!recovery.browse) document.querySelector("#crop")?.close();
   app.innerHTML = recovery.html;
@@ -537,8 +513,7 @@ async function mountPage({
   if (mount.remember) {
     refocus = view.cards?.rememberFocus();
     const card = document.activeElement.closest(mount.remember);
-    position = rememberPosition(board, app, state.pages, card);
-    beginRestore();
+    restoration.start(rememberPosition(board, app, state.pages, card), page.restoration);
   }
 
   if (mount.asset) {
@@ -563,7 +538,7 @@ async function mountPage({
     retrying: Boolean(status.querySelector("button[aria-busy=true]")),
     receipt: Boolean(document.activeElement?.closest(".upload-stage")),
     busy: !activate && app.hasAttribute("aria-busy"),
-    restoring: Boolean(position),
+    restoring: restoration.pending,
   });
 
   if (!paint) return settings?.close();
@@ -597,10 +572,7 @@ async function mountPage({
     }
   }
 
-  const returning = app.querySelector("main.returning > article");
-
-  if (position && returning) position.top = returning.getBoundingClientRect().top;
-
+  restoration.captureReturn();
   view = pageView(value);
 
   if (activate) activate();
@@ -612,61 +584,24 @@ async function mountPage({
   sizeCards(app, mount.aspect ?? undefined);
 
   if (paint.reset) scrollTo(0, 0);
-  const restoring = restore;
-  const place = position;
-  const reasons = app.querySelector("#match-reasons");
-
-  if (reasons && place?.reasons) reasons.checked = true;
-  let placement, failure;
 
   for (const rows of refreshed) appendRows(rows);
 
-  if (place) {
-    app.dataset.restoring = "";
-    const { anchor, pages: saved } = place;
-    const replay = AbortSignal.any([signal, restoring.signal]);
+  let replay;
 
-    try {
-      for (;;) {
-        const more = app.querySelector('[value="next"]');
+  if (restoration.pending) {
+    replay = await restoration.replay({
+      signal,
+      stale,
+      pages: () => state.pages,
+      append: (after, signal) => load({ append: { after, signal } }),
+    });
 
-        const step = historyPlan("mount-replay", {
-          saved,
-          loaded: state.pages,
-          anchor,
-          found: Boolean(cardAt(app, anchor)),
-          cursor: more?.dataset.id ?? null,
-          failed: Boolean(failure),
-          obsolete: stale(),
-          interrupted: restoring.signal.aborted,
-        });
-
-        if (!step) return;
-
-        placement = step.Place;
-
-        if (!step.Append) break;
-
-        try {
-          if (!(await load({ append: { after: step.Append.cursor, signal: replay } }))) return;
-        } catch (error) {
-          failure = { error, button: more };
-        }
-      }
-    } finally {
-      if (restoring === restore) {
-        delete app.dataset.restoring;
-        position = null;
-
-        if (!placement) restoring.abort();
-      }
-    }
+    if (!replay || stale()) return;
   }
 
-  if (placement?.retry) {
-    failure.button.textContent = placement.retry;
-    showError(failure.error);
-  } else status.replaceChildren();
+  if (replay?.error) showError(replay.error);
+  else status.replaceChildren();
 
   if (mount.consume) {
     page.reports = [];
@@ -677,12 +612,7 @@ async function mountPage({
   attachNavigation(app, board);
   view.attachCards(browse(app, board, route, routeBusy, submitCard));
 
-  if (placement) {
-    restorePosition(app, place, restoring.signal);
-
-    if (!restoring.signal.aborted) refocus?.();
-    setTimeout(() => restoring.abort(), placement.correction);
-  }
+  replay?.align?.(refocus);
 
   if (mount.report) {
     const card = app.querySelector(mount.report.card);
@@ -926,8 +856,7 @@ async function mutate(action, id, fields) {
     },
     Settle: () => settle?.(),
     Remember({ pages }) {
-      position = rememberPosition(board, app, pages);
-      beginRestore();
+      restoration.start(rememberPosition(board, app, pages), page.restoration);
     },
     Measure() {
       settle = reflow(app);

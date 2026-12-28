@@ -302,6 +302,42 @@ try {
     });
     assert.equal(await cold.evaluate(() => scrollY), revised);
 
+    // A late append from an obsolete replay must not unlock its successor.
+    assert.deepEqual(
+      await cold.evaluate(async () => {
+        const { readingRestoration } = await import("/navigation.mjs");
+        const root = document.createElement("main");
+        root.innerHTML = '<button value="next" data-id="next"></button>';
+        const history = readingRestoration(root, () => {});
+        const place = { anchor: "missing", pages: 2 };
+        const options = { interrupt: ["wheel"], delay: 5000, deadline: 10000 };
+        const read = { signal: new AbortController().signal, pages: () => 1, stale: () => false };
+        const first = Promise.withResolvers();
+        history.start(place, options);
+        const obsolete = history.replay({ ...read, append: () => first.promise });
+        history.start(place, options);
+
+        const current = history.replay({
+          ...read,
+          append: (_, signal) =>
+            new Promise((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            }),
+        });
+
+        first.resolve(true);
+        const skipped = (await obsolete) === undefined;
+        const locked = history.pending && root.hasAttribute("data-restoring");
+        window.dispatchEvent(new WheelEvent("wheel"));
+        const interrupted = await current;
+        const released = !history.pending && !root.hasAttribute("data-restoring");
+        history.cancel();
+
+        return { skipped, locked, interrupted, released };
+      }),
+      { skipped: true, locked: true, interrupted: {}, released: true },
+    );
+
     await cold.close();
     page.on("pageerror", (error) => errors.push(error.message));
     const loading = Promise.withResolvers();

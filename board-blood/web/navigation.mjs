@@ -1,5 +1,5 @@
-import { bindCommands, getJson, readScope } from "../platform/effects.mjs";
-import { cardPlace, readingBounds, rememberSize } from "./motion.mjs";
+import { bindCommands, delay, getJson, readScope } from "../platform/effects.mjs";
+import { cardAt, cardPlace, readingBounds, rememberSize } from "./motion.mjs";
 import { browser } from "./runtime.mjs";
 
 const nav = globalThis.navigation;
@@ -218,7 +218,125 @@ export function rememberPosition(board, app, pages, preferred) {
   return place;
 }
 
-export function restorePosition(app, position, signal) {
+// A restoration spans two views. A reader interruption stops alignment but
+// still activates the new page. Supersession retires the whole replay.
+export function readingRestoration(app, announce) {
+  let current;
+
+  function cancel() {
+    const previous = current;
+    current = undefined;
+    delete app.dataset.restoring;
+    previous?.controller.abort();
+  }
+
+  function start(place, { interrupt, message, delay: wait, deadline }) {
+    cancel();
+
+    if (!place) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    current = { controller, place };
+    const abort = () => controller.abort();
+
+    // Scrolling the stand-in moves the anchor itself until the first read.
+    const interruptReplay = () => {
+      if (!app.querySelector("main.returning")) abort();
+    };
+
+    for (const type of interrupt)
+      window.addEventListener(type, interruptReplay, { signal, passive: true });
+    void delay(deadline, signal).then(abort);
+    void delay(wait, signal).then(() => {
+      if (!signal.aborted && current?.place) announce(message);
+    });
+  }
+
+  function captureReturn() {
+    const card = app.querySelector("main.returning > article");
+
+    if (card && current?.place) current.place.top = card.getBoundingClientRect().top;
+  }
+
+  // Only an obsolete read returns no result. Interrupted replay still binds
+  // controls, but has no alignment to run after card handlers are installed.
+  async function replay({ signal, stale, pages, append }) {
+    const owner = current;
+    const { controller, place } = owner;
+    const { anchor, pages: saved } = place;
+    const combined = AbortSignal.any([signal, controller.signal]);
+    const reasons = app.querySelector("#match-reasons");
+
+    if (reasons && place.reasons) reasons.checked = true;
+    app.dataset.restoring = "";
+    let placement, failure;
+
+    try {
+      for (;;) {
+        const more = app.querySelector('[value="next"]');
+
+        const sample = {
+          saved,
+          loaded: pages(),
+          anchor,
+          found: Boolean(cardAt(app, anchor)),
+          cursor: more?.dataset.id ?? null,
+          failed: Boolean(failure),
+          obsolete: current !== owner || stale(),
+          interrupted: controller.signal.aborted,
+        };
+
+        const step = browser.plan("mount-replay", JSON.stringify(sample));
+
+        if (!step) return;
+
+        if (!step.Append) {
+          placement = step.Place;
+          break;
+        }
+
+        try {
+          if (!(await append(step.Append.cursor, combined))) return;
+        } catch (error) {
+          failure = { error, button: more };
+        }
+      }
+    } finally {
+      if (current === owner) {
+        delete app.dataset.restoring;
+        owner.place = null;
+
+        if (!placement) controller.abort();
+      }
+    }
+
+    if (!placement) return {};
+
+    if (placement.retry) failure.button.textContent = placement.retry;
+
+    return {
+      error: placement.retry ? failure.error : undefined,
+      align(refocus) {
+        if (controller.signal.aborted) return;
+        restorePosition(app, place, controller.signal);
+        refocus?.();
+        void delay(placement.correction, controller.signal).then(() => controller.abort());
+      },
+    };
+  }
+
+  return {
+    start,
+    cancel,
+    captureReturn,
+    replay,
+    get pending() {
+      return Boolean(current?.place);
+    },
+  };
+}
+
+function restorePosition(app, position, signal) {
   if (!position || signal.aborted) return;
   const cards = articles(app);
 
