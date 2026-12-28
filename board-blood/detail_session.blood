@@ -237,15 +237,22 @@ priv fn detail_step(session:DetailSession,input:DetailInput) -> DetailUpdate {
     update
 }
 
-priv fn details_event(args:Vec<str>) -> str {
-    if args.len()<3 {return "invalid"}
-    let session:DetailSession=std.json.decode(args[1]) ?? return "invalid"
-    let input:DetailInput=std.json.decode(args[2]) ?? return "invalid"
+@derive(std.Json)
+priv struct DetailMessage {
+    priv session:DetailSession,
+    priv input:DetailInput,
+    priv rows:Vec<Post> = [],
+}
+
+priv fn details_event(raw:str) -> str {
+    let message:DetailMessage=std.json.decode(raw) ?? return "invalid"
+    let session=message.session
+    let input=message.input
     if input.event==.departure {return std.json.encode(detail_step(session,input).exit)}
     if input.event==.failed && (session.phase==.loading || session.phase==.refreshing) {input.event=.unavailable}
     if input.event==.loaded {
         // Metadata and the edit baseline must come from the same authorized row.
-        let rows:Vec<Post> = std.json.decode(args.get_cloned(3) ?? "") ?? []
+        let rows=message.rows
         if (session.phase==.loading || session.phase==.refreshing) && input.viewer!="" &&
             rows.len()==1 && rows[0].id==input.id && rows[0].author==input.viewer {
             input.remote=Details {title:rows[0].title.clone(),tags:rows[0].tags.clone()}
@@ -305,13 +312,13 @@ test "editor wire starts without draft data and round trips the session" {
     assert url=="/api/meme?id=a%26b" && deadline==15000
     let response=r#"{"event":"loaded","id":"p","viewer":"a","local":{"title":"","tags":""}}"#
     let rows=r#"[{"id":"p","created":10,"title":"<title>","author":"a","name":"A&B","kind":"video","visibility":"public","tags":"dogs","description":"clip","transcript":"","ocr":"","ai_tags":"","indexed":1,"corrected":0,"revision":7,"provider":"","model":"","safety":"","reported":0,"alternates":0,"original":""}]"#
-    let args:Vec<str> = ["details-event",std.json.encode(opened.session),response,rows]
-    let loaded:DetailReply=std.json.decode(details_event(args))?
+    let message=DetailMessage {session:opened.session,input:std.json.decode(response)?,rows:std.json.decode(rows)?}
+    let loaded:DetailReply=std.json.decode(details_event(std.json.encode(message)))?
     let .Refresh {card}=loaded.effects[0] else {assert false;return}
     assert loaded.session.phase==.edit && card.title==loaded.session.base.title
     assert card.name=="A&B" && card.links.contains("dogs") && card.alt=="clip"
-    args[2]=args[2].replace("\"a\"","\"other\"")
-    let wrong:DetailReply=std.json.decode(details_event(args))?
+    message.input.viewer="other"
+    let wrong:DetailReply=std.json.decode(details_event(std.json.encode(message)))?
     assert wrong.session.phase==.unavailable && wrong.effects.len()==1 && wrong.effects[0] is .Render {..}
 }
 

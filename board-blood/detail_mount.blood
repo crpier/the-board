@@ -11,6 +11,14 @@ priv struct DetailMount {
     priv bindings:Vec<blood_web.Subscription<DetailNode,DetailEvent>>,
 }
 
+@derive(std.Json)
+priv struct DetailTarget {priv id:str}
+
+priv fn details_mount(raw:str) -> str {
+    let target:DetailTarget=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(detail_mount(target.id))
+}
+
 // Bind intent to the mounted controls, not arbitrary button values. The native
 // submit event covers both the Save button and Enter from either field.
 priv fn detail_mount(id:str) -> DetailMount {

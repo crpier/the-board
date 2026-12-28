@@ -4,7 +4,7 @@ import { labelCard } from "./interactions.mjs";
 
 export function details(board, article, mutate, visit, checkViewer) {
   const id = article.dataset.post;
-  const mount = board.plan("details-mount", id);
+  const mount = board.message("details-mount", { id });
   article.insertAdjacentHTML("beforeend", mount.html);
   const dialog = article.querySelector("dialog");
   const nodes = { dialog };
@@ -28,12 +28,16 @@ export function details(board, article, mutate, visit, checkViewer) {
     const local = { title: nodes.title.value, tags: nodes.tags.value };
     const cancelFocused = document.activeElement === nodes.cancel;
 
-    return board.plan(
-      "details-event",
-      JSON.stringify(session),
-      JSON.stringify({ id, local, cancelFocused, ...event }),
-      JSON.stringify(rows) ?? "",
-    );
+    const input = { id, local, cancelFocused, ...event };
+
+    try {
+      return board.message("details-event", { session, input, rows });
+    } catch (error) {
+      // A malformed read must release a pending conflict refresh just like a missing row.
+      if (event.event !== "loaded" || !(error instanceof TypeError)) throw error;
+
+      return board.message("details-event", { session, input, rows: [] });
+    }
   }
 
   function dispatch(input) {
