@@ -138,8 +138,7 @@ priv struct CardLabelInput {
     priv kind:str,
 }
 
-priv fn card_labels(raw:str) -> str {
-    let input:CardLabelInput=std.json.decode(raw) ?? return "invalid"
+priv fn card_labels(input:CardLabelInput) -> str {
     let subject="${input.title} by ${input.author}, posted ${input.posted}"
     std.json.encode(CardLabels {open:"Open $subject",share:"Share $subject — ${copy_label(input.kind)}",report:"Report $subject"})
 }

@@ -46,11 +46,24 @@ priv struct StatementPlan {
     priv slots: Vec<str> = [],
 }
 
-priv fn statement_plan(action:str,q:str,tags:str) -> str {
-    match plan_statement(action,q,tags) {
-        .Ok(plan)=>std.json.encode(plan),
-        .Err(reason)=>reason,
+@derive(std.Json)
+priv struct StatementInput {
+    priv action:str,
+    priv q:str="",
+    priv tags:str="",
+    priv ai_tags:str="",
+}
+
+@derive(std.Json)
+priv enum StatementReply { Prepared {plan:StatementPlan}, Rejected {reason:str} }
+
+priv fn statement_request(input:StatementInput) -> str {
+    let tags=if input.action=="correct" {input.ai_tags} else {input.tags}
+    let reply:StatementReply=match plan_statement(input.action,input.q,tags) {
+        .Ok(plan)=>.Prepared {plan},
+        .Err(reason)=>.Rejected {reason},
     }
+    std.json.encode(reply)
 }
 
 priv fn plan_statement(action:str,q:str,tags:str) -> Result<StatementPlan,str> {
@@ -91,21 +104,22 @@ priv fn prepare_statement(move plan:StatementPlan) -> Result<StatementPlan,str> 
 }
 
 test "D1 binding order follows the resolved query, never search text" {
-    let feed:StatementPlan=std.json.decode(statement_plan("search"," ",""))?
+    let .Ok(feed)=plan_statement("search"," ","") else {fail std.Malformed {at:0}}
     assert feed.sql==query("feed").replace(":viewer","?").replace(":cursor","?")
     assert feed.slots.len()==11 && feed.slots[0]=="viewer"
-    let edit:StatementPlan=std.json.decode(statement_plan("edit","","quoted :viewer"))?
+    let .Ok(edit)=plan_statement("edit","","quoted :viewer") else {fail std.Malformed {at:0}}
     assert edit.slots.contains("tag_values") && !edit.sql.contains("quoted")
     assert !edit.sql.contains(":tag_values") && edit.tag_values.contains(":viewer")
 }
 
 test "search plans keep literal creator terms and filter empty queries" {
-    let empty:StatementPlan=std.json.decode(statement_plan("search","  ",""))?
+    let .Ok(empty)=plan_statement("search","  ","") else {fail std.Malformed {at:0}}
     assert empty.action=="feed"
-    let plan:StatementPlan=std.json.decode(statement_plan("search","the board",""))?
+    let .Ok(plan)=plan_statement("search","the board","") else {fail std.Malformed {at:0}}
     assert plan.names.contains("the") && !plan.terms.contains("the")
-    assert statement_plan("people","bad:field","")=="Unknown search field."
-    let format:StatementPlan=std.json.decode(statement_plan("search","type:gif type:gif",""))?
+    let .Err(reason)=plan_statement("people","bad:field","") else {fail std.Malformed {at:0}}
+    assert reason=="Unknown search field."
+    let .Ok(format)=plan_statement("search","type:gif type:gif","") else {fail std.Malformed {at:0}}
     assert format.action=="format-search" && format.format_filter=="gif"
 }
 

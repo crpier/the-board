@@ -232,8 +232,7 @@ priv fn route_request(req:HttpRequest) -> HttpPlan {
     }
 }
 
-priv fn http_plan(raw:str) -> str {
-    let req:HttpRequest=std.json.decode(raw) ?? return "invalid"
+priv fn http_plan(req:HttpRequest) -> str {
     std.json.encode(route_request(req))
 }
 

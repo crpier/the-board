@@ -2,11 +2,15 @@ import { bindD1, r2Response } from "./platform/cloudflare.mjs";
 import boundary from "./server/boundary.json" with { type: "json" };
 
 export function statement(db, board, action, values) {
-  const raw = board("statement", action, values.q ?? "", values.tags ?? "", values.ai_tags ?? "");
+  const { Prepared, Rejected } = board.message("statement", {
+    action,
+    q: values.q ?? "",
+    tags: values.tags ?? "",
+    ai_tags: values.ai_tags ?? "",
+  });
 
-  if (!raw.startsWith("{")) throw Error(raw);
-
-  const plan = JSON.parse(raw);
+  if (Rejected) throw Error(Rejected.reason);
+  const { plan } = Prepared;
 
   return bindD1(db, plan, { ...values, ...plan, boundary });
 }

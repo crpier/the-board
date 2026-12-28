@@ -74,8 +74,7 @@ priv enum PageRead {
     Result {state:Application, ticket:ReadTicket, reply:PageReply, activity:Option<Activity>}
 }
 
-priv fn page_read(raw:str) -> str {
-    let event:PageRead=std.json.decode(raw) ?? return "invalid"
+priv fn page_read(event:PageRead) -> str {
     match event {
         .Start {state,address,mode,composing}=>std.json.encode(start_page(state,address,mode,composing)),
         .Result {state,ticket,reply,activity}=>{

@@ -14,8 +14,7 @@ priv struct DetailMount {
 @derive(std.Json)
 priv struct DetailTarget {priv id:str}
 
-priv fn details_mount(raw:str) -> str {
-    let target:DetailTarget=std.json.decode(raw) ?? return "invalid"
+priv fn details_mount(target:DetailTarget) -> str {
     std.json.encode(detail_mount(target.id))
 }
 

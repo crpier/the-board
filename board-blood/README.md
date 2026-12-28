@@ -217,6 +217,10 @@ creating requests or supplying host resources. It checks operation names,
 targets and argument count, not the shape of the payload. Add real-Wasm
 contract cases in `verify*.mjs` for valid records and malformed inputs.
 When moving code between host modules, review the target mapping in the check.
+Use `record_command` for handlers that consume a single borrowed typed record.
+Handlers with special decoding, ownership or failure requirements may decode
+explicitly. A rejected D1 statement is a `Rejected` reply with a reason, not
+a malformed message or a SQL string.
 
 Tab transitions use `tabTransition` in `web/runtime.mjs`. Each `app` call
 carries one `TabInput` record. Only `init` accepts no state; every later event
@@ -239,7 +243,7 @@ already escaped by their renderer. Static views need no island download.
 
 `backend.blood` builds parameterized D1
 statements including visibility, ownership, report and undo rules. For app
-reads, writes and jobs, `statement` returns SQL with positional placeholders,
+reads, writes and jobs, Blood prepares SQL with positional placeholders,
 ordered slot names and derived values together. Reserve `:name` for slots in
 Board SQL templates. Each occurrence consumes one parameter. The host checks
 for missing bindings and supplies values to D1, never to the SQL text. `main.blood`

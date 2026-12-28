@@ -1931,7 +1931,7 @@ await test("Unicode typos and reverse prefixes respect word boundaries and sourc
   assert.equal(run("people", "", { q: "author:çağlx" })[0].name, "ÇAĞLA");
   assert.equal(run("authors", "", { q: "çağlx" })[0].value, "ÇAĞLA");
   const q = `${"é".repeat(20)} `.repeat(24);
-  const plan = JSON.parse(bridge(wasm)("statement", "search", q, "", ""));
+  const plan = bridge(wasm).message("statement", { action: "search", q }).Prepared.plan;
   assert.equal(JSON.parse(plan.terms).length, 24);
   db.prepare("UPDATE memes SET transcript=? WHERE id='p0'").run(`${"界".repeat(7000)}。ÉCOLE`);
   assert.equal(run("search", "", { q: "transcript:écolx" })[0].id, "p0");
@@ -1973,9 +1973,8 @@ await test("relevance precedes chronology and a page boundary does not repeat re
 });
 
 await test("format-only pages collapse matching copies before applying the cursor", () => {
-  const { db, run, board } = setup();
+  const { db, run } = setup();
   const q = "type:image type:image";
-  assert.equal(JSON.parse(board("read-plan", "search", q, "", "", "")).secondary, "");
   assert.equal(
     JSON.parse(browser("continuation", "/search", "false", q, "", "p0")).endpoint,
     "search",

@@ -211,8 +211,7 @@ priv struct CropMeasurements {
     priv kind:CropTransition, priv prior:CropBox, priv end:CropBox, priv box:CropBox, priv rect:Rect,
 }
 
-priv fn crop_animation(raw:str) -> str {
-    let m:CropMeasurements=std.json.decode(raw) ?? return "invalid"
+priv fn crop_animation(m:CropMeasurements) -> str {
     let from=if m.kind is .adjust {crop_proof(m.rect,m.prior)} else {m.prior}
     let to=if m.kind is .review {crop_proof(m.rect,m.end)} else {m.end}
     let .Some(motion)=crop_transform(from,to,m.box,m.kind is .resize) else {return "null"}

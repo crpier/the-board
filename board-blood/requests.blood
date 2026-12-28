@@ -49,8 +49,7 @@ priv fn worker_entry(req:EntryRequest) -> EntryPlan {
     return .identify {cookie:session_cookie,statement:auth_statement(.identity)}
 }
 
-priv fn entry_message(raw:str) -> str {
-    let request:EntryRequest=std.json.decode(raw) ?? return "invalid"
+priv fn entry_message(request:EntryRequest) -> str {
     std.json.encode(worker_entry(request))
 }
 
@@ -173,10 +172,9 @@ priv struct ReadPlan { priv q: str, priv secondary: str, priv id: str, priv curs
 @derive(std.Json)
 priv struct ReadParameters { priv q:str, priv format:str, priv cursor:str, priv id:str }
 
-priv fn read_plan(args:Vec<str>) -> str {
-    if args.len()!=6 {return "invalid"}
-    let input=ReadParameters {q:args[2].clone(),format:args[3].clone(),cursor:args[4].clone(),id:args[5].clone()}
-    std.json.encode(read_parameters(args[1],input))
+test "format-only search does not query creators" {
+    let input=ReadParameters {q:"type:image type:image",format:"",cursor:"",id:""}
+    assert read_parameters("search",input).secondary==""
 }
 
 priv fn read_parameters(action:str,input:ReadParameters) -> ReadPlan {

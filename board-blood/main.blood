@@ -14,44 +14,50 @@ test "media and discovery share the ready audience predicate" {
     }
 }
 
+// A command accepts one record, never a record followed by ignored scalars.
+priv fn record_command<T:std.Json>(args:Vec<str>,plan:fn(T)->str) -> str {
+    if args.len()!=2 {return "invalid"}
+    let input:T=std.json.decode(args[1]) ?? return "invalid"
+    plan(input)
+}
+
 pub fn server(input:[u8]) -> str {
     if input.len()>0 && input[0]=="{".byte(0) {return opening_feed(input) ?? ""}
     let text = std.text.from_utf8_slice(input) ?? ""
     let args: Vec<str> = std.json.decode(text) ?? []
     if args.len() < 2 { return "" }
     match args[0] {
-        "http" => http_plan(args[1]),
+        "http" => record_command(args,http_plan),
         "still-policy" => std.json.encode(still_policy()),
         "unfurl" => preview_meta(args),
         "query" => query(args[1]),
-        "statement" => if args.len()==5 {statement_plan(args[1],args[2],if args[1]=="correct" {args[4].clone()} else {args[3].clone()})} else {""},
-        "entry" => if args.len()==2 {entry_message(args[1])} else {"invalid"},
+        "statement" => record_command(args,statement_request),
+        "entry" => record_command(args,entry_message),
         "login-destination" => login_destination(args[1]),
         "registration" => if args.len()==2 {std.json.encode(registration(args[1]))} else {"invalid"},
         "sign-in" => std.json.encode(sign_in(args[1])),
         "storage-delivery" => if args.len()==2 {std.json.encode(storage_delivery(args[1]))} else {"invalid"},
         "search-people" => search_people(args[1]) ?? "invalid",
         "comparison-writes" => comparison_writes(args[1]),
-        "scan-writes" => job_message(args,scan_writes),
+        "scan-writes" => record_command(args,scan_writes),
         "http-event" => if args.len()==2 {http_event(args[1])} else {"invalid"},
-        "codec" => job_message(args,codec_plan),
-        "requested-bytes" => job_message(args,preview_range),
-        "read-plan" => read_plan(args),
+        "codec" => record_command(args,codec_plan),
+        "requested-bytes" => record_command(args,preview_range),
         "file-check" => if args.len() == 3 { file_error(args[1],args[2]) } else { "Missing file." },
         "index-complete" => if args.len()==3 {index_complete(args[1],args[2])} else {"invalid"},
-        "processor" => job_message(args,processor_request),
+        "processor" => record_command(args,processor_request),
         "frame-parts" => frame_parts(args[1]),
-        "inference" => job_message(args,inference_request),
-        "maintenance" => job_message(args,maintenance),
+        "inference" => record_command(args,inference_request),
+        "maintenance" => record_command(args,maintenance),
         "backfill" => if args[1]=="samples" {std.json.encode(job_statement("missing-samples"))} else {"invalid"},
         "sample-progress" => sample_progress(args[1]),
         "sample-page" => sample_backfill(args[1]),
-        "sample-result" => job_message(args,sample_result),
-        "delivery-plan" => job_message(args,delivery_plan),
-        "delivery-check" => job_message(args,delivery_check),
-        "index-input" => job_message(args,index_input),
-        "send-file" => job_message(args,send_file),
-        "file-event" => job_message(args,file_event),
+        "sample-result" => record_command(args,sample_result),
+        "delivery-plan" => record_command(args,delivery_plan),
+        "delivery-check" => record_command(args,delivery_check),
+        "index-input" => record_command(args,index_input),
+        "send-file" => record_command(args,send_file),
+        "file-event" => record_command(args,file_event),
         "provider" => provider_plan(args),
         "compare-page" => if args.len()>=3 {compare_page(args)} else {"invalid"},
         "sample" => if args.len()==3 {normalize_sample(args[1],args[2])} else {"invalid"},
@@ -147,12 +153,12 @@ pub fn browser(input:[u8]) -> str {
         "write-error" => write_error(args),
         "crop-view" => if args.len()==2 {crop_view(args[1])} else {"invalid"},
         "crop-session" => if args.len()==2 {crop_session(args[1])} else {"invalid"},
-        "crop-animation" => if args.len()==2 {crop_animation(args[1])} else {"invalid"},
+        "crop-animation" => record_command(args,crop_animation),
         "artwork" => std.json.encode(artwork(args)),
         "still-policy" => std.json.encode(still_policy()),
         "artwork-document" => std.json.encode(artwork_document(args)),
-        "crop-mount" => if args.len()==2 {crop_mount(args[1])} else {"invalid"},
-        "details-mount" => if args.len()==2 {details_mount(args[1])} else {"invalid"},
+        "crop-mount" => record_command(args,crop_mount),
+        "details-mount" => record_command(args,details_mount),
         "editor-exit" => editor_exit(args[1]),
         "editor-read-error" => editor_read_error(args),
         "editor-restore" => editor_restore(args),
@@ -161,7 +167,7 @@ pub fn browser(input:[u8]) -> str {
         "editor-reveal" => editor_reveal(args),
         "editor-navigation" => editor_navigation(args),
         "editor-deadline" => editor_deadline(args[1]),
-        "card-labels" => if args.len()==2 {card_labels(args[1])} else {"invalid"},
+        "card-labels" => record_command(args,card_labels),
         "action-menu" => action_menu(args),
         "form" => std.json.encode(form_action(args[1])),
         "details-event" => if args.len()==2 {details_event(args[1])} else {"invalid"},
@@ -179,7 +185,7 @@ pub fn browser(input:[u8]) -> str {
         "preload" => preload(args),
         "media-feedback" => media_feedback(args),
         "copy-step" => copy_step(args),
-        "copy-focus" => if args.len()==2 {copy_focus_message(args[1])} else {"invalid"},
+        "copy-focus" => record_command(args,copy_focus_message),
         "picture-step" => picture_step(args),
         "visit-plan" => visit_plan(args[1]),
         "motion-plan" => motion_plan(args),
@@ -215,7 +221,7 @@ pub fn browser(input:[u8]) -> str {
         "mount-replay" => mount_replay(args[1]),
         "navigation" => navigation_mode(args[1]),
         "history-entry" => history_entry(args[1]),
-        "page-read" => if args.len()==2 {page_read(args[1])} else {"invalid"},
+        "page-read" => record_command(args,page_read),
         "drop" => drop_policy(args[1]),
         _ => "",
     }

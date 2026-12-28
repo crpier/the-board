@@ -134,8 +134,7 @@ priv struct CopyKey {
     priv target:str,
 }
 
-priv fn copy_focus_message(raw:str) -> str {
-    let input:CopyKey=std.json.decode(raw) ?? return "invalid"
+priv fn copy_focus_message(input:CopyKey) -> str {
     std.json.encode(copy_focus(input.key,input.modified,input.backward,input.target))
 }
 
