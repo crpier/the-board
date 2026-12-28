@@ -89,26 +89,28 @@ priv struct ScanPosition { priv cursor:str, priv due:u64 }
 @derive(std.Json)
 priv struct ScanBindings { priv cursor:str, priv due:u64, priv next:str }
 
+@derive(std.Json)
+priv struct ScanPage { priv state:ScanPosition, priv truncated:bool, priv cursor:str }
+
 // R2 keys and upload times are bound directly by the host. A truncated
 // listing with no cursor cannot safely wrap around to the first page.
-priv fn scan_writes(args:Vec<str>) -> str {
-    if args.len()!=4 || (args[2]=="true" && args[3]=="") {return "invalid"}
-    let guard:ScanPosition=std.json.decode(args[1]) ?? return "invalid"
-    let next=if args[2]=="true" {args[3].clone()} else {""}
-    let values=ScanBindings {cursor:guard.cursor,due:guard.due,next}
+priv fn scan_writes(page:ScanPage) -> str {
+    if page.truncated && page.cursor=="" {return "invalid"}
+    let next=if page.truncated {page.cursor.clone()} else {""}
+    let values=ScanBindings {cursor:page.state.cursor.clone(),due:page.state.due,next}
     let statements:Vec<blood_web.D1Template> = [job_statement("scan-page"),job_statement("scan-advance")]
     std.json.encode(CursorWrites {statements,values})
 }
 
 test "scan cursor follows retirement and resets only on the final page" {
-    let args:Vec<str> = ["scan-writes",r#"{"cursor":"old","due":1}"#,"true","abc"]
+    let args=ScanPage {state:ScanPosition {cursor:"old",due:1},truncated:true,cursor:"abc"}
     let page:CursorWrites<ScanBindings> = std.json.decode(scan_writes(args))?
     assert page.statements[0].slots.contains("objects") && page.statements[1].slots.contains("due")
     assert page.values.cursor=="old" && page.values.next=="abc" && page.values.due==1
-    args[2]="false"
+    args.truncated=false
     assert scan_writes(args).contains("\"next\":\"\"")
-    args[2]="true"
-    args[3]=""
+    args.truncated=true
+    args.cursor=""
     assert scan_writes(args)=="invalid"
 }
 
@@ -146,21 +148,24 @@ priv struct CodecPlan {
     priv delay:u64=250,
 }
 
-priv fn codec_plan(args:Vec<str>) -> str {
-    if args.len()!=4 || args[1]!="POST" || !args[2].starts_with("/") {return "404"}
-    let path=args[2]
+@derive(std.Json)
+priv struct CodecRequest { priv method:str, priv path:str, priv mime:str }
+
+priv fn codec_plan(input:CodecRequest) -> str {
+    if input.method!="POST" || !input.path.starts_with("/") {return "404"}
+    let path=input.path
     if processor_operation(path[1..]).is_none() {return "404"}
-    let request=CodecUpload {headers:[["Content-Type",args[3].clone()]]}
+    let request=CodecUpload {headers:[["Content-Type",input.mime.clone()]]}
     std.json.encode(CodecPlan {target:"http://codec$path",request,start:CodecStart {}})
 }
 
 test "codec allows only processor uploads, never external health checks" {
-    let args:Vec<str> = ["codec","POST","/health","image/gif"]
+    let args=CodecRequest {method:"POST",path:"/health",mime:"image/gif"}
     assert codec_plan(args)=="404"
-    args[2]="/gif-frames"
+    args.path="/gif-frames"
     let plan:CodecPlan=std.json.decode(codec_plan(args))?
     assert plan.target=="http://codec/gif-frames" && !plan.start.enableInternet
     assert plan.request.headers.len()==1 && plan.request.headers[0][1]=="image/gif"
-    args[1]="GET"
+    args.method="GET"
     assert codec_plan(args)=="404"
 }

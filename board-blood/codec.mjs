@@ -4,12 +4,11 @@ import module from "./server/worker.wasm";
 import { bridge } from "./web/bridge.mjs";
 
 function route(request) {
-  return bridge(module).plan(
-    "codec",
-    request.method,
-    new URL(request.url).pathname,
-    request.headers.get("Content-Type") ?? "",
-  );
+  return bridge(module).message("codec", {
+    method: request.method,
+    path: new URL(request.url).pathname,
+    mime: request.headers.get("Content-Type") ?? "",
+  });
 }
 
 // Private service binding only. Only the container receives the media stream.

@@ -23,6 +23,13 @@ priv fn sample_read(key:str,kind:str,mime:Option<str>) -> SampleRead {
     SampleRead {key:key.clone(),kind:kind.clone(),mime:mime.clone(),request:processor(.fingerprint,"")}
 }
 
+@derive(std.Json)
+priv struct SampleResult { priv text:str, priv kind:str }
+
+priv fn sample_result(input:SampleResult) -> str {
+    std.json.encode(valid_sample(input.text,input.kind))
+}
+
 priv fn valid_sample(raw:str,kind:str) -> Option<str> {
     if normalize_sample(raw,kind)=="invalid" {return .None}
     return .Some(raw.clone())
@@ -97,12 +104,17 @@ priv enum Maintenance {
     reclaim { read:blood_web.D1Template, success:blood_web.D1Template, retry:blood_web.D1Template },
 }
 
+@derive(std.Json)
+priv struct MaintenanceRequest {
+    priv optimize:bool, priv index:bool, priv scan:str, priv trigger:str,
+}
+
 // Each command is a barrier: finish all optimization claims before reuse,
 // and reuse before inference. Upload wakes never do scheduled work.
-priv fn maintenance(args:Vec<str>) -> str {
-    let immediate=args.len()==5 && args[4]=="upload"
-    if !immediate && args.len()!=4 {return "[]"}
-    let optimize=args[1]=="true"
+priv fn maintenance(input:MaintenanceRequest) -> str {
+    let immediate=input.trigger=="upload"
+    if !immediate && input.trigger!="" {return "[]"}
+    let optimize=input.optimize
     let tasks:Vec<Maintenance> = []
     if optimize {
         tasks.push(.lease {
@@ -113,7 +125,7 @@ priv fn maintenance(args:Vec<str>) -> str {
     if immediate {return std.json.encode(tasks)}
     tasks.push(.run(job_statement("reuse-index")))
     tasks.push(.compare(job_statement("comparison")))
-    if args[2]=="true" {
+    if input.index {
         let claim=if optimize {"lease-index"} else {"lease-direct-index"}
         tasks.push(.lease {
             operation:.index(job_statement("vocabulary")),workers:1,
@@ -127,20 +139,20 @@ priv fn maintenance(args:Vec<str>) -> str {
         retry:job_statement("reclaim-failed"),
         read:job_statement("reclaim"),success:job_statement("reclaimed"),
     })
-    if args[3]=="dedicated" {
+    if input.scan=="dedicated" {
         tasks.push(.scan {read:job_statement("scan"),limit:256})
     }
     std.json.encode(tasks)
 }
 
 test "maintenance keeps upload wakes isolated and gates optional providers" {
-    let args:Vec<str> = ["maintenance","false","true",""]
+    let args=MaintenanceRequest {optimize:false,index:true,scan:"",trigger:""}
     let direct:Vec<Maintenance> = std.json.decode(maintenance(args))?
     assert direct.len()==7 && direct[0] is .run(_) && direct[1] is .compare(_)
     let .lease {claim,..}=direct[2] else {assert false;return}
     assert claim.sql.contains("kind<>'gif'")
-    args[1]="true"
-    args[3]="dedicated"
+    args.optimize=true
+    args.scan="dedicated"
     let scheduled:Vec<Maintenance> = std.json.decode(maintenance(args))?
     assert scheduled.len()==9 && scheduled[8] is .scan {limit:256,..}
     assert scheduled[7] is .reclaim {..}
@@ -148,9 +160,9 @@ test "maintenance keeps upload wakes isolated and gates optional providers" {
     assert workers==3 && operation is .optimize(_)
     let .lease {claim:index,workers:slots,..}=scheduled[3] else {assert false;return}
     assert slots==1 && !index.sql.contains("kind<>'gif'")
-    args.push("upload")
+    args.trigger="upload"
     let queued:Vec<Maintenance> = std.json.decode(maintenance(args))?
     assert queued.len()==1 && queued[0] is .lease {workers:1,..}
-    args[1]="false"
+    args.optimize=false
     assert maintenance(args)=="[]"
 }

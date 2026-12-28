@@ -1,17 +1,14 @@
 export function forwardModel(request, env, board, send) {
   const { origin, pathname, search } = new URL(request.url);
 
-  const { refuse, forward } = board.plan(
-    "provider",
-    JSON.stringify({
-      origin,
-      path: pathname,
-      method: request.method,
-      model: env.MODEL ?? "",
-      query: Boolean(search),
-      configured: Boolean(env.GEMINI_API_KEY),
-    }),
-  );
+  const { refuse, forward } = board.message("provider", {
+    origin,
+    path: pathname,
+    method: request.method,
+    model: env.MODEL ?? "",
+    query: Boolean(search),
+    configured: Boolean(env.GEMINI_API_KEY),
+  });
 
   if (refuse) return new Response(null, refuse);
   const headers = new Headers();

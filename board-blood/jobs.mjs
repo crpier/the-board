@@ -22,12 +22,16 @@ async function send(service, { endpoint, request, timeout, limit }, options) {
   return limit ? boundedText(response, limit) : response;
 }
 
+function jobLease({ id, revision, kind, lease }) {
+  return { id, revision, kind, lease };
+}
+
 async function sample(env, board, { request, key, kind, mime }, signal) {
   const media = await env.MEDIA.get(key);
   const headers = [["Content-Type", media.httpMetadata?.contentType || mime]];
   const text = await send(env.OPTIMIZER, request, { body: media.body, headers, signal });
 
-  return board.plan("sample-result", text, kind);
+  return board.message("sample-result", { text, kind });
 }
 
 export async function backfillSamples(env, board, cursor = "") {
@@ -52,15 +56,14 @@ async function optimize(env, board, query, job, source, { request }) {
   let steps;
 
   try {
-    steps = board.plan(
-      "delivery-plan",
-      response.ok,
-      JSON.stringify(job),
-      response.headers.get("content-type") ?? "",
-      response.headers.get("content-length") ?? "",
-      crypto.randomUUID(),
-      response.headers.get("X-Board-Media-Fingerprint") ?? "",
-    );
+    steps = board.message("delivery-plan", {
+      ok: response.ok,
+      job: jobLease(job),
+      contentType: response.headers.get("content-type") ?? "",
+      contentLength: response.headers.get("content-length") ?? "",
+      nonce: crypto.randomUUID(),
+      fingerprint: response.headers.get("X-Board-Media-Fingerprint") ?? "",
+    });
   } catch (error) {
     await response.body?.cancel();
     throw error;
@@ -75,7 +78,7 @@ async function optimize(env, board, query, job, source, { request }) {
     async verify({ state, options }) {
       const probe = await env.MEDIA.get(state.key, options);
       const hex = new Uint8Array(await probe.arrayBuffer()).toHex();
-      const write = board.plan("delivery-check", JSON.stringify(state), saved.size, hex);
+      const write = board.message("delivery-check", { state, size: saved.size, hex });
 
       if (write.sample)
         write.values.fingerprint = await sample(env, board, write.sample, signal).catch(() => null);
@@ -90,7 +93,14 @@ async function upload(board, service, object, { start, mime }, consume) {
   const reply = await send(service, start, { signal });
   const target = URL.parse(reply.headers.get("x-goog-upload-url") ?? "");
   await reply.body?.cancel();
-  let read = board.plan("send-file", mime, reply.ok, target?.origin, target?.pathname);
+
+  let read = board.message("send-file", {
+    mime,
+    ok: reply.ok,
+    origin: target?.origin,
+    path: target?.pathname,
+  });
+
   read.call.endpoint += target.search;
   read.call.request.body = object.body;
   let cleanup;
@@ -99,7 +109,7 @@ async function upload(board, service, object, { start, mime }, consume) {
     while (read) {
       if (read.delay) await new Promise((resolve) => setTimeout(resolve, read.delay));
       const text = await send(service, read.call, { signal });
-      const [effect, step] = command(board.plan("file-event", JSON.stringify(read.state), text));
+      const [effect, step] = command(board.message("file-event", { state: read.state, text }));
       cleanup = step.cleanup;
 
       if (effect === "ready") return await consume(step.parts);
@@ -118,13 +128,26 @@ async function upload(board, service, object, { start, mime }, consume) {
 
 async function index(env, board, query, job, object, { vocabulary: read }) {
   const type = object.httpMetadata?.contentType ?? "";
-  const { files, inline, frames } = board.plan("index-input", job.kind, object.size, type);
+
+  const { files, inline, frames } = board.message("index-input", {
+    kind: job.kind,
+    size: object.size,
+    mime: type,
+  });
 
   async function infer(parts) {
     const { vocabulary } = await query(read).first();
-    const plan = board.plan("inference", env.MODEL, JSON.stringify(job), vocabulary, parts.length);
+
+    const plan = board.message("inference", {
+      model: env.MODEL,
+      job: jobLease(job),
+      vocabulary,
+      count: parts.length,
+    });
+
     plan.body.contents[0].parts.push(...parts);
     const text = await send(env.GEMINI, plan.call, { body: JSON.stringify(plan.body) });
+    // Keep the bounded model response raw: nesting it would escape it twice.
     const { statement, values } = board.plan("index-complete", JSON.stringify(plan.commit), text);
     await query(statement, values).run();
   }
@@ -184,7 +207,11 @@ export async function maintain(env, board, clock = Date.now, trigger = "") {
     async compare({ read }) {
       const page = await query(read).first();
 
-      if (page) await apply(board.plan("comparison-writes", JSON.stringify(page)));
+      if (!page) return;
+      const { id, revision, fingerprint, kind, cursor, peers } = page;
+      await apply(
+        board.message("comparison-writes", { id, revision, fingerprint, kind, cursor, peers }),
+      );
     },
     async scan({ read, limit }) {
       const state = await query(read).first();
@@ -197,18 +224,23 @@ export async function maintain(env, board, clock = Date.now, trigger = "") {
       });
 
       const page = objects.map(({ key, uploaded }) => ({ key, uploaded: uploaded.getTime() }));
-      const writes = board.plan("scan-writes", JSON.stringify(state), truncated, cursor ?? "");
+
+      const writes = board.message("scan-writes", {
+        state: { cursor: state.cursor, due: state.due },
+        truncated,
+        cursor: cursor ?? "",
+      });
+
       await apply(writes, { objects: JSON.stringify(page) });
     },
   };
 
-  const tasks = board.plan(
-    "maintenance",
-    Boolean(env.OPTIMIZER),
-    Boolean(env.GEMINI && env.MODEL),
-    env.MEDIA_SCAN ?? "",
-    ...(trigger ? [trigger] : []),
-  );
+  const tasks = board.message("maintenance", {
+    optimize: Boolean(env.OPTIMIZER),
+    index: Boolean(env.GEMINI && env.MODEL),
+    scan: env.MEDIA_SCAN ?? "",
+    trigger,
+  });
 
   await execute(tasks, effects);
 }

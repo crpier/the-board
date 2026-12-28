@@ -1,5 +1,12 @@
 namespace board_blood
 
+// A command accepts one record, never a record followed by ignored scalars.
+priv fn job_message<T:std.Json>(args:Vec<str>,plan:fn(T)->str) -> str {
+    if args.len()!=2 {return "invalid"}
+    let input:T=std.json.decode(args[1]) ?? return "invalid"
+    plan(input)
+}
+
 @derive(std.Json)
 priv struct JobLease {
     priv id:str, priv revision:u64, priv kind:str, priv lease:str,
@@ -18,16 +25,20 @@ priv struct Inference {
     priv commit:IndexCommit,
 }
 
+@derive(std.Json)
+priv struct InferenceRequest {
+    priv model:str, priv job:JobLease, priv vocabulary:str, priv count:u64,
+}
+
 // Media parts stay in the host: a single inline video can exceed the
 // dispatch buffer. Only the small JSON envelope crosses the Wasm boundary.
-priv fn inference_request(args:Vec<str>) -> str {
-    if args.len()!=5 {return "invalid"}
-    let model=args[1]
+priv fn inference_request(input:InferenceRequest) -> str {
+    let model=input.model
     if model=="" || !valid_submission(model.replace(".","-")) {return "invalid"}
-    let job:JobLease=std.json.decode(args[2]) ?? return "invalid"
-    let count=std.num.parse_u64(args[4]) ?? return "invalid"
+    let job=input.job.clone()
+    let count=input.count
     if count==0 || count>6 || (job.kind!="gif" && count!=1) {return "invalid"}
-    let text=ModelText {text:index_prompt(job.kind,args[3])}
+    let text=ModelText {text:index_prompt(job.kind,input.vocabulary)}
     let headers:Map<str,str> = Map.new()
     headers.insert("Content-Type","application/json")
     std.json.encode(Inference {
@@ -42,11 +53,11 @@ priv fn inference_request(args:Vec<str>) -> str {
 
 test "model requests bound sampled frames and preserve quoted vocabulary" {
     let job=JobLease {id:"post",revision:2,kind:"gif",lease:"claimed"}
-    let args:Vec<str> = ["inference","sample.1",std.json.encode(job),r#"["blue"]"#,"6"]
+    let args=InferenceRequest {model:"sample.1",job,vocabulary:r#"["blue"]"#,count:6}
     assert inference_request(args).contains(r#"[\"blue\"]"#)
-    args[4]="7"
+    args.count=7
     assert inference_request(args)=="invalid"
-    args[4]="0"
+    args.count=0
     assert inference_request(args)=="invalid"
 }
 
