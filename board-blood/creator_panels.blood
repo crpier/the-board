@@ -71,7 +71,7 @@ priv fn creator_layout(raw:str) -> str {
     match event {
         .Focus {box,viewport,stage,readout} => {
             let edge=if stage is .Some(bottom) {bottom+readout+8.0} else {80.0}
-            if box.top<edge {"start"} else if box.top+box.height>viewport-12.0 {"end"} else {"none"}
+            std.json.encode(if box.top<edge {"start"} else if box.top+box.height>viewport-12.0 {"end"} else {"none"})
         },
         .Tab {top,edge} => "${std.num.min(0.0,top-edge-16.0)}",
         .Rotate {box,bounds,height} => {
@@ -208,10 +208,12 @@ priv fn studio_shortcut(key:StudioKey,dragging:bool,layers:u64,scope:str) -> Opt
     .Some(.Edit {edit})
 }
 
-priv fn studio_key(args:Vec<str>) -> str {
-    if args.len()!=5 {return "null"}
-    let key:StudioKey=std.json.decode(args[1]) ?? return "null"
-    std.json.encode(studio_shortcut(key,args[2]=="true",std.num.parse_u64(args[3]) ?? 0,args[4]))
+@derive(std.Json)
+priv struct ShortcutInput { priv key:StudioKey, priv dragging:bool, priv layers:u64, priv scope:str }
+
+priv fn studio_key(raw:str) -> str {
+    let input:ShortcutInput=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(studio_shortcut(input.key,input.dragging,input.layers,input.scope))
 }
 
 test "creator shortcuts respect IME, focus, modifiers and capture" {
@@ -243,11 +245,14 @@ priv struct TemplateField {
     priv reveal:u64,
 }
 
-priv fn template_field(args:Vec<str>) -> str {
-    if args.len()!=3 {return "invalid"}
-    let show=args[2]=="true" && args[1]!="reset"
-    let invalid=show && args[1]=="invalid"
-    let opt=show && args[1]=="change"
+@derive(std.Json)
+priv struct TemplateHint { priv action:str, priv checked:bool }
+
+priv fn template_field(raw:str) -> str {
+    let input:TemplateHint=std.json.decode(raw) ?? return "invalid"
+    let show=input.checked && input.action!="reset"
+    let invalid=show && input.action=="invalid"
+    let opt=show && input.action=="change"
     let message=if invalid {"Enter a name for your public template."} else {""}
     std.json.encode(TemplateField {controls:[
         blood_web.Control {target:.message,text:.Some(message)},
@@ -258,7 +263,7 @@ priv fn template_field(args:Vec<str>) -> str {
 
 test "inspector follows layer selection but does not disturb typing or dragging" {
     let state=Composition {width:500,height:500,selected:0,layers:[]}
-    let pair:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.pair))?
+    let .Ok(pair)=reduce_layer(state.clone(),.pair) else {assert false;return}
     assert pair.commands[0] is .Rebuild {..}
     let .Label {label}=pair.commands[2] else {assert false;return}
     assert label.pressed
@@ -266,10 +271,9 @@ test "inspector follows layer selection but does not disturb typing or dragging"
     let .Inspect {controls}=pair.commands[5] else {assert false;return}
     assert (controls[3].ariaLabel ?? "")=="Choose layer, 1 of 2"
     assert pair.commands[6] is .Focus {target:.caption}
-    let raw=std.json.encode(pair.state)
-    let drag:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.1,dy:0.2}))?
+    let .Ok(drag)=reduce_layer(pair.state.clone(),.Transform {action:.drag,dx:0.1,dy:0.2}) else {assert false;return}
     assert drag.commands.is_empty()
-    let step:CompositionUpdate=std.json.decode(apply_edit(raw,.next))?
+    let .Ok(step)=reduce_layer(pair.state.clone(),.next) else {assert false;return}
     assert step.commands.len()==5 && step.commands[3] is .Reveal {refocus:true,..}
     assert step.commands[4] is .Inspect {..}
 }
@@ -277,18 +281,18 @@ test "inspector follows layer selection but does not disturb typing or dragging"
 test "sticky focus and layer scrolling move only obscured controls" {
     let box=StudioRect {top:205.0,left:0.0,width:40.0,height:30.0}
     let event=CreatorLayout.Focus {box,viewport:600.0,stage:.Some(180.0),readout:20.0}
-    assert creator_layout(std.json.encode(event))=="start"
+    assert creator_layout(std.json.encode(event))==std.json.encode("start")
     let desktop=CreatorLayout.Focus {box,viewport:600.0,stage:.None,readout:20.0}
-    assert creator_layout(std.json.encode(desktop))=="none"
+    assert creator_layout(std.json.encode(desktop))==std.json.encode("none")
     let strip=CreatorLayout.Strip {offsetLeft:90.0,offsetWidth:30.0,scrollLeft:10.0,clientWidth:100.0}
     assert (std.num.parse_f64(creator_layout(std.json.encode(strip))) ?? 0.0)==90.0
 }
 
 test "template validation announces only rejected opt-ins" {
-    let invalid:TemplateField=std.json.decode(template_field(["template-field","invalid","true"]))?
+    let invalid:TemplateField=std.json.decode(template_field(std.json.encode(TemplateHint {action:"invalid",checked:true})))?
     assert (invalid.controls[2].required ?? false) && invalid.focus && invalid.invalid && (invalid.controls[0].text ?? "")!=""
-    let editing:TemplateField=std.json.decode(template_field(["template-field","clear","true"]))?
+    let editing:TemplateField=std.json.decode(template_field(std.json.encode(TemplateHint {action:"clear",checked:true})))?
     assert (editing.controls[2].required ?? false) && !editing.focus && !editing.invalid && (editing.controls[0].text ?? "x")==""
-    let reset:TemplateField=std.json.decode(template_field(["template-field","reset","true"]))?
+    let reset:TemplateField=std.json.decode(template_field(std.json.encode(TemplateHint {action:"reset",checked:true})))?
     assert (reset.controls[1].hidden ?? false) && !(reset.controls[2].required ?? true) && !reset.invalid
 }

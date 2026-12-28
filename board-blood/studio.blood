@@ -39,7 +39,7 @@ priv fn project_studio(session:StudioSession,reset:bool) -> Studio {
 @derive(Copy,std.Json)
 priv enum StudioTransition { reset, leave }
 
-@derive(std.Json)
+@derive(Copy,std.Json)
 priv struct StudioVisit { priv action:StudioTransition, priv session:StudioSession }
 
 priv fn studio_event(raw:str) -> str {
@@ -105,7 +105,7 @@ priv fn begin_studio(move s:StudioSession,input:StudioInput) -> StudioPlan {
         .copy => StudioPlan {effect:.Some(.copy)},
         .download | .details => StudioPlan {effect:.Some(.encode),preparing:"Preparing image…",delay:100},
         .base | .insert => {
-            let check=creator_image(["creator-image",input.mime.clone(),"${input.size}"])
+            let check=creator_image(input.mime,input.size)
             if check!="ok" {return cancel_studio(s,check)}
             StudioPlan {effect:.Some(.identify)}
         },

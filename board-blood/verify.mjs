@@ -164,20 +164,26 @@ await test("browser and Worker exports only dispatch their own operations", () =
     new WebAssembly.Module(readFileSync(new URL("dist/canvas.wasm", import.meta.url))),
   );
 
-  assert.equal(creator("template-intent", "load", "base", "false", "1"), "/base/base");
+  const visit = {
+    ids: ["base"],
+    frozen: false,
+    loaded: "",
+    ticket: 1,
+    current: true,
+    event: { Visit: { accepted: "" } },
+  };
+
+  assert.equal(creator.message("creator-launch", visit).path, "/base/base");
 
   const upload = bridge(
     new WebAssembly.Module(readFileSync(new URL("dist/uploads.wasm", import.meta.url))),
   );
 
   assert.throws(() => creator("receive", "[]", "batch", "1", "[]"), /Unknown operation/);
-  assert.throws(() => upload("template-intent", "load", "base", "false", "1"), /Unknown operation/);
+  assert.throws(() => upload.message("creator-launch", visit), /Unknown operation/);
   assert.equal(upload("receive", "[]", "batch", "1", "[]"), "Choose at least one file.");
   assert.throws(() => browser("receive", "[]", "batch", "1", "[]"), /Unknown operation/);
-  assert.throws(
-    () => browser("template-intent", "load", "base", "false", "1"),
-    /Unknown operation/,
-  );
+  assert.throws(() => browser.message("creator-launch", visit), /Unknown operation/);
   assert.throws(() => creator("query", "feed"), /Unknown operation/);
   assert.throws(() => browser("query", "feed"), /Unknown operation/);
   assert.throws(() => bridge(wasm)("view", "feed", "", "0", "[]", ""), /Unknown operation/);

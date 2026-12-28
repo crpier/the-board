@@ -3,15 +3,6 @@ namespace board_blood
 @derive(Copy,std.Json)
 priv enum ReviewNode { panel, details, base, publish, skip, discard, title, tags, visibility, contribute, templateName, back, templateLabel, message }
 
-// A URL may request one base. Publication, replacement or discard
-// consumes that request; adding a layer does not change the base.
-priv fn template_intent(args:Vec<str>) -> str {
-    if args.len()!=5 {return "keep"}
-    if args[1]!="load" {return "keep"}
-    let path=template_path(args[2],std.num.parse_u64(args[4]) ?? 0,args[3]=="true")
-    if path=="" {"keep"} else {path}
-}
-
 @derive(std.Json)
 priv struct CreatorRequest {
     priv title: str,
@@ -71,16 +62,9 @@ priv fn creator_request(move request:CreatorRequest) -> Pending {
     plan
 }
 
-priv fn creator_image(args:Vec<str>) -> str {
-    if args.len()==3 {
-        if args[1]!="image/jpeg" && args[1]!="image/png" && args[1]!="image/webp" {return "Unsupported file. Choose a still JPG, PNG or WebP."}
-        return file_error(args[1],args[2])
-    }
-    if args.len()!=4 {return "Invalid image."}
-    let width=std.num.parse_u64(args[2]) ?? 0
-    let height=std.num.parse_u64(args[3]) ?? 0
-    if !valid_creator_size(width,height) {return creator_size_error}
-    std.json.encode(Composition {width,height,layers:[],selected:0})
+priv fn creator_image(mime:str,size:u64) -> str {
+    if mime!="image/jpeg" && mime!="image/png" && mime!="image/webp" {return "Unsupported file. Choose a still JPG, PNG or WebP."}
+    file_error(mime,"$size")
 }
 
 test "a library base cannot be republished as a template" {
@@ -579,10 +563,9 @@ test "creator drag scales from the initial layer and clamps both edges" {
     let layers: Vec<Layer> = []
     layers.push(caption(500,500,.center))
     let state=Composition {width:500,height:500,selected:0,layers}
-    let raw=std.json.encode(state)
-    let moved:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.drag,dx:0.8,dy: -1.2}))?
+    let .Ok(moved)=reduce_layer(state.clone(),.Transform {action:.drag,dx:0.8,dy: -1.2}) else {assert false;return}
     assert moved.state.layers[0].x==50 && moved.state.layers[0].y==0 && moved.commands.is_empty()
-    let sized:CompositionUpdate=std.json.decode(apply_edit(raw,.Transform {action:.stretch,dx: -0.25,dy:0.0}))?
+    let .Ok(sized)=reduce_layer(state.clone(),.Transform {action:.stretch,dx: -0.25,dy:0.0}) else {assert false;return}
     assert sized.state.layers[0].width==325
 }
 
@@ -702,10 +685,10 @@ priv struct CompositionUpdate {
 }
 
 test "duplicate image layers retain their bitmap until the last removal" {
-    let raw=creator_image(["creator-image","decoded","500","500"])
+    let state=Composition {width:500,height:500,layers:[],selected:0}
     let edits:Vec<LayerEdit> = [.Insert {image:"bitmap",width:50,height:50},.duplicate,.remove,.remove]
     for edit in edits {
-        let change:CompositionUpdate=std.json.decode(apply_edit(raw,edit))?
+        let .Ok(change)=reduce_layer(state.clone(),edit) else {assert false;return}
         if change.state.layers.is_empty() {
             let .Release {image}=change.commands[0] else {assert false;return}
             assert image=="bitmap" && change.commands[2] is .Focus {target:.addCaption}
@@ -714,7 +697,7 @@ test "duplicate image layers retain their bitmap until the last removal" {
             let .Label {label}=change.commands[2] else {assert false;return}
             assert label.name=="1. Image"
         }
-        raw=std.json.encode(change.state)
+        state=change.state
     }
 }
 
@@ -751,7 +734,7 @@ test "inserted image fits the free space in a landscape caption pair" {
     assert layer.y>state.layers[0].y+state.layers[0].height
     state.layers.push(layer.clone())
     state.selected=2
-    let copy:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.duplicate))?
+    let .Ok(copy)=reduce_layer(state.clone(),.duplicate) else {assert false;return}
     let .Label {label}=copy.commands[5] else {assert false;return}
     assert label.name=="4. Image copy"
     assert copy.state.layers[3].x==layer.x+layer.width/2

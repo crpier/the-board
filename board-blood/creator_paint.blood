@@ -11,15 +11,17 @@ priv struct CanvasFrame {
     priv view:CanvasView,
 }
 
-priv fn paint_frame(args:Vec<str>) -> str needs { Canvas } {
-    if args.len()!=3 {return "invalid"}
-    let state:Composition=std.json.decode(args[1]) ?? return "invalid"
-    let display:DisplaySize=std.json.decode(args[2]) ?? return "invalid"
+@derive(std.Json)
+priv struct CanvasSnapshot { priv state:Composition, priv display:DisplaySize }
+
+priv fn paint_frame(raw:str) -> str needs { Canvas } {
+    let snapshot:CanvasSnapshot=std.json.decode(raw) ?? return "invalid"
+    let state=snapshot.state
     if !valid_creator_size(state.width,state.height) {return "invalid"}
     for layer in state.layers {
         if layer.aspect_width==0 {return "invalid"}
     }
-    std.json.encode(paint_layers(move state,display))
+    std.json.encode(paint_layers(move state,snapshot.display))
 }
 
 // Draw back to front using the host's immutable snapshot of native handles.

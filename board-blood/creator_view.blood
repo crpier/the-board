@@ -62,11 +62,9 @@ priv struct DisplaySize { priv width:f64, priv height:f64, priv coarse:bool }
 
 // A CSS resize only changes touch-target clearance. It must not lay out
 // captions again or disturb a partially entered geometry field.
-priv fn canvas_handle(args:Vec<str>) -> str {
-    if args.len()!=3 {return "false"}
-    let state:Composition=std.json.decode(args[1]) ?? return "false"
-    let display:DisplaySize=std.json.decode(args[2]) ?? return "false"
-    std.json.encode(show_handle(state,display))
+priv fn canvas_handle(raw:str) -> str {
+    let snapshot:CanvasSnapshot=std.json.decode(raw) ?? return "invalid"
+    std.json.encode(show_handle(snapshot.state,snapshot.display))
 }
 
 priv fn show_handle(state:Composition,display:DisplaySize) -> bool {
@@ -137,7 +135,7 @@ priv fn layer_label(index:u64,selected:u64,layer:Layer,move name:str) -> LayerLa
 
 test "layer preview updates without renaming or rebuilding during styling" {
     let state=Composition {width:500,height:500,selected:0,layers:[caption(500,500,.bottom)]}
-    let change:CompositionUpdate=std.json.decode(apply_edit(std.json.encode(state),.Style {caption:"  hey ",fill:"white",stroke:"black",align:.left,uppercase:true,scale:"85",name:"1. Center caption"}))?
+    let .Ok(change)=reduce_layer(state.clone(),.Style {caption:"  hey ",fill:"white",stroke:"black",align:.left,uppercase:true,scale:"85",name:"1. Center caption"}) else {assert false;return}
     assert change.commands.len()==2
     let .Scale {text}=change.commands[0] else {assert false;return}
     assert text=="85%"

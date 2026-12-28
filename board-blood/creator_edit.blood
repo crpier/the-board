@@ -31,21 +31,21 @@ priv fn layer_button(action:str,index:str) -> Option<LayerEdit> {
     }
 }
 
-priv fn compose(args:Vec<str>) -> str {
-    if args.len()!=3 {return "Invalid composition."}
-    let edit:LayerEdit=std.json.decode(args[2]) ?? return "Invalid edit."
-    apply_edit(args[1],edit)
-}
+@derive(std.Json)
+priv struct CompositionEdit { priv state:Composition, priv edit:LayerEdit }
 
-priv fn apply_edit(raw:str,edit:LayerEdit) -> str {
-    match reduce_layer(raw,edit) {
+@derive(std.Json)
+priv struct EditFailure { priv error:str }
+
+priv fn compose(raw:str) -> str {
+    let input:CompositionEdit=std.json.decode(raw) ?? return "invalid"
+    match reduce_layer(input.state,input.edit) {
         .Ok(change) => std.json.encode(change),
-        .Err(message) => message.clone(),
+        .Err(message) => std.json.encode(EditFailure {error:message.clone()}),
     }
 }
 
-priv fn reduce_layer(raw:str,edit:LayerEdit) -> Result<CompositionUpdate,str> {
-    let state:Composition=std.json.decode(raw) ?? return .Err("Unrecognized composition.")
+priv fn reduce_layer(move state:Composition,edit:LayerEdit) -> Result<CompositionUpdate,str> {
     let w=state.width
     let h=state.height
     if w>100000 || h>100000 || !valid_creator_size(w,h) {return .Err(creator_size_error)}

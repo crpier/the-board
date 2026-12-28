@@ -62,25 +62,23 @@ pub fn server(input:[u8]) -> str {
 pub fn canvas(input:[u8]) -> str needs { Canvas } {
     let text=std.text.from_utf8_slice(input) ?? return ""
     let args: Vec<str> = std.json.decode(text) ?? return ""
-    if args.len()<2 {return ""}
+    if args.len()!=2 {return ""}
     match args[0] {
-        "creator-submit" => if args.len()==2 {creator_submit(args[1])} else {"invalid"},
-        "studio" => if args.len()==2 {studio_event(args[1])} else {"invalid"},
-        "template-intent" => template_intent(args),
+        "creator-submit" => creator_submit(args[1]),
+        "studio" => studio_event(args[1]),
         "creator-launch" => creator_launch(args[1]),
-        "creator-image" => creator_image(args),
-        "creator-key" => studio_key(args),
+        "creator-key" => studio_key(args[1]),
         "creator-paste" => studio_paste(args[1]),
-        "creator-bindings" => creator_bindings(),
-        "canvas-handle" => canvas_handle(args),
-        "compose" => compose(args),
-        "creator-pointer" => creator_pointer(args),
-        "creator-work" => if args.len()==2 {creator_work(args[1])} else {"invalid"},
+        "creator-bindings" => if args[1]=="{}" {creator_bindings()} else {"invalid"},
+        "canvas-handle" => canvas_handle(args[1]),
+        "compose" => compose(args[1]),
+        "creator-pointer" => creator_pointer(args[1]),
+        "creator-work" => creator_work(args[1]),
         "creator-layout" => creator_layout(args[1]),
-        "template-field" => template_field(args),
-        "publication" => if args.len()==2 {publication_event(args[1])} else {"invalid"},
-        "paint" => paint_frame(args),
-        "upload-receipt" => if args.len()==2 {creator_receipt(args[1])} else {"invalid"},
+        "template-field" => template_field(args[1]),
+        "publication" => publication_event(args[1]),
+        "paint" => paint_frame(args[1]),
+        "upload-receipt" => creator_receipt(args[1]),
         _=>"",
     }
 }

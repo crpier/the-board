@@ -31,9 +31,9 @@ await test("creator Wasm measures graphemes once per caption and paints in layer
 
   const board = canvasBridge(wasm, ctx, new Map([["bitmap", "image"]]));
 
-  const display = JSON.stringify({ width: 2400, height: 600, coarse: false });
-  const base = board("creator-image", "decoded", 2400, 600);
-  const { state } = board.plan("compose", base, JSON.stringify("caption"));
+  const display = { width: 2400, height: 600, coarse: false };
+  const base = { width: 2400, height: 600, layers: [], selected: 0 };
+  const { state } = board.message("compose", { state: base, edit: "caption" });
   const [layer] = state.layers;
   layer.text = "ß 👩‍💻👩‍💻\n\né";
   const view = board.paint(state, display);

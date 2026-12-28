@@ -37,12 +37,11 @@ priv struct StudioRect {
     priv height: f64,
 }
 
-priv fn capture_layer(point: PointerSample, box: StudioRect, handle: bool, raw: str) -> Option<Capture> {
+priv fn capture_layer(point: PointerSample, box: StudioRect, handle: bool, state: Composition) -> Option<Capture> {
     if !point.isPrimary || point.button!=0 || box.width<=0.0 || box.height<=0.0 {return .None}
     let action:LayerGesture=if handle {.stretch} else {.drag}
     let select:Option<u64> = .None
     if !handle {
-        let state:Composition=std.json.decode(raw) ?? return .None
         select=layer_target(state,point.clientX-box.left,point.clientY-box.top,box.width,box.height)
         if select.is_none() {return .None}
     }
@@ -56,13 +55,13 @@ priv enum PointerStep {
     Release { restore: bool },
 }
 
-priv fn pointer_step(point:PointerSample, active:Option<Capture>, box:str, handle:bool, raw:str) -> Option<PointerStep> {
+priv fn pointer_step(point:PointerSample, active:Option<Capture>, box:Option<StudioRect>, handle:bool, move origin:Composition) -> Option<PointerStep> {
     let .Some(start)=active else {
         if !(point.type is .pointerdown) {return .None}
-        let next=capture_layer(point,std.json.decode(box) ?? return .None,handle,raw) ?? return .None
+        let next=capture_layer(point,box ?? return .None,handle,origin) ?? return .None
         let change:Option<CompositionUpdate> = .None
         if next.select is .Some(index) {
-            let .Ok(selected)=reduce_layer(raw,.Select {index}) else {return .None}
+            let .Ok(selected)=reduce_layer(move origin,.Select {index}) else {return .None}
             change=.Some(move selected)
         }
         return .Some(.CaptureLayer {start:next,change})
@@ -72,7 +71,7 @@ priv fn pointer_step(point:PointerSample, active:Option<Capture>, box:str, handl
         .pointermove if start.width>0.0 && start.height>0.0 => {
             let edit=LayerEdit.Transform {action:start.action,
                 dx:(point.clientX-start.x)/start.width,dy:(point.clientY-start.y)/start.height}
-            let .Ok(change)=reduce_layer(raw,edit) else {return .None}
+            let .Ok(change)=reduce_layer(move origin,edit) else {return .None}
             .Some(.Apply {change})
         },
         .pointerup => .Some(.Release {restore:false}),
@@ -81,11 +80,19 @@ priv fn pointer_step(point:PointerSample, active:Option<Capture>, box:str, handl
     }
 }
 
-priv fn creator_pointer(args:Vec<str>) -> str {
-    if args.len()!=6 {return "null"}
-    let point:PointerSample=std.json.decode(args[1]) ?? return "null"
-    let active:Option<Capture> = std.json.decode(args[2]) ?? return "null"
-    std.json.encode(pointer_step(point,active,args[3],args[4]=="true",args[5]))
+@derive(std.Json)
+priv struct PointerInput {
+    priv point:PointerSample,
+    priv active:Option<Capture>,
+    priv box:Option<StudioRect>,
+    priv handle:bool,
+    priv origin:Composition,
+}
+
+priv fn creator_pointer(raw:str) -> str {
+    let input:PointerInput=std.json.decode(raw) ?? return "invalid"
+    if input.active.is_some()==input.box.is_some() {return "invalid"}
+    std.json.encode(pointer_step(input.point,input.active,input.box,input.handle,input.origin))
 }
 
 // Bind inspector samples to their own controls. In particular, changing

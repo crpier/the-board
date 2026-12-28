@@ -70,7 +70,7 @@ export function canvasBridge(module, ctx, images, metrics = []) {
     metrics.length = layers.length;
     ctx.textBaseline = "middle";
     ctx.lineJoin = "round";
-    const { wraps, view } = board.plan("paint", JSON.stringify({ ...state, layers }), display);
+    const { wraps, view } = board.message("paint", { state: { ...state, layers }, display });
     layers = widths = undefined;
 
     for (const { index, y, height } of wraps) Object.assign(state.layers[index], { y, height });
@@ -89,7 +89,7 @@ export function setupCanvas(module, browser) {
   const images = new Map();
   const metrics = [];
   const board = canvasBridge(module, ctx, images, metrics);
-  const bindings = board.plan("creator-bindings", "");
+  const bindings = board.message("creator-bindings", {});
 
   const value = (name) =>
     field(name).type === "checkbox" ? field(name).checked : field(name).value;
@@ -131,7 +131,9 @@ export function setupCanvas(module, browser) {
   const detail = loupe.querySelector("canvas");
   const stage = workspace.parentElement;
   const sticky = () => getComputedStyle(stage).position === "sticky";
-  const layout = (event) => board("creator-layout", JSON.stringify(event));
+  const layout = (event) => board.message("creator-layout", event);
+  const rect = ({ left, top, width, height }) => ({ left, top, width, height });
+  const sample = (event, keys) => Object.fromEntries(keys.map((key) => [key, event[key]]));
   let studio;
   let noticeTimeout;
 
@@ -160,7 +162,9 @@ export function setupCanvas(module, browser) {
     const bottom =
       panel.contains(control) && sticky() ? stage.getBoundingClientRect().bottom : null;
 
-    const block = layout({ Focus: { box, readout, stage: bottom, viewport: innerHeight } });
+    const block = layout({
+      Focus: { box: rect(box), readout, stage: bottom, viewport: innerHeight },
+    });
 
     if (block !== "none") control.scrollIntoView({ block });
   }
@@ -192,7 +196,7 @@ export function setupCanvas(module, browser) {
 
     if (workspace.hasPointerCapture(id)) workspace.releasePointerCapture(id);
 
-    if (cancel) state = JSON.parse(origin);
+    if (cancel) state = origin;
     update({ Select: { index: state.selected } });
   }
 
@@ -214,12 +218,12 @@ export function setupCanvas(module, browser) {
   function displaySize() {
     const { width, height } = canvas.getBoundingClientRect();
 
-    return JSON.stringify({ width, height, coarse: matchMedia("(pointer: coarse)").matches });
+    return { width, height, coarse: matchMedia("(pointer: coarse)").matches };
   }
 
   const observer = new ResizeObserver(() => {
     if (base && !outline.hidden) {
-      const handle = board.plan("canvas-handle", JSON.stringify(state), displaySize());
+      const handle = board.message("canvas-handle", { state, display: displaySize() });
       inspectorNodes.handle.hidden = !handle;
     }
 
@@ -231,7 +235,9 @@ export function setupCanvas(module, browser) {
     const box = active.getBoundingClientRect();
     const bounds = inspector.getBoundingClientRect();
     const height = inspector.clientHeight;
-    inspector.scrollTop += Number(layout({ Rotate: { box, bounds, height } }));
+    inspector.scrollTop += Number(
+      layout({ Rotate: { box: rect(box), bounds: rect(bounds), height } }),
+    );
   });
 
   observer.observe(canvas);
@@ -262,10 +268,10 @@ export function setupCanvas(module, browser) {
 
   function update(edit) {
     stopDrag();
-    const result = board("compose", JSON.stringify(state), JSON.stringify(edit));
+    const result = board.message("compose", { state, edit });
 
-    if (!result.startsWith("{")) throw Error(result);
-    applyChange(JSON.parse(result));
+    if (result.error) throw Error(result.error);
+    applyChange(result);
   }
 
   const inspect = bindCommands({
@@ -397,7 +403,7 @@ export function setupCanvas(module, browser) {
       if (change) applyChange(change);
       feedback();
       workspace.focus({ preventScroll: true });
-      dragging = { id: start.id, start: JSON.stringify(start), origin: JSON.stringify(state) };
+      dragging = { id: start.id, start, origin: structuredClone(state) };
       workspace.dataset.drag = start.action;
       workspace.setPointerCapture(start.id);
     },
@@ -549,7 +555,7 @@ export function setupCanvas(module, browser) {
   }
 
   function hint(action) {
-    const view = board.plan("template-field", action, contribute.checked);
+    const view = board.message("template-field", { action, checked: contribute.checked });
     applyControls(review, view.controls);
 
     if (view.invalid) templateName.setAttribute("aria-describedby", message.id);
@@ -563,8 +569,13 @@ export function setupCanvas(module, browser) {
     const scope = event.target.closest("[data-keys]")?.dataset.keys;
 
     if (!scope || studio.locked) return;
-    const key = JSON.stringify(event, bindings.keyboard);
-    const action = board.plan("creator-key", key, Boolean(dragging), state.layers.length, scope);
+
+    const action = board.message("creator-key", {
+      key: sample(event, bindings.keyboard),
+      dragging: Boolean(dragging),
+      layers: state.layers.length,
+      scope,
+    });
 
     if (!action) return;
     event.preventDefault();
@@ -576,13 +587,14 @@ export function setupCanvas(module, browser) {
 
     if (!dragging && event.isPrimary && !event.button)
       form.querySelector('input[type="number"]:focus')?.blur();
-    const sample = JSON.stringify(event, bindings.pointer);
-    const start = dragging?.start ?? "null";
-    const box = dragging ? "" : JSON.stringify(canvas.getBoundingClientRect());
 
-    const origin = dragging?.origin ?? JSON.stringify(state);
-    const handle = event.target.matches("span");
-    const step = board.plan("creator-pointer", sample, start, box, handle, origin);
+    const step = board.message("creator-pointer", {
+      point: sample(event, bindings.pointer),
+      active: dragging?.start ?? null,
+      box: dragging ? null : rect(canvas.getBoundingClientRect()),
+      handle: event.target.matches("span"),
+      origin: dragging?.origin ?? state,
+    });
 
     if (step) execute(step);
   }
@@ -693,9 +705,11 @@ export function setupCanvas(module, browser) {
   async function submit(action, transfer) {
     if (!snapshot || details.disabled) return;
     const metadata = { submission, size: snapshot.size, local: Boolean(original) };
+
     const source = pending
       ? { Retained: { state: pending.state } }
       : { Draft: { request: { ...values(bindings.review), ...metadata } } };
+
     const first = board.message("creator-submit", { action, session: studio.session, source });
 
     if (!first) return;
